@@ -6,6 +6,13 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `./window-terminal`: a pane taken again just after its program filled a
+  row to the last column keeps that row whole, and the program's next
+  character starts the next row, as it does in tmux. It overwrote the row's
+  last character.
+
 ## [0.5.0] - 2026-11-29
 
 ### Changed — breaking
