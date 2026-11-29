@@ -88,6 +88,11 @@ const PREFIX = "mobx-";
 // [LAW:one-type-per-behavior] Every fact family of the model is this one type
 //   with its own spec; none has its own subscription code.
 export class Feed<V, Id extends number = number> {
+  // [LAW:one-source-of-truth] A value is tmux's: reports and notifications
+  //   of the generation tmux holds write it, and it is cleared once tmux
+  //   holds one that does not read its id. A box only keeps it, while its id
+  //   is observed or a generation tmux holds or is opening reads it, so a
+  //   report always finds the box its value goes in.
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
@@ -146,7 +151,6 @@ export class Feed<V, Id extends number = number> {
     // A read while the model is not live observes its lifecycle, so it reads
     // again, and observes the box, once the model is.
     if (!this.hub.live) return undefined;
-    // A box goes with the reconcile that follows its last observer.
     return observedEntry(this.boxes, id, () => this.box(id))?.get();
   }
 
@@ -162,17 +166,22 @@ export class Feed<V, Id extends number = number> {
   /**
    * The line that moves tmux to the generation the observed ids need, or
    * undefined when tmux holds it, has not answered the last line, or refused
-   * a line for these ids. A box nothing observes goes with its value, so the
-   * next observation starts from undefined. Run in an action.
+   * a line for these ids. A box goes once nothing observes its id and no
+   * generation tmux holds or is opening reads it: until then an id observed
+   * again reads what tmux last sent. Run in an action.
    */
   step(): Step | undefined {
-    for (const id of this.boxes.keys()) {
-      if (!this.observed.has(id)) this.boxes.delete(id);
-    }
     const subscription = this.subscription.get();
-    if (subscription.requested !== undefined) return undefined;
+    const { held, requested, refusal } = subscription;
+    const read = new Set([
+      ...(held?.ids ?? []),
+      ...(requested?.next?.ids ?? []),
+    ]);
+    for (const id of this.boxes.keys()) {
+      if (!this.observed.has(id) && !read.has(id)) this.boxes.delete(id);
+    }
+    if (requested !== undefined) return undefined;
     const ids = [...this.observed].sort((a, b) => a - b);
-    const { held, refusal } = subscription;
     if (sameIds(ids, held?.ids ?? [])) {
       // tmux holds what is observed, so a refusal of other ids no longer
       // keeps anything from being read.
@@ -205,10 +214,11 @@ export class Feed<V, Id extends number = number> {
   }
 
   /**
-   * Write a report of the generation tmux holds: each id it reads that
-   * something observes takes its value, undefined for an id the report
-   * omits, which tmux no longer has. A report of the generation a line is
-   * closing is as fresh as when tmux wrote it, so it is written too.
+   * Write a report of the generation tmux holds: each id it reads takes its
+   * value, undefined for an id the report omits, which tmux no longer has,
+   * and for every id of a report the feed cannot read, whose values are then
+   * unknown. A report of the generation a line is closing is as fresh as
+   * when tmux wrote it, so it is written too.
    *
    * A report of the generation a line opens is tmux's word that it holds
    * it, and that the line has run: tmux runs a line's commands before its
@@ -222,10 +232,9 @@ export class Feed<V, Id extends number = number> {
     const next = subscription.requested?.next;
     const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
+    this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
-    if (values !== undefined) {
-      for (const id of held.ids) this.boxes.get(id)?.set(values.get(id));
-    }
+    for (const id of held.ids) this.boxes.get(id)?.set(values?.get(id));
     const misread =
       values === undefined
         ? new TmuxReplyFormatError(held.command, [value])
@@ -247,7 +256,7 @@ export class Feed<V, Id extends number = number> {
     error: Error | undefined,
   ): void {
     const subscription = this.subscription.get();
-    this.subscription.set(
+    const settled: Subscription<Id> =
       error === undefined
         ? {
             held: next,
@@ -256,10 +265,22 @@ export class Feed<V, Id extends number = number> {
             misread:
               subscription.held === next ? subscription.misread : undefined,
           }
-        : { ...subscription, requested: undefined, refusal: { ids, error } },
-    );
+        : { ...subscription, requested: undefined, refusal: { ids, error } };
+    this.clearUnread(subscription.held, settled.held);
+    this.subscription.set(settled);
     // What was observed while the line was out is sent now.
     this.hub.schedule();
+  }
+
+  // Clear the value of each id `from` reads and `to` does not: once tmux
+  // holds `to`, nothing reports it.
+  private clearUnread(
+    from: Generation<Id> | undefined,
+    to: Generation<Id> | undefined,
+  ): void {
+    for (const id of from?.ids ?? []) {
+      if (!to?.ids.includes(id)) this.boxes.get(id)?.set(undefined);
+    }
   }
 
   private box(id: Id): IObservableValue<V | undefined> {

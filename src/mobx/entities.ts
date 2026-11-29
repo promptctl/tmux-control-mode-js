@@ -3,7 +3,7 @@
 // model's feeds report.
 
 import type { BytesSink } from "../pane-output.js";
-import type { PaneProcessStatus } from "../protocol/pane-process.js";
+import type { PaneProcessStatus } from "../protocol/types.js";
 import type { PaneGeometry } from "../protocol/types.js";
 import {
   clientKey,

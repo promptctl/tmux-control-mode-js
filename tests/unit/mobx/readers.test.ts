@@ -318,7 +318,10 @@ describe("choose", () => {
   };
   // Each client looks at its own pane, named after it.
   const flagged = (...clients: string[]) =>
-    clients.map((client) => ({ client, looking: `${client}'s pane` }));
+    clients.map((client) => ({
+      client,
+      looking: { pane: `${client}'s pane` },
+    }));
 
   it("is none with no client flagged", () => {
     expect(choose([], lastInput)).toEqual({ kind: "none" });
@@ -327,18 +330,18 @@ describe("choose", () => {
   it("is the one flagged client, at what it looks at, reading no activity", () => {
     read.length = 0;
     expect(choose(flagged("z"), lastInput)).toEqual({
-      kind: "one",
+      kind: "client",
       client: "z",
-      looking: "z's pane",
+      pane: "z's pane",
     });
     expect(read).toEqual([]);
   });
 
   it("is the flagged client with the latest input", () => {
     expect(choose(flagged("a", "b"), lastInput)).toEqual({
-      kind: "one",
+      kind: "client",
       client: "b",
-      looking: "b's pane",
+      pane: "b's pane",
     });
   });
 
@@ -355,7 +358,7 @@ describe("choose", () => {
 
   it("is unknown while what the chosen client looks at is unreported", () => {
     const unreported = [
-      { client: "a", looking: "a's pane" },
+      { client: "a", looking: { pane: "a's pane" } },
       { client: "b", looking: undefined },
     ];
     expect(choose(unreported, lastInput)).toBeUndefined();

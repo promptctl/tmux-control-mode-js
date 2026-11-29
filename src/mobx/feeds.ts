@@ -5,12 +5,9 @@
 import { compareStructural } from "mobx";
 import { readFlag } from "../protocol/flag.js";
 import { readFreeText } from "../protocol/free-text.js";
-import {
-  readPaneProcess,
-  type PaneProcessStatus,
-} from "../protocol/pane-process.js";
+import { readPaneProcess } from "../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
-import type { PaneGeometry } from "../protocol/types.js";
+import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
 import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
 import {

@@ -1143,6 +1143,21 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     });
   });
 
+  it("announces nothing tmux writes after a reply that ended the connection", () => {
+    const { t, client } = ready();
+    const heard = vi.fn();
+    client.on("*", heard);
+
+    t.feed(block(1, "end", ["stray"]) + "'false' returned 1\n%window-add @7\n");
+
+    expect(heard.mock.calls.map(([ev]) => ev.type)).toEqual([
+      "begin",
+      "end",
+      "exit",
+      "connection-state",
+    ]);
+  });
+
   it("a parse error naming the sentinel without a line number is that line's own failure", async () => {
     const { t, client } = ready();
     const forged = client.execute(

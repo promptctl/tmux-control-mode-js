@@ -6,7 +6,13 @@
 // suite. Each test runs its own private server; a client on a terminal is a
 // `tmux attach` running in a pane of a second private server.
 
-import { existsSync, mkdtempSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -533,6 +539,26 @@ describe.skipIf(!RUN_INTEGRATION)(
         () => pane()?.pid,
         () => Number(display("#{pane_pid}")),
       );
+    });
+
+    it("reads a path holding a newline, a tab and a backslash whole", async () => {
+      const parent = mkdtempSync(join(tmpdir(), "mobx-path-"));
+      const dir = join(parent, "a\nb\tc\\d");
+      mkdirSync(dir);
+      try {
+        const a = uniqueName("a");
+        run("new-session", "-d", "-s", a, "-c", dir, "sh");
+        const id = paneIdOf(a);
+        const model = watch(a);
+        await until(
+          () => model.pane(id)?.currentPath,
+          equalTo(realpathSync(dir)),
+          "the path",
+          STARTUP,
+        );
+      } finally {
+        rmSync(parent, { recursive: true, force: true });
+      }
     });
 
     it("reports each fact of a client and of the server as it changes", async () => {

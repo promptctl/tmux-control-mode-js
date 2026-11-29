@@ -4,16 +4,8 @@
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 
 import { readFlag } from "./flag.js";
+import type { PaneProcessStatus } from "./types.js";
 import { parseUint } from "./uint.js";
-
-/**
- * Whether a pane's process runs, with its pid, or the pane's process exited
- * (`dead`), or the pane never had one (`empty`).
- */
-export type PaneProcessStatus =
-  | { readonly state: "running"; readonly pid: number }
-  | { readonly state: "dead" }
-  | { readonly state: "empty" };
 
 /**
  * A `#{pane_pid}`: the pid, or null where tmux writes none. tmux before 3.8

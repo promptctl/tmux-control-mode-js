@@ -190,7 +190,7 @@ export interface DecodeResult {
  * so it is dropped unread rather than trusted; a real entry lost that way
  * shows up as a `seq` gap, which {@link planDelivery} reports. Any other
  * non-match is foreign text: skip to the next `,` and record the skip.
- * [LAW:parse-don't-validate]
+ * [LAW:parse-dont-validate]
  */
 export function decodeEntries(value: string): DecodeResult {
   const entries: DecodedEntry[] = [];

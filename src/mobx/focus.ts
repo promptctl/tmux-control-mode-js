@@ -5,26 +5,26 @@
 import type { ActivePane, Client, TerminalClient } from "./entities.js";
 import type { Cell } from "./placement.js";
 
-/** Who is looking at the server, and at which pane. */
-export type Focus =
-  /** No client on a terminal is focused. */
-  | { readonly kind: "none" }
-  /** Several are focused, and none had input since the others. */
-  | { readonly kind: "ambiguous"; readonly clients: readonly TerminalClient[] }
-  /** One client is, at the pane its window has active. */
-  | ({ readonly kind: "client"; readonly client: TerminalClient } & ActivePane);
-
 /** A client the rule weighs, and what it looks at, undefined until reported. */
-export interface Candidate<C, P> {
+export interface Candidate<C, P extends object> {
   readonly client: C;
   readonly looking: P | undefined;
 }
 
 /** The rule's answer for a set of candidates. */
-export type Choice<C, P> =
+export type Choice<C, P extends object> =
+  /** No client is a candidate. */
   | { readonly kind: "none" }
+  /** Several are, and none had input since the others. */
   | { readonly kind: "ambiguous"; readonly clients: readonly C[] }
-  | { readonly kind: "one"; readonly client: C; readonly looking: P };
+  /** One client is chosen, with what it looks at. */
+  | ({ readonly kind: "client"; readonly client: C } & P);
+
+/**
+ * Who is looking at the server: no focused client on a terminal, several, or
+ * one, at the pane its window has active.
+ */
+export type Focus = Choice<TerminalClient, ActivePane>;
 
 /**
  * Among the clients tmux flags as focused, the one with the latest input, and
@@ -39,7 +39,7 @@ export type Choice<C, P> =
  * @returns undefined while a flagged client's activity, or what the chosen
  *   one looks at, is unreported.
  */
-export function choose<C, P>(
+export function choose<C, P extends object>(
   candidates: readonly Candidate<C, P>[],
   activity: (client: C) => number | undefined,
 ): Choice<C, P> | undefined {
@@ -50,7 +50,9 @@ export function choose<C, P>(
     return { kind: "ambiguous", clients: last.map(({ client }) => client) };
   }
   const { client, looking } = last[0];
-  return looking === undefined ? undefined : { kind: "one", client, looking };
+  return looking === undefined
+    ? undefined
+    : { ...looking, kind: "client", client };
 
   // The candidates with the latest input, undefined while any is unreported.
   function latest(
@@ -81,10 +83,7 @@ export function readFocus(clients: readonly Client[]): Focus | undefined {
       ? [{ client, looking: client.activePane }]
       : [],
   );
-  const choice = choose(candidates, (client) => client.activity);
-  return choice?.kind === "one"
-    ? { kind: "client", client: choice.client, ...choice.looking }
-    : choice;
+  return choose(candidates, (client) => client.activity);
 }
 
 function sameCell(

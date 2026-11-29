@@ -52,6 +52,7 @@ export type {
   NewWindowResult,
   PaneGeometry,
   PaneProcessState,
+  PaneProcessStatus,
   PaneRecord,
   SessionRecord,
   TmuxMessage,
@@ -59,7 +60,6 @@ export type {
   WindowLayoutFields,
   WindowRecord,
 } from "./protocol/types.js";
-export type { PaneProcessStatus } from "./protocol/pane-process.js";
 export { parseWindowLayout } from "./protocol/layout.js";
 export { latin1ToBytes } from "./protocol/byte-codec.js";
 export type { ConnectionState } from "./connection-state.js";

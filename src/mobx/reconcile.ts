@@ -11,7 +11,7 @@ import {
   type IComputedValue,
 } from "mobx";
 import type { TmuxConnection } from "../client.js";
-import { asError, isConnectionGone } from "../errors.js";
+import { asError } from "../errors.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
 import {
   CLIENTS,
@@ -158,10 +158,12 @@ export class Reconciler implements FeedHub {
     this.client.execute(step.command).then(
       () => runInAction(() => step.settle(undefined)),
       (error: unknown) => {
-        // [LAW:no-silent-failure] A line the connection ended before tmux
-        //   answered it has no verdict: the end is the model's close, which
-        //   its connection reports.
-        if (isConnectionGone(error)) return;
+        // [LAW:no-silent-failure] A line the model's close cut off has no
+        //   verdict: the close is the model's, which its connection reports.
+        //   The model closes as its connection ends, before any line's
+        //   rejection, so a line refused while it is live, even unsent, is
+        //   that line's failure.
+        if (!this.live) return;
         runInAction(() => step.settle(asError(error)));
       },
     );

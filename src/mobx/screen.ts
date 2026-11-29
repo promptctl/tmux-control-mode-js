@@ -108,7 +108,7 @@ export class PaneScreen implements Screen {
     return this.text.get()?.rows;
   }
 
-  /** Why drawing failed, until it draws again. */
+  /** What drawing the pane failed at, while it has not recovered. */
   get failure(): Error | undefined {
     return this.failureBox.get();
   }
@@ -191,8 +191,8 @@ function positions(screen: Text, text: string): Cell[] {
 
 /**
  * One drawing of a pane: a stream of its picture and output into a headless
- * terminal. Its picture counts as drawn from a seed's parse until the stream
- * next fails, whatever failed: only a new seed is known to be whole.
+ * terminal. Its picture counts as drawn from a seed's parse until a capture
+ * next fails: only a new seed is known to be whole.
  */
 class Drawing {
   private readonly terminal: HeadlessTerminal;
@@ -215,11 +215,18 @@ class Drawing {
     terminal.onWriteParsed(changed);
     terminal.onResize(changed);
     this.terminal = terminal;
+    // [LAW:one-source-of-truth] What failed is the stream's record of the
+    //   failures it has not recovered from, read as it reports one and as a
+    //   seed draws, which clears the seed's own.
+    const outstanding = (): void => {
+      const failure = this.stream.lastError;
+      report(failure === null ? undefined : asError(failure.cause));
+    };
     const sink: TerminalSink = {
       seed: (captured, trailing) => {
         terminal.write(captured, () => {
           this.drawn = true;
-          report(undefined);
+          outstanding();
           changed();
         });
         for (const chunk of trailing) terminal.write(chunk);
@@ -234,9 +241,9 @@ class Drawing {
       paneId,
       historyLines: 0,
     });
-    this.stream.on("error", ({ cause }) => {
-      this.drawn = false;
-      report(asError(cause));
+    this.stream.on("error", ({ phase }) => {
+      if (phase === "seed") this.drawn = false;
+      outstanding();
       changed();
     });
     try {

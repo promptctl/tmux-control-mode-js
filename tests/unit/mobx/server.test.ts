@@ -52,6 +52,8 @@ function replies({ version = "3.8", respond = () => undefined }: Scenario) {
  * for `release`, so a test can put a report between a command and its reply.
  */
 class Gate implements TmuxTransport {
+  /** Whether the wire refuses a command, as a transport not closing can. */
+  refuses: (command: string) => boolean = () => false;
   private held: string[] | undefined;
   private readonly receivers: ((chunk: string) => void)[] = [];
 
@@ -63,6 +65,9 @@ class Gate implements TmuxTransport {
   }
 
   send(command: string): SendResult {
+    if (this.refuses(command)) {
+      return { ok: false, reason: "write failed", closing: false };
+    }
     return this.tmux.send(command);
   }
   onData(receiver: (chunk: string) => void): void {
@@ -249,6 +254,67 @@ describe("the model's subscriptions", () => {
     stop();
   });
 
+  it("keeps what tmux reports for an id no longer observed while its line is out, for its next observer", async () => {
+    const { server, gate, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+
+    gate.hold();
+    const first = autorun(() => void server.pane(0)?.geometry);
+    await settle();
+    first();
+    await settle();
+    // One read brings the reply and the first report, and in the same task
+    // the geometry is observed again.
+    report("mobx-geometry.1", fields(0, 0, 0, 80, 24));
+    gate.release();
+    const second = autorun(() => void server.pane(0)?.geometry);
+    await settle();
+    expect(server.pane(0)?.geometry).toEqual({
+      paneId: 0,
+      x: 0,
+      y: 0,
+      width: 80,
+      height: 24,
+    });
+    second();
+    listing();
+  });
+
+  it("reads an id observed again from the generation still held, and nothing once tmux holds one without it", async () => {
+    const { server, gate, subscriptions, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const first = autorun(() => void server.pane(0)?.title);
+    const second = autorun(() => void server.pane(1)?.title);
+    await settle();
+    report("mobx-title.1", fields(0, "vim", 1, "zsh"));
+
+    // The line that closes generation 1 for %1 is out when %1 is observed
+    // again: tmux still reports %1 until it runs that line.
+    gate.hold();
+    second();
+    await settle();
+    const again = autorun(() => void server.pane(1)?.title);
+    expect(server.pane(1)?.title).toBe("zsh");
+    gate.release();
+    await settle();
+    expect(server.held.subscriptions).toContainEqual({
+      name: "mobx-title.3",
+      ids: [0, 1],
+    });
+    expect(server.pane(1)?.title).toBeUndefined();
+
+    report("mobx-title.3", fields(0, "vim", 1, "bash"));
+    expect(server.pane(1)?.title).toBe("bash");
+    expect(subscriptions().at(-1)).toMatch(
+      / ; refresh-client -B 'mobx-title\.2'$/,
+    );
+    for (const stop of [listing, first, again]) stop();
+  });
+
   it("sends nothing until something is observed", async () => {
     const { tmux } = await model();
     await settle();
@@ -326,6 +392,17 @@ describe("a line tmux refuses, sent while more was observed", () => {
     });
     expect(server.failures.has("title")).toBe(false);
     for (const stop of [listing, first, second, third]) stop();
+  });
+
+  it("lists a line its live connection could not send as the feed's failure", async () => {
+    const { server, gate } = await model();
+    gate.refuses = (command) => command.includes("mobx-listing.1");
+    const listing = autorun(() => void server.sessions);
+    await settle();
+
+    expect(server.connection.status).toBe("ready");
+    expect(server.failures.get("listing")?.message).toContain("write failed");
+    listing();
   });
 });
 
@@ -445,10 +522,11 @@ describe("the model's values", () => {
     stop();
   });
 
-  it("holds a failure for an unreadable report until a readable one", async () => {
+  it("knows nothing from an unreadable report, and holds its failure until a readable one", async () => {
     const { server, report } = await model();
     const stop = autorun(() => void server.sessions);
     await settle();
+    report("mobx-listing.1", LISTING);
     report("mobx-listing.1", "not a listing");
     expect(server.failures.get("listing report")?.name).toBe(
       "TmuxReplyFormatError",

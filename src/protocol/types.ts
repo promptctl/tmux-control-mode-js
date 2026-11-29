@@ -468,12 +468,18 @@ export interface WindowRecord {
  * on every version), or the default shell's name for an empty pane.
  */
 export type PaneProcessState =
-  | {
-      readonly state: "running";
-      readonly pid: number;
+  | (Extract<PaneProcessStatus, { state: "running" }> & {
       readonly cwd: string | null;
       readonly currentCommand: string;
-    }
+    })
+  | Exclude<PaneProcessStatus, { state: "running" }>;
+
+/**
+ * Whether a pane's process runs, with its pid, or the pane's process exited
+ * (`dead`), or the pane never had one (`empty`).
+ */
+export type PaneProcessStatus =
+  | { readonly state: "running"; readonly pid: number }
   | { readonly state: "dead" }
   | { readonly state: "empty" };
 
