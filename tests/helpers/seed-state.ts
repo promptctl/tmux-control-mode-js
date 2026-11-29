@@ -61,7 +61,7 @@ export function paneReport(
   rows: number,
   pid: number = SEED_PANE_PID,
 ): string {
-  return `${cols};${rows};${pid}`;
+  return `${cols}\t${rows}\t${pid}\t`;
 }
 
 /** What a seed writes between rows: SCOSC, SGR 49, LF, SCORC, CR, CUD. */

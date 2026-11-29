@@ -8,6 +8,7 @@
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
 import { escapeFreeTextField } from "./free-text.js";
+import { recordFormat } from "./record.js";
 import type { PaneAction } from "./types.js";
 
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
@@ -93,60 +94,69 @@ export function refreshClientClearWindowSize(windowId: number): string {
   return `refresh-client -C @${windowId}:`;
 }
 
-// [LAW:one-source-of-truth] The fixed `-F` format strings behind the public
+// [LAW:one-source-of-truth] The fixed `-F` record formats behind the public
 // listWindows/listPanes/listSessions records live here only; commands/index.ts
-// just executes them and pane-output.ts just parses their output. Each record
-// is one tab-separated line: several fields (names, paths, commands) are free
-// text that can contain spaces, so space cannot be the delimiter. tmux refuses
-// a window or session name holding a tab or newline ("invalid window name",
-// confirmed live on 3.8) and a pane title holding any control character
-// (screen.c `screen_set_title`), so those fields never hold either byte.
-// `pane_start_command` is tmux's
-// own argv reconstruction (`cmd_stringify_argv`), which already writes them
-// escaped. `pane_current_path` is a raw filesystem path and
+// just executes them and pane-output.ts parses their output, one field per
+// entry. Each record is one line of tab-terminated fields (protocol/record.ts):
+// several fields (names, paths, commands) are free text that can contain
+// spaces, so space cannot be the delimiter. tmux refuses a window or session
+// name holding a tab or newline ("invalid window name", confirmed live on 3.8)
+// and a pane title holding any control character (screen.c `screen_set_title`),
+// so those fields never hold either byte. tmux stores a session name
+// (session.c `session_check_name`) and, from 3.8, a pane title (tmux.c
+// `clean_name`) vis(3)-encoded, so a backslash in either reads `\\`: the name
+// tmux itself shows and matches a target against. `pane_start_command` is
+// tmux's own argv reconstruction (`cmd_stringify_argv`), which already writes
+// them escaped. `pane_current_path` is a raw filesystem path and
 // `pane_current_command` the process's name as the OS reports it
 // (`osdep_get_name`); tmux passes both through byte for byte, so both go
 // through `escapeFreeTextField`.
+export const WINDOW_RECORD_FIELDS: readonly string[] = [
+  "#{session_id}",
+  "#{session_name}",
+  "#{window_id}",
+  "#{window_name}",
+  "#{window_width}",
+  "#{window_height}",
+];
+
+export const PANE_RECORD_FIELDS: readonly string[] = [
+  "#{session_id}",
+  "#{session_name}",
+  "#{window_id}",
+  "#{window_name}",
+  "#{pane_id}",
+  "#{pane_dead}",
+  escapeFreeTextField("#{pane_current_path}"),
+  "#{pane_pid}",
+  "#{pane_start_command}",
+  escapeFreeTextField("#{pane_current_command}"),
+  "#{pane_width}",
+  "#{pane_height}",
+  "#{pane_title}",
+];
+
+export const SESSION_RECORD_FIELDS: readonly string[] = [
+  "#{session_id}",
+  "#{session_name}",
+  "#{session_windows}",
+  "#{session_attached}",
+];
+
 function listCommand(command: string, fields: readonly string[]): string {
-  return `${command} -F ${tmuxEscape(fields.join("\t"))}`;
+  return `${command} -F ${tmuxEscape(recordFormat(fields))}`;
 }
 
 export function listWindowsCommand(): string {
-  return listCommand("list-windows -a", [
-    "#{session_id}",
-    "#{session_name}",
-    "#{window_id}",
-    "#{window_name}",
-    "#{window_width}",
-    "#{window_height}",
-  ]);
+  return listCommand("list-windows -a", WINDOW_RECORD_FIELDS);
 }
 
 export function listPanesCommand(): string {
-  return listCommand("list-panes -a", [
-    "#{session_id}",
-    "#{session_name}",
-    "#{window_id}",
-    "#{window_name}",
-    "#{pane_id}",
-    "#{pane_dead}",
-    escapeFreeTextField("#{pane_current_path}"),
-    "#{pane_pid}",
-    "#{pane_start_command}",
-    escapeFreeTextField("#{pane_current_command}"),
-    "#{pane_width}",
-    "#{pane_height}",
-    "#{pane_title}",
-  ]);
+  return listCommand("list-panes -a", PANE_RECORD_FIELDS);
 }
 
 export function listSessionsCommand(): string {
-  return listCommand("list-sessions", [
-    "#{session_id}",
-    "#{session_name}",
-    "#{session_windows}",
-    "#{session_attached}",
-  ]);
+  return listCommand("list-sessions", SESSION_RECORD_FIELDS);
 }
 
 export function refreshClientPaneAction(
@@ -288,17 +298,22 @@ function paneProcessArgs({
   return args.map((arg) => ` ${arg}`).join("");
 }
 
-// [LAW:one-source-of-truth] new-window's target and its `-P -F` reply format
+// [LAW:one-source-of-truth] new-window's target and its `-P -F` reply record
 // live here only; pane-output.ts's parseNewWindowReply is the sole reader.
 // `$N:` is the session with id N and nothing else: an id is the one session
 // target tmux resolves without falling back to a name, a prefix, a glob or a
 // client's name, and the ':' leaves the window index to tmux. -d creates the
 // window without selecting it, so no attached client's view changes.
+export const NEW_WINDOW_REPLY_FIELDS: readonly string[] = [
+  "#{window_id}",
+  "#{pane_id}",
+];
+
 function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
   const detached = select === true ? "" : " -d";
   return (
     `new-window${detached} -t ${tmuxEscape(`$${sessionId}:`)} ` +
-    `-P -F '#{window_id}\t#{pane_id}'`
+    `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`
   );
 }
 
@@ -382,7 +397,7 @@ export function splitWindow(options: SplitOptions = {}): string {
 
 // [LAW:one-source-of-truth] refresh-client -f wire format lives here only.
 export function refreshClientSetFlags(flags: readonly string[]): string {
-  return `refresh-client -f ${flags.join(",")}`;
+  return `refresh-client -f ${tmuxEscape(flags.join(","))}`;
 }
 
 export function refreshClientClearFlags(flags: readonly string[]): string {
@@ -405,14 +420,25 @@ export function refreshClientQueryClipboard(): string {
 // across the entire supported range. In control mode the reply is a single
 // %output line carrying the version string (e.g. `3.5a`).
 export function displayMessageVersion(): string {
-  return `display-message -p "#{version}"`;
+  return `display-message -p ${tmuxEscape("#{version}")}`;
+}
+
+// [LAW:one-source-of-truth] The server-pid probe wire format lives here only;
+// its reply grammar lives in commands/index.ts (serverPid). `#{pid}` is the
+// server's own pid.
+export function displayMessageServerPid(): string {
+  return `display-message -p ${tmuxEscape("#{pid}")}`;
 }
 
 // [LAW:one-source-of-truth] The pane-cwd read wire format lives here only;
 // its reply grammar is parsePaneCwdReply (pane-output.ts). A newline in the
-// path would end the reply line, so the path is escaped like a record field.
+// path would end the reply line, so the reply is a one-field record.
+export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
+  escapeFreeTextField("#{pane_current_path}"),
+];
+
 export function displayMessagePaneCwd(paneId: number): string {
-  return `display-message -p -t %${paneId} ${tmuxEscape(escapeFreeTextField("#{pane_current_path}"))}`;
+  return `display-message -p -t ${tmuxEscape(`%${paneId}`)} ${tmuxEscape(recordFormat(PANE_CWD_REPLY_FIELDS))}`;
 }
 
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
@@ -420,7 +446,7 @@ export function displayMessagePaneCwd(paneId: number): string {
 // last because it is the only field that is not a single space-free token: a
 // control client is `client-<pid>`, a terminal client is its tty path.
 export function displayMessageOwnClient(): string {
-  return `display-message -p "#{client_pid} #{client_flags} #{client_name}"`;
+  return `display-message -p ${tmuxEscape("#{client_pid} #{client_flags} #{client_name}")}`;
 }
 
 // [LAW:one-source-of-truth] Detach byte sequence lives here only.

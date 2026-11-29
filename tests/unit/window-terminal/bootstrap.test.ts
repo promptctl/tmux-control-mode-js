@@ -54,12 +54,13 @@ describe("bootstrap — subscription values", () => {
     expect(parseFlags("01")).toBeNull();
   });
 
-  it("pane meta splits at the first tab and decodes UTF-8", () => {
-    expect(parsePaneMeta("cafÃ©\tmy\tcmd")).toEqual({
+  it("pane meta reads the title and the escaped command, its control bytes as ?", () => {
+    expect(parsePaneMeta("cafÃ©\tmy\\tcmd\\\\\t")).toEqual({
       title: "café",
-      command: "my\tcmd",
+      command: "my?cmd\\",
     });
     expect(parsePaneMeta("no tab")).toBeNull();
+    expect(parsePaneMeta("t\ta\\qb\t")).toBeNull();
   });
 });
 

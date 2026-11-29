@@ -752,6 +752,10 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
     type: "unsolicited-response",
     response: parseCommandResponse(m.object("response")),
   }),
+  "unguarded-line": (m) => ({
+    type: "unguarded-line",
+    line: m.read("line", STRING),
+  }),
   "cross-session-layout-change": (m) => ({
     type: "cross-session-layout-change",
     sessionId: m.read("sessionId", NUMBER),

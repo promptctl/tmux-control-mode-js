@@ -197,7 +197,8 @@ autorun(() => {
   and the notifications it sends every control client. When nothing observes
   it, the model closes what it opened. `server.held` lists what it holds open.
 - **Undefined until reported.** Every value is `undefined` until tmux first
-  reports it, and again once nothing observes it.
+  reports it, and again once nothing observes it. `null` is a value tmux
+  reports as none, such as a running pane's `exit`.
 - **Switches at once.** A pane, window or session switch moves `focus` as tmux
   sends it; a size, a flag, a title or a path changes within about a second.
 - **The watcher is a client.** `watchServer` attaches as `watchServerArgs`
@@ -208,11 +209,9 @@ autorun(() => {
   tie), or `none`. tmux follows a terminal's focus with `focus-events` on.
   `focus.cell` is the cell of the client's terminal where the focused pane's
   top left is; `panesOnScreen` are the panes the clients on terminals show.
-- **Screens and output.** `pane.content`, a pane's screen as text (`rows`,
-  `find`) and its output, is there for the panes of the windows in
-  `ownSession`, whose output tmux sends the watcher. A screen starts from one
-  capture of what tmux shows, follows the pane's output, and counts cells as
-  tmux does.
+- **Screens and output.** `pane.content` is a pane's screen as text (`rows`,
+  `find`) and its output. A screen starts from one capture of what tmux
+  shows, follows the pane's output, and counts cells as tmux does.
 - **Any format variable.** `pane.variable(parseVariableName("@my-option"))`
   reads `#{@my-option}` for a pane, and a window, session or client has the
   same. The value is the variable's text: an option holding `#()` runs no job.
@@ -220,6 +219,10 @@ autorun(() => {
   next succeeds.
 - **The core client.** `server.client` is the watcher's `TmuxClient`: any
   command can be sent on it.
+- **Closing.** `server.connection` is `connecting`, `ready`, or `closed` with
+  its reason: the core client's, a tmux older than 3.4 (`tmux-version`), or a
+  startup read that failed (`startup`). A closed model reads every value as
+  `undefined`. `server.dispose()` closes it.
 
 ## Events over a bridge
 

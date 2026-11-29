@@ -273,25 +273,31 @@ describe("splitWindow", () => {
 describe("refreshClientSetFlags", () => {
   it("single flag", () => {
     expect(refreshClientSetFlags(["pause-after"])).toBe(
-      "refresh-client -f pause-after",
+      "refresh-client -f 'pause-after'",
     );
   });
 
   it("flag with value", () => {
     expect(refreshClientSetFlags(["pause-after=2"])).toBe(
-      "refresh-client -f pause-after=2",
+      "refresh-client -f 'pause-after=2'",
     );
   });
 
   it("multiple flags comma-separated", () => {
     expect(refreshClientSetFlags(["pause-after=2", "no-output"])).toBe(
-      "refresh-client -f pause-after=2,no-output",
+      "refresh-client -f 'pause-after=2,no-output'",
     );
   });
 
   it("disable form (! prefix passes through)", () => {
     expect(refreshClientSetFlags(["!pause-after"])).toBe(
-      "refresh-client -f !pause-after",
+      "refresh-client -f '!pause-after'",
+    );
+  });
+
+  it("a flag holding a space or a quote stays one argument", () => {
+    expect(refreshClientSetFlags(["pause-after=1 extra", "it's"])).toBe(
+      `refresh-client -f 'pause-after=1 extra,it'\\''s'`,
     );
   });
 
@@ -304,14 +310,14 @@ describe("refreshClientSetFlags", () => {
 describe("refreshClientClearFlags", () => {
   it("single flag → !flag", () => {
     expect(refreshClientClearFlags(["pause-after"])).toBe(
-      "refresh-client -f !pause-after",
+      "refresh-client -f '!pause-after'",
     );
   });
 
   it("multiple flags → !a,!b,!c", () => {
     expect(
       refreshClientClearFlags(["pause-after", "no-output", "read-only"]),
-    ).toBe("refresh-client -f !pause-after,!no-output,!read-only");
+    ).toBe("refresh-client -f '!pause-after,!no-output,!read-only'");
   });
 });
 

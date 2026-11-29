@@ -8,7 +8,7 @@ import {
   CLIENTS,
   CURSOR,
   fieldSpec,
-  PID,
+  PANE_GEOMETRY,
   PROCESS,
   readListing,
   STATUS_LINES,
@@ -90,6 +90,10 @@ describe("readListing", () => {
       report("S", 0, "a", "W", 0, 0, 1, "P", 0, 0),
     ],
     ["a value not ending in a tab", "S\t0\ta"],
+    [
+      "a session name with a backslash the escape never writes",
+      report("S", 0, "a\\q", "W", 0, 0, 1, "P", 0, 1),
+    ],
   ])("reads nothing from %s", (_, value) => {
     expect(readListing(value)).toBeUndefined();
   });
@@ -98,18 +102,11 @@ describe("readListing", () => {
 describe("the clients report", () => {
   const clients = (value: string) => CLIENTS.read(value)?.get(0);
 
-  it("lists a client on a terminal with its size and view offset", () => {
+  it("lists a client on a terminal with its focus and its view of its window", () => {
     const listed = clients(
       report(
-        41,
-        "/dev/ttys3",
-        "/dev/ttys3",
-        "attached,focused,UTF-8",
-        2,
-        120,
-        40,
-        0,
-        5,
+        ...[41, "/dev/ttys3", "/dev/ttys3", "attached,focused,UTF-8"],
+        ...[2, 7, 120, 40, 0, 5],
       ),
     );
     expect(listed?.get(41)).toEqual({
@@ -119,25 +116,29 @@ describe("the clients report", () => {
       tty: "/dev/ttys3",
       flags: ["attached", "focused", "UTF-8"],
       sessionId: 2,
-      width: 120,
-      height: 40,
-      offsetX: 0,
-      offsetY: 5,
+      focused: true,
+      view: { windowId: 7, width: 120, height: 40, offsetX: 0, offsetY: 5 },
     });
   });
 
   it("reads an empty offset, for a window that fits, as 0", () => {
-    const listed = clients(report(41, "c", "t", "attached", 0, 80, 24, "", ""));
-    expect(listed?.get(41)).toMatchObject({ offsetX: 0, offsetY: 0 });
+    const listed = clients(
+      report(41, "c", "t", "attached", 0, 0, 80, 24, "", ""),
+    );
+    expect(listed?.get(41)).toMatchObject({
+      focused: false,
+      view: { offsetX: 0, offsetY: 0 },
+    });
   });
 
-  it("lists a control client, whose height tmux leaves empty, without a size", () => {
+  it("lists a control client, whose height tmux leaves empty, with no tty", () => {
     const listed = clients(
       report(
         9,
         "client-9",
         "",
         "attached,control-mode,UTF-8",
+        0,
         0,
         80,
         "",
@@ -149,15 +150,26 @@ describe("the clients report", () => {
       kind: "control",
       name: "client-9",
       pid: 9,
-      tty: "",
+      tty: null,
       flags: ["attached", "control-mode", "UTF-8"],
       sessionId: 0,
     });
   });
 
-  it("reads nothing when a client on a terminal has no height", () => {
+  it("lists a client on a terminal tmux has not started, or has stopped, with no view", () => {
+    const listed = clients(
+      report(
+        ...[41, "c", "t", "attached", 0, 0, 80, "", "", ""],
+        ...[42, "d", "u", "attached", 0, 0, 80, 24, "", ""],
+      ),
+    );
+    expect(listed?.get(41)).toMatchObject({ kind: "terminal", view: null });
+    expect(listed?.get(42)).toMatchObject({ view: { height: 24 } });
+  });
+
+  it("reads nothing when a client's view is unreadable", () => {
     expect(
-      clients(report(41, "c", "t", "attached", 0, 80, "", "", "")),
+      clients(report(41, "c", "t", "attached", 0, "", 80, 24, "", "")),
     ).toBeUndefined();
   });
 });
@@ -179,25 +191,52 @@ describe("field groups", () => {
     ).toBeUndefined();
   });
 
-  it("read a dead pane's exit status or signal", () => {
-    const read = (dead: number, status: string, signal: string) =>
+  it("read a pane's process with tmux's stand-ins for none, and how it ended", () => {
+    const read = (dead: number, pid: string, status: string, signal: string) =>
       fieldSpec(PROCESS)
-        .read(report(0, dead, status, signal))
+        .read(report(0, dead, pid, status, signal))
         ?.get(0);
-    expect(read(0, "", "")).toEqual({ state: "running" });
-    expect(read(1, "3", "")).toEqual({
-      state: "dead",
+    expect(read(0, "42", "", "")).toEqual({
+      status: { state: "running", pid: 42 },
+      exit: null,
+    });
+    expect(read(1, "42", "3", "")).toEqual({
+      status: { state: "dead" },
       exit: { kind: "status", status: 3 },
     });
-    expect(read(1, "", "kill")).toEqual({
-      state: "dead",
+    expect(read(1, "", "", "kill")).toEqual({
+      status: { state: "dead" },
       exit: { kind: "signal", signal: "kill" },
     });
-    expect(read(1, "", "")).toEqual({ state: "dead", exit: undefined });
+    expect(read(1, "42", "", "")).toEqual({
+      status: { state: "dead" },
+      exit: null,
+    });
+    // tmux before 3.8 writes 0 for a pane that never had a process, and 3.8
+    // writes nothing.
+    expect(read(0, "0", "", "")?.status).toEqual({ state: "empty" });
+    expect(read(1, "0", "", "")?.status).toEqual({ state: "empty" });
+    expect(read(0, "", "", "")?.status).toEqual({ state: "empty" });
   });
 
-  it("read a pane with no process as a null pid", () => {
-    expect(fieldSpec(PID).read(report(0, ""))?.get(0)).toBeNull();
+  it("read nothing from an exit that is neither a status nor a signal", () => {
+    const process = fieldSpec(PROCESS);
+    expect(process.read(report(0, 1, 42, "x", ""))).toBeUndefined();
+    expect(process.read(report(0, 1, 42, "3", "kill"))).toBeUndefined();
+  });
+
+  it("read a pane's geometry with its id", () => {
+    expect(
+      fieldSpec(PANE_GEOMETRY)
+        .read(report(5, 1, 2, 30, 10))
+        ?.get(5),
+    ).toEqual({
+      paneId: 5,
+      x: 1,
+      y: 2,
+      width: 30,
+      height: 10,
+    });
   });
 
   it("read the status option as a number of lines", () => {

@@ -241,3 +241,36 @@ export const TMUX_CELLS: UnicodeVersionProvider = {
   wcwidth: width,
   charProperties,
 };
+
+/** The part of an xterm.js terminal's `unicode` API that counts cells. */
+export interface CellCounting {
+  register(provider: UnicodeVersionProvider): void;
+  activeVersion: string;
+}
+
+/**
+ * Make a terminal count a character's cells as tmux does.
+ *
+ * @throws Error when it still counts them another way.
+ */
+// [LAW:single-enforcer] Every terminal this package draws into, a browser
+//   pane's and a headless screen's, counts cells as tmux does from here.
+export function countCellsAsTmux(unicode: CellCounting): void {
+  unicode.register(TMUX_CELLS);
+  unicode.activeVersion = TMUX_CELLS.version;
+  requireCellsAsTmux(unicode);
+}
+
+/**
+ * @throws Error when the terminal counts cells another way: every character
+ *   after a wide one would then be in the wrong column.
+ */
+export function requireCellsAsTmux(unicode: {
+  readonly activeVersion: string;
+}): void {
+  if (unicode.activeVersion !== TMUX_CELLS.version) {
+    throw new Error(
+      `the terminal counts cells by Unicode ${unicode.activeVersion}, not as tmux does`,
+    );
+  }
+}

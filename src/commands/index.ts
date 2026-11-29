@@ -47,6 +47,7 @@ import {
   newWindow as encodeNewWindow,
   newEmptyWindow as encodeNewEmptyWindow,
   respawnPane as encodeRespawnPane,
+  displayMessageServerPid,
 } from "../protocol/encoder.js";
 import {
   parseListReply,
@@ -57,6 +58,7 @@ import {
   parseWindowRecordLine,
 } from "../pane-output.js";
 import { latin1ToBytes } from "../protocol/byte-codec.js";
+import { parseUint } from "../protocol/uint.js";
 import {
   type TmuxVersion,
   REQUEST_REPORT_MIN_VERSION,
@@ -423,18 +425,54 @@ export async function getOwnClient(client: TmuxConnection): Promise<OwnClient> {
   return parseOwnClientLine(response.output);
 }
 
-// [LAW:single-enforcer] The one probe-then-reject for commands newer than the
-// library's 3.2 floor: the live version is checked before the command is sent,
-// so a caller on old tmux gets a typed, version-named precondition failure
-// instead of whatever that tmux does with the command.
+/** The server's own pid, from `#{pid}`. */
+export async function getServerPid(client: TmuxConnection): Promise<number> {
+  const response = await client.execute(displayMessageServerPid());
+  const pid =
+    response.output.length === 1 ? parseUint(response.output[0]) : undefined;
+  if (pid === undefined) {
+    throw new TmuxReplyFormatError(displayMessageServerPid(), response.output);
+  }
+  return pid;
+}
+
+/** The live version, when it meets a floor, or the shortfall. */
+export type TmuxVersionCheck =
+  | { readonly kind: "meets"; readonly version: TmuxVersion }
+  | {
+      readonly kind: "short";
+      readonly required: TmuxVersion;
+      readonly actual: TmuxVersion;
+    };
+
+// [LAW:single-enforcer] The one check of the live version against a floor
+// newer than the library's 3.2: a command gated on it, and the `./mobx` model,
+// both read the outcome here.
+export async function checkTmuxVersion(
+  client: TmuxConnection,
+  required: TmuxVersion,
+): Promise<TmuxVersionCheck> {
+  const version = await queryTmuxVersion(client);
+  return meetsTmuxVersion(version, required)
+    ? { kind: "meets", version }
+    : { kind: "short", required, actual: version };
+}
+
+// The live version is checked before a gated command is sent, so a caller on
+// old tmux gets a typed, version-named precondition failure instead of
+// whatever that tmux does with the command.
 async function requireTmuxVersion(
   client: TmuxConnection,
   feature: string,
   required: TmuxVersion,
 ): Promise<void> {
-  const version = await queryTmuxVersion(client);
-  if (!meetsTmuxVersion(version, required)) {
-    throw new UnsupportedTmuxVersionError(feature, required, version);
+  const check = await checkTmuxVersion(client, required);
+  if (check.kind === "short") {
+    throw new UnsupportedTmuxVersionError(
+      feature,
+      check.required,
+      check.actual,
+    );
   }
 }
 

@@ -120,9 +120,10 @@ export default tseslint.config(
     files: ["**/*.mjs", "scripts/**"],
     languageOptions: { globals: globals.node },
   },
-  // [LAW:no-defensive-null-guards] In a test a wrong `!` dereferences
-  // undefined and throws, failing the test loudly — the outcome these rules
-  // exist to force. An empty callback in a test is a deliberate no-op sink.
+  // [LAW:no-defensive-null-guards] exception: tests may assert with `!`. A
+  // wrong one dereferences undefined and throws, failing the test loudly,
+  // the outcome the rule exists to force. An empty callback in a test is a
+  // deliberate no-op sink, which no law asks to fill.
   {
     files: ["**/*.test.ts", "**/*.test.tsx", "**/tests/**"],
     rules: {

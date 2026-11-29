@@ -16,6 +16,9 @@
 //   (the RPCs that produce the inputs, the sink.seed() that consumes the
 //   output, the lastSeed cache) stays in PaneStream at the boundary.
 
+import { latin1ToBytes } from "../../protocol/byte-codec.js";
+import { readPanePid } from "../../protocol/pane-process.js";
+import { parseUint } from "../../protocol/uint.js";
 import type { Grid } from "./terminal-sink.js";
 
 /**
@@ -56,17 +59,6 @@ export interface SeedState {
 }
 
 /**
- * A pane's process from tmux's `pane_pid` field: null when empty, for a pane
- * with no process; undefined unless empty or written in digits.
- */
-export function parsePanePid(
-  field: string | undefined,
-): number | null | undefined {
-  if (field === "") return null;
-  return field !== undefined && /^\d+$/.test(field) ? Number(field) : undefined;
-}
-
-/**
  * A grid's size from tmux's decimal width and height fields (`pane_width`,
  * `pane_height`); `null` unless both are positive integers written in digits.
  */
@@ -75,13 +67,13 @@ export function parseGrid(
   height: string | undefined,
 ): Grid | null {
   const [cols, rows] = [dimension(width), dimension(height)];
-  return Number.isNaN(cols) || Number.isNaN(rows) ? null : { cols, rows };
+  return cols === undefined || rows === undefined ? null : { cols, rows };
 }
 
-// One grid dimension: a positive integer written in digits, else NaN.
-function dimension(field: string | undefined): number {
-  const n = /^\d+$/.test(field ?? "") ? Number(field) : NaN;
-  return n > 0 ? n : NaN;
+// One grid dimension: a positive integer written in digits.
+function dimension(field: string | undefined): number | undefined {
+  const n = field === undefined ? undefined : parseUint(field);
+  return n === 0 ? undefined : n;
 }
 
 /**
@@ -148,16 +140,6 @@ export function buildSeed(
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
-
-// Inverse of the transport's Latin-1 byte container: each code unit (0x00-0xFF)
-// becomes exactly one byte. Lossless — NOT a semantic decode. UTF-8 multibyte
-// sequences in the captured screen survive as their original consecutive bytes,
-// to be decoded by the renderer.
-function latin1ToBytes(s: string): Uint8Array {
-  const bytes = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 0xff;
-  return bytes;
-}
 
 // tmux flag values are "1"/"0"; each selects its DEC private-mode set/reset
 // sequence. [LAW:dataflow-not-control-flow] The escape is selected by the
@@ -249,9 +231,8 @@ function epilogue(s: SeedState): string {
 // `parseGrid`'s alone. tmux >= 3.2 expands every one of these formats.
 const COUNT = /^\d+$/;
 const FLAG = /^[01]$/;
-const SIZE = /^/;
-// Empty for a pane with no process.
-const PID = /^\d*$/;
+// Read by its own parser below.
+const PARSED_BELOW = /^/;
 const STATE_FIELDS = {
   cursor_x: COUNT,
   cursor_y: COUNT,
@@ -262,12 +243,12 @@ const STATE_FIELDS = {
   keypad_flag: FLAG,
   wrap_flag: FLAG,
   origin_flag: FLAG,
-  pane_height: SIZE,
+  pane_height: PARSED_BELOW,
   history_size: COUNT,
   scroll_region_upper: COUNT,
   scroll_region_lower: COUNT,
-  pane_width: SIZE,
-  pane_pid: PID,
+  pane_width: PARSED_BELOW,
+  pane_pid: PARSED_BELOW,
 };
 
 export type SeedStateField = keyof typeof STATE_FIELDS;
@@ -305,6 +286,7 @@ export function parseSeedState(line: string): SeedState | null {
     SEED_STATE_FIELDS.map((name, i) => [name, values[i]]),
   ) as Record<SeedStateField, string>;
   const size = parseGrid(f.pane_width, f.pane_height);
+  const pid = readPanePid(f.pane_pid);
   const cursor = { col: Number(f.cursor_x), row: Number(f.cursor_y) };
   const scrollRegion = {
     top: Number(f.scroll_region_upper),
@@ -316,6 +298,7 @@ export function parseSeedState(line: string): SeedState | null {
   // CUP rely on both.
   if (
     size === null ||
+    pid === undefined ||
     cursor.row >= size.rows ||
     cursor.col > size.cols ||
     scrollRegion.bottom >= size.rows ||
@@ -327,7 +310,7 @@ export function parseSeedState(line: string): SeedState | null {
   return {
     cursor,
     size,
-    pid: f.pane_pid === "" ? null : Number(f.pane_pid),
+    pid,
     historySize: Number(f.history_size),
     alternateScreen: f.alternate_on === "1",
     cursorVisible: f.cursor_flag === "1",

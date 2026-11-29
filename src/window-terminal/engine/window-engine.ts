@@ -113,7 +113,7 @@ export class WindowEngine {
   private facts: WindowFacts | null = null;
   private policy: FocusPolicy = { kind: "follow-active" };
   private readonly panes = new Map<PaneId, PaneSlot>();
-  // [LAW:stale-rejection-guard-identity] A bootstrap's replies apply only while
+  // [LAW:no-ambient-temporal-coupling] A bootstrap's replies apply only while
   //   this still holds the number it started with; leaving `ready`, a new
   //   bootstrap, `gone` and `dispose` all move it on.
   private epoch = 0;

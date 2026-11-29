@@ -4,14 +4,18 @@
 
 import headless from "@xterm/headless";
 import {
+  _isComputingDerivation,
   compareStructural,
   computed,
   createAtom,
+  observable,
   onBecomeUnobserved,
+  runInAction,
   type IAtom,
   type IComputedValue,
 } from "mobx";
-import { TMUX_CELLS } from "../window-terminal/cells/tmux-cells.js";
+import { asError } from "../errors.js";
+import { countCellsAsTmux } from "../window-terminal/cells/tmux-cells.js";
 import {
   PaneStream,
   type TerminalConnection,
@@ -28,12 +32,8 @@ type HeadlessTerminal = InstanceType<typeof Terminal>;
 export interface ScreenHost {
   /** Whether the pane's output reaches the model, so the screen can be drawn. */
   shows(paneId: number): boolean;
-  /** The screen is observed: draw it once the current task's edits are done. */
-  observe(screen: PaneScreen): void;
-  /** The screen is no longer observed: stop drawing it. */
-  unobserve(screen: PaneScreen): void;
-  /** A failure of drawing this screen, or undefined once it draws again. */
-  report(screen: PaneScreen, failure: Error | undefined): void;
+  /** The screen's observation changed: reconcile once the current task's edits are done. */
+  schedule(): void;
 }
 
 /** The screen's rows, and for each row the cell of each UTF-16 code unit. */
@@ -53,10 +53,24 @@ export interface Screen {
   find(text: string): readonly Cell[] | undefined;
 }
 
+// Whether the screen draws: not, into a drawing, or not because its drawing
+// could not start, which it tries again only once observed again.
+type Drawn =
+  | { readonly kind: "idle" }
+  | { readonly kind: "drawing"; readonly drawing: Drawing }
+  | { readonly kind: "failed" };
+
 /** A screen the model draws while it is observed. */
 export class PaneScreen implements Screen {
   private readonly atom: IAtom;
-  private drawing: Drawing | undefined;
+  // [LAW:single-enforcer] The atom is observed exactly while the screen is
+  //   both observed and one the model can draw, so its observation alone
+  //   says whether to draw, and `reconcile` alone starts and stops it.
+  private observed = false;
+  private drawn: Drawn = { kind: "idle" };
+  private readonly failureBox = observable.box<Error | undefined>(undefined, {
+    deep: false,
+  });
   private readonly text: IComputedValue<Text | undefined>;
   private readonly found = new Map<
     string,
@@ -65,21 +79,26 @@ export class PaneScreen implements Screen {
 
   constructor(
     readonly paneId: number,
-    private readonly host: ScreenHost,
+    host: ScreenHost,
   ) {
-    // [LAW:single-enforcer] The atom is observed exactly while the screen is
-    //   both observed and one the model can draw, so its observation alone
-    //   starts and stops the drawing.
     this.atom = createAtom(
       `screen %${paneId}`,
-      () => host.observe(this),
-      () => host.unobserve(this),
+      () => {
+        this.observed = true;
+        host.schedule();
+      },
+      () => {
+        this.observed = false;
+        host.schedule();
+      },
     );
     this.text = computed(
       () => {
         if (!host.shows(paneId)) return undefined;
         this.atom.reportObserved();
-        return this.drawing?.read();
+        return this.drawn.kind === "drawing"
+          ? this.drawn.drawing.read()
+          : undefined;
       },
       { equals: compareStructural },
     );
@@ -87,6 +106,16 @@ export class PaneScreen implements Screen {
 
   get rows(): readonly string[] | undefined {
     return this.text.get()?.rows;
+  }
+
+  /** Why drawing failed, until it draws again. */
+  get failure(): Error | undefined {
+    return this.failureBox.get();
+  }
+
+  /** Whether a drawing is open, which pruning the screen would leak. */
+  get drawing(): boolean {
+    return this.drawn.kind === "drawing";
   }
 
   /**
@@ -97,6 +126,12 @@ export class PaneScreen implements Screen {
    */
   find(text: string): readonly Cell[] | undefined {
     if (text === "") throw new RangeError("find needs text to find");
+    // A read outside a derivation keeps nothing: only an observed answer
+    // has anything to update.
+    if (!_isComputingDerivation()) {
+      const screen = this.text.get();
+      return screen && positions(screen, text);
+    }
     const held = this.found.get(text);
     if (held !== undefined) return held.get();
     const found = computed(
@@ -111,22 +146,42 @@ export class PaneScreen implements Screen {
     return found.get();
   }
 
-  /** Start drawing over `connection`. Called by the model's reconcile. */
-  start(connection: TerminalConnection): void {
-    this.drawing = new Drawing(
-      this.paneId,
-      connection,
-      () => this.atom.reportChanged(),
-      (failure) => this.host.report(this, failure),
-    );
+  /**
+   * Draw over `connection` while observed, and stop once not. Called by the
+   * model's reconcile, in an action.
+   */
+  reconcile(connection: TerminalConnection): void {
+    if (this.observed && this.drawn.kind === "idle") this.start(connection);
+    else if (!this.observed && this.drawn.kind !== "idle") this.stop();
+  }
+
+  /** Stop drawing. Called by the reconcile, and as the model closes. */
+  stop(): void {
+    if (this.drawn.kind === "drawing") this.drawn.drawing.dispose();
+    this.drawn = { kind: "idle" };
+    this.failureBox.set(undefined);
     this.atom.reportChanged();
   }
 
-  /** Stop drawing. Called by the model's reconcile. */
-  stop(): void {
-    this.drawing?.dispose();
-    this.drawing = undefined;
-    this.host.report(this, undefined);
+  private start(connection: TerminalConnection): void {
+    const report = (failure: Error | undefined): void =>
+      runInAction(() => this.failureBox.set(failure));
+    // [LAW:no-silent-failure] A drawing that cannot start is this screen's
+    //   failure, and the reconcile goes on to the rest.
+    try {
+      this.drawn = {
+        kind: "drawing",
+        drawing: new Drawing(
+          this.paneId,
+          connection,
+          () => this.atom.reportChanged(),
+          report,
+        ),
+      };
+    } catch (error) {
+      this.drawn = { kind: "failed" };
+      this.failureBox.set(asError(error));
+    }
     this.atom.reportChanged();
   }
 }
@@ -143,12 +198,11 @@ function positions(screen: Text, text: string): Cell[] {
 
 /**
  * One drawing of a pane: a stream of its picture and output into a headless
- * terminal. Its picture counts as drawn from the first seed parsed until a
- * capture fails.
+ * terminal. Its picture counts as drawn from a seed's parse until the stream
+ * next fails, whatever failed: only a new seed is known to be whole.
  */
 class Drawing {
   private readonly terminal: HeadlessTerminal;
-  private readonly sink: TerminalSink;
   private readonly stream: PaneStream;
   private drawn = false;
 
@@ -159,15 +213,11 @@ class Drawing {
     report: (failure: Error | undefined) => void,
   ) {
     const terminal = new Terminal({ scrollback: 0, allowProposedApi: true });
-    terminal.unicode.register(TMUX_CELLS);
-    terminal.unicode.activeVersion = TMUX_CELLS.version;
-    // [LAW:no-silent-failure] A terminal not counting as tmux does puts every
-    //   character after a wide one in the wrong column.
-    if (terminal.unicode.activeVersion !== TMUX_CELLS.version) {
+    try {
+      countCellsAsTmux(terminal.unicode);
+    } catch (error) {
       terminal.dispose();
-      throw new Error(
-        `@xterm/headless counts cells with ${terminal.unicode.activeVersion}, not ${TMUX_CELLS.version}`,
-      );
+      throw error;
     }
     terminal.onWriteParsed(changed);
     terminal.onResize(changed);
@@ -191,13 +241,18 @@ class Drawing {
       paneId,
       historyLines: 0,
     });
-    this.stream.on("error", ({ phase, cause }) => {
-      if (phase === "seed") this.drawn = false;
-      report(cause instanceof Error ? cause : new Error(String(cause)));
+    this.stream.on("error", ({ cause }) => {
+      this.drawn = false;
+      report(asError(cause));
       changed();
     });
-    this.stream.attach(sink);
-    this.sink = sink;
+    try {
+      this.stream.attach(sink);
+    } catch (error) {
+      this.stream.dispose();
+      terminal.dispose();
+      throw error;
+    }
   }
 
   /** The screen as text, or undefined while it is not drawn. */
@@ -207,7 +262,7 @@ class Drawing {
 
   dispose(): void {
     this.stream.dispose();
-    this.sink.dispose();
+    this.terminal.dispose();
   }
 }
 

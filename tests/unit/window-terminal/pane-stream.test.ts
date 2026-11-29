@@ -1053,7 +1053,7 @@ describe("PaneStream — pane-size subscription lifecycle", () => {
     expect(spy).toHaveBeenCalledWith(
       client.subscriptionNamed(`%${PANE_ID}`),
       `%${PANE_ID}`,
-      "#{pane_width};#{pane_height};#{pane_pid}",
+      "#{pane_width}\t#{pane_height}\t#{pane_pid}\t",
     );
     stream.dispose();
   });
@@ -1330,7 +1330,7 @@ describe("PaneStream — floods (pause/continue)", () => {
 
   it("a seed is drawn at the size it was captured at, not at tmux's last report", async () => {
     // tmux said 100;30, the pane went back to 80x24 inside one check, and
-    // tmux will not say 80;24 again: only the capture knows.
+    // tmux will not report 80x24 again: only the capture knows.
     const { client, stream } = makeStream({ capture: "hello" });
     const name = client.subscriptionNamed(`%${PANE_ID}`);
     client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
@@ -1402,23 +1402,36 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.dispose();
   });
 
-  it("takes only a decimal width;height;pid from the subscription", () => {
+  it("takes only a decimal width, height and pid record from the subscription, and reports any other", () => {
     const { client, stream } = makeStream();
     const name = client.subscriptionNamed(`%${PANE_ID}`);
     const sink = new RecordingSink();
     stream.attach(sink);
-    for (const value of [
-      "0x50;24;4242",
-      "1e2;24;4242",
-      "80;24",
-      "80;24;4242;1",
-      "80;0;4242",
-      " 80;24;4242",
-      "80;24;-1",
-    ]) {
+    const errors: unknown[] = [];
+    stream.on("error", ({ phase, cause }) => errors.push([phase, cause]));
+    const values = [
+      "0x50\t24\t4242\t",
+      "1e2\t24\t4242\t",
+      "80\t24\t",
+      "80\t24\t4242\t1\t",
+      "80\t0\t4242\t",
+      " 80\t24\t4242\t",
+      "80\t24\t-1\t",
+      "80\t24\t4242",
+    ];
+    for (const value of values) {
       client.injectSubscriptionChanged(name, PANE_ID, value);
     }
     expect(sink.events.filter((e) => e.startsWith("resize"))).toEqual([]);
+    expect(errors).toEqual(
+      values.map((value) => [
+        "subscribe",
+        expect.objectContaining({
+          name: "TmuxReplyFormatError",
+          output: [value],
+        }),
+      ]),
+    );
     stream.dispose();
   });
 

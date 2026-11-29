@@ -29,7 +29,6 @@ import type { Grid, TerminalSink } from "./terminal-sink.js";
 import {
   buildSeed,
   parseGrid,
-  parsePanePid,
   parseSeedState,
   SEED_STATE_FORMAT,
   type Seed,
@@ -55,6 +54,8 @@ import {
   TmuxReplyFormatError,
 } from "../../browser.js";
 import type { CommandResponse } from "../../protocol/index.js";
+import { readPanePid } from "../../protocol/pane-process.js";
+import { recordFields, recordFormat } from "../../protocol/record.js";
 
 /**
  * What a window terminal runs over: a connection whose format subscriptions
@@ -293,7 +294,7 @@ export class PaneStream implements ReseedTarget {
   //   last sent) and a layout cell is not the pane (border status and
   //   scrollbars shrink it inside the cell), so neither is drawn at: each
   //   only says the pane may have moved past this picture.
-  private captured: Pick<Seed, "size" | "pid"> | null = null;
+  private captured: Picture | null = null;
 
   // Activity accounting. Updated synchronously on every byte event.
   // The flush emits a frozen snapshot at most every `activityThrottleMs`.
@@ -844,7 +845,7 @@ export class PaneStream implements ReseedTarget {
     } catch (error) {
       outcome = { ok: false, error };
     }
-    // [LAW:stale-rejection-guard-identity] This capture is no longer in flight;
+    // [LAW:no-ambient-temporal-coupling] This capture is no longer in flight;
     // it idles the field only while the field is still its own, so a resolution
     // never ends a capture issued after it.
     if (this.seedCycle === cycle) this.seedCycle = { phase: "idle" };
@@ -906,7 +907,7 @@ export class PaneStream implements ReseedTarget {
     // The newest capture's size and process. A failed capture took none, and
     // the sink then holds bytes of no known size: any report differs from
     // null and takes the pane again.
-    this.captured = picture;
+    this.captured = picture && { size: picture.size, pid: picture.pid };
     // The seed seam just succeeded (past the stale-drop guard above), so any
     // outstanding seed failure is moot — clear it so lastError stops
     // reporting a recovered transient failure.
@@ -995,7 +996,13 @@ export class PaneStream implements ReseedTarget {
     if (ev.paneId !== this.paneId) return;
     if (this.currentState === "disposed") return;
     const report = parsePaneReport(ev.value);
-    if (report === null) return;
+    if (report === null) {
+      this.reportError(
+        "subscribe",
+        new TmuxReplyFormatError(PANE_REPORT_FORMAT, [ev.value]),
+      );
+      return;
+    }
     // The subscription just delivered a pane report, so the subscribe seam is
     // demonstrably working — clear any outstanding subscribe failure.
     this.clearError("subscribe");
@@ -1008,14 +1015,7 @@ export class PaneStream implements ReseedTarget {
     // too, since neither prints anything that would. A stream with no
     // picture of known size takes it again too. tmux sends a report only
     // when its value changes, so a late one costs one capture at most.
-    const captured = this.captured;
-    if (
-      report.size.cols !== captured?.size.cols ||
-      report.size.rows !== captured.size.rows ||
-      report.pid !== captured.pid
-    ) {
-      this.retake();
-    }
+    if (!showsPane(this.captured, report)) this.retake();
   }
 
   private setState(next: PaneStreamState): void {
@@ -1065,17 +1065,37 @@ export class PaneStream implements ReseedTarget {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
+// What a picture was taken of: the pane's size and its process.
+interface Picture {
+  readonly size: Grid;
+  readonly pid: number | null;
+}
+
 // [LAW:one-source-of-truth] The report PaneStream subscribes to and the
 //   grammar `parsePaneReport` reads.
-const PANE_REPORT_FORMAT = "#{pane_width};#{pane_height};#{pane_pid}";
+const PANE_REPORT_FORMAT = recordFormat([
+  "#{pane_width}",
+  "#{pane_height}",
+  "#{pane_pid}",
+]);
 
-function parsePaneReport(
-  value: string,
-): { readonly size: Grid; readonly pid: number | null } | null {
-  const [width, height, pidField, ...rest] = value.split(";");
-  const size = rest.length === 0 ? parseGrid(width, height) : null;
-  const pid = parsePanePid(pidField);
+function parsePaneReport(value: string): Picture | null {
+  const fields = recordFields(value);
+  if (fields?.length !== 3) return null;
+  const size = parseGrid(fields[0], fields[1]);
+  const pid = readPanePid(fields[2]);
   return size === null || pid === undefined ? null : { size, pid };
+}
+
+// Whether a picture shows the pane a report describes. With no picture of
+// known size, none does.
+function showsPane(picture: Picture | null, report: Picture): boolean {
+  return (
+    picture !== null &&
+    picture.size.cols === report.size.cols &&
+    picture.size.rows === report.size.rows &&
+    picture.pid === report.pid
+  );
 }
 
 // [LAW:single-enforcer] A seed is drawn at the size it was captured at.

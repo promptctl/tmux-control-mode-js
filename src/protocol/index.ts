@@ -42,12 +42,15 @@ export type {
   TmuxMessage,
   CommandResponse,
   UnsolicitedResponseMessage,
+  UnguardedLineMessage,
   PaneProcessState,
   PaneRecord,
   WindowRecord,
 } from "./types.js";
 
 export { PaneAction, emptyKeysResponse } from "./types.js";
+
+export type { PaneProcessStatus } from "./pane-process.js";
 
 export { TmuxParser } from "./parser.js";
 

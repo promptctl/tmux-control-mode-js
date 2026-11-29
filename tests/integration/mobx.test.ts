@@ -513,26 +513,21 @@ describe.skipIf(!RUN_INTEGRATION)(
 
       run("set-option", "-p", "-t", `%${id}`, "remain-on-exit", "on");
       run("respawn-pane", "-k", "-t", `%${id}`, "exit 3");
-      await fact(
-        "an exit status",
-        () => pane()?.process,
-        () => ({ state: "dead", exit: { kind: "status", status: 3 } }),
-      );
+      const ending = () => [pane()?.process, pane()?.exit];
+      await fact("an exit status", ending, () => [
+        { state: "dead" },
+        { kind: "status", status: 3 },
+      ]);
       run("respawn-pane", "-k", "-t", `%${id}`, "kill -9 $$");
-      await fact(
-        "a signal",
-        () => pane()?.process,
-        () => ({
-          state: "dead",
-          exit: { kind: "signal", signal: display("#{pane_dead_signal}") },
-        }),
-      );
+      await fact("a signal", ending, () => [
+        { state: "dead" },
+        { kind: "signal", signal: display("#{pane_dead_signal}") },
+      ]);
       run("respawn-pane", "-k", "-t", `%${id}`, "sh");
-      await fact(
-        "a running process",
-        () => pane()?.process,
-        () => ({ state: "running" }),
-      );
+      await fact("a running process", ending, () => [
+        { state: "running", pid: Number(display("#{pane_pid}")) },
+        null,
+      ]);
       await fact(
         "its new pid",
         () => pane()?.pid,

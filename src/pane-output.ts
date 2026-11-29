@@ -10,7 +10,16 @@ import type {
   WindowRecord,
 } from "./protocol/types.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
+import {
+  NEW_WINDOW_REPLY_FIELDS,
+  PANE_CWD_REPLY_FIELDS,
+  PANE_RECORD_FIELDS,
+  SESSION_RECORD_FIELDS,
+  WINDOW_RECORD_FIELDS,
+} from "./protocol/encoder.js";
 import { unescapeFreeTextField } from "./protocol/free-text.js";
+import { readPaneProcess } from "./protocol/pane-process.js";
+import { recordFields as readRecordFields } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
 
@@ -487,17 +496,6 @@ export class SinkRegistry {
     const serverSnap = everyScope
       ? snapshotBucket(this.serverAttachments)
       : undefined;
-
-    // [LAW:no-defensive-null-guards] `undefined` is the no-sinks sentinel, not
-    //   a defensive guard. The early exit is a performance gate (skip four
-    //   no-op writeSnapshot calls on the common no-consumer path).
-    if (
-      paneSnap === undefined &&
-      windowSnap === undefined &&
-      sessionSnap === undefined &&
-      serverSnap === undefined
-    )
-      return;
 
     const by =
       admission.kind === "live"
@@ -987,18 +985,20 @@ function parseSigilId(
   return field.startsWith(sigil) ? parseUint(field.slice(1)) : undefined;
 }
 
-// How many tab-separated fields each record has: one per field of its `-F`
-// format in protocol/encoder.ts.
-const WINDOW_FIELDS = 6;
-const PANE_FIELDS = 13;
-const SESSION_FIELDS = 4;
+// The fields of one record line, or null when it does not have one per field
+// of its `-F` format in protocol/encoder.ts.
+function recordFields(
+  line: string,
+  format: readonly string[],
+): string[] | null {
+  const fields = readRecordFields(line);
+  return fields?.length === format.length ? fields : null;
+}
 
-// The tab-separated fields of one record line, or null when it does not have
-// `count` of them. A reply line can keep a trailing `\r` (see `parser.ts`'s
-// `feed()`); it is dropped here, so no field parser meets it.
-function recordFields(line: string, count: number): string[] | null {
-  const fields = line.replace(/\r*$/, "").split("\t");
-  return fields.length === count ? fields : null;
+// A free-text field as text, or undefined when the escape did not write it.
+function decodeFreeText(field: string): string | undefined {
+  const text = unescapeFreeTextField(field);
+  return text === undefined ? undefined : decodeField(text);
 }
 
 // [LAW:parse-dont-validate] A record whose every field parsed, or null: a
@@ -1020,7 +1020,7 @@ function completeRecord<T extends object>(fields: {
  * an id or size that is not an unsigned integer.
  */
 export function parseWindowRecordLine(line: string): WindowRecord | null {
-  const fields = recordFields(line, WINDOW_FIELDS);
+  const fields = recordFields(line, WINDOW_RECORD_FIELDS);
   if (fields === null) return null;
   const [sessionId, sessionName, windowId, windowName, width, height] = fields;
   return completeRecord<WindowRecord>({
@@ -1033,32 +1033,22 @@ export function parseWindowRecordLine(line: string): WindowRecord | null {
   });
 }
 
-// [LAW:types-are-the-program] The one place tmux's stand-ins for a pane with
-// no process (an empty pid and path, a dead pane's stale pid and command)
-// become a state. A pid of 0, which no process has, is what tmux before 3.8
-// renders for a pane that never had one, whether it calls the pane dead
-// (3.4) or not (3.7). Otherwise `#{pane_dead}` says dead, and with it unset
-// an empty pid (3.8) says the pane never had a process. Anything else is an
-// unreadable line.
+// A pane's process as listed: the status `readPaneProcess` reads, with the
+// running process's cwd and command. tmux's path and command for a pane with
+// no running process are an empty pid's stand-ins, and are dropped.
 function parsePaneProcess(
   dead: string,
   pid: string,
   cwd: string,
   currentCommand: string,
 ): PaneProcessState | undefined {
-  if (dead !== "0" && dead !== "1") return undefined;
-  if (pid === "0") return { state: "empty" };
-  if (dead === "1") return { state: "dead" };
-  if (pid === "") return { state: "empty" };
-  const runningPid = parseUint(pid);
-  return runningPid === undefined
+  const status = readPaneProcess(dead, pid);
+  if (status?.state !== "running") return status;
+  const path = cwd === "" ? null : decodeFreeText(cwd);
+  const command = decodeFreeText(currentCommand);
+  return path === undefined || command === undefined
     ? undefined
-    : {
-        state: "running",
-        pid: runningPid,
-        cwd: cwd === "" ? null : decodeField(unescapeFreeTextField(cwd)),
-        currentCommand: decodeField(unescapeFreeTextField(currentCommand)),
-      };
+    : { ...status, cwd: path, currentCommand: command };
 }
 
 /**
@@ -1075,7 +1065,7 @@ function parsePaneProcess(
  * and for a `#{pane_dead}`/`#{pane_pid}` pair that names no process state.
  */
 export function parsePaneRecordLine(line: string): PaneRecord | null {
-  const fields = recordFields(line, PANE_FIELDS);
+  const fields = recordFields(line, PANE_RECORD_FIELDS);
   if (fields === null) return null;
   const [
     sessionId,
@@ -1108,15 +1098,15 @@ export function parsePaneRecordLine(line: string): PaneRecord | null {
 
 /**
  * Parse the whole reply to `newWindow()`'s `new-window -P -F` (protocol/
- * encoder.ts): exactly one line, `@N\t%N`, with trailing `\r` CRLF residue
- * allowed as `parsePaneCwdReply` allows it. Returns null for any other
+ * encoder.ts): exactly one line, the record `@N\t%N\t`. Returns null for any other
  * reply — a different line count included — same discipline as
  * `parseWindowRecordLine`.
  */
 export function parseNewWindowReply(
   lines: readonly string[],
 ): NewWindowResult | null {
-  const fields = lines.length === 1 ? recordFields(lines[0], 2) : null;
+  const fields =
+    lines.length === 1 ? recordFields(lines[0], NEW_WINDOW_REPLY_FIELDS) : null;
   if (fields === null) return null;
   const [windowId, paneId] = fields;
   return completeRecord<NewWindowResult>({
@@ -1127,17 +1117,16 @@ export function parseNewWindowReply(
 
 /**
  * Parse the whole reply to `paneCwd()`'s `display-message -p`, which prints
- * `#{pane_current_path}` escaped by `escapeFreeTextField`: exactly one line,
- * with trailing `\r` CRLF residue dropped the way `parsePaneListLine` drops it
- * (see `parser.ts`'s `processLine()`), unescaped and decoded to Unicode text.
+ * `#{pane_current_path}` escaped by `escapeFreeTextField` as a one-field
+ * record: exactly one line, unescaped and decoded to Unicode text.
  * "" is tmux's answer when it cannot read the pane's cwd (dead pane, or a
  * child that does not own the pty yet); `paneCwd()` rejects it. Null for any
  * other shape.
  */
 export function parsePaneCwdReply(lines: readonly string[]): string | null {
-  return lines.length === 1
-    ? decodeField(unescapeFreeTextField(lines[0].replace(/\r*$/, "")))
-    : null;
+  const fields =
+    lines.length === 1 ? recordFields(lines[0], PANE_CWD_REPLY_FIELDS) : null;
+  return (fields && decodeFreeText(fields[0])) ?? null;
 }
 
 /**
@@ -1152,7 +1141,7 @@ export function parsePaneCwdReply(lines: readonly string[]): string | null {
  * `=== "1"` check.
  */
 export function parseSessionRecordLine(line: string): SessionRecord | null {
-  const fields = recordFields(line, SESSION_FIELDS);
+  const fields = recordFields(line, SESSION_RECORD_FIELDS);
   if (fields === null) return null;
   const [sessionId, sessionName, windowCount, attached] = fields;
   const attachedCount = parseUint(attached);

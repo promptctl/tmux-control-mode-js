@@ -20,7 +20,7 @@ export interface World {
 }
 
 function paneLine(pane: number, title: string): string {
-  return `$1\tmain\t@1\teditor\t%${pane}\t0\t/tmp\t10${pane}\tzsh\tzsh\t40\t24\t${title}`;
+  return `$1\tmain\t@1\teditor\t%${pane}\t0\t/tmp\t10${pane}\tzsh\tzsh\t40\t24\t${title}\t`;
 }
 
 export function scriptedTmux(world: World): FakeTmuxClient {

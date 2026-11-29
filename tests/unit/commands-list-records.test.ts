@@ -36,17 +36,17 @@ const LISTS = [
   {
     list: listWindows,
     command: listWindowsCommand(),
-    line: "$1\tmain\t@0\tzsh\t80\t24",
+    line: "$1\tmain\t@0\tzsh\t80\t24\t",
   },
   {
     list: listPanes,
     command: listPanesCommand(),
-    line: "$1\tmain\t@0\tzsh\t%0\t0\t/tmp\t123\tzsh\tzsh\t80\t24\tbuild",
+    line: "$1\tmain\t@0\tzsh\t%0\t0\t/tmp\t123\tzsh\tzsh\t80\t24\tbuild\t",
   },
   {
     list: listSessions,
     command: listSessionsCommand(),
-    line: "$1\tmain\t3\t0",
+    line: "$1\tmain\t3\t0\t",
   },
 ] as const;
 
@@ -60,7 +60,7 @@ describe.each(LISTS)("$command", ({ list, command, line }) => {
   });
 
   it("rejects with TmuxReplyFormatError, carrying the command and reply, when one line does not parse", async () => {
-    const output = [line, `${line}\textra`];
+    const output = [line, `${line}extra\t`];
     const attempt = list(replying(output));
     await expect(attempt).rejects.toBeInstanceOf(TmuxReplyFormatError);
     await expect(attempt).rejects.toMatchObject({ command, output });

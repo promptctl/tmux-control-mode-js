@@ -424,6 +424,18 @@ export interface UnsolicitedResponseMessage {
 }
 
 /**
+ * A line tmux wrote outside any reply block once the connection is up, with
+ * its trailing `\r` run stripped: what a background `run-shell` printed, or
+ * the rest of a `%subscription-changed` value that held a newline, which ends
+ * a notification line. Like {@link ProtocolErrorMessage} it is not a
+ * `TmuxMessage`.
+ */
+export interface UnguardedLineMessage {
+  readonly type: "unguarded-line";
+  readonly line: string;
+}
+
+/**
  * One window from `listWindows()` — a structured record so consumers never
  * parse `-F` output themselves (the forbidden path a raw `CommandResponse`
  * would otherwise force). `sessionName`/`windowName` are already decoded to

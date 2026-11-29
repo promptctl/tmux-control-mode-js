@@ -1,0 +1,102 @@
+// src/mobx/lifecycle.ts
+// The model's life: starting, live with the facts read once at startup, then
+// closed, and why.
+
+import type { TmuxConnection } from "../client.js";
+import {
+  checkTmuxVersion,
+  getOwnClient,
+  getServerPid,
+  type OwnClient,
+} from "../commands/index.js";
+import type { ConnectionState } from "../connection-state.js";
+import { asError } from "../errors.js";
+import { CLIENT_LOOP_MIN_VERSION, type TmuxVersion } from "../tmux-compat.js";
+
+/** The facts that never change, read from replies at startup. */
+export interface Startup {
+  readonly version: TmuxVersion;
+  readonly pid: number;
+  readonly own: OwnClient;
+}
+
+/** Why the model closed. Once closed, every value it reads is undefined. */
+export type ClosedConnection =
+  /** The core's connection closed (see `ConnectionState`). */
+  | Extract<ConnectionState, { readonly status: "closed" }>
+  /** The server's tmux is older than the model reads. */
+  | {
+      readonly status: "closed";
+      readonly reason: "tmux-version";
+      readonly required: TmuxVersion;
+      readonly actual: TmuxVersion;
+    }
+  /** tmux did not answer a startup read with what it asks for. */
+  | {
+      readonly status: "closed";
+      readonly reason: "startup";
+      readonly error: Error;
+    };
+
+/** The model's connection. */
+export type ServerConnection =
+  /** Until tmux answers the startup reads. */
+  | { readonly status: "connecting" }
+  | { readonly status: "ready" }
+  | ClosedConnection;
+
+/** The model's life, of which its connection is the public face. */
+export type Lifecycle =
+  | { readonly phase: "starting" }
+  | { readonly phase: "live"; readonly startup: Startup }
+  | { readonly phase: "closed"; readonly connection: ClosedConnection };
+
+export function connectionOf(lifecycle: Lifecycle): ServerConnection {
+  switch (lifecycle.phase) {
+    case "starting":
+      return { status: "connecting" };
+    case "live":
+      return { status: "ready" };
+    case "closed":
+      return lifecycle.connection;
+  }
+}
+
+/**
+ * The startup reads, in order: the version, checked against the model's
+ * floor before anything else is asked, then the model's own client and the
+ * server's pid.
+ */
+export async function readStartup(
+  client: TmuxConnection,
+): Promise<
+  | { readonly phase: "live"; readonly startup: Startup }
+  | { readonly phase: "closed"; readonly connection: ClosedConnection }
+> {
+  try {
+    const check = await checkTmuxVersion(client, CLIENT_LOOP_MIN_VERSION);
+    if (check.kind === "short") {
+      return {
+        phase: "closed",
+        connection: {
+          status: "closed",
+          reason: "tmux-version",
+          required: check.required,
+          actual: check.actual,
+        },
+      };
+    }
+    const own = await getOwnClient(client);
+    const pid = await getServerPid(client);
+    return { phase: "live", startup: { version: check.version, own, pid } };
+  } catch (error) {
+    return {
+      phase: "closed",
+      connection: {
+        status: "closed",
+        reason: "startup",
+        error: asError(error),
+      },
+    };
+  }
+}

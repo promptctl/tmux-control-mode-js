@@ -1,7 +1,8 @@
 {
   "extends": "../../tsconfig.base.json",
-  // [LAW:one-way-deps] The model holds no DOM and no Node names, so `./mobx`
-  // type-checks in a browser project as every other subpath does.
+  // [LAW:one-way-deps] The model's types name nothing of the DOM or Node, so
+  // `./mobx`'s declarations type-check in a browser project as every other
+  // subpath's do. It runs in Node: `watchServer` spawns tmux.
   "compilerOptions": {
     "rootDir": ".",
     "outDir": "../../dist/mobx",

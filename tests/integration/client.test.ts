@@ -377,7 +377,7 @@ describe.skipIf(!RUN_INTEGRATION)("Lifecycle events", () => {
 // one seam so none can drift: the SPEC.md §23 table (doc), WIRE_MESSAGE_TYPES
 // (the parser's dispatch keys), and the COVERAGE table below (the tests). A new
 // §23 event, a dropped probe, or a stale coverage entry each redden the gate.
-// [LAW:one-source-of-truth] [LAW:verifiable-goals] [FRAMING:representation]
+// [LAW:one-source-of-truth] [LAW:verifiable-goals]
 // ---------------------------------------------------------------------------
 
 /**

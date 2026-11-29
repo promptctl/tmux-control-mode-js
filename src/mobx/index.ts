@@ -8,12 +8,13 @@ export { watchServer } from "./server.js";
 export type {
   Focus,
   Held,
-  HeldSubscription,
-  ServerConnection,
   TmuxServer,
   WatchServerModelOptions,
 } from "./server.js";
+export type { ClosedConnection, ServerConnection } from "./lifecycle.js";
+export type { HeldSubscription } from "./seam.js";
 export type {
+  ActivePane,
   Client,
   ControlClient,
   Pane,
@@ -24,12 +25,7 @@ export type {
   VisiblePane,
   Window,
 } from "./entities.js";
-export type {
-  Cursor,
-  PaneExit,
-  PaneGeometry,
-  PaneProcessState,
-} from "./feeds.js";
+export type { Cursor, PaneExit } from "./feeds.js";
 export type { Cell } from "./placement.js";
 export type { Screen } from "./screen.js";
 export { parseVariableName, type VariableName } from "./variable.js";

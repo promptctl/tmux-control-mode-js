@@ -234,7 +234,7 @@ describe("dispatchRpcRequest — routing", () => {
     t.feed(STARTUP_GREETING);
     const p = dispatchRpcRequest(client, { method: "listWindows", args: [] });
     expect(t.sent[0]).toContain("list-windows");
-    t.feed(replyTo(t.sent[0], ["$1\tmain\t@0\tzsh\t80\t24"]));
+    t.feed(replyTo(t.sent[0], ["$1\tmain\t@0\tzsh\t80\t24\t"]));
     const r = await p;
     expect(r).toEqual([
       {
@@ -257,7 +257,7 @@ describe("dispatchRpcRequest — routing", () => {
       args: [],
     });
     expect(t.sent[0]).toContain("list-sessions");
-    t.feed(replyTo(t.sent[0], ["$1\tmain\t2\t1"]));
+    t.feed(replyTo(t.sent[0], ["$1\tmain\t2\t1\t"]));
     const r = await p;
     expect(r).toEqual([
       {

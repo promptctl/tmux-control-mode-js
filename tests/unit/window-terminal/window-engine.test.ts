@@ -415,7 +415,7 @@ describe("WindowEngine — following the window", () => {
     client.injectSubscriptionChanged(
       client.subscriptionNamed("%*"),
       1,
-      "build\tmake",
+      "build\tmake\t",
       {
         windowId: 1,
       },
@@ -423,7 +423,7 @@ describe("WindowEngine — following the window", () => {
     client.injectSubscriptionChanged(
       client.subscriptionNamed("%*"),
       9,
-      "other\tzsh",
+      "other\tzsh\t",
       {
         windowId: 2,
       },

@@ -3,16 +3,17 @@
 // model's feeds report.
 
 import type { BytesSink } from "../pane-output.js";
-import type { Feed } from "./feed.js";
-import type {
-  Cursor,
-  ListedClient,
-  Listing,
-  Owner,
-  PaneGeometry,
-  PaneProcessState,
-  StatusLines,
-  WindowSize,
+import type { PaneProcessStatus } from "../protocol/pane-process.js";
+import type { PaneGeometry } from "../protocol/types.js";
+import {
+  clientKey,
+  currentWindow,
+  type Cursor,
+  type Fields,
+  type ListedClient,
+  type Listing,
+  type Owner,
+  type PaneExit,
 } from "./feeds.js";
 import {
   onScreen,
@@ -23,37 +24,20 @@ import {
 import type { Screen } from "./screen.js";
 import type { VariableName } from "./variable.js";
 
-/** The feeds of every field group. */
-export interface Fields {
-  readonly geometry: Feed<PaneGeometry>;
-  readonly cursor: Feed<Cursor>;
-  readonly process: Feed<PaneProcessState>;
-  readonly title: Feed<string>;
-  readonly command: Feed<string>;
-  readonly path: Feed<string>;
-  readonly pid: Feed<number | null>;
-  readonly tty: Feed<string>;
-  readonly mode: Feed<string | null>;
-  readonly windowName: Feed<string>;
-  readonly windowSize: Feed<WindowSize>;
-  readonly status: Feed<StatusLines>;
-  readonly activity: Feed<number>;
-}
-
 /** What an entity reads from the model it belongs to. */
 export interface Model {
   readonly listing: Listing | undefined;
   readonly listedClients: ReadonlyMap<number, ListedClient> | undefined;
   readonly fields: Fields;
-  variable(owner: Owner, name: VariableName): Feed<string>;
+  /** `#{name}` for one owner's id. */
+  variable(owner: Owner, name: VariableName, id: number): string | undefined;
   /** The entity for an id the listing holds. */
   sessionOf(id: number): Session;
   windowOf(id: number): Window;
   paneOf(id: number): Pane;
   /** The entity, while the listing holds its id. */
-  window(id: number): Window | undefined;
-  pane(id: number): Pane | undefined;
   session(id: number): Session | undefined;
+  pane(id: number): Pane | undefined;
   content(paneId: number): PaneContent | undefined;
 }
 
@@ -91,13 +75,13 @@ export class Session {
   }
 
   get currentWindow(): Window | undefined {
-    const listed = this.listed;
-    return listed && this.model.window(listed.currentWindowId);
+    const current = currentWindow(this.model.listing, this.id);
+    return current && this.model.windowOf(current.id);
   }
 
   /** `#{name}` evaluated for this session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("session", name).get(this.id);
+    return this.model.variable("session", name, this.id);
   }
 }
 
@@ -145,7 +129,7 @@ export class Window {
 
   /** `#{name}` evaluated for this window, as linked in its first session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("window", name).get(this.id);
+    return this.model.variable("window", name, this.id);
   }
 }
 
@@ -189,22 +173,30 @@ export class Pane {
     return this.model.fields.command.get(this.id);
   }
 
-  /** Its process's working directory; empty when tmux cannot read it. */
-  get currentPath(): string | undefined {
+  /** Its process's working directory, or null when tmux cannot read it. */
+  get currentPath(): string | null | undefined {
     return this.model.fields.path.get(this.id);
   }
 
-  /** Its process's pid, or null when it has no process. */
+  /** Whether its process runs, with its pid, has exited, or never was. */
+  get process(): PaneProcessStatus | undefined {
+    return this.model.fields.process.get(this.id)?.status;
+  }
+
+  /** Its process's pid, or null when no process of it runs. */
   get pid(): number | null | undefined {
-    return this.model.fields.pid.get(this.id);
+    const process = this.process;
+    return process && (process.state === "running" ? process.pid : null);
   }
 
-  get tty(): string | undefined {
+  /** How its process ended, or null while tmux has no status for it. */
+  get exit(): PaneExit | null | undefined {
+    return this.model.fields.process.get(this.id)?.exit;
+  }
+
+  /** Its terminal's path, or null when it has none. */
+  get tty(): string | null | undefined {
     return this.model.fields.tty.get(this.id);
-  }
-
-  get process(): PaneProcessState | undefined {
-    return this.model.fields.process.get(this.id);
   }
 
   get cursor(): Cursor | undefined {
@@ -213,7 +205,7 @@ export class Pane {
 
   /** `#{name}` evaluated for this pane, as linked in its first session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("pane", name).get(this.id);
+    return this.model.variable("pane", name, this.id);
   }
 
   /** Its screen and output, or undefined. */
@@ -228,6 +220,16 @@ export interface VisiblePane {
   readonly cell: Cell;
 }
 
+/**
+ * The pane a client's window has active: by id at once, as an entity once
+ * listed, and with the client's cell where its top left is once its place is
+ * reported. The cell is outside the terminal for a pane scrolled out of view.
+ */
+export type ActivePane = { readonly paneId: number } & (
+  | { readonly pane: undefined; readonly cell: undefined }
+  | { readonly pane: Pane; readonly cell: Cell | undefined }
+);
+
 type Kind = ListedClient["kind"];
 type Listed<K extends Kind> = Extract<ListedClient, { readonly kind: K }>;
 
@@ -240,18 +242,24 @@ function isKind<K extends Kind>(
 
 /** What both kinds of client have. Every value is undefined once it detaches. */
 abstract class ClientBase<K extends Kind> {
-  abstract readonly kind: K;
+  readonly name: string;
+  readonly pid: number;
+  private readonly key: string;
 
   constructor(
-    readonly name: string,
-    readonly pid: number,
+    listed: Listed<K>,
+    readonly kind: K,
     protected readonly model: Model,
-  ) {}
+  ) {
+    this.name = listed.name;
+    this.pid = listed.pid;
+    this.key = clientKey(listed);
+  }
 
   protected get listed(): Listed<K> | undefined {
     const listed = this.model.listedClients?.get(this.pid);
     return listed !== undefined &&
-      listed.name === this.name &&
+      clientKey(listed) === this.key &&
       isKind(listed, this.kind)
       ? listed
       : undefined;
@@ -262,8 +270,8 @@ abstract class ClientBase<K extends Kind> {
     return listed && this.model.session(listed.sessionId);
   }
 
-  /** Its terminal's path, empty when it has none. */
-  get tty(): string | undefined {
+  /** Its terminal's path, or null when it has none. */
+  get tty(): string | null | undefined {
     return this.listed?.tty;
   }
 
@@ -274,66 +282,91 @@ abstract class ClientBase<K extends Kind> {
 
   /** `#{name}` evaluated for this client, in its own session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("client", name).get(this.pid);
+    return this.listed && this.model.variable("client", name, this.pid);
   }
 }
 
 /** A client in control mode. */
 export class ControlClient extends ClientBase<"control"> {
-  readonly kind = "control";
+  constructor(listed: Listed<"control">, model: Model) {
+    super(listed, "control", model);
+  }
 }
 
 /** A client on a terminal. */
 export class TerminalClient extends ClientBase<"terminal"> {
-  readonly kind = "terminal";
-
-  get width(): number | undefined {
-    return this.listed?.width;
+  constructor(listed: Listed<"terminal">, model: Model) {
+    super(listed, "terminal", model);
   }
 
-  get height(): number | undefined {
-    return this.listed?.height;
+  /** Its terminal's width, or null while it shows nothing. */
+  get width(): number | null | undefined {
+    const listed = this.listed;
+    return listed && (listed.view?.width ?? null);
+  }
+
+  /** Its terminal's height, or null while it shows nothing. */
+  get height(): number | null | undefined {
+    const listed = this.listed;
+    return listed && (listed.view?.height ?? null);
   }
 
   /** Whether tmux flags it focused. */
   get focused(): boolean | undefined {
-    return this.listed?.flags.includes("focused");
+    return this.listed?.focused;
   }
 
   /** When it last had input from its terminal, in seconds since the epoch. */
   get activity(): number | undefined {
-    return this.model.fields.activity.get(this.pid);
+    return this.listed && this.model.fields.activity.get(this.pid);
   }
 
-  /** The pane its window has active, by id. */
-  get activePaneId(): number | undefined {
-    return this.currentWindow()?.listed.activePaneId;
+  /** The pane its window has active, and where. */
+  get activePane(): ActivePane | undefined {
+    // [LAW:dataflow-not-control-flow] Every input is read before any is
+    //   judged: a value is observed only once read, so judging one first
+    //   would wait a report for each in turn instead of one for all.
+    const listed = this.listed;
+    const current =
+      listed && currentWindow(this.model.listing, listed.sessionId);
+    const paneId = current?.listed.activePaneId;
+    const view = listed && current && this.view(listed, current.id);
+    const geometry =
+      paneId === undefined ? undefined : this.model.fields.geometry.get(paneId);
+    if (paneId === undefined) return undefined;
+    const pane = this.model.pane(paneId);
+    if (pane === undefined) return { paneId, pane, cell: undefined };
+    const cell = view && geometry && placement(view, geometry);
+    return { paneId, pane, cell: cell ?? undefined };
   }
 
   /** The panes on its terminal, each with where its top left is. */
   get visiblePanes(): readonly VisiblePane[] | undefined {
-    // [LAW:dataflow-not-control-flow] Every input is read before any is
-    //   judged: a value is observed only once read, so judging one first
-    //   would wait a report for each in turn instead of one for all.
-    const window = this.currentWindow();
-    const view = this.view();
-    const size = window && this.model.fields.windowSize.get(window.id);
-    const panes = window?.listed.paneIds.map((id) => ({
+    // Every input is read before any is judged (see activePane).
+    const listed = this.listed;
+    const current =
+      listed && currentWindow(this.model.listing, listed.sessionId);
+    const view = listed && current && this.view(listed, current.id);
+    const size = current && this.model.fields.windowSize.get(current.id);
+    const panes = current?.listed.paneIds.map((id) => ({
       id,
       geometry: this.model.fields.geometry.get(id),
     }));
     if (
-      window === undefined ||
+      current === undefined ||
       view === undefined ||
       size === undefined ||
       panes === undefined
     ) {
       return undefined;
     }
-    const shown = size.zoomed
-      ? panes.filter(({ id }) => id === window.listed.activePaneId)
-      : panes;
+    if (view === null) return [];
     const visible: VisiblePane[] = [];
+    // [LAW:dataflow-not-control-flow] A zoomed window shows its active pane
+    //   only: one predicate, true of every pane of a window that is not.
+    const shown = panes.filter(
+      ({ id }) => !size.zoomed || id === current.listed.activePaneId,
+    );
     for (const { id, geometry } of shown) {
       if (geometry === undefined) return undefined;
       if (onScreen(view, geometry)) {
@@ -346,17 +379,18 @@ export class TerminalClient extends ClientBase<"terminal"> {
     return visible;
   }
 
-  private currentWindow() {
-    const listing = this.model.listing;
-    const session = this.listed && listing?.sessions.get(this.listed.sessionId);
-    const listed = session && listing?.windows.get(session.currentWindowId);
-    return session && listed && { id: session.currentWindowId, listed };
-  }
-
-  private view(): ClientView | undefined {
-    const listed = this.listed;
-    const status = listed && this.model.fields.status.get(listed.sessionId);
-    return listed && status && { ...listed, status };
+  // What it shows of window `windowId`: null while it shows nothing, and
+  // undefined until its view of that window, and its session's status
+  // lines, are reported.
+  private view(
+    listed: Listed<"terminal">,
+    windowId: number,
+  ): ClientView | null | undefined {
+    if (listed.view === null) return null;
+    const status = this.model.fields.status.get(listed.sessionId);
+    return status && listed.view.windowId === windowId
+      ? { ...listed.view, status }
+      : undefined;
   }
 }
 

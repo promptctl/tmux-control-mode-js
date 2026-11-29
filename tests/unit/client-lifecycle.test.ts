@@ -349,6 +349,20 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
 // runs for the client and marks with flags 1 the ones that answer a line the
 // client wrote. A block marked 0 used to take the oldest caller's entry, so
 // every reply after it went to the wrong caller.
+describe("TmuxClient — a line outside any block once ready is an 'unguarded-line'", () => {
+  it("announces each such line, empty or not, and none written before the startup reply", () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const lines: string[] = [];
+    client.on("unguarded-line", (ev) => lines.push(ev.line));
+
+    t.feed("Last login: Fri\n" + STARTUP_GREETING);
+    t.feed("'false' returned 1\n\nx\r\n");
+
+    expect(lines).toEqual(["'false' returned 1", "", "x"]);
+  });
+});
+
 describe("TmuxClient — a reply to a command no caller wrote is an 'unsolicited-response'", () => {
   function connect(): {
     t: FakeTransport;

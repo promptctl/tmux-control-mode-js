@@ -22,6 +22,7 @@ import type {
   ProtocolErrorMessage,
   TmuxMessage,
   UnsolicitedResponseMessage,
+  UnguardedLineMessage,
 } from "./protocol/types.js";
 import type {
   ConnectionStateMessage,
@@ -60,6 +61,7 @@ export type SyntheticEmitterMessage =
   | ReconnectedMessage
   | ProtocolErrorMessage
   | UnsolicitedResponseMessage
+  | UnguardedLineMessage
   | TopologyErrorMessage
   | CrossSessionLayoutMessage;
 
@@ -77,7 +79,8 @@ export type EmitterMessage = EmitterTmuxMessage | SyntheticEmitterMessage;
  * What each synthetic event is a fact about:
  * - `lifecycle` — this client's connection (`connection-state`, `reconnected`);
  * - `reply-stream` — what tmux wrote that no caller took: a reply block for a
- *   command no caller sent, or a line the parser could not read;
+ *   command no caller sent, a line outside any block, or a line the parser
+ *   could not read;
  * - `pane-table` — this client's own pane routing table;
  * - `cross-session-layout` — the relay's reports on other sessions' windows.
  *
@@ -91,6 +94,7 @@ const SYNTHETIC_EVENT_SUBJECTS = {
   reconnected: "lifecycle",
   "protocol-error": "reply-stream",
   "unsolicited-response": "reply-stream",
+  "unguarded-line": "reply-stream",
   "topology-error": "pane-table",
   "cross-session-layout-change": "cross-session-layout",
   "cross-session-layout-decode-error": "cross-session-layout",

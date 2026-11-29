@@ -48,18 +48,23 @@ const ESCAPED: ReadonlyMap<string | undefined, string> = new Map([
  * as a backslash, a tab and a newline. Scanning left to right and consuming
  * one pair per backslash keeps a run of escapes unambiguous whatever precedes
  * it.
+ *
+ * @returns undefined for a backslash the escape never writes: one before any
+ *   other character, or at the end.
  */
-export function unescapeFreeTextField(field: string): string {
+// [LAW:parse-dont-validate] The escape writes every backslash as a pair, so a
+//   lone one means the field was not written by it.
+export function unescapeFreeTextField(field: string): string | undefined {
   let out = "";
   for (let i = 0; i < field.length; i++) {
     const ch = field[i];
-    const escaped = ch === BACKSLASH ? ESCAPED.get(field[i + 1]) : undefined;
-    if (escaped === undefined) {
+    if (ch !== BACKSLASH) {
       out += ch;
       continue;
     }
+    const escaped = ESCAPED.get(field[++i]);
+    if (escaped === undefined) return undefined;
     out += escaped;
-    i++;
   }
   return out;
 }

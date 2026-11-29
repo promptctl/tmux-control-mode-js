@@ -45,7 +45,7 @@ import {
 import { VisibilityTracker } from "./visibility-tracker.js";
 import { latin1ToBytes } from "../../protocol/index.js";
 import type { CellRenderer } from "../sizing/cell-metrics.js";
-import { TMUX_CELLS } from "../cells/tmux-cells.js";
+import { countCellsAsTmux, requireCellsAsTmux } from "../cells/tmux-cells.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -140,10 +140,8 @@ export class XtermSink implements TerminalSink {
     let addons: readonly ITerminalAddon[] = [];
     let taken = 0;
     try {
-      // [LAW:single-enforcer] A character's cells are counted as tmux counts
-      //   them, in every pane, before a byte is written.
-      this.terminal.unicode.register(TMUX_CELLS);
-      this.terminal.unicode.activeVersion = TMUX_CELLS.version;
+      // Before a byte is written, and checked again once every addon loaded.
+      countCellsAsTmux(this.terminal.unicode);
       // Before the addons load: one may need an option.
       this.setOptions(opts.xterm ?? {});
       this.terminal.open(this.container);
@@ -157,12 +155,7 @@ export class XtermSink implements TerminalSink {
         taken += 1;
         this.terminal.loadAddon(addon);
       }
-      const counted = this.terminal.unicode.activeVersion;
-      if (counted !== TMUX_CELLS.version) {
-        throw new Error(
-          `an addon made xterm count cells by Unicode ${counted}; a pane counts them as tmux does`,
-        );
-      }
+      requireCellsAsTmux(this.terminal.unicode);
       // Watched once the terminal stands: the renderer it opened with is
       // read at the first layout, and only a later change needs telling.
       this.rendererObserver.observe(screen, { childList: true });

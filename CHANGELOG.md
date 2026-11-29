@@ -76,12 +76,29 @@ All notable changes to this project are documented here. Format follows
 
 - `./mobx`: a tmux server as MobX observables (`watchServer()`). Sessions,
   windows, panes and clients, the focused pane and where its client shows
-  it, the panes on screen, each pane's mode, title, command, path, pid, tty,
-  exit and cursor, any format variable, and a pane's screen as text with
-  where a string is on it. A value is read from tmux only while observed.
-  Needs the optional peers `mobx` 7 and `@xterm/headless` 6, and tmux 3.4.
+  it, the panes on screen, each pane's mode, title, command, path, process,
+  exit, tty and cursor, any format variable, and a pane's screen as text
+  with where a string is on it. A value is read from tmux only while
+  observed. `connection` says why the model closed, `held` what it holds
+  open on the server, and `failures` what failed. Needs the optional peers
+  `mobx` 7 and `@xterm/headless` 6, and tmux 3.4.
+
+- `TmuxClient` emits `unguarded-line` for each line tmux writes outside a
+  command's reply once connected, such as what a `run-shell` hook prints.
+  It dropped them. The WebSocket and Electron bridges carry the event.
+
+- `checkTmuxVersion(client, required)` resolves to the live version, or to
+  the required and live versions when it is older. `getServerPid(client)`
+  reads the server's pid. `CLIENT_LOOP_MIN_VERSION` (3.4) and
+  `PaneProcessStatus` are exported.
 
 ### Fixed
+
+- `paneCwd` reads a path that ends in a carriage return whole. It dropped
+  the carriage return as line-ending residue.
+
+- `./window-terminal`: a pane report tmux sends that cannot be read is a
+  `subscribe` error on `lastError`. It was skipped.
 
 - A window terminal draws a pane again after `respawn-pane`. tmux clears a
   respawned pane's screen without writing any output, so the old process's
