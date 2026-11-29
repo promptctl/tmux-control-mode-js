@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { TmuxCommandError } from "../../../src/errors.js";
 import { PaneScreen } from "../../../src/mobx/screen.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { seedStateLine } from "../../helpers/seed-state.js";
+import { paneReport, seedStateLine } from "../../helpers/seed-state.js";
 
 const refused = new TmuxCommandError({
   commandNumber: 1,
@@ -44,6 +44,22 @@ it("draws the capture, and still lists the size subscription tmux refused", asyn
 
   expect(screen.rows?.[0]?.trimEnd()).toBe("hello");
   expect(screen.failure).toBe(refused);
+  stop();
+});
+
+it("lists a pane report it cannot read until tmux sends a readable one", async () => {
+  const client = new FakeTmuxClient();
+  const screen = screenOver(client);
+  const stop = autorun(() => void screen.rows);
+  await ticks();
+  const name = client.subscriptionNamed("%0");
+
+  client.injectSubscriptionChanged(name, 0, "not a report");
+  expect(screen.failure?.name).toBe("TmuxReplyFormatError");
+  // The pane is still at the captured size, so nothing is captured again.
+  client.injectSubscriptionChanged(name, 0, paneReport(80, 24));
+  expect(screen.failure).toBeUndefined();
+  expect(screen.rows).toHaveLength(24);
   stop();
 });
 

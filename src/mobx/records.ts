@@ -37,54 +37,49 @@ export function when(condition: string, body: string): string {
   return `#{?${condition},${body},}`;
 }
 
-/** Every pane on the server, one record each for the listed ids. */
-export function paneRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(PANE_ID);
-  return `#{S:#{W:#{P:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}}}`;
-}
-
-/** Every window on the server, one record each for the listed ids. */
-export function windowRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(WINDOW_ID);
-  return `#{S:#{W:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}}`;
-}
-
-/** Every session on the server, one record each for the listed ids. */
-export function sessionRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(SESSION_ID);
-  return `#{S:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}`;
-}
-
 /**
  * Every client with a session, `body` evaluated in that client's own
  * session, window and pane: inside `#{L:}` session formats are the
  * subscription's, and a session loop matched on `client_session` keeps the
  * loop's client.
  */
-export function inClientSession(body: string): string {
+function inClientSession(body: string): string {
   return `#{L:#{S:${when("#{==:#{session_name},#{client_session}}", body)}}}`;
 }
 
-/** One record per listed client (by pid), in its own session. */
-export function clientRecords(
-  pids: readonly number[],
+// Each kind of entity a subscription reads: the format of its id, and the
+// loop that visits every one on the server.
+const OWNERS = {
+  session: { id: sigilFree(SESSION_ID), every: (body) => `#{S:${body}}` },
+  window: { id: sigilFree(WINDOW_ID), every: (body) => `#{S:#{W:${body}}}` },
+  pane: {
+    id: sigilFree(PANE_ID),
+    every: (body) => `#{S:#{W:#{P:${body}}}}`,
+  },
+  // A client by its pid, in its own session.
+  client: { id: "#{client_pid}", every: inClientSession },
+} as const satisfies Record<
+  string,
+  { readonly id: string; readonly every: (body: string) => string }
+>;
+
+/** The kind of entity a field group reads, which picks its loop. */
+export type Owner = keyof typeof OWNERS;
+
+/** Every `owner` on the server, one record each, of its id and `fields`. */
+export function everyRecord(owner: Owner, fields: readonly string[]): string {
+  const { id, every } = OWNERS[owner];
+  return every(recordFormat([id, ...fields]));
+}
+
+/** Every `owner` on the server, one record each for the listed ids. */
+export function records(
+  owner: Owner,
+  ids: readonly number[],
   fields: readonly string[],
 ): string {
-  return inClientSession(
-    when(
-      oneOf("#{client_pid}", pids),
-      recordFormat(["#{client_pid}", ...fields]),
-    ),
-  );
+  const { id, every } = OWNERS[owner];
+  return every(when(oneOf(id, ids), recordFormat([id, ...fields])));
 }
 
 /**

@@ -866,7 +866,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     }
   });
 
-  it("a delivered pane size clears an outstanding subscribe failure", async () => {
+  it("a delivered pane size clears an outstanding subscribe failure, announced once as a recovery", async () => {
     // The subscribe seam's recovery point: a subscription-changed carrying a
     // valid size proves the subscription is working, so lastError must clear.
     vi.useRealTimers();
@@ -878,17 +878,20 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
       isSubscribe(cmd) ? tmuxError("no such pane") : null,
     );
     const stream = new PaneStream({ client, paneId: PANE_ID });
+    const recovered: string[] = [];
+    stream.on("recovered", (phase) => recovered.push(phase));
     stream.attach(new RecordingSink());
     await flushTicks();
     expect(stream.lastError?.phase).toBe("subscribe");
+    // The seed worked with nothing outstanding for it: no recovery.
+    expect(recovered).toEqual([]);
 
     // tmux later reports the pane size on the same subscription name.
-    client.injectSubscriptionChanged(
-      client.subscriptionNamed(`%${PANE_ID}`),
-      PANE_ID,
-      paneReport(80, 24),
-    );
+    const name = client.subscriptionNamed(`%${PANE_ID}`);
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(80, 24));
     expect(stream.lastError).toBeNull();
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
+    expect(recovered).toEqual(["subscribe"]);
     stream.dispose();
   });
 

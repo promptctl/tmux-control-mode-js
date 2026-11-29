@@ -20,7 +20,6 @@ import {
   type Fields,
   type ListedClients,
   type Listing,
-  type Owner,
 } from "./feeds.js";
 import { readFocus, sameFocus, type Focus } from "./focus.js";
 import {
@@ -34,6 +33,7 @@ import {
 } from "./lifecycle.js";
 import { listen } from "./notifications.js";
 import { Reconciler, type Held } from "./reconcile.js";
+import type { Owner } from "./records.js";
 import { Registry } from "./registry.js";
 import type { ScreenHost } from "./screen.js";
 import { Seam } from "./seam.js";

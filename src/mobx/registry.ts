@@ -26,6 +26,16 @@ interface Content extends PaneContent {
   readonly screen: PaneScreen;
 }
 
+// [LAW:single-enforcer] An entity goes once tmux no longer lists its id.
+function keepListed<K>(
+  entries: Map<K, unknown>,
+  listed: { has(key: K): boolean },
+): void {
+  for (const key of entries.keys()) {
+    if (!listed.has(key)) entries.delete(key);
+  }
+}
+
 function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
   const held = map.get(key);
   if (held !== undefined) return held;
@@ -86,26 +96,17 @@ export class Registry {
    * reuses an id, so it is gone, and a gone pane's screen stops drawing.
    */
   prune(listing: Listing): void {
-    for (const id of this.sessions.keys()) {
-      if (!listing.sessions.has(id)) this.sessions.delete(id);
-    }
-    for (const id of this.windows.keys()) {
-      if (!listing.windows.has(id)) this.windows.delete(id);
-    }
-    for (const id of this.panes.keys()) {
-      if (!listing.panes.has(id)) this.panes.delete(id);
-    }
+    keepListed(this.sessions, listing.sessions);
+    keepListed(this.windows, listing.windows);
+    keepListed(this.panes, listing.panes);
     for (const [id, { screen }] of this.contents) {
-      if (listing.panes.has(id)) continue;
-      screen.stop();
-      this.contents.delete(id);
+      if (!listing.panes.has(id)) screen.stop();
     }
+    keepListed(this.contents, listing.panes);
   }
 
   /** Drop every client the clients report no longer lists. */
   pruneClients(listed: ListedClients): void {
-    for (const key of this.clients.keys()) {
-      if (!listed.has(key)) this.clients.delete(key);
-    }
+    keepListed(this.clients, listed);
   }
 }

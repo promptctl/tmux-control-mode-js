@@ -561,7 +561,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       }
     });
 
-    it("reports each fact of a client and of the server as it changes", async () => {
+    it("reports each fact of a client and of the server as it changes, and drops a client as it detaches", async () => {
       const [a, b] = [uniqueName("a"), uniqueName("b")];
       start(a);
       start(b);
@@ -622,6 +622,18 @@ describe.skipIf(!RUN_INTEGRATION)(
         () => terminal()?.activity,
         (time) => time !== undefined && time > 0,
         "its activity",
+      );
+
+      run("detach-client", "-t", client.name);
+      await until(
+        () => model.clients?.map(({ name }) => name),
+        (names) => names !== undefined && !names.includes(client.name),
+        "the client detached",
+      );
+      await until(
+        () => model.focus?.kind,
+        equalTo("none"),
+        "no client focused",
       );
 
       run("kill-server");

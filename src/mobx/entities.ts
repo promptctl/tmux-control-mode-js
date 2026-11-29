@@ -3,8 +3,7 @@
 // model's feeds report.
 
 import type { BytesSink } from "../pane-output.js";
-import type { PaneProcessStatus } from "../protocol/types.js";
-import type { PaneGeometry } from "../protocol/types.js";
+import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import {
   clientKey,
   currentWindow,
@@ -14,7 +13,6 @@ import {
   type ListedClient,
   type ListedClients,
   type Listing,
-  type Owner,
   type PaneExit,
 } from "./feeds.js";
 import {
@@ -23,6 +21,7 @@ import {
   type Cell,
   type ClientView,
 } from "./placement.js";
+import type { Owner } from "./records.js";
 import type { Screen } from "./screen.js";
 import type { VariableName } from "./variable.js";
 

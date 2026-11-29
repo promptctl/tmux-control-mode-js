@@ -11,17 +11,15 @@ import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
 import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
 import {
-  clientRecords,
+  everyRecord,
   freeText,
-  inClientSession,
   PANE_ID,
-  paneRecords,
   readRecords,
+  records,
   SESSION_ID,
-  sessionRecords,
   sigilFree,
   WINDOW_ID,
-  windowRecords,
+  type Owner,
 } from "./records.js";
 import { parseVariableName, type VariableName } from "./variable.js";
 
@@ -346,8 +344,7 @@ export type ListedClients = ReadonlyMap<string, ListedClient>;
 /** The clients feed: every client with a session, as its one id `0`. */
 export const CLIENTS: FeedSpec<ListedClients, 0> = {
   stem: "clients",
-  format: () =>
-    inClientSession(recordFormat(["#{client_pid}", ...CLIENT_FIELDS])),
+  format: () => everyRecord("client", CLIENT_FIELDS),
   equals: compareStructural,
   read: (value) => {
     const listed = readRecords(value, CLIENT_FIELDS.length, readClient);
@@ -363,18 +360,6 @@ export const CLIENTS: FeedSpec<ListedClients, 0> = {
 // ---------------------------------------------------------------------------
 // Field groups: one family of facts per feed, read for the ids observed.
 // ---------------------------------------------------------------------------
-
-/** The kind of entity a field group reads, which picks its loop. */
-export type Owner = "session" | "window" | "pane" | "client";
-
-const RECORDS: Readonly<
-  Record<Owner, (ids: readonly number[], fields: readonly string[]) => string>
-> = {
-  session: sessionRecords,
-  window: windowRecords,
-  pane: paneRecords,
-  client: clientRecords,
-};
 
 /** One family of facts, read from tmux format variables of one owner. */
 export interface FieldGroup<V> {
@@ -395,7 +380,7 @@ export interface FieldGroup<V> {
 export function fieldSpec<V>(group: FieldGroup<V>): FeedSpec<V> {
   return {
     stem: group.stem,
-    format: (ids) => RECORDS[group.owner](ids, group.fields),
+    format: (ids) => records(group.owner, ids, group.fields),
     read: (value) => readRecords(value, group.fields.length, group.read),
     equals: compareStructural,
   };

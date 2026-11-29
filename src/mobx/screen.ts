@@ -216,8 +216,8 @@ class Drawing {
     terminal.onResize(changed);
     this.terminal = terminal;
     // [LAW:one-source-of-truth] What failed is the stream's record of the
-    //   failures it has not recovered from, read as it reports one and as a
-    //   seed draws, which clears the seed's own.
+    //   failures it has not recovered from, read as it reports one and as it
+    //   recovers from one.
     const outstanding = (): void => {
       const failure = this.stream.lastError;
       report(failure === null ? undefined : asError(failure.cause));
@@ -226,7 +226,6 @@ class Drawing {
       seed: (captured, trailing) => {
         terminal.write(captured, () => {
           this.drawn = true;
-          outstanding();
           changed();
         });
         for (const chunk of trailing) terminal.write(chunk);
@@ -246,6 +245,7 @@ class Drawing {
       outstanding();
       changed();
     });
+    this.stream.on("recovered", outstanding);
     try {
       this.stream.attach(sink);
     } catch (error) {

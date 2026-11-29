@@ -172,6 +172,8 @@ interface PaneStreamEvents {
   "activity-changed": [PaneActivity];
   reconnected: [];
   error: [PaneStreamError];
+  /** A seam's outstanding failure is cleared: the seam worked since. */
+  recovered: [PaneStreamErrorPhase];
 }
 
 type EventName = keyof PaneStreamEvents;
@@ -309,6 +311,7 @@ export class PaneStream implements ReseedTarget {
     "activity-changed": new Set(),
     reconnected: new Set(),
     error: new Set(),
+    recovered: new Set(),
   };
 
   // [LAW:no-silent-failure] Outstanding seam failures, retained for the pull
@@ -1060,7 +1063,8 @@ export class PaneStream implements ReseedTarget {
   //   vice versa. (Reconnect is NOT a clear point: it re-issues the seed and
   //   the subscription, but only a delivered size vouches for the latter.)
   private clearError(phase: PaneStreamErrorPhase): void {
-    this.seamErrors.delete(phase);
+    if (!this.seamErrors.delete(phase)) return;
+    for (const h of this.listeners.recovered) h(phase);
   }
 }
 

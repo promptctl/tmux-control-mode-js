@@ -22,9 +22,9 @@ import {
   type Fields,
   type ListedClients,
   type Listing,
-  type Owner,
 } from "./feeds.js";
 import { observedEntry } from "./observed-entry.js";
+import type { Owner } from "./records.js";
 import type { Registry } from "./registry.js";
 import type { HeldSubscription, Seam } from "./seam.js";
 import type { VariableName } from "./variable.js";
