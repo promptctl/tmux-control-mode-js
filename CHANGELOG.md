@@ -76,6 +76,15 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- A window terminal draws a pane again after `respawn-pane`. tmux clears a
+  respawned pane's screen without writing any output, so the old process's
+  text stayed until something drew over it. The pane's report now carries
+  its pid, and a new pid takes the pane again.
+
+- A window terminal takes a pane once when tmux resumes its output
+  (`%continue`) after the capture was sent but before tmux ran it. It took
+  the pane twice, the first capture thrown away though it was whole.
+
 - `newWindow` and `respawnPane` start a process whose `cwd`, `command` or
   `environment` holds a newline. They rejected it with a `RangeError`; a NUL
   still rejects. `paneCwd` reads a path holding a newline, which it rejected

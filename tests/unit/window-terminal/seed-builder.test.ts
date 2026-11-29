@@ -53,9 +53,10 @@ const body = (bytes: Uint8Array): string => {
 
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {
-    expect(parseSeedState("3;5;1;0;1;1;0;1;1;24;100;2;20;80")).toEqual({
+    expect(parseSeedState("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")).toEqual({
       cursor: { col: 3, row: 5 },
       size: { cols: 80, rows: 24 },
+      pid: 4242,
       historySize: 100,
       alternateScreen: true,
       cursorVisible: false,
@@ -68,35 +69,49 @@ describe("parseSeedState", () => {
     });
   });
 
+  it("reads an empty pid as a pane with no process", () => {
+    expect(parseSeedState("0;0;0;1;0;0;0;1;0;24;0;0;23;80;")?.pid).toBeNull();
+  });
+
   // [LAW:parse-dont-validate] Every malformed shape is a malformed reply, not
   // a picture with that field missing.
   it.each([
     ["an empty reply", ""],
     ["cursor only", "0;0"],
-    ["a field short", "0;0;0;1;0;0;0;1;0;24;0;0;23"],
-    ["a field over", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;1"],
-    ["an empty cursor_y", "5;;0;1;0;0;0;1;0;24;0;0;23;80"],
-    ["a negative cursor", "-1;0;0;1;0;0;0;1;0;24;0;0;23;80"],
-    ["an empty flag", "0;0;;1;0;0;0;1;0;24;0;0;23;80"],
-    ["a flag that is not 0/1", "0;0;2;1;0;0;0;1;0;24;0;0;23;80"],
-    ["an empty width", "0;0;0;1;0;0;0;1;0;24;0;0;23;"],
-    ["an empty height", "0;0;0;1;0;0;0;1;0;;0;0;23;80"],
-    ["a zero width", "0;0;0;1;0;0;0;1;0;24;0;0;23;0"],
-    ["a zero height", "0;0;0;1;0;0;0;1;0;0;0;0;23;80"],
-    ["an exponent", "0;0;0;1;0;0;0;1;0;24;0;0;23;8e1"],
-    ["a decimal point", "0;0;0;1;0;0;0;1;0;24.0;0;0;23;80"],
-    ["a leading space", "0;0;0;1;0;0;0;1;0; 24;0;0;23;80"],
-    ["an empty history_size", "0;0;0;1;0;0;0;1;0;24;;0;23;80"],
-    ["a region row that is not digits", "0;0;0;1;0;0;0;1;0;24;0;0;x;80"],
-    ["a region whose top is below its bottom", "0;0;0;1;0;0;0;1;0;24;0;5;3;80"],
-    ["a region past the pane's last row", "0;0;0;1;0;0;0;1;0;24;0;0;24;80"],
-    ["a one-row region on a taller pane", "0;0;0;1;0;0;0;1;0;24;0;5;5;80"],
-    ["a cursor below the pane's last row", "0;24;0;1;0;0;0;1;0;24;0;0;23;80"],
+    ["a field short", "0;0;0;1;0;0;0;1;0;24;0;0;23;80"],
+    ["a field over", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;4242;1"],
+    ["an empty cursor_y", "5;;0;1;0;0;0;1;0;24;0;0;23;80;4242"],
+    ["a negative cursor", "-1;0;0;1;0;0;0;1;0;24;0;0;23;80;4242"],
+    ["an empty flag", "0;0;;1;0;0;0;1;0;24;0;0;23;80;4242"],
+    ["a flag that is not 0/1", "0;0;2;1;0;0;0;1;0;24;0;0;23;80;4242"],
+    ["an empty width", "0;0;0;1;0;0;0;1;0;24;0;0;23;;4242"],
+    ["an empty height", "0;0;0;1;0;0;0;1;0;;0;0;23;80;4242"],
+    ["a zero width", "0;0;0;1;0;0;0;1;0;24;0;0;23;0;4242"],
+    ["a zero height", "0;0;0;1;0;0;0;1;0;0;0;0;23;80;4242"],
+    ["an exponent", "0;0;0;1;0;0;0;1;0;24;0;0;23;8e1;4242"],
+    ["a decimal point", "0;0;0;1;0;0;0;1;0;24.0;0;0;23;80;4242"],
+    ["a leading space", "0;0;0;1;0;0;0;1;0; 24;0;0;23;80;4242"],
+    ["an empty history_size", "0;0;0;1;0;0;0;1;0;24;;0;23;80;4242"],
+    ["a region row that is not digits", "0;0;0;1;0;0;0;1;0;24;0;0;x;80;4242"],
+    [
+      "a region whose top is below its bottom",
+      "0;0;0;1;0;0;0;1;0;24;0;5;3;80;4242",
+    ],
+    [
+      "a region past the pane's last row",
+      "0;0;0;1;0;0;0;1;0;24;0;0;24;80;4242",
+    ],
+    ["a one-row region on a taller pane", "0;0;0;1;0;0;0;1;0;24;0;5;5;80;4242"],
+    [
+      "a cursor below the pane's last row",
+      "0;24;0;1;0;0;0;1;0;24;0;0;23;80;4242",
+    ],
     [
       "a cursor past the pending-wrap column",
-      "81;0;0;1;0;0;0;1;0;24;0;0;23;80",
+      "81;0;0;1;0;0;0;1;0;24;0;0;23;80;4242",
     ],
-    ["a trailing newline", "0;0;0;1;0;0;0;1;0;24;0;0;23;80\n"],
+    ["a pid that is not digits", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;x"],
+    ["a trailing newline", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;4242\n"],
   ])("rejects %s", (_, line) => {
     expect(parseSeedState(line)).toBeNull();
   });
@@ -178,7 +193,7 @@ describe("buildSeed: terminal-mode escapes", () => {
     // cursor_flag=0, insert=1, app-cursor=1, keypad=1, wrap=0, origin=1,
     // region rows 0..0, cursor at the origin → ?7l before; 1;1r, ?6h, ?25l,
     // 4h, ?1h, ESC=, SI, SGR 0, then the CUP after.
-    const state = parsed("0;0;0;0;1;1;1;0;1;1;0;0;0;20");
+    const state = parsed("0;0;0;0;1;1;1;0;1;1;0;0;0;20;4242");
     expect(text(buildSeed(["x"], state, 0).captured)).toBe(
       `${ESC}[?1049l${CLEAR}${ESC}[?7l` +
         "x" +
@@ -188,7 +203,7 @@ describe("buildSeed: terminal-mode escapes", () => {
 
   it("restores tmux's scroll region after the content, 1-indexed", () => {
     // scroll_region_upper=1, scroll_region_lower=2 (0-indexed).
-    const state = parsed("0;0;0;1;0;0;0;1;0;3;0;1;2;20");
+    const state = parsed("0;0;0;1;0;0;0;1;0;3;0;1;2;20;4242");
     expect(text(buildSeed(["x"], state, 0).captured)).toContain(`${ESC}[2;3r`);
   });
 });

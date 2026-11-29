@@ -20,12 +20,14 @@ import type { Grid } from "./terminal-sink.js";
 
 /**
  * The replayable snapshot of a pane: the raw seed bytes, which leave the
- * cursor where tmux had it, and the size they were captured at. Also the
- * shape PaneStream caches for re-attach.
+ * cursor where tmux had it, and the size and process they were captured at.
+ * Also the shape PaneStream caches for re-attach.
  */
 export interface Seed {
   readonly captured: Uint8Array;
   readonly size: Grid;
+  /** The pane's process when captured (see {@link SeedState}). */
+  readonly pid: number | null;
 }
 
 /**
@@ -35,6 +37,11 @@ export interface Seed {
 export interface SeedState {
   readonly cursor: { readonly col: number; readonly row: number };
   readonly size: Grid;
+  /**
+   * The pane's process (`pane_pid`), null for a pane with none. A respawn
+   * gives the pane a new one and clears its screen, with no output.
+   */
+  readonly pid: number | null;
   /** Scrollback line count (`history_size`). */
   readonly historySize: number;
   readonly alternateScreen: boolean;
@@ -46,6 +53,17 @@ export interface SeedState {
   /** DECOM: cursor addressing is relative to the scroll region. */
   readonly originMode: boolean;
   readonly scrollRegion: { readonly top: number; readonly bottom: number };
+}
+
+/**
+ * A pane's process from tmux's `pane_pid` field: null when empty, for a pane
+ * with no process; undefined unless empty or written in digits.
+ */
+export function parsePanePid(
+  field: string | undefined,
+): number | null | undefined {
+  if (field === "") return null;
+  return field !== undefined && /^\d+$/.test(field) ? Number(field) : undefined;
 }
 
 /**
@@ -124,7 +142,7 @@ export function buildSeed(
   // mode escapes are ASCII, so they encode 1:1.
   const captured = latin1ToBytes(preamble(state) + screen + epilogue(state));
 
-  return { captured, size };
+  return { captured, size, pid: state.pid };
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +250,8 @@ function epilogue(s: SeedState): string {
 const COUNT = /^\d+$/;
 const FLAG = /^[01]$/;
 const SIZE = /^/;
+// Empty for a pane with no process.
+const PID = /^\d*$/;
 const STATE_FIELDS = {
   cursor_x: COUNT,
   cursor_y: COUNT,
@@ -247,6 +267,7 @@ const STATE_FIELDS = {
   scroll_region_upper: COUNT,
   scroll_region_lower: COUNT,
   pane_width: SIZE,
+  pane_pid: PID,
 };
 
 export type SeedStateField = keyof typeof STATE_FIELDS;
@@ -306,6 +327,7 @@ export function parseSeedState(line: string): SeedState | null {
   return {
     cursor,
     size,
+    pid: f.pane_pid === "" ? null : Number(f.pane_pid),
     historySize: Number(f.history_size),
     alternateScreen: f.alternate_on === "1",
     cursorVisible: f.cursor_flag === "1",

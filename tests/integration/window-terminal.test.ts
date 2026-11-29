@@ -264,11 +264,11 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
       "#{pane_id}",
       "cat",
     ]) as PaneId;
-    // tmux's first size report for the pane, which a stream takes again on
-    // when it differs from the picture.
+    // tmux's first report of the pane's size and process, which a stream
+    // takes again on when it differs from the picture.
     let reported = false;
     c.on("subscription-changed", (ev) => {
-      if (`%${ev.paneId}` === added && /^\d+;\d+$/.test(ev.value)) {
+      if (`%${ev.paneId}` === added && /^\d+;\d+;\d*$/.test(ev.value)) {
         reported = true;
       }
     });

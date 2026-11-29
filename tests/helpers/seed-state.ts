@@ -10,7 +10,11 @@ import {
   type SeedStateField,
 } from "../../src/window-terminal/engine/seed-builder.js";
 
+/** The pane process every fake capture reports unless told otherwise. */
+export const SEED_PANE_PID = 4242;
+
 export interface SeedStateFields {
+  readonly pid?: number;
   readonly cols?: number;
   readonly rows?: number;
   readonly cursor?: { readonly col: number; readonly row: number };
@@ -24,6 +28,7 @@ export interface SeedStateFields {
  * cursor at the origin and no history.
  */
 export function seedStateLine({
+  pid = SEED_PANE_PID,
   cols = 80,
   rows = 24,
   cursor = { col: 0, row: 0 },
@@ -45,8 +50,18 @@ export function seedStateLine({
     scroll_region_upper: 0,
     scroll_region_lower: rows - 1,
     pane_width: cols,
+    pane_pid: pid,
   };
   return SEED_STATE_FIELDS.map((f) => values[f]).join(";");
+}
+
+/** PaneStream's subscription report of a pane's size and process. */
+export function paneReport(
+  cols: number,
+  rows: number,
+  pid: number = SEED_PANE_PID,
+): string {
+  return `${cols};${rows};${pid}`;
 }
 
 /** What a seed writes between rows: SCOSC, SGR 49, LF, SCORC, CR, CUD. */

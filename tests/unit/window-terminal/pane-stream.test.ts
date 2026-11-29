@@ -7,7 +7,12 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { SEED_NEWLINE, seedStateLine } from "../../helpers/seed-state.js";
+import {
+  paneReport,
+  SEED_NEWLINE,
+  SEED_PANE_PID,
+  seedStateLine,
+} from "../../helpers/seed-state.js";
 import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import type {
   PaneActivity,
@@ -563,6 +568,7 @@ describe("PaneStream — state machine", () => {
     // before the retake's begin is in the retake's snapshot; drawing any of
     // them again would double it on screen.
     const { client, stream } = makeStream({ capture: "second-screen" });
+    client.setBeginAnnounced("in-execute");
     const printed: number[] = [];
     client.on("begin", () => {
       const byte = 0x41 + printed.length;
@@ -571,7 +577,8 @@ describe("PaneStream — state machine", () => {
     });
     const sink = new RecordingSink();
     stream.attach(sink);
-    // The pane changed under the capture in flight (a new size, `%continue`).
+    // tmux resumed the pane after the capture in flight ran: `%continue`
+    // after its `%begin`.
     client.injectNotification({ type: "continue", paneId: PANE_ID });
 
     await flushTicks(8);
@@ -579,6 +586,22 @@ describe("PaneStream — state machine", () => {
     expect(client.capturePaneCount()).toBe(2);
     expect(sink.seedTexts).toHaveLength(1);
     expect(sink.writes.map((w) => [...w])).toEqual([[printed.at(-1)]]);
+  });
+
+  it("a capture whose begin follows a %continue holds the pane whole: one capture", async () => {
+    // A stream's own attachment continues a paused pane, so the `%continue`
+    // reaches it while its first capture is in flight, ahead of that
+    // capture's `%begin`: tmux ran the capture after resuming the pane.
+    const { client, stream } = makeStream({ capture: "hello" });
+    const sink = new RecordingSink();
+    stream.attach(sink);
+    client.injectNotification({ type: "continue", paneId: PANE_ID });
+
+    await flushTicks(8);
+    expect(stream.state).toBe("live");
+    expect(client.capturePaneCount()).toBe(1);
+    expect(sink.seedTexts).toHaveLength(1);
+    stream.dispose();
   });
 
   it("seeds over a connection that announces the reply's begin inside execute()", async () => {
@@ -863,7 +886,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     client.injectSubscriptionChanged(
       client.subscriptionNamed(`%${PANE_ID}`),
       PANE_ID,
-      "80;24",
+      paneReport(80, 24),
     );
     expect(stream.lastError).toBeNull();
     stream.dispose();
@@ -1017,7 +1040,7 @@ describe("PaneStream — pane-size subscription lifecycle", () => {
 
     // b still follows its pane's size.
     const captures = client.capturePaneCount();
-    client.injectSubscriptionChanged(nameB, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(nameB, PANE_ID, paneReport(100, 30));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures + 1);
     b.dispose();
@@ -1030,7 +1053,7 @@ describe("PaneStream — pane-size subscription lifecycle", () => {
     expect(spy).toHaveBeenCalledWith(
       client.subscriptionNamed(`%${PANE_ID}`),
       `%${PANE_ID}`,
-      "#{pane_width};#{pane_height}",
+      "#{pane_width};#{pane_height};#{pane_pid}",
     );
     stream.dispose();
   });
@@ -1102,7 +1125,7 @@ describe("PaneStream — floods (pause/continue)", () => {
 
   // A pane whose capture states the size it is at now, as tmux's does.
   function makePane(cols = 80, rows = 24) {
-    const pane = { cols, rows, failCapture: false };
+    const pane = { cols, rows, pid: SEED_PANE_PID, failCapture: false };
     const client = new FakeTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? seedStateLine(pane) : "hello",
@@ -1124,7 +1147,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     await flushTicks();
     const captures = client.capturePaneCount();
 
-    client.injectSubscriptionChanged(name, PANE_ID, "80;24");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(80, 24));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures);
 
@@ -1132,11 +1155,40 @@ describe("PaneStream — floods (pause/continue)", () => {
     // redrew for 79x23 before tmux said so. tmux's screen wins.
     pane.cols = 79;
     pane.rows = 23;
-    client.injectSubscriptionChanged(name, PANE_ID, "79;23");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(79, 23));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures + 1);
     expect(stream.state).toBe("live");
     expect(shape(sink).slice(-2)).toEqual(["resize(79x23)", "seed"]);
+    stream.dispose();
+  });
+
+  it("a report of another process, a respawn that printed nothing, takes the pane again", async () => {
+    const { client, stream, pane, name } = makePane();
+    const sink = new RecordingSink();
+    stream.attach(sink);
+    await flushTicks();
+    const captures = client.capturePaneCount();
+
+    // tmux cleared the screen for the new process and wrote no output.
+    pane.pid = SEED_PANE_PID + 1;
+    client.injectSubscriptionChanged(
+      name,
+      PANE_ID,
+      paneReport(80, 24, pane.pid),
+    );
+    await flushTicks();
+    expect(client.capturePaneCount()).toBe(captures + 1);
+    expect(shape(sink).at(-1)).toBe("seed");
+
+    // The new picture is of the new process: its report takes nothing.
+    client.injectSubscriptionChanged(
+      name,
+      PANE_ID,
+      paneReport(80, 24, pane.pid),
+    );
+    await flushTicks();
+    expect(client.capturePaneCount()).toBe(captures + 1);
     stream.dispose();
   });
 
@@ -1182,7 +1234,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     await flushTicks();
     expect(shape(sink)).toEqual([]);
     pane.failCapture = false;
-    client.injectSubscriptionChanged(name, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
     await flushTicks();
     expect(shape(sink)).toEqual(["resize(100x30)", "seed"]);
     stream.dispose();
@@ -1195,7 +1247,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(sink);
     pane.cols = 100;
     pane.rows = 30;
-    client.injectSubscriptionChanged(name, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(2);
     expect(shape(sink)).toEqual([
@@ -1254,7 +1306,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     pane.failCapture = false;
     pane.cols = 80;
     const captures = client.capturePaneCount();
-    client.injectSubscriptionChanged(name, PANE_ID, "80;24");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(80, 24));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures + 1);
     stream.dispose();
@@ -1281,7 +1333,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     // tmux will not say 80;24 again: only the capture knows.
     const { client, stream } = makeStream({ capture: "hello" });
     const name = client.subscriptionNamed(`%${PANE_ID}`);
-    client.injectSubscriptionChanged(name, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
     const sink = new RecordingSink();
     stream.attach(sink);
     await flushTicks();
@@ -1297,7 +1349,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(new RecordingSink());
     await flushTicks();
     const captures = client.capturePaneCount();
-    client.injectSubscriptionChanged(name, PANE_ID, "120;40");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(120, 40));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures + 1);
     stream.dispose();
@@ -1309,7 +1361,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(new RecordingSink());
     await flushTicks();
     const captures = client.capturePaneCount();
-    client.injectSubscriptionChanged(name, PANE_ID, "80;24");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(80, 24));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures);
     stream.dispose();
@@ -1322,7 +1374,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.detach(); // the capture resolves into the cache
     await flushTicks();
     const captures = client.capturePaneCount();
-    client.injectSubscriptionChanged(name, PANE_ID, "120;40");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(120, 40));
     await flushTicks();
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -1337,7 +1389,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     // session), so the old report says nothing about the pane now.
     const { client, stream } = makeStream({ capture: "hello" });
     const name = client.subscriptionNamed(`%${PANE_ID}`);
-    client.injectSubscriptionChanged(name, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
     stream.attach(new RecordingSink());
     await flushTicks();
     stream.detach();
@@ -1350,12 +1402,20 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.dispose();
   });
 
-  it("takes only a decimal width;height from the subscription", () => {
+  it("takes only a decimal width;height;pid from the subscription", () => {
     const { client, stream } = makeStream();
     const name = client.subscriptionNamed(`%${PANE_ID}`);
     const sink = new RecordingSink();
     stream.attach(sink);
-    for (const value of ["0x50;24", "1e2;24", "80;24;1", "80;0", " 80;24"]) {
+    for (const value of [
+      "0x50;24;4242",
+      "1e2;24;4242",
+      "80;24",
+      "80;24;4242;1",
+      "80;0;4242",
+      " 80;24;4242",
+      "80;24;-1",
+    ]) {
       client.injectSubscriptionChanged(name, PANE_ID, value);
     }
     expect(sink.events.filter((e) => e.startsWith("resize"))).toEqual([]);
@@ -1373,7 +1433,7 @@ describe("PaneStream — floods (pause/continue)", () => {
 
     pane.cols = 100;
     pane.rows = 30;
-    client.injectSubscriptionChanged(name, PANE_ID, "100;30");
+    client.injectSubscriptionChanged(name, PANE_ID, paneReport(100, 30));
     await flushTicks();
     expect(client.capturePaneCount()).toBe(captures); // nobody to capture for
 
