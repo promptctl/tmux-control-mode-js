@@ -150,7 +150,7 @@ vi.mock("@xterm/xterm", () => {
 
 // Import AFTER vi.mock so the mocked Terminal is used.
 import { XtermSink } from "../../../src/window-terminal/render/xterm-sink.js";
-import { TMUX_CELLS } from "../../../src/window-terminal/render/tmux-cells.js";
+import { TMUX_CELLS } from "../../../src/window-terminal/cells/tmux-cells.js";
 import { DEFAULT_FONT_FAMILY } from "../../../src/window-terminal/render/xterm-options.js";
 import type { Terminal } from "@xterm/xterm";
 

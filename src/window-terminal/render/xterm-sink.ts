@@ -45,7 +45,7 @@ import {
 import { VisibilityTracker } from "./visibility-tracker.js";
 import { latin1ToBytes } from "../../protocol/index.js";
 import type { CellRenderer } from "../sizing/cell-metrics.js";
-import { TMUX_CELLS } from "./tmux-cells.js";
+import { TMUX_CELLS } from "../cells/tmux-cells.js";
 
 const utf8Encoder = new TextEncoder();
 

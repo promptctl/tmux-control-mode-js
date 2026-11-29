@@ -14,8 +14,8 @@ import { join } from "node:path";
 import { Terminal } from "@xterm/headless";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { readUntil, tmux, uniqueSocket } from "../helpers/integration.js";
-import { TMUX_CELLS } from "../../src/window-terminal/render/tmux-cells.js";
-import { TABLE_TMUX_VERSION } from "../../src/window-terminal/render/cell-width-table.js";
+import { TMUX_CELLS } from "../../src/window-terminal/cells/tmux-cells.js";
+import { TABLE_TMUX_VERSION } from "../../src/window-terminal/cells/cell-width-table.js";
 import {
   meetsTmuxVersion,
   parseTmuxVersionValue,

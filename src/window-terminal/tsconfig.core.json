@@ -14,6 +14,7 @@
   "references": [{ "path": ".." }, { "path": "../protocol" }],
   "include": [
     "engine/**/*.ts",
+    "cells/**/*.ts",
     "ids.ts",
     "options.ts",
     "sizing/solve.ts",

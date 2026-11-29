@@ -1,4 +1,4 @@
-// src/window-terminal/render/tmux-cells.ts
+// src/window-terminal/cells/tmux-cells.ts
 //
 // TMUX_CELLS — the xterm.js Unicode provider that puts each character in the
 // cell tmux puts it in. A pane's bytes are written to xterm as the program
@@ -31,7 +31,6 @@
 //   it answered for the codepoint before, and this answer carries what tmux
 //   knows of the cell the next one may join.
 
-import type { IUnicodeVersionProvider } from "@xterm/xterm";
 import {
   DOUBLE_WIDTH,
   MODIFIER_BASES,
@@ -225,8 +224,19 @@ function charProperties(c: number, before: number): number {
   return joined(before, c, wide);
 }
 
+/**
+ * A Unicode provider as xterm.js and `@xterm/headless` both take one
+ * (`IUnicodeVersionProvider`, the same in each). It is declared here so cell
+ * counting needs neither package's typings: xterm.js's carry the DOM lib.
+ */
+export interface UnicodeVersionProvider {
+  readonly version: string;
+  wcwidth(codepoint: number): 0 | 1 | 2;
+  charProperties(codepoint: number, preceding: number): number;
+}
+
 /** xterm.js's Unicode provider for tmux's cell widths. */
-export const TMUX_CELLS: IUnicodeVersionProvider = {
+export const TMUX_CELLS: UnicodeVersionProvider = {
   version: "tmux",
   wcwidth: width,
   charProperties,
