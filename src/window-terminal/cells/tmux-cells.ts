@@ -1,4 +1,4 @@
-// src/window-terminal/render/tmux-cells.ts
+// src/window-terminal/cells/tmux-cells.ts
 //
 // TMUX_CELLS — the xterm.js Unicode provider that puts each character in the
 // cell tmux puts it in. A pane's bytes are written to xterm as the program
@@ -31,7 +31,6 @@
 //   it answered for the codepoint before, and this answer carries what tmux
 //   knows of the cell the next one may join.
 
-import type { IUnicodeVersionProvider } from "@xterm/xterm";
 import {
   DOUBLE_WIDTH,
   MODIFIER_BASES,
@@ -225,9 +224,53 @@ function charProperties(c: number, before: number): number {
   return joined(before, c, wide);
 }
 
+/**
+ * A Unicode provider as xterm.js and `@xterm/headless` both take one
+ * (`IUnicodeVersionProvider`, the same in each). It is declared here so cell
+ * counting needs neither package's typings: xterm.js's carry the DOM lib.
+ */
+export interface UnicodeVersionProvider {
+  readonly version: string;
+  wcwidth(codepoint: number): 0 | 1 | 2;
+  charProperties(codepoint: number, preceding: number): number;
+}
+
 /** xterm.js's Unicode provider for tmux's cell widths. */
-export const TMUX_CELLS: IUnicodeVersionProvider = {
+export const TMUX_CELLS: UnicodeVersionProvider = {
   version: "tmux",
   wcwidth: width,
   charProperties,
 };
+
+/** The part of an xterm.js terminal's `unicode` API that counts cells. */
+export interface CellCounting {
+  register(provider: UnicodeVersionProvider): void;
+  activeVersion: string;
+}
+
+/**
+ * Make a terminal count a character's cells as tmux does.
+ *
+ * @throws Error when it still counts them another way.
+ */
+// [LAW:single-enforcer] Every terminal this package draws into, a browser
+//   pane's and a headless screen's, counts cells as tmux does from here.
+export function countCellsAsTmux(unicode: CellCounting): void {
+  unicode.register(TMUX_CELLS);
+  unicode.activeVersion = TMUX_CELLS.version;
+  requireCellsAsTmux(unicode);
+}
+
+/**
+ * @throws Error when the terminal counts cells another way: every character
+ *   after a wide one would then be in the wrong column.
+ */
+export function requireCellsAsTmux(unicode: {
+  readonly activeVersion: string;
+}): void {
+  if (unicode.activeVersion !== TMUX_CELLS.version) {
+    throw new Error(
+      `the terminal counts cells by Unicode ${unicode.activeVersion}, not as tmux does`,
+    );
+  }
+}

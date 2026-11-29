@@ -52,6 +52,7 @@ export type {
   NewWindowResult,
   PaneGeometry,
   PaneProcessState,
+  PaneProcessStatus,
   PaneRecord,
   SessionRecord,
   TmuxMessage,

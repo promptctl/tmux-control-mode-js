@@ -13,6 +13,8 @@
 import type { PaneRecord } from "../../browser.js";
 import { TmuxReplyFormatError } from "../../browser.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
+import { escapeFreeTextField, readFreeText } from "../../protocol/free-text.js";
+import { recordFields, recordFormat } from "../../protocol/record.js";
 import { tmuxEscape, windowLayoutFields } from "../../protocol/index.js";
 import {
   paneIdOf,
@@ -84,46 +86,46 @@ export function parseFlags(value: string): WindowFlags | null {
     : { bell: m[1] === "1", activity: m[2] === "1", silence: m[3] === "1" };
 }
 
-// A process names itself (Linux reads its argv[0]), and tmux writes a
-// subscription value into the control stream raw, so a newline in the name
-// would end the `%subscription-changed` line and the rest would read as
-// protocol. Its control bytes read `?`, as ps(1) prints them, in both places
-// a command reaches the view. A range of the two end bytes, since a newline
-// cannot appear in a command line and `[[:cntrl:]]`'s colons end tmux's
-// modifier.
-const CONTROL_BYTES = "[\x01-\x1f\x7f]";
-const controlBytes = new RegExp(CONTROL_BYTES, "g");
+// A process names itself (Linux reads its argv[0]), so its name can hold any
+// byte. It travels whole, through the free-text escape, and the view prints
+// its control bytes as `?`, as ps(1) does, in both places a command reaches it.
+// eslint-disable-next-line no-control-regex -- the control bytes are what it matches
+const controlBytes = /[\x01-\x1f\x7f]/g;
 const printableCommand = (name: string): string =>
   name.replace(controlBytes, "?");
 
 /**
  * A pane's title, then its current command, empty for a dead pane as in the
- * snapshot. tmux refuses a title holding a control character, and the
- * command's are replaced, so the one tab is the separator.
+ * snapshot. tmux refuses a title holding a control character, so only the
+ * command needs the escape.
  */
-export const PANE_META_FORMAT = `#{pane_title}\t#{?pane_dead,,#{s/${CONTROL_BYTES}/?/:pane_current_command}}`;
+export const PANE_META_FORMAT = recordFormat([
+  "#{pane_title}",
+  `#{?pane_dead,,${escapeFreeTextField("#{pane_current_command}")}}`,
+]);
 
 export function parsePaneMeta(value: string): PaneMeta | null {
-  const tab = value.indexOf("\t");
-  return tab === -1
+  const fields = recordFields(value);
+  const command = fields?.length === 2 ? readFreeText(fields[1]) : undefined;
+  return fields === undefined || command === undefined
     ? null
     : {
-        title: latin1ToText(value.slice(0, tab)),
-        command: latin1ToText(value.slice(tab + 1)),
+        title: latin1ToText(fields[0]),
+        command: printableCommand(command),
       };
 }
 
-const SNAPSHOT_FORMAT = [
+const SNAPSHOT_FIELDS = [
   "#{window_layout}",
   "#{window_visible_layout}",
   "#{window_raw_flags}",
   "#{window_name}",
   "#{pane_id}",
   FLAGS_FORMAT,
-].join("\t");
+];
 
 export function snapshotCommand(id: WindowId): string {
-  return `display-message -p -t ${id} ${tmuxEscape(SNAPSHOT_FORMAT)}`;
+  return `display-message -p -t ${id} ${tmuxEscape(recordFormat(SNAPSHOT_FIELDS))}`;
 }
 
 function metaOf(p: PaneRecord): PaneMeta {
@@ -139,7 +141,7 @@ function metaOf(p: PaneRecord): PaneMeta {
 /**
  * The window's snapshot from `snapshotCommand`'s reply and `listPanes()`'s
  * records. A window name cannot hold a tab (tmux refuses one), so the reply
- * splits into exactly six fields.
+ * is one record of the snapshot's fields.
  */
 export function parseSnapshot(
   id: WindowId,
@@ -149,8 +151,8 @@ export function parseSnapshot(
   const fail = (): never => {
     throw new TmuxReplyFormatError(snapshotCommand(id), output);
   };
-  const fields = output.length === 1 ? output[0].split("\t") : [];
-  if (fields.length !== 6) return fail();
+  const fields = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (fields?.length !== SNAPSHOT_FIELDS.length) return fail();
   const [layout, visible, rawFlags, name, pane, flagBits] = fields;
   const active = replyId(parsePaneId, pane, snapshotCommand(id), output);
   const flags = parseFlags(flagBits);

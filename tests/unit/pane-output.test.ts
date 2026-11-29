@@ -18,6 +18,10 @@ import { listPanesCommand } from "../../src/protocol/encoder.js";
 const BACKSLASH = "\\";
 const TAB = "\t";
 
+// A record as tmux writes it: every field followed by a tab.
+const tabbed = (fields: readonly string[]): string =>
+  fields.map((field) => `${field}\t`).join("");
+
 // One list-panes line in listPanesCommand()'s field order, any field
 // overridden by name.
 const PANE_FIELDS = {
@@ -36,7 +40,7 @@ const PANE_FIELDS = {
   title: "build",
 };
 function paneLine(fields: Partial<typeof PANE_FIELDS> = {}): string {
-  return Object.values({ ...PANE_FIELDS, ...fields }).join("\t");
+  return tabbed(Object.values({ ...PANE_FIELDS, ...fields }));
 }
 
 describe("parsePaneRecordLine", () => {
@@ -114,14 +118,14 @@ describe("parsePaneRecordLine", () => {
     });
   });
 
-  it("decodes a cwd escaped by encoder.ts's escapeFreeTextField back to its literal tab/backslash", () => {
+  it("decodes a cwd escaped by escapeFreeTextField back to its literal tab/backslash", () => {
     // Original cwd (what tmux actually cd'd into): /tmp/a\b<TAB>c — one
     // literal backslash, one literal tab.
     const originalCwd = `/tmp/a${BACKSLASH}b${TAB}c`;
-    // What escapeFreeTextField's two-step substitution produces on the wire
-    // (see protocol/encoder.ts): the backslash doubles first, then the real
-    // tab becomes the two-byte sequence backslash+t, so the escaped cwd holds
-    // no literal tab to desync the split.
+    // What escapeFreeTextField's substitutions produce on the wire (see
+    // protocol/free-text.ts): the backslash doubles first, then the real tab
+    // becomes the two-byte sequence backslash+t, so the escaped cwd holds no
+    // literal tab to desync the split.
     const encodedCwd = `/tmp/a${BACKSLASH}${BACKSLASH}b${BACKSLASH}tc`;
     const record = parsePaneRecordLine(paneLine({ cwd: encodedCwd }));
     expect(record?.process).toEqual({
@@ -143,6 +147,13 @@ describe("parsePaneRecordLine", () => {
     });
   });
 
+  it("decodes an escaped newline in a cwd, so the record stays one line", () => {
+    const record = parsePaneRecordLine(
+      paneLine({ cwd: `/tmp/a${BACKSLASH}nb${BACKSLASH}${BACKSLASH}n` }),
+    );
+    expect(record?.process).toMatchObject({ cwd: `/tmp/a\nb${BACKSLASH}n` });
+  });
+
   it("decodes a cwd with only a trailing escaped backslash (no tab) correctly", () => {
     const encodedCwd = `/tmp/x${BACKSLASH}${BACKSLASH}`;
     const record = parsePaneRecordLine(paneLine({ cwd: encodedCwd }));
@@ -153,8 +164,24 @@ describe("parsePaneRecordLine", () => {
     expect(parsePaneRecordLine(`${paneLine()}\r\r`)?.height).toBe(24);
   });
 
+  it("keeps a carriage return that ends a field: the field ends at its tab", () => {
+    expect(
+      parsePaneRecordLine(paneLine({ cwd: "/tmp/a\r" }))?.process,
+    ).toMatchObject({ cwd: "/tmp/a\r" });
+  });
+
+  it("returns null for a backslash the escape never writes", () => {
+    expect(
+      parsePaneRecordLine(paneLine({ cwd: `/tmp/a${BACKSLASH}q` })),
+    ).toBeNull();
+    expect(
+      parsePaneRecordLine(paneLine({ cwd: `/tmp/a${BACKSLASH}` })),
+    ).toBeNull();
+  });
+
   it.each([
-    ["a wrong field count", "$1\tmain\t@0"],
+    ["a wrong field count", tabbed(["$1", "main", "@0"])],
+    ["a last field with no tab", paneLine().slice(0, -1)],
     ["a pane_dead other than 0 or 1", paneLine({ dead: "" })],
     ["a pid that is not an unsigned integer", paneLine({ pid: "12abc" })],
     ["an id without its sigil", paneLine({ paneId: "0" })],
@@ -167,7 +194,7 @@ describe("parsePaneRecordLine", () => {
 
 describe("parseWindowRecordLine", () => {
   it("parses a plain line with no escapes (window_name needs none — tmux rejects tabs in it)", () => {
-    const line = ["$1", "main", "@0", "zsh", "80", "24"].join("\t");
+    const line = tabbed(["$1", "main", "@0", "zsh", "80", "24"]);
     expect(parseWindowRecordLine(line)).toEqual({
       sessionId: 1,
       sessionName: "main",
@@ -179,19 +206,23 @@ describe("parseWindowRecordLine", () => {
   });
 
   it("returns null for an id or size that is not an unsigned integer, never NaN", () => {
-    expect(parseWindowRecordLine("$1\tmain\t@x\tzsh\t80\t24")).toBeNull();
-    expect(parseWindowRecordLine("$1\tmain\t@0\tzsh\t80\t-1")).toBeNull();
+    expect(
+      parseWindowRecordLine(tabbed(["$1", "main", "@x", "zsh", "80", "24"])),
+    ).toBeNull();
+    expect(
+      parseWindowRecordLine(tabbed(["$1", "main", "@0", "zsh", "80", "-1"])),
+    ).toBeNull();
   });
 });
 
 describe("parseSessionRecordLine", () => {
   it("returns null for a count that is not an unsigned integer, never NaN", () => {
-    expect(parseSessionRecordLine("$1\tmain\t3\tx")).toBeNull();
-    expect(parseSessionRecordLine("$1\tmain\t\t0")).toBeNull();
+    expect(parseSessionRecordLine(tabbed(["$1", "main", "3", "x"]))).toBeNull();
+    expect(parseSessionRecordLine(tabbed(["$1", "main", "", "0"]))).toBeNull();
   });
 
   it("parses an unattached session (count 0)", () => {
-    const line = ["$1", "main", "3", "0"].join("\t");
+    const line = tabbed(["$1", "main", "3", "0"]);
     expect(parseSessionRecordLine(line)).toEqual({
       sessionId: 1,
       sessionName: "main",
@@ -201,7 +232,7 @@ describe("parseSessionRecordLine", () => {
   });
 
   it("parses an attached session (count > 1, not just 1)", () => {
-    const line = ["$1", "main", "3", "2"].join("\t");
+    const line = tabbed(["$1", "main", "3", "2"]);
     expect(parseSessionRecordLine(line)).toEqual({
       sessionId: 1,
       sessionName: "main",
@@ -210,12 +241,11 @@ describe("parseSessionRecordLine", () => {
     });
   });
 
-  // Regression: response-block output no longer has a trailing \r stripped
-  // (parser.ts's feed() exempts it so raw pane-capture bytes survive), so
-  // this field can legitimately carry one on a CRLF transport. A strict
-  // string compare (`attached !== "0"`) would misread "0\r" as attached.
-  it("tolerates a trailing \\r on the attached field (CRLF transport noise)", () => {
-    const line = ["$1", "main", "3", "0\r"].join("\t");
+  // Response-block output keeps a trailing \r (parser.ts's feed() exempts
+  // it so raw pane-capture bytes survive), so a CRLF transport can leave one
+  // after the record's last tab.
+  it("tolerates a trailing \\r after the record (CRLF transport noise)", () => {
+    const line = `${tabbed(["$1", "main", "3", "0"])}\r`;
     expect(parseSessionRecordLine(line)).toEqual({
       sessionId: 1,
       sessionName: "main",
@@ -279,8 +309,11 @@ describe("parsePaneListLine", () => {
 describe("listPanesCommand", () => {
   it("wraps pane_current_path and pane_current_command in the escape modifier", () => {
     const cmd = listPanesCommand();
+    // The newline step's pattern is a newline byte, which reaches the line
+    // as tmuxEscape's double-quoted `\n` between quoted pieces.
     const escaped = (field: string) =>
-      `#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:#{${field}}}}`;
+      `#{s/'"${BACKSLASH}n"'/${BACKSLASH}${BACKSLASH}n/:#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:#{${field}}}}}`;
+    expect(cmd).not.toContain("\n");
     expect(cmd).toContain(escaped("pane_current_path"));
     expect(cmd).toContain(escaped("pane_current_command"));
     expect(cmd).toContain("\t#{pane_id}\t#{pane_dead}\t");

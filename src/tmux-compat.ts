@@ -58,6 +58,12 @@ export const NO_DETACH_ON_DESTROY_MIN_VERSION: TmuxVersion = {
 };
 
 /**
+ * `watchServer()` (`./mobx`) reads every client through the `#{L:}` format
+ * loop, which tmux added in 3.4 (CHANGES, 3.3a to 3.4). Available from 3.4+.
+ */
+export const CLIENT_LOOP_MIN_VERSION: TmuxVersion = { major: 3, minor: 4 };
+
+/**
  * `paneCwd()` reads `#{pane_current_path}` once. Before tmux 3.7 the server
  * forks first and the child chdirs after, so a read right after `newWindow()`
  * can report the server's own cwd. From 3.7 (tmux commit f58b8d0, GitHub issue

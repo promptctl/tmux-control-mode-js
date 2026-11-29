@@ -13,8 +13,9 @@ import type { CommandResponse } from "../../src/protocol/types.js";
 import { newWindow, respawnPane } from "../../src/commands/index.js";
 import type { PaneProcess } from "../../src/commands/index.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
+import { displayMessageVersion } from "../../src/protocol/encoder.js";
 
-const VERSION_PROBE = 'display-message -p "#{version}"';
+const VERSION_PROBE = displayMessageVersion();
 
 // Records every command sent, so "nothing was sent" is the empty list. The
 // version probe is answered as tmux 3.8, every other command with `output`.
@@ -37,7 +38,7 @@ function fakeConnection(output: readonly string[]): {
   return { client: client as TmuxConnection, sent };
 }
 
-const NEW_WINDOW = "new-window -d -t '$4:' -P -F '#{window_id}\t#{pane_id}'";
+const NEW_WINDOW = "new-window -d -t '$4:' -P -F '#{window_id}\t#{pane_id}\t'";
 
 // A process tmux would honor somewhere other than asked, and the field the
 // refusal names.
@@ -45,22 +46,18 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
   [{ cwd: "" }, "PaneProcess.cwd"],
   [{ cwd: "proj" }, "PaneProcess.cwd"],
   [{ cwd: "~/proj" }, "PaneProcess.cwd"],
-  [{ cwd: "/tmp/a\nb" }, "PaneProcess.cwd"],
   [{ cwd: "/tmp/a\0b" }, "PaneProcess.cwd"],
   [{ command: "" }, "PaneProcess.command"],
-  [{ command: "a\nb" }, "PaneProcess.command"],
   [{ command: "a\0b" }, "PaneProcess.command"],
   [{ environment: { "": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A=B": "v" } }, "PaneProcess.environment name"],
-  [{ environment: { "A\nB": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A\0B": "v" } }, "PaneProcess.environment name"],
-  [{ environment: { A: "a\nb" } }, "PaneProcess.environment value of A"],
   [{ environment: { A: "a\0b" } }, "PaneProcess.environment value of A"],
 ];
 
 describe("newWindow", () => {
   it("opens a background window in the session with that id, with cwd and command", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, {
       sessionId: 4,
       cwd: "/home/me/it's here",
@@ -73,7 +70,7 @@ describe("newWindow", () => {
   });
 
   it("doubles '#' in cwd so tmux's format expansion leaves it literal, but not in command", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, {
       sessionId: 4,
       cwd: "/tmp/a#Sb",
@@ -84,7 +81,7 @@ describe("newWindow", () => {
   });
 
   it("passes each environment entry as its own -e, quoted and otherwise as written", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, {
       sessionId: 4,
       environment: { QUOTE: "it's", FORMAT: "#{session_name}", EQ: "a=b" },
@@ -95,24 +92,38 @@ describe("newWindow", () => {
     ]);
   });
 
+  it("carries a newline in cwd, environment and command on one command line", async () => {
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
+    await newWindow(client, {
+      sessionId: 4,
+      cwd: "/tmp/a\nb",
+      environment: { NOTE: "x\ny" },
+      command: "echo 1\necho 2",
+    });
+
+    expect(sent).toEqual([
+      `${NEW_WINDOW} -c '/tmp/a'"\\n"'b' -e 'NOTE=x'"\\n"'y' -- 'echo 1'"\\n"'echo 2'`,
+    ]);
+  });
+
   it("drops -d for select: true, so the window becomes the session's current one", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, { sessionId: 4, select: true });
 
     expect(sent).toEqual([
-      "new-window -t '$4:' -P -F '#{window_id}\t#{pane_id}'",
+      "new-window -t '$4:' -P -F '#{window_id}\t#{pane_id}\t'",
     ]);
   });
 
   it("omits -c and the command when neither is given, leaving both to tmux", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, { sessionId: 4 });
 
     expect(sent).toEqual([NEW_WINDOW]);
   });
 
   it("puts a command starting with '-' after '--', so tmux does not read it as flags", async () => {
-    const { client, sent } = fakeConnection(["@3\t%7"]);
+    const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, { sessionId: 4, command: "-t=other:" });
 
     expect(sent).toEqual([`${NEW_WINDOW} -- '-t=other:'`]);
@@ -121,7 +132,7 @@ describe("newWindow", () => {
   it.each(REFUSED)(
     "rejects a process tmux would honor somewhere else, without sending: %j names %s",
     async (paneProcess, field) => {
-      const { client, sent } = fakeConnection(["@3\t%7"]);
+      const { client, sent } = fakeConnection(["@3\t%7\t"]);
       const attempt = newWindow(client, { sessionId: 4, ...paneProcess });
       await expect(attempt).rejects.toBeInstanceOf(RangeError);
       await expect(attempt).rejects.toThrow(field);
@@ -131,8 +142,12 @@ describe("newWindow", () => {
 
   // An environment value is often a credential, and errors are logged.
   it.each<readonly [string, Record<string, string>, readonly string[]]>([
-    ["a refused value", { API_KEY: "s3cret\n" }, ["@3\t%7"]],
-    ["a refused name written NAME=value", { "API_KEY=s3cret": "" }, ["@3\t%7"]],
+    ["a refused value", { API_KEY: "s3cret\0" }, ["@3\t%7\t"]],
+    [
+      "a refused name written NAME=value",
+      { "API_KEY=s3cret": "" },
+      ["@3\t%7\t"],
+    ],
     ["a reply that is not the ids", { API_KEY: "s3cret" }, ["nonsense"]],
   ])(
     "rejects without quoting an environment value: %s",
@@ -149,7 +164,7 @@ describe("newWindow", () => {
     },
   );
 
-  it.each([[["@12\t%40"]], [["@12\t%40\r"]]])(
+  it.each([[["@12\t%40\t"]], [["@12\t%40\t\r"]]])(
     "parses the reply %j into numeric window and pane ids",
     async (output) => {
       const { client } = fakeConnection(output);
@@ -160,7 +175,13 @@ describe("newWindow", () => {
     },
   );
 
-  it.each([[[]], [["%40"]], [["@12\t%40", "@13\t%41"]], [["@x\t%40"]]])(
+  it.each([
+    [[]],
+    [["%40\t"]],
+    [["@12\t%40"]],
+    [["@12\t%40\t", "@13\t%41\t"]],
+    [["@x\t%40\t"]],
+  ])(
     "rejects with TmuxReplyFormatError carrying the raw reply for %j",
     async (output) => {
       const { client } = fakeConnection(output);

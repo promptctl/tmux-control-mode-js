@@ -104,7 +104,7 @@ The `-r` flag to `refresh-client` was not recognized in tmux 3.4 (tmux rejects i
 an unknown-flag error). The minimum is encoded in `src/tmux-compat.ts` as
 `REQUEST_REPORT_MIN_VERSION = { major: 3, minor: 5 }`. Because the library supports
 tmux 3.2+, `requestReport()` probes the running version in-protocol
-(`display-message -p "#{version}"`, a format available since tmux 2.4) via
+(`display-message -p '#{version}'`, a format available since tmux 2.4) via
 `queryTmuxVersion()`, and on tmux 3.2–3.4 rejects with a typed
 `UnsupportedTmuxVersionError` naming the requirement. A version it cannot place
 (a vendor tag like `openbsd-7.4`) rejects with `UnrecognizedTmuxVersionError`
@@ -192,7 +192,7 @@ not a command-function because its bare-newline signal cannot be correlated.)
 | `unsubscribe(client, name)` | `src/commands/index.ts` | `refresh-client -B <name>` (unsubscribe) |
 | `setFlags(client, flags)` | `src/commands/index.ts` | `refresh-client -f` |
 | `clearFlags(client, flags)` | `src/commands/index.ts` | `refresh-client -f` (`!`-prefixed to disable) |
-| `queryTmuxVersion(client)` | `src/commands/index.ts` | `display-message -p "#{version}"` |
+| `queryTmuxVersion(client)` | `src/commands/index.ts` | `display-message -p '#{version}'` |
 | `requestReport(client, paneId, report)` | `src/commands/index.ts` | `refresh-client -r` (tmux 3.5+; version-gated — see §2.2) |
 | `queryClipboard(client)` | `src/commands/index.ts` | `refresh-client -l` |
 | `newWindow(client, options)` | `src/commands/index.ts` | `new-window -t '$<id>:' -P -F …` |

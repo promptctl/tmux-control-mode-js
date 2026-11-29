@@ -62,7 +62,15 @@ try {
         target: "ES2022",
         module: "ESNext",
         moduleResolution: "bundler",
-        lib: ["ES2022", "DOM", "DOM.Iterable"],
+        // MobX's own declarations (`./mobx`'s peer) name `Disposable` and
+        // `ReadonlySetLike`: every consumer of MobX compiles with these two.
+        lib: [
+          "ES2022",
+          "ESNext.Disposable",
+          "ESNext.Collection",
+          "DOM",
+          "DOM.Iterable",
+        ],
         types: [],
         strict: true,
         noEmit: true,

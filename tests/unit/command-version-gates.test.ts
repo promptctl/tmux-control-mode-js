@@ -13,6 +13,8 @@ import {
   requestReport,
   queryClipboard,
   queryTmuxVersion,
+  checkTmuxVersion,
+  getServerPid,
   paneCwd,
   newEmptyWindow,
   respawnPane,
@@ -24,6 +26,11 @@ import {
   UnsupportedTmuxVersionError,
 } from "../../src/errors.js";
 import type { TmuxConnection } from "../../src/client.js";
+import {
+  displayMessagePaneCwd,
+  displayMessageServerPid,
+  displayMessageVersion,
+} from "../../src/protocol/encoder.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 
 // Minimal TmuxConnection fake: records every command string and answers the
@@ -146,6 +153,52 @@ describe("requestReport version gate", () => {
   });
 });
 
+describe("checkTmuxVersion", () => {
+  const floor = { major: 3, minor: 4 };
+
+  it("gives the live version when it meets the floor", async () => {
+    const { conn } = fakeConnection("3.4a");
+    await expect(checkTmuxVersion(conn, floor)).resolves.toEqual({
+      kind: "meets",
+      version: { major: 3, minor: 4 },
+    });
+  });
+
+  it("gives the floor and the live version when it is short", async () => {
+    const { conn } = fakeConnection("3.3a");
+    await expect(checkTmuxVersion(conn, floor)).resolves.toEqual({
+      kind: "short",
+      required: floor,
+      actual: { major: 3, minor: 3 },
+    });
+  });
+
+  it("rejects a reply that holds no version", async () => {
+    const { conn } = fakeConnection("openbsd-7.4");
+    await expect(checkTmuxVersion(conn, floor)).rejects.toThrow(
+      UnrecognizedTmuxVersionError,
+    );
+  });
+});
+
+describe("getServerPid", () => {
+  it("reads the server's pid from one probe", async () => {
+    const { conn, sent } = fakeConnection("3.8", ["4000"]);
+    await expect(getServerPid(conn)).resolves.toBe(4000);
+    expect(sent).toEqual([displayMessageServerPid()]);
+  });
+
+  it.each([[[]], [["40x"]], [["4000", "4001"]]])(
+    "treats a reply of %j as a reply-shape error, not a pid",
+    async (reply) => {
+      const { conn } = fakeConnection("3.8", reply);
+      const attempt = getServerPid(conn);
+      await expect(attempt).rejects.toBeInstanceOf(TmuxReplyFormatError);
+      await expect(attempt).rejects.toMatchObject({ output: reply });
+    },
+  );
+});
+
 describe("queryClipboard version gate", () => {
   it("rejects on tmux 3.2 with the 3.3 requirement and never sends refresh-client -l", async () => {
     const { conn, sent } = fakeConnection("3.2a");
@@ -180,17 +233,17 @@ describe("newEmptyWindow version gate", () => {
       major: 3,
       minor: 8,
     });
-    expect(sent).toEqual(['display-message -p "#{version}"']);
+    expect(sent).toEqual([displayMessageVersion()]);
   });
 
   it("on tmux 3.8 opens a window with no process (-E) and returns its ids", async () => {
-    const { conn, sent } = fakeConnection("3.8", ["@3\t%7"]);
+    const { conn, sent } = fakeConnection("3.8", ["@3\t%7\t"]);
 
     await expect(
       newEmptyWindow(conn, { sessionId: 4, select: true }),
     ).resolves.toEqual({ windowId: 3, paneId: 7 });
     expect(sent.slice(1)).toEqual([
-      "new-window -t '$4:' -P -F '#{window_id}\t#{pane_id}' -E",
+      "new-window -t '$4:' -P -F '#{window_id}\t#{pane_id}\t' -E",
     ]);
   });
 
@@ -215,7 +268,7 @@ describe("respawnPane version gate", () => {
       major: 3,
       minor: 8,
     });
-    expect(sent).toEqual(['display-message -p "#{version}"']);
+    expect(sent).toEqual([displayMessageVersion()]);
   });
 
   it("on tmux 3.8 sends respawn-pane", async () => {
@@ -243,21 +296,31 @@ describe("paneCwd version gate", () => {
 
   it("reads the target pane's path once on tmux 3.7, decoded from latin1", async () => {
     // "/srv/café" as tmux sends it: UTF-8 bytes in a latin1 container.
-    const { conn, sent } = fakeConnection("3.7", ["/srv/cafÃ©"]);
+    const { conn, sent } = fakeConnection("3.7", ["/srv/cafÃ©\t"]);
 
     await expect(paneCwd(conn, 4)).resolves.toBe("/srv/café");
     expect(sent.filter((c) => c.includes("#{pane_current_path}"))).toEqual([
-      'display-message -p -t %4 "#{pane_current_path}"',
+      displayMessagePaneCwd(4),
     ]);
   });
 
-  it("drops CRLF residue from the path", async () => {
-    const { conn } = fakeConnection("3.7", ["/srv\r"]);
+  it("reads a path holding a tab, a newline and a backslash from its escaped form", async () => {
+    const { conn } = fakeConnection("3.8", ["/srv/a\\tb\\nc\\\\d\t"]);
+    await expect(paneCwd(conn, 4)).resolves.toBe("/srv/a\tb\nc\\d");
+  });
+
+  it("reads a path ending in a carriage return whole", async () => {
+    const { conn } = fakeConnection("3.7", ["/srv\r\t"]);
+    await expect(paneCwd(conn, 4)).resolves.toBe("/srv\r");
+  });
+
+  it("drops CRLF residue after the path's record", async () => {
+    const { conn } = fakeConnection("3.7", ["/srv\t\r"]);
     await expect(paneCwd(conn, 4)).resolves.toBe("/srv");
   });
 
   it("rejects tmux's empty can't-read-cwd reply as PaneCwdUnavailableError", async () => {
-    const { conn } = fakeConnection("3.7", [""]);
+    const { conn } = fakeConnection("3.7", ["\t"]);
     await expect(paneCwd(conn, 4)).rejects.toThrow(PaneCwdUnavailableError);
   });
 

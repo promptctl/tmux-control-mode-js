@@ -20,7 +20,7 @@ export interface World {
 }
 
 function paneLine(pane: number, title: string): string {
-  return `$1\tmain\t@1\teditor\t%${pane}\t0\t/tmp\t10${pane}\tzsh\tzsh\t40\t24\t${title}`;
+  return `$1\tmain\t@1\teditor\t%${pane}\t0\t/tmp\t10${pane}\tzsh\tzsh\t40\t24\t${title}\t`;
 }
 
 export function scriptedTmux(world: World): FakeTmuxClient {
@@ -31,7 +31,7 @@ export function scriptedTmux(world: World): FakeTmuxClient {
     if (cmd === "list-windows -a -F '#{window_id}'")
       return world.all.join("\n");
     if (cmd.startsWith("display-message -p -t @1")) {
-      return `${world.layout}\t${world.visible}\t${world.flags}\teditor\t${world.active}\t000`;
+      return `${world.layout}\t${world.visible}\t${world.flags}\teditor\t${world.active}\t000\t`;
     }
     if (cmd.startsWith("list-panes -a")) {
       return [

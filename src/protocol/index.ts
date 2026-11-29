@@ -42,7 +42,9 @@ export type {
   TmuxMessage,
   CommandResponse,
   UnsolicitedResponseMessage,
+  UnguardedLineMessage,
   PaneProcessState,
+  PaneProcessStatus,
   PaneRecord,
   WindowRecord,
 } from "./types.js";

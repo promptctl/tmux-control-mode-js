@@ -74,7 +74,50 @@ All notable changes to this project are documented here. Format follows
 
 - `Outcome` is exported from `./browser`, as from the root entry.
 
+- `./mobx`: a tmux server as MobX observables (`watchServer()`). Sessions,
+  windows, panes and clients, the focused pane and where its client shows
+  it, the panes on screen, each pane's mode, title, command, path, process,
+  exit, tty and cursor, any format variable, and a pane's screen as text
+  with where a string is on it. A value is read from tmux only while
+  observed. `connection` says why the model closed, `held` what it holds
+  open on the server, and `failures` what failed. Needs the optional peers
+  `mobx` 7 and `@xterm/headless` 6, and tmux 3.4.
+
+- `TmuxClient` emits `unguarded-line` for each line tmux writes outside a
+  command's reply once connected, such as what a `run-shell` hook prints.
+  It dropped them. The WebSocket and Electron bridges carry the event.
+
+- `checkTmuxVersion(client, required)` resolves to the live version, or to
+  the required and live versions when it is older. `getServerPid(client)`
+  reads the server's pid. `CLIENT_LOOP_MIN_VERSION` (3.4) and
+  `PaneProcessStatus` are exported.
+
 ### Fixed
+
+- `paneCwd` reads a path that ends in a carriage return whole. It dropped
+  the carriage return as line-ending residue.
+
+- A connection tmux refuses at its start closes with every line tmux wrote
+  before refusing, in order, in `exit` and in every rejection. It kept only
+  the last.
+
+- `./window-terminal`: a pane report tmux sends that cannot be read is a
+  `subscribe` error on `lastError`. It was skipped.
+
+- A window terminal draws a pane again after `respawn-pane`. tmux clears a
+  respawned pane's screen without writing any output, so the old process's
+  text stayed until something drew over it. The pane's report now carries
+  its pid, and a new pid takes the pane again.
+
+- A window terminal takes a pane once when tmux resumes its output
+  (`%continue`) after the capture was sent but before tmux ran it. It took
+  the pane twice, the first capture thrown away though it was whole.
+
+- `newWindow` and `respawnPane` start a process whose `cwd`, `command` or
+  `environment` holds a newline. They rejected it with a `RangeError`; a NUL
+  still rejects. `paneCwd` reads a path holding a newline, which it rejected
+  with a `TmuxReplyFormatError`. Every argument the library quotes carries a
+  newline the same way.
 
 - `./window-terminal`: a capture whose pane-state reply is malformed fails
   as a `TmuxReplyFormatError` on the `seed` error seam, and the pane keeps

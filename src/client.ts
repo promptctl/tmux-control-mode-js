@@ -295,21 +295,39 @@ export class TmuxClient
     //   heard before the next commits, so what a listener does about a
     //   message — attach a sink, dispose one, close — holds from the next
     //   message on, however the transport split its reads.
-    const handleMessage = this.handleMessage.bind(this);
-    const handleProtocolError = this.handleProtocolError.bind(this);
+    // [LAW:single-enforcer] 'closed' is terminal (see endConnection): nothing
+    //   tmux writes once it is committed is handled. The rest of the chunk
+    //   whose line ended the connection, or a chunk delivered after the
+    //   transport closed under delayed delivery, is read and dropped; the
+    //   correlation state is already cleared and settled.
+    const receive = <A>(handle: (arg: A) => void): ((arg: A) => void) => {
+      const open = (arg: A): void => {
+        if (this.currentConnectionState.status !== "closed") handle(arg);
+      };
+      return (arg) => this.delivery.step(open, arg);
+    };
     this.parser = new TmuxParser(
-      (msg) => this.delivery.step(handleMessage, msg),
-      (error) => this.delivery.step(handleProtocolError, error),
+      receive(this.handleMessage.bind(this)),
+      receive(this.handleProtocolError.bind(this)),
     );
 
     this.parser.onOutputLine = (_commandNumber, line) => {
       this.openBlock?.output.push(line);
     };
-    this.parser.onUnguardedLine = (line) => {
-      if (this.currentConnectionState.status === "connecting" && line !== "") {
-        this.startupFailure = line;
+    // [LAW:no-silent-failure] Before the connection is up such lines are why
+    //   tmux refused its start, every one kept in the reason, unless tmux's
+    //   reply to its start says why (see startupReplied); after, each is
+    //   announced.
+    this.parser.onUnguardedLine = receive((line: string) => {
+      if (this.currentConnectionState.status !== "connecting") {
+        this.emit({ type: "unguarded-line", line });
+      } else if (line !== "") {
+        this.startupFailure =
+          this.startupFailure === undefined
+            ? line
+            : `${this.startupFailure}\n${line}`;
       }
-    };
+    });
 
     transport.onData((chunk) => {
       this.parser.feed(chunk);
@@ -611,12 +629,6 @@ export class TmuxClient
 
   // [LAW:single-enforcer] All FIFO correlation transitions happen here only.
   private handleMessage(msg: TmuxMessage): void {
-    // [LAW:no-ambient-temporal-coupling] 'closed' is terminal (see
-    // endConnection): once committed, nothing more should reach
-    // consumers. Without this, a chunk delivered after the transport already
-    // closed — a real race under delayed/chaotic delivery — could still
-    // dispatch here: the correlation state is already cleared and settled.
-    if (this.currentConnectionState.status === "closed") return;
     if (msg.type === "begin") {
       // The first block of a line this client wrote claims the line's caller.
       if (msg.flags === CONTROL_FLAGS && this.answering === null) {
@@ -747,10 +759,6 @@ export class TmuxClient
   // ProtocolErrorMessage). The parser already recovered its own state before
   // calling this, so this method settles correlation state only.
   private handleProtocolError(error: ProtocolErrorMessage): void {
-    // [LAW:no-ambient-temporal-coupling] 'closed' is terminal (see
-    // handleMessage's identical guard) — settlePendingOnClose already ran, so
-    // there is nothing left to settle here for a message arriving this late.
-    if (this.currentConnectionState.status === "closed") return;
     switch (error.kind) {
       case "terminator":
         // A block that closed on a line the parser could not read.

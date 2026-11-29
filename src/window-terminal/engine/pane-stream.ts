@@ -53,7 +53,10 @@ import {
   sendKeyBytes,
   TmuxReplyFormatError,
 } from "../../browser.js";
+import { tmuxEscape } from "../../protocol/encoder.js";
 import type { CommandResponse } from "../../protocol/index.js";
+import { readPanePid } from "../../protocol/pane-process.js";
+import { recordFields, recordFormat } from "../../protocol/record.js";
 
 /**
  * What a window terminal runs over: a connection whose format subscriptions
@@ -169,6 +172,8 @@ interface PaneStreamEvents {
   "activity-changed": [PaneActivity];
   reconnected: [];
   error: [PaneStreamError];
+  /** A seam's outstanding failure is cleared: the seam worked since. */
+  recovered: [PaneStreamErrorPhase];
 }
 
 type EventName = keyof PaneStreamEvents;
@@ -211,8 +216,9 @@ type SeedCycle = { readonly phase: "idle" } | Capturing;
  *   taken again: a pane resized continuously is drawn a picture per capture,
  *   not frozen until the resizing stops.
  * - `drop` — the pane changed under it in a way the picture cannot show (a
- *   reconnect, `%pause`, `%continue`, a byte while detached): dropped, and
- *   taken again while a sink is attached.
+ *   reconnect, `%pause`, a byte while detached): dropped, and taken again
+ *   while a sink is attached. A `%continue` after the capture ran drops it
+ *   the same way (see `resumed`).
  */
 type CaptureThen = "draw" | "draw-then-retake" | "drop";
 
@@ -224,18 +230,32 @@ interface Capturing {
   // ones after the capture's `%begin` are the seed's `trailing`.
   readonly buffer: Uint8Array[];
   // Each reply `%begin` seen while the capture flies, by tmux's command
-  // number, and how many chunks the buffer held when it came. tmux parses a
-  // pane's bytes into its grid as it writes them to the control client and
-  // runs a whole command line between two of those writes, so the capture
-  // holds every byte before its line's `%begin` and none after.
-  readonly begins: Map<number, number>;
+  // number (see {@link Begin}). tmux parses a pane's bytes into its grid as it
+  // writes them to the control client and runs a whole command line between
+  // two of those writes, so the capture holds every byte before its line's
+  // `%begin` and none after.
+  readonly begins: Map<number, Begin>;
+  // The `%continue`s seen while the capture flies.
+  continues: number;
 }
 
-/** A capture's reply, parsed, with where its `%begin` fell in the buffer. */
+/**
+ * Where a reply's `%begin` fell: how many chunks the buffer held, and how
+ * many `%continue`s had come, when it came.
+ */
+interface Begin {
+  readonly at: number;
+  readonly continues: number;
+}
+
+/** A capture's reply, parsed, with where its `%begin` fell. */
 interface CaptureReply {
   readonly output: readonly string[];
   readonly state: SeedState;
   readonly begunAt: number;
+  // tmux resumed the pane after the capture ran: the capture misses what
+  // tmux dropped while the pane was paused.
+  readonly resumedAfter: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +297,7 @@ export class PaneStream implements ReseedTarget {
   //   last sent) and a layout cell is not the pane (border status and
   //   scrollbars shrink it inside the cell), so neither is drawn at: each
   //   only says the pane may have moved past this picture.
-  private captured: Grid | null = null;
+  private captured: Picture | null = null;
 
   // Activity accounting. Updated synchronously on every byte event.
   // The flush emits a frozen snapshot at most every `activityThrottleMs`.
@@ -291,6 +311,7 @@ export class PaneStream implements ReseedTarget {
     "activity-changed": new Set(),
     reconnected: new Set(),
     error: new Set(),
+    recovered: new Set(),
   };
 
   // [LAW:no-silent-failure] Outstanding seam failures, retained for the pull
@@ -412,7 +433,7 @@ export class PaneStream implements ReseedTarget {
     this.onContinue = (ev) => {
       if (ev.paneId !== this.paneId) return;
       this.paused = false;
-      this.recapture();
+      this.resumed();
     };
     this.client.on("pause", this.onPause);
     this.client.on("continue", this.onContinue);
@@ -422,7 +443,10 @@ export class PaneStream implements ReseedTarget {
     // where that reply sits in the pane's bytes.
     this.onBegin = (ev) => {
       if (this.seedCycle.phase !== "capturing") return;
-      this.seedCycle.begins.set(ev.commandNumber, this.seedCycle.buffer.length);
+      this.seedCycle.begins.set(ev.commandNumber, {
+        at: this.seedCycle.buffer.length,
+        continues: this.seedCycle.continues,
+      });
     };
     this.client.on("begin", this.onBegin);
 
@@ -448,7 +472,7 @@ export class PaneStream implements ReseedTarget {
       .subscribeRaw(
         this.subscriptionName,
         `%${this.paneId}`,
-        "#{pane_width};#{pane_height}",
+        PANE_REPORT_FORMAT,
       )
       .catch((err: unknown) => this.reportError("subscribe", err));
   }
@@ -501,6 +525,11 @@ export class PaneStream implements ReseedTarget {
    * size report is quiet for a change undone inside one of its checks.
    */
   resized(): void {
+    this.retake();
+  }
+
+  // The newest picture is not the pane's now: see `resized`.
+  private retake(): void {
     this.lastSeed = null;
     if (this.seedCycle.phase === "idle") void this.reseed();
     else if (this.seedCycle.then === "draw") {
@@ -521,7 +550,8 @@ export class PaneStream implements ReseedTarget {
    *   State path: `detached → live`. This is the re-attach contract: mount churn
    *   (visibility flicker, React strict-mode, tab restore) must not multiply
    *   tmux load on an idle pane. Any byte invalidates the cache (the pane has
-   *   moved past it), as do reconnect, `%pause`, `%continue` and a resize.
+   *   moved past it), as do reconnect, `%pause`, `%continue`, a resize and a
+   *   respawn.
    * - **Capture in flight** — waits for it; its resolution seeds this sink.
    */
   attach(sink: TerminalSink): void {
@@ -653,13 +683,18 @@ export class PaneStream implements ReseedTarget {
   }
 
   /**
-   * The pane changed under the picture (`%continue`): drop the cache, and
-   * capture again; a capture already in flight began before the change, so
-   * its result is dropped and it re-issues while a sink is attached.
+   * tmux resumed the pane (`%continue`), having dropped what it wrote while
+   * the pane was paused: drop the cache, and capture again. A capture in
+   * flight whose `%begin` has not come runs after the `%continue` in tmux's
+   * order, so it holds the pane whole and is the capture again; one whose
+   * `%begin` came is dropped at its resolution and re-issues while a sink is
+   * attached. So a stream attached to a pane its own attachment continued
+   * takes one capture.
    */
-  private recapture(): void {
-    this.markSeedStale();
-    if (this.seedCycle.phase === "idle") void this.reseed();
+  private resumed(): void {
+    this.lastSeed = null;
+    if (this.seedCycle.phase === "capturing") this.seedCycle.continues += 1;
+    else void this.reseed();
   }
 
   // -------------------------------------------------------------------------
@@ -751,6 +786,7 @@ export class PaneStream implements ReseedTarget {
       then: "draw",
       buffer: [],
       begins: new Map(),
+      continues: 0,
     };
     this.seedCycle = cycle;
     return this.seed(cycle);
@@ -759,10 +795,11 @@ export class PaneStream implements ReseedTarget {
   /**
    * The pane moved past every picture of it this stream holds: drop the cache
    * and mark an in-flight capture stale. The triggers are a reconnect,
-   * `%pause`, `%continue` and a byte while
-   * detached. [LAW:single-enforcer]
-   * The only place a capture is marked stale, and it always drops the cache
-   * with it, so a stale capture never has a cache to fall back on. (A byte
+   * `%pause` and a byte while detached. [LAW:single-enforcer]
+   * One of the two places a capture is marked stale: here, whatever its
+   * `%begin`, and `resumed`, which counts a `%continue` that stales only a
+   * capture whose `%begin` came before it. Both drop the cache with it, so a
+   * stale capture never has a cache to fall back on. (A byte
    * behind an attached capture moves the pane past the cache but not the
    * capture — the capture's buffer holds it — so there the byte path drops
    * only the cache.)
@@ -800,7 +837,7 @@ export class PaneStream implements ReseedTarget {
     // at. capture-pane -e emits SGR colour/attrs and SO/SI, never DEC private
     // modes — so a TUI pane (vim/less) would seed with the wrong input modes
     // unless we restore them explicitly.
-    const stateCmd = `display-message -p -t %${this.paneId} '${SEED_STATE_FORMAT}'`;
+    const stateCmd = `display-message -p -t %${this.paneId} ${tmuxEscape(SEED_STATE_FORMAT)}`;
 
     // One command line: tmux runs both commands without parsing pane bytes
     // in between, so the cursor and modes describe the captured grid. Its
@@ -814,7 +851,7 @@ export class PaneStream implements ReseedTarget {
     } catch (error) {
       outcome = { ok: false, error };
     }
-    // [LAW:stale-rejection-guard-identity] This capture is no longer in flight;
+    // [LAW:no-ambient-temporal-coupling] This capture is no longer in flight;
     // it idles the field only while the field is still its own, so a resolution
     // never ends a capture issued after it.
     if (this.seedCycle === cycle) this.seedCycle = { phase: "idle" };
@@ -831,12 +868,13 @@ export class PaneStream implements ReseedTarget {
     if (this.paused) return;
 
     // Stale mid-flight: the pane moved between RPC issue and now (see
-    // `markSeedStale`), so the snapshot is not the current pane state. Drop
-    // it. If anyone is still attached, kick off a fresh seed — through
+    // `markSeedStale`), or tmux resumed it after the capture ran (see
+    // `resumed`), so the snapshot is not the current pane state. Drop it. If
+    // anyone is still attached, kick off a fresh seed — through
     // `startSeedCycle` so `this.seedCycle` follows the new cycle.
-    if (cycle.then === "drop") {
-      // No `lastSeed === null` guard: `markSeedStale` drops the cache as it
-      // marks the capture stale, so a stale in-flight
+    if (cycle.then === "drop" || reply?.resumedAfter === true) {
+      // No `lastSeed === null` guard: `markSeedStale` and `resumed` drop the
+      // cache, so a stale in-flight
       // capture provably has no cache to fall back on. Guarding on it here
       // would be dead control-flow whose only reachable-false behavior —
       // silently skipping the re-issue and leaving a stale screen — is
@@ -872,10 +910,10 @@ export class PaneStream implements ReseedTarget {
     // current picture.
     this.lastSeed =
       trailing.length === 0 && cycle.then === "draw" ? picture : null;
-    // The newest capture's size. A failed capture took none, and the sink
-    // then holds bytes of no known size: any report differs from null and
-    // takes the pane again.
-    this.captured = picture?.size ?? null;
+    // The newest capture's size and process. A failed capture took none, and
+    // the sink then holds bytes of no known size: any report differs from
+    // null and takes the pane again.
+    this.captured = picture && { size: picture.size, pid: picture.pid };
     // The seed seam just succeeded (past the stale-drop guard above), so any
     // outstanding seed failure is moot — clear it so lastError stops
     // reporting a recovered transient failure.
@@ -930,8 +968,8 @@ export class PaneStream implements ReseedTarget {
       return null;
     }
     const { commandNumber, output } = outcome.value;
-    const begunAt = cycle.begins.get(commandNumber);
-    if (begunAt === undefined) {
+    const begin = cycle.begins.get(commandNumber);
+    if (begin === undefined) {
       this.reportError(
         "seed",
         new Error(
@@ -949,7 +987,12 @@ export class PaneStream implements ReseedTarget {
       this.reportError("seed", new TmuxReplyFormatError(command, stateLine));
       return null;
     }
-    return { output: output.slice(0, -1), state, begunAt };
+    return {
+      output: output.slice(0, -1),
+      state,
+      begunAt: begin.at,
+      resumedAfter: begin.continues < cycle.continues,
+    };
   }
 
   private handleSubscriptionChanged(
@@ -958,22 +1001,27 @@ export class PaneStream implements ReseedTarget {
     if (ev.name !== this.subscriptionName) return;
     if (ev.paneId !== this.paneId) return;
     if (this.currentState === "disposed") return;
-    const dims = parseDimensions(ev.value);
-    if (dims === null) return;
-    // The subscription just delivered a pane size, so the subscribe seam is
+    const report = parsePaneReport(ev.value);
+    if (report === null) {
+      this.reportError(
+        "subscribe",
+        new TmuxReplyFormatError(PANE_REPORT_FORMAT, [ev.value]),
+      );
+      return;
+    }
+    // The subscription just delivered a pane report, so the subscribe seam is
     // demonstrably working — clear any outstanding subscribe failure.
     this.clearError("subscribe");
     // A report is not a size to draw at: tmux sends it up to a second late.
-    // It says only whether the newest picture is at the pane's size. A
-    // report that differs means the pane moved past the picture with no
-    // layout change (border status, scrollbars) or the picture is older than
-    // the change: take it again, detached too, since a resize that prints
-    // nothing still leaves the cached picture at the old size. A stream with
-    // no picture of known size takes it again too. tmux sends a report only
+    // It says only whether the newest picture is at the pane's size and of
+    // its process. A size that differs means the pane moved past the picture
+    // with no layout change (border status, scrollbars) or the picture is
+    // older than the change. A process that differs means a respawn, which
+    // clears the screen with no output. Either way: take it again, detached
+    // too, since neither prints anything that would. A stream with no
+    // picture of known size takes it again too. tmux sends a report only
     // when its value changes, so a late one costs one capture at most.
-    if (dims.cols !== this.captured?.cols || dims.rows !== this.captured.rows) {
-      this.resized();
-    }
+    if (!showsPane(this.captured, report)) this.retake();
   }
 
   private setState(next: PaneStreamState): void {
@@ -1015,7 +1063,8 @@ export class PaneStream implements ReseedTarget {
   //   vice versa. (Reconnect is NOT a clear point: it re-issues the seed and
   //   the subscription, but only a delivered size vouches for the latter.)
   private clearError(phase: PaneStreamErrorPhase): void {
-    this.seamErrors.delete(phase);
+    if (!this.seamErrors.delete(phase)) return;
+    for (const h of this.listeners.recovered) h(phase);
   }
 }
 
@@ -1023,9 +1072,37 @@ export class PaneStream implements ReseedTarget {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-function parseDimensions(value: string): Grid | null {
-  const [width, height, ...rest] = value.split(";");
-  return rest.length === 0 ? parseGrid(width, height) : null;
+// What a picture was taken of: the pane's size and its process.
+interface Picture {
+  readonly size: Grid;
+  readonly pid: number | null;
+}
+
+// [LAW:one-source-of-truth] The report PaneStream subscribes to and the
+//   grammar `parsePaneReport` reads.
+const PANE_REPORT_FORMAT = recordFormat([
+  "#{pane_width}",
+  "#{pane_height}",
+  "#{pane_pid}",
+]);
+
+function parsePaneReport(value: string): Picture | null {
+  const fields = recordFields(value);
+  if (fields?.length !== 3) return null;
+  const size = parseGrid(fields[0], fields[1]);
+  const pid = readPanePid(fields[2]);
+  return size === null || pid === undefined ? null : { size, pid };
+}
+
+// Whether a picture shows the pane a report describes. With no picture of
+// known size, none does.
+function showsPane(picture: Picture | null, report: Picture): boolean {
+  return (
+    picture !== null &&
+    picture.size.cols === report.size.cols &&
+    picture.size.rows === report.size.rows &&
+    picture.pid === report.pid
+  );
 }
 
 // [LAW:single-enforcer] A seed is drawn at the size it was captured at.

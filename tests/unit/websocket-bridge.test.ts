@@ -1406,7 +1406,7 @@ describe("WebSocket bridge — cross-session layout coverage", () => {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — reply-stream reports", () => {
-  it("delivers unsolicited-response and protocol-error to every connection", async () => {
+  it("delivers unsolicited-response, protocol-error and unguarded-line to every connection", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
@@ -1424,6 +1424,8 @@ describe("WebSocket bridge — reply-stream reports", () => {
     t.feed("%begin 7 9 0\n%end 7 9\n");
     // A notification whose window id is not a number.
     t.feed("%window-add @x\n");
+    // What a run-shell hook prints, outside any block.
+    t.feed("'false' returned 1\n");
 
     for (const ws of sockets) {
       // tmux's own %begin/%end messages ride along, as for any block.
@@ -1449,6 +1451,7 @@ describe("WebSocket bridge — reply-stream reports", () => {
           line: "%end 7 9",
         },
         { type: "protocol-error", kind: "line", line: "%window-add @x" },
+        { type: "unguarded-line", line: "'false' returned 1" },
       ]);
     }
   });
@@ -1496,6 +1499,7 @@ describe("WebSocket bridge — reply-stream reports", () => {
       },
       { type: "protocol-error", kind: "begin", line: "%begin 7 x 1" },
       { type: "protocol-error", kind: "line", line: "%window-add @x" },
+      { type: "unguarded-line", line: "'false' returned 1" },
     ]) {
       expect(parseServerFrame(frame(msg))).toEqual({ k: "event", msg });
     }
@@ -1526,6 +1530,7 @@ describe("WebSocket bridge — reply-stream reports", () => {
         { type: "protocol-error", kind: "other", line: "%end" },
         /kind is not a kind this peer knows/,
       ],
+      [{ type: "unguarded-line" }, /line must be a string/],
       [{ type: "unsolicited-response" }, /response must be an object/],
       [
         {

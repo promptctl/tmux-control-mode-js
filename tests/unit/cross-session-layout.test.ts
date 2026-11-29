@@ -119,7 +119,7 @@ const PANE_1 = { paneId: 1, width: 80, height: 24, x: 0, y: 0 };
 
 function fakeConnection(
   seq = "",
-  layoutReply = "$2\tb25e,80x24,0,0,1\tb25e,80x24,0,0,1\t*",
+  layoutReply = "$2\tb25e,80x24,0,0,1\tb25e,80x24,0,0,1\t*\t",
 ) {
   const sent: string[] = [];
   let hookInstalled = false;
@@ -278,7 +278,7 @@ describe("CrossSessionLayoutRelay", () => {
 
   it("carries each pane's geometry for a zoomed window in another session", async () => {
     const full = "8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1}";
-    const fake = fakeConnection("", `$2\t${full}\tb25e,80x24,0,0,1\t*Z`);
+    const fake = fakeConnection("", `$2\t${full}\tb25e,80x24,0,0,1\t*Z\t`);
     const { relay, emitted } = relayOver(fake);
     await relay.enable();
     fake.deliver("1:@4,");
@@ -300,7 +300,7 @@ describe("CrossSessionLayoutRelay", () => {
   it("delivers a malformed layout with its failure arm, never guessed geometry", async () => {
     const fake = fakeConnection(
       "",
-      "$2\tabcd,80x24,0,0,1\tb25e,80x24,0,0,1\t*",
+      "$2\tabcd,80x24,0,0,1\tb25e,80x24,0,0,1\t*\t",
     );
     const { relay, emitted } = relayOver(fake);
     await relay.enable();
@@ -398,6 +398,23 @@ describe("CrossSessionLayoutRelay", () => {
         type: "cross-session-layout-fetch-failed",
         windowId: 9,
         reason: "can't find window: @9",
+      },
+    ]);
+  });
+
+  it("emits fetch-failed for a reply that is not the fetch's record", async () => {
+    // Every field, but the last with no tab after it.
+    const reply = "$2\tb25e,80x24,0,0,1\tb25e,80x24,0,0,1\t*";
+    const fake = fakeConnection("", reply);
+    const { relay, emitted } = relayOver(fake);
+    await relay.enable();
+    fake.deliver("1:@4,");
+    await settle();
+    expect(layoutEvents(emitted)).toEqual([
+      {
+        type: "cross-session-layout-fetch-failed",
+        windowId: 4,
+        reason: `unexpected reply: ${JSON.stringify(reply)}`,
       },
     ]);
   });

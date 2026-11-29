@@ -16,16 +16,23 @@
 //   (the RPCs that produce the inputs, the sink.seed() that consumes the
 //   output, the lastSeed cache) stays in PaneStream at the boundary.
 
+import { latin1ToBytes } from "../../protocol/byte-codec.js";
+import { readFlag } from "../../protocol/flag.js";
+import { readPanePid } from "../../protocol/pane-process.js";
+import { recordFields, recordFormat } from "../../protocol/record.js";
+import { parseUint } from "../../protocol/uint.js";
 import type { Grid } from "./terminal-sink.js";
 
 /**
  * The replayable snapshot of a pane: the raw seed bytes, which leave the
- * cursor where tmux had it, and the size they were captured at. Also the
- * shape PaneStream caches for re-attach.
+ * cursor where tmux had it, and the size and process they were captured at.
+ * Also the shape PaneStream caches for re-attach.
  */
 export interface Seed {
   readonly captured: Uint8Array;
   readonly size: Grid;
+  /** The pane's process when captured (see {@link SeedState}). */
+  readonly pid: number | null;
 }
 
 /**
@@ -35,6 +42,11 @@ export interface Seed {
 export interface SeedState {
   readonly cursor: { readonly col: number; readonly row: number };
   readonly size: Grid;
+  /**
+   * The pane's process (`pane_pid`), null for a pane with none. A respawn
+   * gives the pane a new one and clears its screen, with no output.
+   */
+  readonly pid: number | null;
   /** Scrollback line count (`history_size`). */
   readonly historySize: number;
   readonly alternateScreen: boolean;
@@ -57,13 +69,13 @@ export function parseGrid(
   height: string | undefined,
 ): Grid | null {
   const [cols, rows] = [dimension(width), dimension(height)];
-  return Number.isNaN(cols) || Number.isNaN(rows) ? null : { cols, rows };
+  return cols === undefined || rows === undefined ? null : { cols, rows };
 }
 
-// One grid dimension: a positive integer written in digits, else NaN.
-function dimension(field: string | undefined): number {
-  const n = /^\d+$/.test(field ?? "") ? Number(field) : NaN;
-  return n > 0 ? n : NaN;
+// One grid dimension: a positive integer written in digits.
+function dimension(field: string | undefined): number | undefined {
+  const n = field === undefined ? undefined : parseUint(field);
+  return n === 0 ? undefined : n;
 }
 
 /**
@@ -124,22 +136,12 @@ export function buildSeed(
   // mode escapes are ASCII, so they encode 1:1.
   const captured = latin1ToBytes(preamble(state) + screen + epilogue(state));
 
-  return { captured, size };
+  return { captured, size, pid: state.pid };
 }
 
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
-
-// Inverse of the transport's Latin-1 byte container: each code unit (0x00-0xFF)
-// becomes exactly one byte. Lossless — NOT a semantic decode. UTF-8 multibyte
-// sequences in the captured screen survive as their original consecutive bytes,
-// to be decoded by the renderer.
-function latin1ToBytes(s: string): Uint8Array {
-  const bytes = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 0xff;
-  return bytes;
-}
 
 // tmux flag values are "1"/"0"; each selects its DEC private-mode set/reset
 // sequence. [LAW:dataflow-not-control-flow] The escape is selected by the
@@ -226,28 +228,34 @@ function epilogue(s: SeedState): string {
   );
 }
 
+// How each kind of state field reads: a count, a 0/1 flag, a grid dimension
+// (a positive count), or a pid, null where tmux writes none.
+const READ = {
+  count: parseUint,
+  flag: readFlag,
+  dimension,
+  pid: readPanePid,
+} as const;
+
 // The state reply's grammar: tmux's formats, in the order the reply carries
-// them. Counts and rows are decimal digits and flags 0/1; a pane's size is
-// `parseGrid`'s alone. tmux >= 3.2 expands every one of these formats.
-const COUNT = /^\d+$/;
-const FLAG = /^[01]$/;
-const SIZE = /^/;
+// them, each with the kind it reads as. tmux >= 3.2 expands every one.
 const STATE_FIELDS = {
-  cursor_x: COUNT,
-  cursor_y: COUNT,
-  alternate_on: FLAG,
-  cursor_flag: FLAG,
-  insert_flag: FLAG,
-  keypad_cursor_flag: FLAG,
-  keypad_flag: FLAG,
-  wrap_flag: FLAG,
-  origin_flag: FLAG,
-  pane_height: SIZE,
-  history_size: COUNT,
-  scroll_region_upper: COUNT,
-  scroll_region_lower: COUNT,
-  pane_width: SIZE,
-};
+  cursor_x: "count",
+  cursor_y: "count",
+  alternate_on: "flag",
+  cursor_flag: "flag",
+  insert_flag: "flag",
+  keypad_cursor_flag: "flag",
+  keypad_flag: "flag",
+  wrap_flag: "flag",
+  origin_flag: "flag",
+  pane_height: "dimension",
+  history_size: "count",
+  scroll_region_upper: "count",
+  scroll_region_lower: "count",
+  pane_width: "dimension",
+  pane_pid: "pid",
+} as const satisfies Record<string, keyof typeof READ>;
 
 export type SeedStateField = keyof typeof STATE_FIELDS;
 
@@ -259,9 +267,29 @@ export const SEED_STATE_FIELDS = Object.keys(
 // [LAW:one-source-of-truth] The format PaneStream asks tmux for and the
 //   grammar `parseSeedState` reads are both STATE_FIELDS.
 /** The `display-message` format whose reply `parseSeedState` reads. */
-export const SEED_STATE_FORMAT = SEED_STATE_FIELDS.map((f) => `#{${f}}`).join(
-  ";",
+export const SEED_STATE_FORMAT = recordFormat(
+  SEED_STATE_FIELDS.map((f) => `#{${f}}`),
 );
+
+// Each field's value, as its kind reads it.
+type StateValues = {
+  readonly [F in SeedStateField]: Exclude<
+    ReturnType<(typeof READ)[(typeof STATE_FIELDS)[F]]>,
+    undefined
+  >;
+};
+
+// Every field read as its kind, or undefined when any is unreadable.
+function readStateValues(values: readonly string[]): StateValues | undefined {
+  const read: Partial<Record<SeedStateField, unknown>> = {};
+  for (const [i, field] of SEED_STATE_FIELDS.entries()) {
+    const value = READ[STATE_FIELDS[field]](values[i]);
+    if (value === undefined) return undefined;
+    read[field] = value;
+  }
+  // The one place each field's value is joined back to its kind's type.
+  return read as StateValues;
+}
 
 /**
  * The pane state from the `display-message` reply PaneStream takes with each
@@ -273,28 +301,23 @@ export const SEED_STATE_FORMAT = SEED_STATE_FIELDS.map((f) => `#{${f}}`).join(
  *   nothing downstream asks whether one is there.
  */
 export function parseSeedState(line: string): SeedState | null {
-  const values = line.split(";");
-  if (
-    values.length !== SEED_STATE_FIELDS.length ||
-    !SEED_STATE_FIELDS.every((f, i) => STATE_FIELDS[f].test(values[i]))
-  ) {
-    return null;
-  }
-  const f = Object.fromEntries(
-    SEED_STATE_FIELDS.map((name, i) => [name, values[i]]),
-  ) as Record<SeedStateField, string>;
-  const size = parseGrid(f.pane_width, f.pane_height);
-  const cursor = { col: Number(f.cursor_x), row: Number(f.cursor_y) };
+  const fields = recordFields(line);
+  const f =
+    fields?.length === SEED_STATE_FIELDS.length
+      ? readStateValues(fields)
+      : undefined;
+  if (f === undefined) return null;
+  const size = { cols: f.pane_width, rows: f.pane_height };
+  const cursor = { col: f.cursor_x, row: f.cursor_y };
   const scrollRegion = {
-    top: Number(f.scroll_region_upper),
-    bottom: Number(f.scroll_region_lower),
+    top: f.scroll_region_upper,
+    bottom: f.scroll_region_lower,
   };
   // The cursor is on the screen; its column is the width while a wrap is
   // pending. A region spans two rows or more (tmux refuses a one-row
   // DECSTBM) or is the whole screen. The epilogue's DECSTBM and DECOM-relative
   // CUP rely on both.
   if (
-    size === null ||
     cursor.row >= size.rows ||
     cursor.col > size.cols ||
     scrollRegion.bottom >= size.rows ||
@@ -306,14 +329,15 @@ export function parseSeedState(line: string): SeedState | null {
   return {
     cursor,
     size,
-    historySize: Number(f.history_size),
-    alternateScreen: f.alternate_on === "1",
-    cursorVisible: f.cursor_flag === "1",
-    insertMode: f.insert_flag === "1",
-    applicationCursorKeys: f.keypad_cursor_flag === "1",
-    applicationKeypad: f.keypad_flag === "1",
-    autowrap: f.wrap_flag === "1",
-    originMode: f.origin_flag === "1",
+    pid: f.pane_pid,
+    historySize: f.history_size,
+    alternateScreen: f.alternate_on,
+    cursorVisible: f.cursor_flag,
+    insertMode: f.insert_flag,
+    applicationCursorKeys: f.keypad_cursor_flag,
+    applicationKeypad: f.keypad_flag,
+    autowrap: f.wrap_flag,
+    originMode: f.origin_flag,
     scrollRegion,
   };
 }

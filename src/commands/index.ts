@@ -47,17 +47,18 @@ import {
   newWindow as encodeNewWindow,
   newEmptyWindow as encodeNewEmptyWindow,
   respawnPane as encodeRespawnPane,
+  displayMessageServerPid,
 } from "../protocol/encoder.js";
 import {
-  WINDOW_RECORD,
-  PANE_RECORD,
-  SESSION_RECORD,
-  type RecordFormat,
-  parseRecordReply,
+  parseListReply,
   parseNewWindowReply,
   parsePaneCwdReply,
+  parsePaneRecordLine,
+  parseSessionRecordLine,
+  parseWindowRecordLine,
 } from "../pane-output.js";
 import { latin1ToBytes } from "../protocol/byte-codec.js";
+import { parseUint } from "../protocol/uint.js";
 import {
   type TmuxVersion,
   REQUEST_REPORT_MIN_VERSION,
@@ -86,28 +87,28 @@ export type { NewWindowPlacement, PaneProcess, SplitOptions };
 async function listRecords<T>(
   client: TmuxConnection,
   command: string,
-  format: RecordFormat<T>,
+  parseLine: (line: string) => T | null,
 ): Promise<readonly T[]> {
   const response = await client.execute(command);
-  return parseRecordReply(command, response.output, format);
+  return parseListReply(command, response.output, parseLine);
 }
 
 export function listWindows(
   client: TmuxConnection,
 ): Promise<readonly WindowRecord[]> {
-  return listRecords(client, listWindowsCommand(), WINDOW_RECORD);
+  return listRecords(client, listWindowsCommand(), parseWindowRecordLine);
 }
 
 export function listPanes(
   client: TmuxConnection,
 ): Promise<readonly PaneRecord[]> {
-  return listRecords(client, listPanesCommand(), PANE_RECORD);
+  return listRecords(client, listPanesCommand(), parsePaneRecordLine);
 }
 
 export function listSessions(
   client: TmuxConnection,
 ): Promise<readonly SessionRecord[]> {
-  return listRecords(client, listSessionsCommand(), SESSION_RECORD);
+  return listRecords(client, listSessionsCommand(), parseSessionRecordLine);
 }
 
 // [LAW:one-source-of-truth] `response.output` is already one latin1-container
@@ -168,8 +169,8 @@ async function createWindow(
  * (`can't find session: $9`). Rejects with `RangeError`, nothing sent, for a
  * value tmux would honor somewhere other than asked: a `cwd` that is not
  * absolute, an empty `command`, an environment name that is empty or holds
- * `=`, a newline or NUL in any of them. The error names the field and never
- * quotes an `environment` value.
+ * `=`, a NUL in any of them. The error names the field and never quotes an
+ * `environment` value. A newline in any of them reaches tmux as written.
  *
  * tmux does not refuse a command that cannot run: the ids come back and the
  * window closes when the shell exits. {@link newEmptyWindow} is how to keep
@@ -424,18 +425,54 @@ export async function getOwnClient(client: TmuxConnection): Promise<OwnClient> {
   return parseOwnClientLine(response.output);
 }
 
-// [LAW:single-enforcer] The one probe-then-reject for commands newer than the
-// library's 3.2 floor: the live version is checked before the command is sent,
-// so a caller on old tmux gets a typed, version-named precondition failure
-// instead of whatever that tmux does with the command.
+/** The server's own pid, from `#{pid}`. */
+export async function getServerPid(client: TmuxConnection): Promise<number> {
+  const response = await client.execute(displayMessageServerPid());
+  const pid =
+    response.output.length === 1 ? parseUint(response.output[0]) : undefined;
+  if (pid === undefined) {
+    throw new TmuxReplyFormatError(displayMessageServerPid(), response.output);
+  }
+  return pid;
+}
+
+/** The live version, when it meets a floor, or the shortfall. */
+export type TmuxVersionCheck =
+  | { readonly kind: "meets"; readonly version: TmuxVersion }
+  | {
+      readonly kind: "short";
+      readonly required: TmuxVersion;
+      readonly actual: TmuxVersion;
+    };
+
+// [LAW:single-enforcer] The one check of the live version against a floor
+// newer than the library's 3.2: a command gated on it, and the `./mobx` model,
+// both read the outcome here.
+export async function checkTmuxVersion(
+  client: TmuxConnection,
+  required: TmuxVersion,
+): Promise<TmuxVersionCheck> {
+  const version = await queryTmuxVersion(client);
+  return meetsTmuxVersion(version, required)
+    ? { kind: "meets", version }
+    : { kind: "short", required, actual: version };
+}
+
+// The live version is checked before a gated command is sent, so a caller on
+// old tmux gets a typed, version-named precondition failure instead of
+// whatever that tmux does with the command.
 async function requireTmuxVersion(
   client: TmuxConnection,
   feature: string,
   required: TmuxVersion,
 ): Promise<void> {
-  const version = await queryTmuxVersion(client);
-  if (!meetsTmuxVersion(version, required)) {
-    throw new UnsupportedTmuxVersionError(feature, required, version);
+  const check = await checkTmuxVersion(client, required);
+  if (check.kind === "short") {
+    throw new UnsupportedTmuxVersionError(
+      feature,
+      check.required,
+      check.actual,
+    );
   }
 }
 

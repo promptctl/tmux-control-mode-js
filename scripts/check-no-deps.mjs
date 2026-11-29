@@ -5,8 +5,9 @@
 //   platform (Node standard library, or the DOM in window-terminal).
 // - "peerDependencies" is exactly EXPECTED_PEERS, each `optional: true` in
 //   "peerDependenciesMeta". The peers serve opt-in subpaths (xterm.js for the
-//   window-terminal renderer, React for its React shell); a consumer of any
-//   other subpath must not be asked to install them. Adding a peer is a
+//   window-terminal renderer, React for its React shell, MobX and
+//   @xterm/headless for ./mobx); a consumer of any other subpath must not be
+//   asked to install them. Adding a peer is a
 //   release decision, so it must edit EXPECTED_PEERS here.
 // - "peerDependenciesMeta" names no package that is not a peer.
 // - Every peer is also a devDependency, so this repo builds and tests against
@@ -20,7 +21,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-const EXPECTED_PEERS = ["@xterm/xterm", "react"];
+const EXPECTED_PEERS = ["@xterm/headless", "@xterm/xterm", "mobx", "react"];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"));

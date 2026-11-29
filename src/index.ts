@@ -39,6 +39,7 @@ export {
   PANE_CWD_MIN_VERSION,
   EMPTY_WINDOW_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
+  CLIENT_LOOP_MIN_VERSION,
   missingCwdFallback,
   parseTmuxVersion,
   meetsTmuxVersion,
@@ -51,6 +52,7 @@ export type {
   NewWindowResult,
   PaneGeometry,
   PaneProcessState,
+  PaneProcessStatus,
   PaneRecord,
   SessionRecord,
   TmuxMessage,
@@ -137,6 +139,8 @@ export {
   requestReport,
   queryClipboard,
   queryTmuxVersion,
+  checkTmuxVersion,
+  getServerPid,
   capturePane,
   newWindow,
   newEmptyWindow,
@@ -147,6 +151,7 @@ export {
 export type {
   NewWindowPlacement,
   OwnClient,
+  TmuxVersionCheck,
   PaneProcess,
 } from "./commands/index.js";
 export { watchServerArgs, watchServerOptions } from "./watch-server.js";

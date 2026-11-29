@@ -1,0 +1,332 @@
+// src/mobx/server.ts
+// The model of one tmux server: a watcher connection, the feeds it holds
+// open while something observes them, and the entities they report.
+
+import { computed, observable, runInAction, type IComputedValue } from "mobx";
+import { TmuxClient } from "../client.js";
+import type { TmuxVersion } from "../tmux-compat.js";
+import { spawnTmux, type SpawnOptions } from "../transport/index.js";
+import { watchServerArgs, watchServerOptions } from "../watch-server.js";
+import type {
+  Client,
+  Model,
+  Pane,
+  PaneContent,
+  Session,
+  Window,
+} from "./entities.js";
+import {
+  clientKey,
+  type Fields,
+  type ListedClients,
+  type Listing,
+} from "./feeds.js";
+import { readFocus, sameFocus, type Focus } from "./focus.js";
+import {
+  advance,
+  connectionOf,
+  readStartup,
+  type ClosedConnection,
+  type Lifecycle,
+  type ServerConnection,
+  type Settled,
+} from "./lifecycle.js";
+import { listen } from "./notifications.js";
+import { Reconciler, type Held } from "./reconcile.js";
+import type { Owner } from "./records.js";
+import { Registry } from "./registry.js";
+import type { ScreenHost } from "./screen.js";
+import { Seam } from "./seam.js";
+import type { VariableName } from "./variable.js";
+
+export type { Focus } from "./focus.js";
+export type { Held } from "./reconcile.js";
+
+/** Where the watcher connects, as `spawnTmux` and `watchServerArgs` take it. */
+export interface WatchServerModelOptions extends SpawnOptions {
+  /** The session the watcher attaches to; see `watchServerArgs`. */
+  readonly targetSession?: string;
+}
+
+/**
+ * A tmux server, as MobX observables. A value costs tmux something only
+ * while something observes it, and is undefined until tmux reports it and
+ * once the model closes.
+ */
+export interface TmuxServer {
+  /** The model's connection, on which any command can be sent to tmux. */
+  readonly client: TmuxClient;
+  readonly connection: ServerConnection;
+  /** The tmux server's pid. */
+  readonly pid: number | undefined;
+  readonly version: TmuxVersion | undefined;
+  /** The session the model's own client is attached to. */
+  readonly ownSession: Session | undefined;
+  readonly sessions: readonly Session[] | undefined;
+  readonly windows: readonly Window[] | undefined;
+  readonly panes: readonly Pane[] | undefined;
+  /** Every client but the model's own. */
+  readonly clients: readonly Client[] | undefined;
+  session(id: number): Session | undefined;
+  window(id: number): Window | undefined;
+  pane(id: number): Pane | undefined;
+  /** Who is looking at the server, and at which pane. */
+  readonly focus: Focus | undefined;
+  /** Every pane a client on a terminal shows. */
+  readonly panesOnScreen: readonly Pane[] | undefined;
+  /** What the model holds open on the server. */
+  readonly held: Held;
+  /** The model's failures, by source, each until that source next succeeds. */
+  readonly failures: ReadonlyMap<string, Error>;
+  dispose(): void;
+}
+
+/** Watch the tmux server `options` names, as a model of it. */
+export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
+  const { targetSession, ...spawn } = options;
+  const transport = spawnTmux(watchServerArgs(targetSession), spawn);
+  return new ServerModel(new TmuxClient(transport, watchServerOptions));
+}
+
+/**
+ * The model: its lifecycle, its entities, and the events that write them.
+ */
+// [LAW:decomposition] Each part has its own home: the lifecycle
+//   (lifecycle.ts), a feed's subscription (feed.ts), the reconcile and its
+//   ledger (reconcile.ts), the entities (registry.ts), the focus rule
+//   (focus.ts), the events (notifications.ts) and the screens' connection
+//   (seam.ts). This class joins them, and its public face is the TmuxServer
+//   interface alone.
+export class ServerModel implements TmuxServer, Model, ScreenHost {
+  // [LAW:single-enforcer] The one lifecycle: `enter` alone moves it.
+  private readonly lifecycle = observable.box<Lifecycle>(
+    { phase: "starting" },
+    { deep: false },
+  );
+  private readonly ownSessionId = observable.box<number | undefined>(undefined);
+  private readonly registry: Registry;
+  private readonly reconciler: Reconciler;
+  private readonly focusValue: IComputedValue<Focus | undefined>;
+  private readonly unlisten: () => void;
+
+  constructor(readonly client: TmuxClient) {
+    const seam = new Seam(client);
+    this.registry = new Registry(this, this, seam);
+    this.reconciler = new Reconciler(client, seam, this.registry, this);
+    this.focusValue = computed(() => this.readFocus(), { equals: sameFocus });
+    this.unlisten = listen(client, {
+      connection: (state) => {
+        if (state.status === "closed") this.close(state);
+      },
+      ownSession: (sessionId) => this.ownSessionId.set(sessionId),
+      report: (name, value) => this.reconciler.report(name, value),
+      listing: this.reconciler.listing,
+      clients: this.reconciler.clients,
+      windowNames: this.reconciler.fields.windowName,
+    });
+    void this.start();
+  }
+
+  // -------------------------------------------------------------------------
+  // The server
+  // -------------------------------------------------------------------------
+
+  get connection(): ServerConnection {
+    return connectionOf(this.lifecycle.get());
+  }
+
+  get pid(): number | undefined {
+    const lifecycle = this.lifecycle.get();
+    return lifecycle.phase === "live" ? lifecycle.startup.pid : undefined;
+  }
+
+  get version(): TmuxVersion | undefined {
+    const lifecycle = this.lifecycle.get();
+    return lifecycle.phase === "live" ? lifecycle.startup.version : undefined;
+  }
+
+  get ownSession(): Session | undefined {
+    const id = this.ownSessionId.get();
+    return id === undefined ? undefined : this.session(id);
+  }
+
+  get sessions(): readonly Session[] | undefined {
+    const listing = this.listing;
+    return (
+      listing &&
+      [...listing.sessions.keys()].map((id) => this.registry.session(id))
+    );
+  }
+
+  get windows(): readonly Window[] | undefined {
+    const listing = this.listing;
+    return (
+      listing &&
+      [...listing.windows.keys()].map((id) => this.registry.window(id))
+    );
+  }
+
+  get panes(): readonly Pane[] | undefined {
+    const listing = this.listing;
+    return (
+      listing && [...listing.panes.keys()].map((id) => this.registry.pane(id))
+    );
+  }
+
+  get clients(): readonly Client[] | undefined {
+    const lifecycle = this.lifecycle.get();
+    const listed = this.listedClients;
+    if (lifecycle.phase !== "live" || listed === undefined) return undefined;
+    const own = clientKey({ kind: "control", ...lifecycle.startup.own });
+    return [...listed]
+      .filter(([key]) => key !== own)
+      .map(([, client]) => this.registry.client(client));
+  }
+
+  session(id: number): Session | undefined {
+    return this.listing?.sessions.has(id)
+      ? this.registry.session(id)
+      : undefined;
+  }
+
+  window(id: number): Window | undefined {
+    return this.listing?.windows.has(id) ? this.registry.window(id) : undefined;
+  }
+
+  pane(id: number): Pane | undefined {
+    return this.listing?.panes.has(id) ? this.registry.pane(id) : undefined;
+  }
+
+  get focus(): Focus | undefined {
+    return this.focusValue.get();
+  }
+
+  get panesOnScreen(): readonly Pane[] | undefined {
+    const clients = this.clients;
+    if (this.listing === undefined || clients === undefined) return undefined;
+    // Every client's panes are read before any is judged (see visiblePanes).
+    const shown = clients.flatMap((client) =>
+      client.kind === "terminal" ? [client.visiblePanes] : [],
+    );
+    const panes = new Set<Pane>();
+    for (const visible of shown) {
+      if (visible === undefined) return undefined;
+      for (const { pane } of visible) panes.add(pane);
+    }
+    return [...panes];
+  }
+
+  get held(): Held {
+    return this.reconciler.held;
+  }
+
+  get failures(): ReadonlyMap<string, Error> {
+    return this.reconciler.failures;
+  }
+
+  /** Close the model's connection; tmux drops all it held for it. */
+  dispose(): void {
+    this.close({ status: "closed", reason: "disposed" });
+    this.client.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // Model: what the entities read
+  // -------------------------------------------------------------------------
+
+  get listing(): Listing | undefined {
+    return this.reconciler.listing.get(0);
+  }
+
+  get listedClients(): ListedClients | undefined {
+    return this.reconciler.clients.get(0);
+  }
+
+  get fields(): Fields {
+    return this.reconciler.fields;
+  }
+
+  variable(owner: Owner, name: VariableName, id: number): string | undefined {
+    return this.reconciler.variable(owner, name, id);
+  }
+
+  sessionOf(id: number): Session {
+    return this.registry.session(id);
+  }
+
+  windowOf(id: number): Window {
+    return this.registry.window(id);
+  }
+
+  paneOf(id: number): Pane {
+    return this.registry.pane(id);
+  }
+
+  content(paneId: number): PaneContent | undefined {
+    return this.shows(paneId) ? this.registry.content(paneId) : undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // What the reconcile and the screens ask of the model
+  // -------------------------------------------------------------------------
+
+  get live(): boolean {
+    return this.lifecycle.get().phase === "live";
+  }
+
+  /** tmux sends a control client the output of panes in its session's windows. */
+  shows(paneId: number): boolean {
+    const own = this.ownSessionId.get();
+    const listing = this.listing;
+    const windowId = listing?.panes.get(paneId);
+    const window =
+      windowId === undefined ? undefined : listing?.windows.get(windowId);
+    return (
+      own !== undefined &&
+      window !== undefined &&
+      window.sessionIds.includes(own)
+    );
+  }
+
+  schedule(): void {
+    this.reconciler.schedule();
+  }
+
+  private readFocus(): Focus | undefined {
+    // The listing is read with the clients, before either is judged, so one
+    // report of each brings the focused pane (see visiblePanes).
+    const clients = this.clients;
+    if (this.listing === undefined || clients === undefined) return undefined;
+    return readFocus(clients);
+  }
+
+  // -------------------------------------------------------------------------
+  // The lifecycle
+  // -------------------------------------------------------------------------
+
+  private async start(): Promise<void> {
+    const next = await readStartup(this.client);
+    this.enter(next);
+    // A model that closes at startup ends its connection, as `dispose` does.
+    if (next.phase === "closed") this.client.close();
+  }
+
+  private close(connection: ClosedConnection): void {
+    this.enter({ phase: "closed", connection });
+  }
+
+  // Every value read while starting observed the lifecycle, so each reads
+  // again once live, and what it observes is opened. A closed model draws
+  // nothing and reads every value as undefined.
+  private enter(to: Settled): void {
+    const from = this.lifecycle.get();
+    const next = advance(from, to);
+    if (next === from) return;
+    const closing = next.phase === "closed";
+    runInAction(() => {
+      this.lifecycle.set(next);
+      if (closing) for (const screen of this.registry.screens()) screen.stop();
+    });
+    if (closing) this.unlisten();
+  }
+}

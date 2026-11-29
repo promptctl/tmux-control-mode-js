@@ -333,6 +333,19 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
     await expect(late).rejects.toMatchObject({ reason });
   });
 
+  it("keeps every line written before tmux refuses its start, in order", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const exits = vi.fn();
+    client.on("exit", exits);
+    const pending = client.execute("list-sessions");
+    t.feed("first line\n\nsecond line\n%exit\n");
+    t.triggerClose("exit 1");
+    const reason = "first line\nsecond line";
+    expect(exits).toHaveBeenCalledWith({ type: "exit", reason });
+    await expect(pending).rejects.toMatchObject({ reason });
+  });
+
   it("a command issued before the startup reply gets its own reply, not the startup one", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);
@@ -349,6 +362,20 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
 // runs for the client and marks with flags 1 the ones that answer a line the
 // client wrote. A block marked 0 used to take the oldest caller's entry, so
 // every reply after it went to the wrong caller.
+describe("TmuxClient — a line outside any block once ready is an 'unguarded-line'", () => {
+  it("announces each such line, empty or not, and none written before the startup reply", () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const lines: string[] = [];
+    client.on("unguarded-line", (ev) => lines.push(ev.line));
+
+    t.feed("Last login: Fri\n" + STARTUP_GREETING);
+    t.feed("'false' returned 1\n\nx\r\n");
+
+    expect(lines).toEqual(["'false' returned 1", "", "x"]);
+  });
+});
+
 describe("TmuxClient — a reply to a command no caller wrote is an 'unsolicited-response'", () => {
   function connect(): {
     t: FakeTransport;
@@ -1114,6 +1141,21 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
       status: "closed",
       reason: "transport-error",
     });
+  });
+
+  it("announces nothing tmux writes after a reply that ended the connection", () => {
+    const { t, client } = ready();
+    const heard = vi.fn();
+    client.on("*", heard);
+
+    t.feed(block(1, "end", ["stray"]) + "'false' returned 1\n%window-add @7\n");
+
+    expect(heard.mock.calls.map(([ev]) => ev.type)).toEqual([
+      "begin",
+      "end",
+      "exit",
+      "connection-state",
+    ]);
   });
 
   it("a parse error naming the sentinel without a line number is that line's own failure", async () => {

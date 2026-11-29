@@ -337,3 +337,7 @@ export const isConnectionGone = (err: unknown): boolean =>
 export const isAlreadyUnsubscribed = (err: unknown): boolean =>
   isConnectionGone(err) ||
   (err instanceof BridgeError && err.code === "BRIDGE_UNKNOWN_SUBSCRIPTION");
+
+/** A rejection or a throw as an Error: itself when it is one. */
+export const asError = (value: unknown): Error =>
+  value instanceof Error ? value : new Error(String(value));

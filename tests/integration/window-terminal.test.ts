@@ -31,7 +31,10 @@ import type {
   WindowTerminalState,
   WindowView,
 } from "../../src/window-terminal/engine/window-model.js";
-import { PANE_META_FORMAT } from "../../src/window-terminal/engine/bootstrap.js";
+import {
+  PANE_META_FORMAT,
+  parsePaneMeta,
+} from "../../src/window-terminal/engine/bootstrap.js";
 import type { PaneId, WindowId } from "../../src/window-terminal/ids.js";
 import { ClientSizeDeclarer } from "../../src/window-terminal/sizing/client-size.js";
 
@@ -264,11 +267,11 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
       "#{pane_id}",
       "cat",
     ]) as PaneId;
-    // tmux's first size report for the pane, which a stream takes again on
-    // when it differs from the picture.
+    // tmux's first report of the pane's size and process, which a stream
+    // takes again on when it differs from the picture.
     let reported = false;
     c.on("subscription-changed", (ev) => {
-      if (`%${ev.paneId}` === added && /^\d+;\d+$/.test(ev.value)) {
+      if (`%${ev.paneId}` === added && /^\d+\t\d+\t\d*\t$/.test(ev.value)) {
         reported = true;
       }
     });
@@ -368,14 +371,21 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
     // the same over any value; a pane option stands in for the command.
     q(socket, ["set-option", "-p", "-t", pane, "@hostile", "x\n%exit"]);
     q(socket, ["select-pane", "-t", pane, "-T", "t"]);
-    expect(PANE_META_FORMAT).toContain(":pane_current_command}");
+    expect(PANE_META_FORMAT).toContain("#{pane_current_command}");
     const format = PANE_META_FORMAT.replace(
-      ":pane_current_command}",
-      ":@hostile}",
+      "#{pane_current_command}",
+      "#{@hostile}",
     );
-    expect(q(socket, ["display-message", "-p", "-t", pane, format])).toBe(
-      "t\tx?%exit",
-    );
+    // The `|` keeps the record's last tab from being trimmed off the reply.
+    const reply = q(socket, [
+      "display-message",
+      "-p",
+      "-t",
+      pane,
+      `${format}|`,
+    ]).slice(0, -1);
+    expect(reply).toBe("t\tx\\n%exit\t");
+    expect(parsePaneMeta(reply)).toEqual({ title: "t", command: "x?%exit" });
 
     // A dead pane has no command, as the bootstrap's snapshot reads it.
     q(socket, ["set-option", "-w", "-t", window, "remain-on-exit", "on"]);
@@ -396,9 +406,8 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
     );
     q(socket, ["set-option", "-p", "-t", dead, "@hostile", "x"]);
     q(socket, ["select-pane", "-t", dead, "-T", "t"]);
-    // The `|` keeps the empty command from being trimmed off the reply.
     expect(q(socket, ["display-message", "-p", "-t", dead, `${format}|`])).toBe(
-      "t\t|",
+      "t\t\t|",
     );
   });
 

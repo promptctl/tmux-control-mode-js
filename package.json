@@ -31,6 +31,10 @@
       "types": "./dist/keymap/index.d.ts",
       "default": "./dist/keymap/index.js"
     },
+    "./mobx": {
+      "types": "./dist/mobx/index.d.ts",
+      "default": "./dist/mobx/index.js"
+    },
     "./mock": {
       "types": "./dist/mock/index.d.ts",
       "default": "./dist/mock/index.js"
@@ -96,11 +100,19 @@
     "node": ">=20"
   },
   "peerDependencies": {
+    "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
+    "mobx": "^7.0.0",
     "react": ">=18 <20"
   },
   "peerDependenciesMeta": {
+    "@xterm/headless": {
+      "optional": true
+    },
     "@xterm/xterm": {
+      "optional": true
+    },
+    "mobx": {
       "optional": true
     },
     "react": {
@@ -155,6 +167,7 @@
     "globals": "^17.14.0",
     "happy-dom": "^20.9.0",
     "jiti": "^2.6.1",
+    "mobx": "^7.1.8",
     "prettier": "^3.8.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
