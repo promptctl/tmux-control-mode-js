@@ -74,6 +74,13 @@ All notable changes to this project are documented here. Format follows
 
 - `Outcome` is exported from `./browser`, as from the root entry.
 
+- `./mobx`: a tmux server as MobX observables (`watchServer()`). Sessions,
+  windows, panes and clients, the focused pane and where its client shows
+  it, the panes on screen, each pane's mode, title, command, path, pid, tty,
+  exit and cursor, any format variable, and a pane's screen as text with
+  where a string is on it. A value is read from tmux only while observed.
+  Needs the optional peers `mobx` 7 and `@xterm/headless` 6, and tmux 3.4.
+
 ### Fixed
 
 - A window terminal draws a pane again after `respawn-pane`. tmux clears a

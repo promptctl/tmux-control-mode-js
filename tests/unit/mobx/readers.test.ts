@@ -1,0 +1,301 @@
+// tests/unit/mobx/readers.test.ts
+// What the model reads from tmux's reports, where a client shows a pane, and
+// which client is looked at — tmux-reactive-51u.s60.
+
+import { describe, expect, it } from "vitest";
+import { readRecords } from "../../../src/mobx/feed.js";
+import {
+  CLIENTS,
+  CURSOR,
+  fieldSpec,
+  PID,
+  PROCESS,
+  readListing,
+  STATUS_LINES,
+  TITLE,
+} from "../../../src/mobx/feeds.js";
+import { choose } from "../../../src/mobx/focus.js";
+import { onScreen, placement } from "../../../src/mobx/placement.js";
+import { parseVariableName } from "../../../src/mobx/variable.js";
+
+// A report as tmux writes it: every field followed by a tab.
+const report = (...fields: (string | number)[]): string =>
+  fields.map((field) => `${field}\t`).join("");
+
+describe("readListing", () => {
+  it("reads sessions, their windows in order and each window's panes", () => {
+    const listing = readListing(
+      report(
+        ...["S", 0, "main"],
+        ...["W", 0, 0, 0],
+        ...["P", 0, 0, "P", 1, 1],
+        ...["W", 2, 1, 1],
+        ...["P", 2, 1],
+      ),
+    );
+    expect(listing?.sessions.get(0)).toEqual({
+      name: "main",
+      links: [
+        { index: 0, windowId: 0 },
+        { index: 1, windowId: 2 },
+      ],
+      currentWindowId: 2,
+    });
+    expect(listing?.windows.get(0)).toEqual({
+      paneIds: [0, 1],
+      activePaneId: 1,
+      sessionIds: [0],
+    });
+    expect([...(listing?.panes ?? [])]).toEqual([
+      [0, 0],
+      [1, 0],
+      [2, 2],
+    ]);
+  });
+
+  it("reads a window linked into two sessions once, with both sessions", () => {
+    const listing = readListing(
+      report(
+        ...["S", 0, "a", "W", 5, 0, 1, "P", 7, 1],
+        ...["S", 1, "b", "W", 5, 3, 1, "P", 7, 1],
+      ),
+    );
+    expect(listing?.windows.get(5)).toEqual({
+      paneIds: [7],
+      activePaneId: 7,
+      sessionIds: [0, 1],
+    });
+    expect(listing?.sessions.get(1)?.links).toEqual([
+      { index: 3, windowId: 5 },
+    ]);
+  });
+
+  it("decodes a session name tmux escaped", () => {
+    const listing = readListing(
+      report("S", 0, "tab\\there", "W", 0, 0, 1, "P", 0, 1),
+    );
+    expect(listing?.sessions.get(0)?.name).toBe("tab\there");
+  });
+
+  it.each([
+    ["a record of an unknown kind", report("X", 0)],
+    ["a record short of fields", report("S", 0, "a", "W", 0, 0)],
+    ["a window before any session", report("W", 0, 0, 1, "P", 0, 1)],
+    [
+      "a session with no current window",
+      report("S", 0, "a", "W", 0, 0, 0, "P", 0, 1),
+    ],
+    [
+      "a window with no active pane",
+      report("S", 0, "a", "W", 0, 0, 1, "P", 0, 0),
+    ],
+    ["a value not ending in a tab", "S\t0\ta"],
+  ])("reads nothing from %s", (_, value) => {
+    expect(readListing(value)).toBeUndefined();
+  });
+});
+
+describe("the clients report", () => {
+  const clients = (value: string) => CLIENTS.read(value)?.get(0);
+
+  it("lists a client on a terminal with its size and view offset", () => {
+    const listed = clients(
+      report(
+        41,
+        "/dev/ttys3",
+        "/dev/ttys3",
+        "attached,focused,UTF-8",
+        2,
+        120,
+        40,
+        0,
+        5,
+      ),
+    );
+    expect(listed?.get(41)).toEqual({
+      kind: "terminal",
+      name: "/dev/ttys3",
+      pid: 41,
+      tty: "/dev/ttys3",
+      flags: ["attached", "focused", "UTF-8"],
+      sessionId: 2,
+      width: 120,
+      height: 40,
+      offsetX: 0,
+      offsetY: 5,
+    });
+  });
+
+  it("reads an empty offset, for a window that fits, as 0", () => {
+    const listed = clients(report(41, "c", "t", "attached", 0, 80, 24, "", ""));
+    expect(listed?.get(41)).toMatchObject({ offsetX: 0, offsetY: 0 });
+  });
+
+  it("lists a control client, whose height tmux leaves empty, without a size", () => {
+    const listed = clients(
+      report(
+        9,
+        "client-9",
+        "",
+        "attached,control-mode,UTF-8",
+        0,
+        80,
+        "",
+        "",
+        "",
+      ),
+    );
+    expect(listed?.get(9)).toEqual({
+      kind: "control",
+      name: "client-9",
+      pid: 9,
+      tty: "",
+      flags: ["attached", "control-mode", "UTF-8"],
+      sessionId: 0,
+    });
+  });
+
+  it("reads nothing when a client on a terminal has no height", () => {
+    expect(
+      clients(report(41, "c", "t", "attached", 0, 80, "", "", "")),
+    ).toBeUndefined();
+  });
+});
+
+describe("field groups", () => {
+  it("read a value per id, the first record of an id winning", () => {
+    const values = fieldSpec(TITLE).read(
+      report(3, "vim", 4, "zsh", 3, "again"),
+    );
+    expect([...(values ?? [])]).toEqual([
+      [3, "vim"],
+      [4, "zsh"],
+    ]);
+  });
+
+  it("read nothing when any record is unreadable", () => {
+    expect(
+      fieldSpec(CURSOR).read(report(0, 1, 2, 1, 1, "x", 0, 1)),
+    ).toBeUndefined();
+  });
+
+  it("read a dead pane's exit status or signal", () => {
+    const read = (dead: number, status: string, signal: string) =>
+      fieldSpec(PROCESS)
+        .read(report(0, dead, status, signal))
+        ?.get(0);
+    expect(read(0, "", "")).toEqual({ state: "running" });
+    expect(read(1, "3", "")).toEqual({
+      state: "dead",
+      exit: { kind: "status", status: 3 },
+    });
+    expect(read(1, "", "kill")).toEqual({
+      state: "dead",
+      exit: { kind: "signal", signal: "kill" },
+    });
+    expect(read(1, "", "")).toEqual({ state: "dead", exit: undefined });
+  });
+
+  it("read a pane with no process as a null pid", () => {
+    expect(fieldSpec(PID).read(report(0, ""))?.get(0)).toBeNull();
+  });
+
+  it("read the status option as a number of lines", () => {
+    const read = (status: string, position: string) =>
+      fieldSpec(STATUS_LINES)
+        .read(report(0, status, position))
+        ?.get(0);
+    expect(read("on", "bottom")).toEqual({ lines: 1, top: false });
+    expect(read("off", "top")).toEqual({ lines: 0, top: true });
+    expect(read("3", "top")).toEqual({ lines: 3, top: true });
+    expect(read("on", "middle")).toBeUndefined();
+  });
+});
+
+describe("readRecords", () => {
+  it("reads an empty report as no values", () => {
+    expect(readRecords("", 1, (f) => f[0])?.size).toBe(0);
+  });
+});
+
+describe("placement", () => {
+  const view = {
+    width: 80,
+    height: 24,
+    offsetX: 0,
+    offsetY: 0,
+    status: { lines: 1, top: false },
+  };
+
+  it("places a pane at its place in the window, below status lines at the top", () => {
+    const pane = { x: 41, y: 3, width: 39, height: 10 };
+    expect(placement(view, pane)).toEqual({ row: 3, column: 41 });
+    expect(
+      placement({ ...view, status: { lines: 2, top: true } }, pane),
+    ).toEqual({
+      row: 5,
+      column: 41,
+    });
+  });
+
+  it("places a pane relative to the client's view of a larger window", () => {
+    const pane = { x: 100, y: 30, width: 20, height: 10 };
+    expect(placement({ ...view, offsetX: 90, offsetY: 25 }, pane)).toEqual({
+      row: 5,
+      column: 10,
+    });
+  });
+
+  it("counts a pane on screen while any of it is inside the view", () => {
+    const larger = { ...view, offsetX: 90, offsetY: 0 };
+    expect(onScreen(larger, { x: 0, y: 0, width: 80, height: 23 })).toBe(false);
+    expect(onScreen(larger, { x: 81, y: 0, width: 20, height: 23 })).toBe(true);
+    expect(onScreen(view, { x: 0, y: 23, width: 80, height: 5 })).toBe(false);
+  });
+});
+
+describe("choose", () => {
+  const activity = new Map([
+    ["a", 100],
+    ["b", 200],
+    ["c", 200],
+  ]);
+  const lastInput = (client: string) => activity.get(client);
+
+  it("is none with no client flagged", () => {
+    expect(choose([], lastInput)).toEqual({ kind: "none" });
+  });
+
+  it("is the one flagged client, whatever its activity", () => {
+    expect(choose(["z"], lastInput)).toEqual({ kind: "one", client: "z" });
+  });
+
+  it("is the flagged client with the latest input", () => {
+    expect(choose(["a", "b"], lastInput)).toEqual({ kind: "one", client: "b" });
+  });
+
+  it("is ambiguous between flagged clients with input at the same time", () => {
+    expect(choose(["a", "b", "c"], lastInput)).toEqual({
+      kind: "ambiguous",
+      clients: ["b", "c"],
+    });
+  });
+
+  it("is unknown while a flagged client's activity is unreported", () => {
+    expect(choose(["a", "z"], lastInput)).toBeUndefined();
+  });
+});
+
+describe("parseVariableName", () => {
+  it("takes a format variable or user option name", () => {
+    expect(parseVariableName("@my-option")).toBe("@my-option");
+    expect(parseVariableName("pane_in_mode")).toBe("pane_in_mode");
+  });
+
+  it.each(["", "#{pane_id}", "a,b", "a:b", "@", "x}"])(
+    "refuses %j, which is not a name",
+    (name) => {
+      expect(() => parseVariableName(name)).toThrow(RangeError);
+    },
+  );
+});

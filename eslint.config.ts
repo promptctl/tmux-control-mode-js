@@ -19,7 +19,8 @@ const hotPath = {
 
 const REACT_ONLY = "Only src/window-terminal/react/** may import React.";
 const XTERM_ONLY =
-  "Only src/window-terminal/render/** and react/** may import xterm.js.";
+  "Only src/window-terminal/render/** and react/** may import xterm.js, and src/mobx/** @xterm/headless.";
+const MOBX_ONLY = "Only src/mobx/** may import MobX.";
 
 export default tseslint.config(
   eslint.configs.recommended,
@@ -47,10 +48,16 @@ export default tseslint.config(
   // engine/render/sizing `.d.ts` can reach `react` and a consumer without
   // React still typechecks. Backstop to the separate react tsconfig project.
   // Likewise only window-terminal's render/ and react/ may import xterm.js, so
-  // `.`, every other subpath and the window engine never need the peer.
+  // `.`, every other subpath and the window engine never need the peer. Only
+  // src/mobx may import MobX, and of xterm.js only @xterm/headless, so `./mobx`
+  // is the one subpath that needs those two peers.
   {
     files: ["src/**"],
-    ignores: ["src/window-terminal/react/**", "src/window-terminal/render/**"],
+    ignores: [
+      "src/window-terminal/react/**",
+      "src/window-terminal/render/**",
+      "src/mobx/**",
+    ],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -58,10 +65,12 @@ export default tseslint.config(
           paths: [
             { name: "react", message: REACT_ONLY },
             { name: "react-dom", message: REACT_ONLY },
+            { name: "mobx", message: MOBX_ONLY },
           ],
           patterns: [
             { group: ["react/*", "react-dom/*"], message: REACT_ONLY },
             { group: ["@xterm/*"], message: XTERM_ONLY },
+            { group: ["mobx/*"], message: MOBX_ONLY },
           ],
         },
       ],
@@ -76,9 +85,32 @@ export default tseslint.config(
           paths: [
             { name: "react", message: REACT_ONLY },
             { name: "react-dom", message: REACT_ONLY },
+            { name: "mobx", message: MOBX_ONLY },
           ],
           patterns: [
             { group: ["react/*", "react-dom/*"], message: REACT_ONLY },
+            { group: ["mobx/*"], message: MOBX_ONLY },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["src/mobx/**"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            { name: "react", message: REACT_ONLY },
+            { name: "react-dom", message: REACT_ONLY },
+          ],
+          patterns: [
+            { group: ["react/*", "react-dom/*"], message: REACT_ONLY },
+            {
+              group: ["@xterm/*", "!@xterm/headless"],
+              message: XTERM_ONLY,
+            },
           ],
         },
       ],

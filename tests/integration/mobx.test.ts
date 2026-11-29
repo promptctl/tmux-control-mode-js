@@ -1,0 +1,783 @@
+// tests/integration/mobx.test.ts
+// The `./mobx` model against real tmux: what it reports as the server
+// changes, and what it costs the server — tmux-reactive-51u.s60.
+//
+// [LAW:verifiable-goals] Gated behind TMUX_INTEGRATION=1, as every real-tmux
+// suite. Each test runs its own private server; a client on a terminal is a
+// `tmux attach` running in a pane of a second private server.
+
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { autorun } from "mobx";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { TmuxClient } from "../../src/client.js";
+import { watchServer } from "../../src/mobx/index.js";
+import { ServerModel, type TmuxServer } from "../../src/mobx/server.js";
+import { parseVariableName } from "../../src/mobx/variable.js";
+import type { ChunkPayload } from "../../src/pane-output.js";
+import { spawnTmux } from "../../src/transport/spawn.js";
+import { watchServerArgs, watchServerOptions } from "../../src/watch-server.js";
+import {
+  readUntil,
+  recordingTransport,
+  tmux,
+  uniqueName,
+  uniqueSocket,
+} from "../helpers/integration.js";
+import { killTmuxServer } from "../helpers/reap-test-sockets.js";
+
+const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
+
+// The watcher connects from outside any tmux pane, whatever pane the run sits
+// in: an inherited TMUX_PANE steers a target-less attach.
+const ENV = { ...process.env, TMUX: undefined, TMUX_PANE: undefined };
+
+// tmux checks subscriptions once a second; "within about a second" allows
+// that second and the round trip that follows it.
+const SECOND = 2000;
+// A notification's effect is there as soon as tmux writes it.
+const AT_ONCE = 500;
+// The first reports: startup reads, then a second of tmux's timer per step.
+const STARTUP = 6000;
+
+describe.skipIf(!RUN_INTEGRATION)(
+  "./mobx (real tmux)",
+  { timeout: 30_000 },
+  () => {
+    let inner: string;
+    let outer: string | undefined;
+    let server: TmuxServer | undefined;
+    let sent: string[];
+    const holds: (() => void)[] = [];
+
+    beforeEach(() => {
+      inner = uniqueSocket("mobx");
+      outer = undefined;
+      server = undefined;
+      sent = [];
+    });
+
+    afterEach(() => {
+      for (const stop of holds.splice(0)) stop();
+      server?.dispose();
+      killTmuxServer(inner);
+      if (outer !== undefined) killTmuxServer(outer);
+    });
+
+    const run = (...args: string[]) => tmux(inner, args);
+
+    /** A session of 100×30 running `command` (the shell when none). */
+    const start = (session: string, command?: string) =>
+      run(
+        "new-session",
+        "-d",
+        "-s",
+        session,
+        "-x",
+        "100",
+        "-y",
+        "30",
+        ...(command === undefined ? [] : [command]),
+      );
+
+    // display-message runs its format through strftime, so no `%` can be in it.
+    const paneNumber = (paneId: string) => Number(paneId.slice(1));
+    const paneIdOf = (target: string) =>
+      paneNumber(run("display-message", "-p", "-t", target, "#{pane_id}"));
+
+    /** The model, attached to `session`, with every command it sends recorded. */
+    const watch = (session: string): TmuxServer => {
+      const transport = recordingTransport(
+        spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
+        sent,
+      );
+      server = new ServerModel(new TmuxClient(transport, watchServerOptions));
+      return server;
+    };
+
+    /** Keep `read` observed until the test ends. */
+    const hold = (read: () => unknown) =>
+      holds.push(autorun(() => void read()));
+
+    /** `read`, observed until `done` holds for it, within `ms`. */
+    const until = async <T>(
+      read: () => T,
+      done: (value: T) => boolean,
+      what: string,
+      ms = SECOND,
+    ): Promise<T> => {
+      const stop = autorun(() => void read());
+      try {
+        return await readUntil(read, done, what, ms);
+      } finally {
+        stop();
+      }
+    };
+
+    // An equality holds for a value of any type, so `read`'s type stays its own.
+    const equalTo = (expected: unknown) => (value: unknown) =>
+      isDeepStrictEqual(value, expected);
+
+    const clientNames = () =>
+      run("list-clients", "-F", "#{client_name}").split("\n").filter(Boolean);
+
+    /**
+     * A client on a terminal attached to `session`: a `tmux attach` in a window
+     * of the outer server. Returns the outer pane it runs in and its name.
+     */
+    const attachTerminal = async (session: string) => {
+      const before = clientNames();
+      const attach = `env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t =${session}`;
+      const pane =
+        outer === undefined
+          ? tmux((outer = uniqueSocket("mobx-host")), [
+              "new-session",
+              "-d",
+              "-x",
+              "100",
+              "-y",
+              "30",
+              "-P",
+              "-F",
+              "#{pane_id}",
+              attach,
+            ])
+          : tmux(outer, ["new-window", "-d", "-P", "-F", "#{pane_id}", attach]);
+      const names = await readUntil(
+        clientNames,
+        (now) => now.length > before.length,
+        `a client attached to ${session}`,
+      );
+      const name = names.find((n) => !before.includes(n));
+      if (name === undefined) throw new Error("no new client");
+      return { pane, name };
+    };
+
+    const host = (...args: string[]) => {
+      if (outer === undefined) throw new Error("no outer server");
+      return tmux(outer, args);
+    };
+    // What the terminal sends a tmux client when it gains or loses focus.
+    const focusIn = (pane: string) =>
+      host("send-keys", "-t", pane, "-H", "1b", "5b", "49");
+    const focusOut = (pane: string) =>
+      host("send-keys", "-t", pane, "-H", "1b", "5b", "4f");
+
+    const focused = (model: TmuxServer) => () => {
+      const focus = model.focus;
+      return focus?.kind === "client"
+        ? { client: focus.client.name, pane: focus.paneId }
+        : focus?.kind;
+    };
+
+    const clientPane = (name: string) =>
+      paneNumber(run("display-message", "-p", "-c", name, "#{pane_id}"));
+
+    // ---------------------------------------------------------------------------
+
+    it("tracks sessions, windows and panes as they are made, renamed and closed", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      // tmux renames a window after its program on a timer; off, the command
+      // line's answer holds still while the model's is read.
+      run("set-option", "-gw", "automatic-rename", "off");
+      start(b);
+      const model = watch(a);
+      const shape = () =>
+        model.sessions?.map((session) => ({
+          name: session.name,
+          windows: session.windows?.map(({ index, window }) => ({
+            index,
+            name: window.name,
+            panes: window.panes?.map((pane) => pane.id),
+          })),
+        }));
+      // tmux's own answer, from the command line.
+      const listed = () => {
+        const sessions = new Map<
+          string,
+          Map<number, { name: string; panes: number[] }>
+        >();
+        for (const line of run(
+          "list-panes",
+          "-a",
+          "-F",
+          "#{session_name}\t#{window_index}\t#{window_name}\t#{s/%//:pane_id}",
+        ).split("\n")) {
+          const [session, index, name, pane] = line.split("\t");
+          const windows = sessions.get(session) ?? new Map();
+          sessions.set(session, windows);
+          const window = windows.get(Number(index)) ?? { name, panes: [] };
+          windows.set(Number(index), window);
+          window.panes.push(Number(pane));
+        }
+        return [...sessions].map(([name, windows]) => ({
+          name,
+          windows: [...windows].map(([index, window]) => ({
+            index,
+            ...window,
+          })),
+        }));
+      };
+      hold(shape);
+      await until(shape, equalTo(listed()), "the first listing", STARTUP);
+
+      const changes: [string, () => void][] = [
+        ["a new window", () => run("new-window", "-t", a)],
+        ["a split", () => run("split-window", "-t", a)],
+        ["a renamed window", () => run("rename-window", "-t", a, "renamed")],
+        ["a renamed session", () => run("rename-session", "-t", b, `${b}-2`)],
+        ["a closed pane", () => run("kill-pane", "-t", a)],
+        [
+          "a new session",
+          () => run("new-session", "-d", "-s", uniqueName("c")),
+        ],
+        ["a closed session", () => run("kill-session", "-t", `${b}-2`)],
+      ];
+      for (const [what, change] of changes) {
+        change();
+        await until(shape, equalTo(listed()), what);
+      }
+    });
+
+    it("moves the focused pane on a pane, window and session switch", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      run("split-window", "-h", "-t", a);
+      start(b);
+      const model = watch(a);
+      const client = await attachTerminal(a);
+      const read = focused(model);
+      hold(read);
+      const at = () => ({ client: client.name, pane: clientPane(client.name) });
+      await until(read, equalTo(at()), "the first focus", STARTUP);
+
+      const switches: [string, () => void, number][] = [
+        ["a pane switch", () => run("select-pane", "-t", `${a}.0`), AT_ONCE],
+        ["a switch to a new window", () => run("new-window", "-t", a), SECOND],
+        [
+          "a window switch",
+          () => run("select-window", "-t", `${a}:0`),
+          AT_ONCE,
+        ],
+        [
+          "a session switch",
+          () => run("switch-client", "-c", client.name, "-t", b),
+          AT_ONCE,
+        ],
+        [
+          "a switch to a new session",
+          () => {
+            const c = uniqueName("c");
+            start(c);
+            run("switch-client", "-c", client.name, "-t", c);
+          },
+          SECOND,
+        ],
+      ];
+      for (const [what, change, ms] of switches) {
+        change();
+        await until(read, equalTo(at()), what, ms);
+      }
+    });
+
+    it("moves the focus between clients as their terminals gain and lose it", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      start(b);
+      run("set-option", "-g", "focus-events", "on");
+      const model = watch(a);
+      const one = await attachTerminal(a);
+      const two = await attachTerminal(b);
+      const read = focused(model);
+      hold(read);
+      await until(
+        read,
+        (focus) => focus !== undefined,
+        "the first focus",
+        STARTUP,
+      );
+
+      focusOut(one.pane);
+      focusIn(two.pane);
+      await until(
+        read,
+        equalTo({ client: two.name, pane: clientPane(two.name) }),
+        "focus on the second",
+      );
+      focusOut(two.pane);
+      focusIn(one.pane);
+      await until(
+        read,
+        equalTo({ client: one.name, pane: clientPane(one.name) }),
+        "focus on the first",
+      );
+    });
+
+    it("reads no pane as focused or on screen with no other client attached", async () => {
+      const a = uniqueName("a");
+      start(a);
+      const model = watchServer({
+        socketPath: inner,
+        targetSession: a,
+        env: ENV,
+      });
+      server = model;
+      const read = () => ({
+        connection: model.connection.status,
+        ownSession: model.ownSession?.name,
+        focus: model.focus,
+        onScreen: model.panesOnScreen,
+      });
+      await until(
+        read,
+        equalTo({
+          connection: "ready",
+          ownSession: a,
+          focus: { kind: "none" },
+          onScreen: [],
+        }),
+        "nothing looked at",
+        STARTUP,
+      );
+    });
+
+    it("places what a client shows through splits, zoom, resizes and status lines", async () => {
+      const a = uniqueName("a");
+      start(a);
+      const model = watch(a);
+      const client = await attachTerminal(a);
+      const shown = () => {
+        const terminal = model.clients?.find((c) => c.name === client.name);
+        return terminal?.kind === "terminal"
+          ? {
+              size: [terminal.width, terminal.height],
+              panes: terminal.visiblePanes?.map(({ pane, cell }) => [
+                pane.id,
+                cell.row,
+                cell.column,
+              ]),
+            }
+          : undefined;
+      };
+      // tmux's own answer: the client's size, and each pane it shows at its place
+      // in the window, below any status lines at the top.
+      const listed = () => {
+        const [width, height, top, lines, zoomed] = run(
+          "display-message",
+          "-p",
+          "-c",
+          client.name,
+          "#{client_width}\t#{client_height}\t#{status-position}\t#{status}\t#{window_zoomed_flag}",
+        ).split("\t");
+        const above =
+          top === "top"
+            ? lines === "on"
+              ? 1
+              : lines === "off"
+                ? 0
+                : Number(lines)
+            : 0;
+        const panes = run(
+          "list-panes",
+          "-t",
+          a,
+          "-F",
+          "#{s/%//:pane_id}\t#{pane_top}\t#{pane_left}\t#{pane_active}",
+        )
+          .split("\n")
+          .map((line) => line.split("\t").map(Number))
+          .filter(([, , , active]) => zoomed === "0" || active === 1)
+          .map(([id, y, x]) => [id, y + above, x]);
+        return { size: [Number(width), Number(height)], panes };
+      };
+      hold(shown);
+      await until(shown, equalTo(listed()), "the first placement", STARTUP);
+
+      const changes: [string, () => void][] = [
+        ["a split", () => run("split-window", "-h", "-t", a)],
+        ["a zoom", () => run("resize-pane", "-Z", "-t", a)],
+        ["an unzoom", () => run("resize-pane", "-Z", "-t", a)],
+        [
+          "a resized client",
+          () =>
+            host("resize-window", "-t", client.pane, "-x", "120", "-y", "40"),
+        ],
+        [
+          "a resized pane",
+          () => run("resize-pane", "-t", `${a}.0`, "-x", "30"),
+        ],
+        [
+          "two status lines at the top",
+          () => {
+            run("set-option", "-t", a, "status", "2");
+            run("set-option", "-t", a, "status-position", "top");
+          },
+        ],
+      ];
+      for (const [what, change] of changes) {
+        change();
+        await until(shown, equalTo(listed()), what);
+      }
+    });
+
+    it("reports each fact of a pane as it changes", async () => {
+      const a = uniqueName("a");
+      start(a, "sh");
+      const id = paneIdOf(a);
+      const model = watch(a);
+      const pane = () => model.pane(id);
+      hold(() => pane()?.window);
+      const fact = async (
+        what: string,
+        read: () => unknown,
+        expected: () => unknown,
+      ) => until(read, (value) => isDeepStrictEqual(value, expected()), what);
+      const display = (format: string) =>
+        run("display-message", "-p", "-t", `%${id}`, format);
+
+      await until(pane, (p) => p !== undefined, "the pane", STARTUP);
+      await fact(
+        "its tty",
+        () => pane()?.tty,
+        () => display("#{pane_tty}"),
+      );
+      await fact(
+        "its pid",
+        () => pane()?.pid,
+        () => Number(display("#{pane_pid}")),
+      );
+
+      run("select-pane", "-t", `%${id}`, "-T", "a title");
+      await fact(
+        "its title",
+        () => pane()?.title,
+        () => "a title",
+      );
+
+      run("send-keys", "-t", `%${id}`, "cd /", "Enter");
+      await fact(
+        "its path",
+        () => pane()?.currentPath,
+        () => "/",
+      );
+
+      run("send-keys", "-t", `%${id}`, "printf abc");
+      await fact(
+        "its cursor",
+        () => pane()?.cursor,
+        () => {
+          const [x, y, visible] = display(
+            "#{cursor_x} #{cursor_y} #{cursor_flag}",
+          ).split(" ");
+          return { x: Number(x), y: Number(y), visible: visible === "1" };
+        },
+      );
+      run("send-keys", "-t", `%${id}`, "C-u");
+
+      run("copy-mode", "-t", `%${id}`);
+      await fact(
+        "its mode",
+        () => pane()?.mode,
+        () => "copy-mode",
+      );
+      run("send-keys", "-t", `%${id}`, "-X", "cancel");
+      await fact(
+        "no mode",
+        () => pane()?.mode,
+        () => null,
+      );
+
+      const mark = parseVariableName("@mark");
+      run("set-option", "-p", "-t", `%${id}`, "@mark", "one");
+      await fact(
+        "an option",
+        () => pane()?.variable(mark),
+        () => "one",
+      );
+      run("set-option", "-p", "-t", `%${id}`, "@mark", "two");
+      await fact(
+        "a changed option",
+        () => pane()?.variable(mark),
+        () => "two",
+      );
+
+      run("send-keys", "-t", `%${id}`, "exec sleep 60", "Enter");
+      await fact(
+        "its command",
+        () => pane()?.currentCommand,
+        () => "sleep",
+      );
+
+      run("set-option", "-p", "-t", `%${id}`, "remain-on-exit", "on");
+      run("respawn-pane", "-k", "-t", `%${id}`, "exit 3");
+      await fact(
+        "an exit status",
+        () => pane()?.process,
+        () => ({ state: "dead", exit: { kind: "status", status: 3 } }),
+      );
+      run("respawn-pane", "-k", "-t", `%${id}`, "kill -9 $$");
+      await fact(
+        "a signal",
+        () => pane()?.process,
+        () => ({
+          state: "dead",
+          exit: { kind: "signal", signal: display("#{pane_dead_signal}") },
+        }),
+      );
+      run("respawn-pane", "-k", "-t", `%${id}`, "sh");
+      await fact(
+        "a running process",
+        () => pane()?.process,
+        () => ({ state: "running" }),
+      );
+      await fact(
+        "its new pid",
+        () => pane()?.pid,
+        () => Number(display("#{pane_pid}")),
+      );
+    });
+
+    it("reports each fact of a client and of the server as it changes", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      start(b);
+      const model = watch(a);
+      const client = await attachTerminal(a);
+      const terminal = () => {
+        const found = model.clients?.find((c) => c.name === client.name);
+        return found?.kind === "terminal" ? found : undefined;
+      };
+      const facts = () => {
+        const c = terminal();
+        return (
+          c && {
+            session: c.session?.name,
+            tty: c.tty,
+            size: [c.width, c.height],
+            flags: c.flags,
+          }
+        );
+      };
+      const listed = () => {
+        const [session, tty, width, height, flags] = run(
+          "display-message",
+          "-p",
+          "-c",
+          client.name,
+          "#{client_session}\t#{client_tty}\t#{client_width}\t#{client_height}\t#{client_flags}",
+        ).split("\t");
+        return {
+          session,
+          tty,
+          size: [Number(width), Number(height)],
+          flags: flags.split(","),
+        };
+      };
+      hold(facts);
+      await until(facts, equalTo(listed()), "the client", STARTUP);
+      expect(model.pid).toBe(Number(run("display-message", "-p", "#{pid}")));
+      expect(model.connection.status).toBe("ready");
+
+      const changes: [string, () => void][] = [
+        [
+          "a session switch",
+          () => run("switch-client", "-c", client.name, "-t", b),
+        ],
+        [
+          "a resize",
+          () =>
+            host("resize-window", "-t", client.pane, "-x", "90", "-y", "25"),
+        ],
+        ["read-only", () => run("switch-client", "-c", client.name, "-r")],
+      ];
+      for (const [what, change] of changes) {
+        change();
+        await until(facts, equalTo(listed()), what);
+      }
+      await until(
+        () => terminal()?.activity,
+        (time) => time !== undefined && time > 0,
+        "its activity",
+      );
+
+      run("kill-server");
+      await until(
+        () => model.connection.status,
+        (status) => status === "closed",
+        "the connection closed",
+      );
+    });
+
+    it("finds text on a pane's screen, drawn before or after, past wide characters", async () => {
+      const a = uniqueName("a");
+      // Each sentinel is split in the command, so only its drawing shows it whole.
+      start(a, "printf '\\033[3;5HEAR''LY-1'; exec sleep 600");
+      const id = paneIdOf(a);
+      const model = watch(a);
+      const find = (text: string) => () =>
+        model.pane(id)?.content?.screen.find(text);
+      const captures = () =>
+        sent.filter((command) => command.startsWith("capture-pane"));
+      hold(find("EARLY-1"));
+      await until(
+        find("EARLY-1"),
+        equalTo([{ row: 2, column: 4 }]),
+        "text already on screen",
+        STARTUP,
+      );
+      expect(captures()).toHaveLength(1);
+
+      // A respawn clears the screen with no output; the new process's report
+      // takes the pane again, once.
+      run(
+        "respawn-pane",
+        "-k",
+        "-t",
+        `%${id}`,
+        "printf '\\033[12;20H\\344\\270\\255WI''DE-1'; exec sleep 600",
+      );
+      await until(
+        find("WIDE-1"),
+        equalTo([{ row: 11, column: 21 }]),
+        "text after a wide character",
+      );
+      await until(find("EARLY-1"), equalTo([]), "the old process's text gone");
+      expect(captures()).toHaveLength(2);
+
+      for (const stop of holds.splice(0)) stop();
+      await until(
+        () => model.held,
+        equalTo({ subscriptions: [], panes: [] }),
+        "the screen released",
+      );
+    });
+
+    it("hands a sink a pane's output until it is released", async () => {
+      const a = uniqueName("a");
+      start(a, "cat");
+      const id = paneIdOf(a);
+      const model = watch(a);
+      hold(() => model.pane(id)?.content);
+      await until(
+        () => model.pane(id)?.content,
+        (content) => content !== undefined,
+        "the pane's content",
+        STARTUP,
+      );
+      let text = "";
+      const decoder = new TextDecoder();
+      const release = model.pane(id)?.content?.output({
+        write: (chunk: ChunkPayload) => {
+          text += decoder.decode(chunk.data);
+        },
+        end: () => {},
+      });
+      expect(model.held.panes).toEqual([id]);
+      run("send-keys", "-t", `%${id}`, "hello", "Enter");
+      await readUntil(
+        () => text,
+        (t) => t.includes("hello"),
+        "the pane's output",
+      );
+      release?.();
+      expect(model.held.panes).toEqual([]);
+    });
+
+    it("has no screen or output for a pane outside its session", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      start(b);
+      const other = paneIdOf(b);
+      const model = watch(a);
+      const read = () => ({
+        ownSession: model.ownSession?.name,
+        listed: model.pane(other) !== undefined,
+        content: model.pane(other)?.content,
+      });
+      await until(
+        read,
+        equalTo({ ownSession: a, listed: true, content: undefined }),
+        "the other session's pane, with no content",
+        STARTUP,
+      );
+    });
+
+    it("sends commands as observation starts and stops, none while idle, and adds no hook or option", async () => {
+      const a = uniqueName("a");
+      start(a);
+      const settings = () =>
+        [
+          "show-hooks -g",
+          "show-options -g",
+          "show-options -s",
+          "show-options -gw",
+          `show-options -t ${a}`,
+        ]
+          .map((command) => run(...command.split(" ")))
+          .join("\n");
+      const before = settings();
+      const model = watch(a);
+      const client = await attachTerminal(a);
+      const id = clientPane(client.name);
+      const everything = () => [
+        model.focus,
+        model.panesOnScreen,
+        model.pane(id)?.content?.screen.rows,
+        model.pane(id)?.title,
+        model.pane(id)?.cursor,
+      ];
+      const stop = autorun(() => void everything());
+      await until(
+        () => model.pane(id)?.content?.screen.rows,
+        (rows) => rows !== undefined,
+        "the screen",
+        STARTUP,
+      );
+      await until(
+        () => model.focus?.kind,
+        (kind) => kind === "client",
+        "the focus",
+      );
+
+      // Idle: tmux reports nothing, so the model sends nothing.
+      const busy = sent.length;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      expect(sent.slice(busy)).toEqual([]);
+
+      const opened = model.held.subscriptions.map(
+        (subscription) => subscription.name,
+      );
+      expect(opened.length).toBeGreaterThan(0);
+      stop();
+      await until(
+        () => model.held,
+        equalTo({ subscriptions: [], panes: [] }),
+        "everything released",
+      );
+      for (const name of opened) {
+        expect(sent).toContainEqual(
+          expect.stringContaining(`refresh-client -B '${name}'`),
+        );
+      }
+      expect(settings()).toBe(before);
+    });
+
+    it("reads an option's text without running the jobs it names", async () => {
+      const a = uniqueName("a");
+      start(a);
+      const marker = join(mkdtempSync(join(tmpdir(), "mobx-job-")), "ran");
+      const option = `#(touch ${marker})`;
+      run("set-option", "-t", a, "status-right", option);
+      const model = watch(a);
+      const name = parseVariableName("status-right");
+      const read = () => model.ownSession?.variable(name);
+      hold(read);
+      await until(read, equalTo(option), "the option's text", STARTUP);
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      expect(existsSync(marker)).toBe(false);
+    });
+  },
+);

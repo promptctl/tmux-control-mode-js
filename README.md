@@ -44,6 +44,7 @@ actually called:
 - `newEmptyWindow(client, { sessionId })` — needs tmux **3.8+** (`new-window -E`; tmux 3.7 rejects the flag as unknown). On older tmux it rejects with `UnsupportedTmuxVersionError` and opens no window.
 - `respawnPane(client, paneId, ...)` — needs tmux **3.8+**. Before 3.8, respawning a pane while a control client is attached (which every connection of this library is) can crash the tmux server, ending every session on it; tmux 3.8 fixed it (issue 5498 in its CHANGES). On older tmux it rejects with `UnsupportedTmuxVersionError` and leaves the pane as it was. A raw `respawn-pane` sent through `execute()` is not gated.
 - Each of the calls above that needs a newer tmux rejects with `UnrecognizedTmuxVersionError` (carrying the raw reply) when the running tmux reports a version that is not a tmux version shape — e.g. OpenBSD base's `openbsd-7.4` — rather than guessing whether the feature is there.
+- `watchServer()` (`./mobx`) — needs tmux **3.4+**, which added the `#{L:}` loop it reads clients through. On older tmux its `connection` closes with `reason: "tmux-version"`, naming both versions, and it sends nothing more. It attaches as `watchServerArgs` does (next item), and a pane's screen counts cells as [a window in the browser](#a-window-in-the-browser) does, so as tmux 3.8 does.
 - `watchServerArgs` — its `no-detach-on-destroy` client flag needs tmux **3.6+**. Older tmux silently ignores it, so the watcher exits when its attached session ends instead of moving to another one; `(await getOwnClient(client)).flags` shows whether the flag took effect.
 
 Some notifications are parsed on every tmux but only emitted by a newer one;
@@ -169,6 +170,56 @@ has no name yet, such as one about to call `listSessions`.
 
 Events in other sessions that tmux does not send to a control client are relayed
 separately (`cross-session-layout-change`).
+
+## A server as MobX observables
+
+`./mobx` models a tmux server as [MobX](https://mobx.js.org) observables, over
+one watcher connection. It needs the optional peers `mobx` (7) and
+`@xterm/headless` (6).
+
+```ts
+import { autorun } from "mobx";
+import { watchServer } from "@promptctl/tmux-control-mode-js/mobx";
+
+const server = watchServer({ targetSession: "main" });
+
+autorun(() => {
+  const focus = server.focus;
+  if (focus?.kind !== "client") return;
+  // Where the focused pane shows a sentinel: rows and columns of the pane.
+  const found = focus.pane?.content?.screen.find("<<bar>>");
+  console.log(focus.client.name, focus.paneId, focus.cell, found);
+});
+```
+
+- **Read while observed.** tmux is asked for a value only while something
+  observes it: through format subscriptions, which tmux checks once a second,
+  and the notifications it sends every control client. When nothing observes
+  it, the model closes what it opened. `server.held` lists what it holds open.
+- **Undefined until reported.** Every value is `undefined` until tmux first
+  reports it, and again once nothing observes it.
+- **Switches at once.** A pane, window or session switch moves `focus` as tmux
+  sends it; a size, a flag, a title or a path changes within about a second.
+- **The watcher is a client.** `watchServer` attaches as `watchServerArgs`
+  does ([Watching a whole server](#watching-a-whole-server)). `ownSession` is
+  the session it is attached to, and `clients` leaves it out.
+- **Focus.** `focus` is the client on a terminal that tmux flags as focused,
+  the one with the latest input when tmux flags several (`ambiguous` for a
+  tie), or `none`. tmux follows a terminal's focus with `focus-events` on.
+  `focus.cell` is the cell of the client's terminal where the focused pane's
+  top left is; `panesOnScreen` are the panes the clients on terminals show.
+- **Screens and output.** `pane.content`, a pane's screen as text (`rows`,
+  `find`) and its output, is there for the panes of the windows in
+  `ownSession`, whose output tmux sends the watcher. A screen starts from one
+  capture of what tmux shows, follows the pane's output, and counts cells as
+  tmux does.
+- **Any format variable.** `pane.variable(parseVariableName("@my-option"))`
+  reads `#{@my-option}` for a pane, and a window, session or client has the
+  same. The value is the variable's text: an option holding `#()` runs no job.
+- **Failures.** `server.failures` holds each source's latest failure until it
+  next succeeds.
+- **The core client.** `server.client` is the watcher's `TmuxClient`: any
+  command can be sent on it.
 
 ## Events over a bridge
 

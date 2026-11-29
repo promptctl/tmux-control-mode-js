@@ -1,0 +1,20 @@
+{
+  "extends": "../../tsconfig.base.json",
+  // [LAW:one-way-deps] The model holds no DOM and no Node names, so `./mobx`
+  // type-checks in a browser project as every other subpath does.
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../../dist/mobx",
+    // [LAW:one-source-of-truth] keep the build cache out of the published dist/.
+    "tsBuildInfoFile": "./tsconfig.tsbuildinfo",
+    "lib": ["ES2022"],
+    "types": []
+  },
+  "references": [
+    { "path": ".." },
+    { "path": "../protocol" },
+    { "path": "../transport" },
+    { "path": "../window-terminal/tsconfig.core.json" }
+  ],
+  "include": ["./**/*.ts"]
+}
