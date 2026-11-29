@@ -112,6 +112,8 @@ export class AttributionEngine {
   // Scroll region (DECSTBM), inclusive row bounds; default the whole screen.
   private top = 0;
   private bottom: number;
+  /** DECOM: CUP and VPA address rows within the scroll region. */
+  private originMode = false;
 
   private pen: Pen = { ...DEFAULT_PEN };
 
@@ -437,6 +439,7 @@ export class AttributionEngine {
     this.wrapPending = false;
     this.top = 0;
     this.bottom = this.rows - 1;
+    this.originMode = false;
     this.pen = { ...DEFAULT_PEN };
     this.saved = null;
   }
@@ -463,8 +466,13 @@ export class AttributionEngine {
       const v = nums[idx];
       return v === undefined || Number.isNaN(v) ? 0 : v;
     };
-    const clampRow = (r: number): number =>
-      Math.max(0, Math.min(this.rows - 1, r));
+    // A CUP/VPA row, 1-indexed in the frame DECOM selects.
+    const addressRow = (n: number): number => {
+      const [first, last] = this.originMode
+        ? [this.top, this.bottom]
+        : [0, this.rows - 1];
+      return Math.max(first, Math.min(last, first + n - 1));
+    };
     const clampCol = (c: number): number =>
       Math.max(0, Math.min(this.cols - 1, c));
 
@@ -500,12 +508,12 @@ export class AttributionEngine {
         this.wrapPending = false;
         break;
       case "d": // VPA
-        this.row = clampRow(n1(0) - 1);
+        this.row = addressRow(n1(0));
         this.wrapPending = false;
         break;
       case "H": // CUP
       case "f": // HVP
-        this.row = clampRow(n1(0) - 1);
+        this.row = addressRow(n1(0));
         this.col = clampCol(n1(1) - 1);
         this.wrapPending = false;
         break;
@@ -562,6 +570,9 @@ export class AttributionEngine {
       this.row = 0;
       this.col = 0;
       this.wrapPending = false;
+    } else if (code === "6") {
+      this.originMode = final === "h";
+      this.home();
     }
   }
 
@@ -637,7 +648,13 @@ export class AttributionEngine {
       this.top = 0;
       this.bottom = this.rows - 1;
     }
-    this.row = this.top;
+    this.home();
+  }
+
+  // DECSTBM and DECOM home the cursor: the region's top under DECOM, else the
+  // screen's.
+  private home(): void {
+    this.row = this.originMode ? this.top : 0;
     this.col = 0;
     this.wrapPending = false;
   }

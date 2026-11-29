@@ -92,6 +92,20 @@ describe("AttributionEngine — cursor & erase (CSI)", () => {
     expect(charAt(g, 1, 2)).toBe("X");
   });
 
+  it("under DECOM, CUP and VPA address rows within the scroll region", () => {
+    // DECSTBM rows 2-4, DECOM on (homes to the region's top), then CUP row 1
+    // and VPA row 9, which clamps to the region's bottom.
+    const g = emulate([chunk("\x1b[2;4r\x1b[?6hH\x1b[1;3HX\x1b[9dY")], {
+      cols: 10,
+      rows: 5,
+    });
+    expect([charAt(g, 1, 0), charAt(g, 1, 2), charAt(g, 3, 3)]).toEqual([
+      "H",
+      "X",
+      "Y",
+    ]);
+  });
+
   it("CUF / CUB / CUU / CUD move relative", () => {
     const g = emulate([chunk("A\x1b[2CB\x1b[4D\x1b[1BC")], {
       cols: 10,
