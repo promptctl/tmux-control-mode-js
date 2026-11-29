@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
 ### Changed — breaking
 
 - `./window-terminal` needs `@xterm/xterm` 6 (peer `^6.0.0`, was `^5.5.0`);
@@ -184,6 +186,10 @@ All notable changes to this project are documented here. Format follows
   and took it along, or a bridge answers `BRIDGE_UNKNOWN_SUBSCRIPTION`.
   It used to reject with that error. A refusal from a live tmux still
   rejects.
+- `./window-terminal`: a pane taken again draws its line-drawing characters
+  as tmux shows them, and keeps origin mode if its program set it. A
+  captured row that ended on a coloured cell no longer paints the blank end
+  of the next row with that colour.
 
 ## [0.4.0] - 2026-11-16
 
@@ -1280,7 +1286,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.1.0...v0.2.0
