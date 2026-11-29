@@ -45,16 +45,12 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
   [{ cwd: "" }, "PaneProcess.cwd"],
   [{ cwd: "proj" }, "PaneProcess.cwd"],
   [{ cwd: "~/proj" }, "PaneProcess.cwd"],
-  [{ cwd: "/tmp/a\nb" }, "PaneProcess.cwd"],
   [{ cwd: "/tmp/a\0b" }, "PaneProcess.cwd"],
   [{ command: "" }, "PaneProcess.command"],
-  [{ command: "a\nb" }, "PaneProcess.command"],
   [{ command: "a\0b" }, "PaneProcess.command"],
   [{ environment: { "": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A=B": "v" } }, "PaneProcess.environment name"],
-  [{ environment: { "A\nB": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A\0B": "v" } }, "PaneProcess.environment name"],
-  [{ environment: { A: "a\nb" } }, "PaneProcess.environment value of A"],
   [{ environment: { A: "a\0b" } }, "PaneProcess.environment value of A"],
 ];
 
@@ -95,6 +91,20 @@ describe("newWindow", () => {
     ]);
   });
 
+  it("carries a newline in cwd, environment and command on one command line", async () => {
+    const { client, sent } = fakeConnection(["@3\t%7"]);
+    await newWindow(client, {
+      sessionId: 4,
+      cwd: "/tmp/a\nb",
+      environment: { NOTE: "x\ny" },
+      command: "echo 1\necho 2",
+    });
+
+    expect(sent).toEqual([
+      `${NEW_WINDOW} -c '/tmp/a'"\\n"'b' -e 'NOTE=x'"\\n"'y' -- 'echo 1'"\\n"'echo 2'`,
+    ]);
+  });
+
   it("drops -d for select: true, so the window becomes the session's current one", async () => {
     const { client, sent } = fakeConnection(["@3\t%7"]);
     await newWindow(client, { sessionId: 4, select: true });
@@ -131,7 +141,7 @@ describe("newWindow", () => {
 
   // An environment value is often a credential, and errors are logged.
   it.each<readonly [string, Record<string, string>, readonly string[]]>([
-    ["a refused value", { API_KEY: "s3cret\n" }, ["@3\t%7"]],
+    ["a refused value", { API_KEY: "s3cret\0" }, ["@3\t%7"]],
     ["a refused name written NAME=value", { "API_KEY=s3cret": "" }, ["@3\t%7"]],
     ["a reply that is not the ids", { API_KEY: "s3cret" }, ["nonsense"]],
   ])(

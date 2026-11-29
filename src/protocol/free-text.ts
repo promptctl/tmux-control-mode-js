@@ -1,0 +1,65 @@
+// src/protocol/free-text.ts
+// A free-text format field written so its value fits one field of a
+// tab-separated, one-line record, and the reverse of that writing.
+// No runtime dependencies. Works in browser, Deno, Bun, Node.
+
+// One real backslash, tab and newline byte, used to build the `s///` pattern
+// and replacement arguments below without hand-counting backslashes in a
+// template literal: tmux's replacement-text parser consumes a backslash to
+// escape the next character, so the JS-source backslash count and the
+// wire-level count are not the same number. Verified against a real tmux 3.8.
+const BACKSLASH = "\\";
+const TAB = "\t";
+const NEWLINE = "\n";
+
+/**
+ * `expr` with each backslash, tab and newline in its value written as `\\`,
+ * `\t` and `\n`, so the value holds none of the three bytes and reads back
+ * whole with {@link unescapeFreeTextField}. A tab would split the record's
+ * fields; a newline ends a reply line or a `%subscription-changed`
+ * notification (both confirmed live on tmux 3.8).
+ *
+ * The returned format holds a newline byte, the pattern of its last step, so
+ * it reaches tmux only through `tmuxEscape`, which carries one.
+ */
+// [LAW:one-source-of-truth] `unescapeFreeTextField` below is the sole reverse
+// of this encoding; the two only ever change together.
+export function escapeFreeTextField(expr: string): string {
+  // Backslash goes first, so a later step's backslash is never doubled. A
+  // 2-byte pattern (one escaped backslash) with a 4-byte replacement (two
+  // escaped backslash pairs) doubles every backslash in the value.
+  const backslashes = `#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:${expr}}`;
+  // Tab and newline are not ERE metacharacters, so each pattern is the byte
+  // itself. Each 3-byte replacement is one escaped backslash pair (one literal
+  // backslash) and a letter.
+  const tabs = `#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:${backslashes}}`;
+  return `#{s/${NEWLINE}/${BACKSLASH}${BACKSLASH}n/:${tabs}}`;
+}
+
+// The byte each escape letter stands for.
+const ESCAPED: ReadonlyMap<string | undefined, string> = new Map([
+  [BACKSLASH, BACKSLASH],
+  ["t", TAB],
+  ["n", NEWLINE],
+]);
+
+/**
+ * The value {@link escapeFreeTextField} wrote: `\\`, `\t` and `\n` read back
+ * as a backslash, a tab and a newline. Scanning left to right and consuming
+ * one pair per backslash keeps a run of escapes unambiguous whatever precedes
+ * it.
+ */
+export function unescapeFreeTextField(field: string): string {
+  let out = "";
+  for (let i = 0; i < field.length; i++) {
+    const ch = field[i];
+    const escaped = ch === BACKSLASH ? ESCAPED.get(field[i + 1]) : undefined;
+    if (escaped === undefined) {
+      out += ch;
+      continue;
+    }
+    out += escaped;
+    i++;
+  }
+  return out;
+}

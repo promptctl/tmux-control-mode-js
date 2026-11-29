@@ -43,8 +43,14 @@ describe("tmuxEscape", () => {
     expect(tmuxEscape("a\\b")).toBe("'a\\b'");
   });
 
-  it("newline passes through in single quotes", () => {
-    expect(tmuxEscape("a\nb")).toBe("'a\nb'");
+  // tmux joins adjacent quoted pieces into one argument and reads `\n` in
+  // double quotes as the byte, so the line itself never holds a newline.
+  it("carries a newline as a double-quoted escape between quoted pieces", () => {
+    expect(tmuxEscape("a\nb")).toBe(`'a'"\\n"'b'`);
+  });
+
+  it("carries a quote beside a newline", () => {
+    expect(tmuxEscape("'\n")).toBe(`''\\'''"\\n"''`);
   });
 
   it("special shell chars are inert inside single quotes", () => {

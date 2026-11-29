@@ -10,6 +10,7 @@ import type {
   WindowRecord,
 } from "./protocol/types.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
+import { unescapeFreeTextField } from "./protocol/free-text.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
 
@@ -972,40 +973,6 @@ function unreadableReply(command: string, output: readonly string[]): never {
   throw new TmuxReplyFormatError(command, output);
 }
 
-/** A tab-separated record format: how many fields a record has, and how to read one. */
-export interface RecordFormat<T> {
-  readonly fieldCount: number;
-  readonly parseLine: (line: string) => T | null;
-}
-
-// [LAW:no-silent-failure] The rule for a reply of tab-separated records, as
-// `parseListReply`'s for one item per line, except that a record can span
-// lines: tmux prints a newline in a free-text field (a cwd, a process name)
-// raw, and no format escape exists for it (`#{s/\n/...}` matches a literal
-// `n`, probed on 3.7b and 3.8). So lines are rejoined until a record has its
-// fields; no field holds a tab (see `escapeFreeTextField` in
-// protocol/encoder.ts), so the count is exact.
-export function parseRecordReply<T>(
-  command: string,
-  output: readonly string[],
-  format: RecordFormat<T>,
-): T[] {
-  const records: string[] = [];
-  let pending: string | null = null;
-  for (const line of output) {
-    const text = line.replace(/\r*$/, "");
-    pending = pending === null ? text : `${pending}\n${text}`;
-    if (pending.split("\t").length >= format.fieldCount) {
-      records.push(pending);
-      pending = null;
-    }
-  }
-  if (pending !== null) records.push(pending);
-  return records.map(
-    (record) => format.parseLine(record) ?? unreadableReply(command, output),
-  );
-}
-
 // [LAW:one-source-of-truth] Every text field on WindowRecord/PaneRecord is
 // decoded once, at this boundary; no downstream consumer re-decodes.
 const decodeField = latin1ToText;
@@ -1020,11 +987,15 @@ function parseSigilId(
   return field.startsWith(sigil) ? parseUint(field.slice(1)) : undefined;
 }
 
+// How many tab-separated fields each record has: one per field of its `-F`
+// format in protocol/encoder.ts.
+const WINDOW_FIELDS = 6;
+const PANE_FIELDS = 13;
+const SESSION_FIELDS = 4;
+
 // The tab-separated fields of one record line, or null when it does not have
 // `count` of them. A reply line can keep a trailing `\r` (see `parser.ts`'s
 // `feed()`); it is dropped here, so no field parser meets it.
-// `parseRecordReply` also drops it from each line of a record split over
-// several, where it would otherwise sit inside a field.
 function recordFields(line: string, count: number): string[] | null {
   const fields = line.replace(/\r*$/, "").split("\t");
   return fields.length === count ? fields : null;
@@ -1039,39 +1010,6 @@ function completeRecord<T extends object>(fields: {
   return Object.values(fields).includes(undefined) ? null : (fields as T);
 }
 
-// Reverses protocol/encoder.ts's `escapeFreeTextField`: a backslash-prefixed
-// `t` is a literal tab, a backslash-prefixed backslash is a literal
-// backslash. Only `pane_current_path` and `pane_current_command` in the
-// tab-separated pane listing are encoded this way (see that function's doc
-// comment for why the other free-text fields need no such treatment) — this
-// is the sole reverse, and the two must only ever change together.
-// `paneCwd()` reads the same variable alone on its line, unescaped, so its
-// parser does not use this.
-// Scanning left to right and consuming exactly one escape pair per backslash
-// keeps a run of escapes unambiguous regardless of what precedes it in the
-// field.
-function unescapeFreeTextField(field: string): string {
-  let out = "";
-  for (let i = 0; i < field.length; i++) {
-    const ch = field[i];
-    if (ch === "\\") {
-      const next = field[i + 1];
-      if (next === "\\") {
-        out += "\\";
-        i++;
-        continue;
-      }
-      if (next === "t") {
-        out += "\t";
-        i++;
-        continue;
-      }
-    }
-    out += ch;
-  }
-  return out;
-}
-
 /**
  * Parse one line from the fixed, library-owned `list-windows -a -F '...'`
  * format built by `listWindowsCommand()` (protocol/encoder.ts): tab-separated
@@ -1082,7 +1020,7 @@ function unescapeFreeTextField(field: string): string {
  * an id or size that is not an unsigned integer.
  */
 export function parseWindowRecordLine(line: string): WindowRecord | null {
-  const fields = recordFields(line, WINDOW_RECORD.fieldCount);
+  const fields = recordFields(line, WINDOW_FIELDS);
   if (fields === null) return null;
   const [sessionId, sessionName, windowId, windowName, width, height] = fields;
   return completeRecord<WindowRecord>({
@@ -1129,15 +1067,15 @@ function parsePaneProcess(
  * `#{session_id} #{session_name} #{window_id} #{window_name} #{pane_id}
  * #{pane_dead} #{pane_current_path} #{pane_pid} #{pane_start_command}
  * #{pane_current_command} #{pane_width} #{pane_height}`, with
- * `pane_current_path` and `pane_current_command` backslash-escaped by the
- * encoder (see `escapeFreeTextField` there) so a literal tab or backslash in
- * either cannot desync this split.
+ * `pane_current_path` and `pane_current_command` escaped by
+ * `escapeFreeTextField` (protocol/free-text.ts), so a tab or newline in either
+ * can neither split a field nor end the line.
  *
  * Returns null for a line it cannot read, as `parseWindowRecordLine` does,
  * and for a `#{pane_dead}`/`#{pane_pid}` pair that names no process state.
  */
 export function parsePaneRecordLine(line: string): PaneRecord | null {
-  const fields = recordFields(line, PANE_RECORD.fieldCount);
+  const fields = recordFields(line, PANE_FIELDS);
   if (fields === null) return null;
   const [
     sessionId,
@@ -1188,15 +1126,18 @@ export function parseNewWindowReply(
 }
 
 /**
- * Parse the whole reply to `paneCwd()`'s `display-message -p
- * '#{pane_current_path}'`: exactly one line, decoded to Unicode text, with
- * trailing `\r` CRLF residue dropped the way `parsePaneListLine` drops it
- * (see `parser.ts`'s `processLine()`). "" is tmux's answer when it cannot read the pane's cwd (dead pane,
- * or a child that does not own the pty yet); `paneCwd()` rejects it. Null for
- * any other shape, including the two lines a path with a newline prints.
+ * Parse the whole reply to `paneCwd()`'s `display-message -p`, which prints
+ * `#{pane_current_path}` escaped by `escapeFreeTextField`: exactly one line,
+ * with trailing `\r` CRLF residue dropped the way `parsePaneListLine` drops it
+ * (see `parser.ts`'s `processLine()`), unescaped and decoded to Unicode text.
+ * "" is tmux's answer when it cannot read the pane's cwd (dead pane, or a
+ * child that does not own the pty yet); `paneCwd()` rejects it. Null for any
+ * other shape.
  */
 export function parsePaneCwdReply(lines: readonly string[]): string | null {
-  return lines.length === 1 ? decodeField(lines[0].replace(/\r*$/, "")) : null;
+  return lines.length === 1
+    ? decodeField(unescapeFreeTextField(lines[0].replace(/\r*$/, "")))
+    : null;
 }
 
 /**
@@ -1211,7 +1152,7 @@ export function parsePaneCwdReply(lines: readonly string[]): string | null {
  * `=== "1"` check.
  */
 export function parseSessionRecordLine(line: string): SessionRecord | null {
-  const fields = recordFields(line, SESSION_RECORD.fieldCount);
+  const fields = recordFields(line, SESSION_FIELDS);
   if (fields === null) return null;
   const [sessionId, sessionName, windowCount, attached] = fields;
   const attachedCount = parseUint(attached);
@@ -1222,16 +1163,3 @@ export function parseSessionRecordLine(line: string): SessionRecord | null {
     attached: attachedCount === undefined ? undefined : attachedCount !== 0,
   });
 }
-
-export const WINDOW_RECORD: RecordFormat<WindowRecord> = {
-  fieldCount: 6,
-  parseLine: parseWindowRecordLine,
-};
-export const PANE_RECORD: RecordFormat<PaneRecord> = {
-  fieldCount: 13,
-  parseLine: parsePaneRecordLine,
-};
-export const SESSION_RECORD: RecordFormat<SessionRecord> = {
-  fieldCount: 4,
-  parseLine: parseSessionRecordLine,
-};

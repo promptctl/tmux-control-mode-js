@@ -114,14 +114,14 @@ describe("parsePaneRecordLine", () => {
     });
   });
 
-  it("decodes a cwd escaped by encoder.ts's escapeFreeTextField back to its literal tab/backslash", () => {
+  it("decodes a cwd escaped by escapeFreeTextField back to its literal tab/backslash", () => {
     // Original cwd (what tmux actually cd'd into): /tmp/a\b<TAB>c — one
     // literal backslash, one literal tab.
     const originalCwd = `/tmp/a${BACKSLASH}b${TAB}c`;
-    // What escapeFreeTextField's two-step substitution produces on the wire
-    // (see protocol/encoder.ts): the backslash doubles first, then the real
-    // tab becomes the two-byte sequence backslash+t, so the escaped cwd holds
-    // no literal tab to desync the split.
+    // What escapeFreeTextField's substitutions produce on the wire (see
+    // protocol/free-text.ts): the backslash doubles first, then the real tab
+    // becomes the two-byte sequence backslash+t, so the escaped cwd holds no
+    // literal tab to desync the split.
     const encodedCwd = `/tmp/a${BACKSLASH}${BACKSLASH}b${BACKSLASH}tc`;
     const record = parsePaneRecordLine(paneLine({ cwd: encodedCwd }));
     expect(record?.process).toEqual({
@@ -141,6 +141,13 @@ describe("parsePaneRecordLine", () => {
       cwd: "/tmp",
       currentCommand: `a${BACKSLASH}b${TAB}c`,
     });
+  });
+
+  it("decodes an escaped newline in a cwd, so the record stays one line", () => {
+    const record = parsePaneRecordLine(
+      paneLine({ cwd: `/tmp/a${BACKSLASH}nb${BACKSLASH}${BACKSLASH}n` }),
+    );
+    expect(record?.process).toMatchObject({ cwd: `/tmp/a\nb${BACKSLASH}n` });
   });
 
   it("decodes a cwd with only a trailing escaped backslash (no tab) correctly", () => {
@@ -279,8 +286,11 @@ describe("parsePaneListLine", () => {
 describe("listPanesCommand", () => {
   it("wraps pane_current_path and pane_current_command in the escape modifier", () => {
     const cmd = listPanesCommand();
+    // The newline step's pattern is a newline byte, which reaches the line
+    // as tmuxEscape's double-quoted `\n` between quoted pieces.
     const escaped = (field: string) =>
-      `#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:#{${field}}}}`;
+      `#{s/'"${BACKSLASH}n"'/${BACKSLASH}${BACKSLASH}n/:#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:#{${field}}}}}`;
+    expect(cmd).not.toContain("\n");
     expect(cmd).toContain(escaped("pane_current_path"));
     expect(cmd).toContain(escaped("pane_current_command"));
     expect(cmd).toContain("\t#{pane_id}\t#{pane_dead}\t");

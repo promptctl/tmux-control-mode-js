@@ -49,13 +49,12 @@ import {
   respawnPane as encodeRespawnPane,
 } from "../protocol/encoder.js";
 import {
-  WINDOW_RECORD,
-  PANE_RECORD,
-  SESSION_RECORD,
-  type RecordFormat,
-  parseRecordReply,
+  parseListReply,
   parseNewWindowReply,
   parsePaneCwdReply,
+  parsePaneRecordLine,
+  parseSessionRecordLine,
+  parseWindowRecordLine,
 } from "../pane-output.js";
 import { latin1ToBytes } from "../protocol/byte-codec.js";
 import {
@@ -86,28 +85,28 @@ export type { NewWindowPlacement, PaneProcess, SplitOptions };
 async function listRecords<T>(
   client: TmuxConnection,
   command: string,
-  format: RecordFormat<T>,
+  parseLine: (line: string) => T | null,
 ): Promise<readonly T[]> {
   const response = await client.execute(command);
-  return parseRecordReply(command, response.output, format);
+  return parseListReply(command, response.output, parseLine);
 }
 
 export function listWindows(
   client: TmuxConnection,
 ): Promise<readonly WindowRecord[]> {
-  return listRecords(client, listWindowsCommand(), WINDOW_RECORD);
+  return listRecords(client, listWindowsCommand(), parseWindowRecordLine);
 }
 
 export function listPanes(
   client: TmuxConnection,
 ): Promise<readonly PaneRecord[]> {
-  return listRecords(client, listPanesCommand(), PANE_RECORD);
+  return listRecords(client, listPanesCommand(), parsePaneRecordLine);
 }
 
 export function listSessions(
   client: TmuxConnection,
 ): Promise<readonly SessionRecord[]> {
-  return listRecords(client, listSessionsCommand(), SESSION_RECORD);
+  return listRecords(client, listSessionsCommand(), parseSessionRecordLine);
 }
 
 // [LAW:one-source-of-truth] `response.output` is already one latin1-container
@@ -168,8 +167,8 @@ async function createWindow(
  * (`can't find session: $9`). Rejects with `RangeError`, nothing sent, for a
  * value tmux would honor somewhere other than asked: a `cwd` that is not
  * absolute, an empty `command`, an environment name that is empty or holds
- * `=`, a newline or NUL in any of them. The error names the field and never
- * quotes an `environment` value.
+ * `=`, a NUL in any of them. The error names the field and never quotes an
+ * `environment` value. A newline in any of them reaches tmux as written.
  *
  * tmux does not refuse a command that cannot run: the ids come back and the
  * window closes when the shell exits. {@link newEmptyWindow} is how to keep

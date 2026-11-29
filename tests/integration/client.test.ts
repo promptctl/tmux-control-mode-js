@@ -1261,7 +1261,8 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     }
   }, 15000);
 
-  // tmux prints the newline raw, so this pane's record spans two reply lines.
+  // The path is escaped in the format, so its newline reaches the record as
+  // `\n` and the record stays one reply line.
   it("CMD-02: listPanes() reads a pane whose cwd contains a newline", async () => {
     sessionName = uniqueName("cmd-lp-nl");
     client = await attachSession(socketName, sessionName);
@@ -1793,6 +1794,35 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
         );
       } finally {
         rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+    15000,
+  );
+
+  it.skipIf(!tmuxAtLeast(PANE_CWD_MIN_VERSION))(
+    "CMD-06: a cwd holding a newline, a tab and a backslash goes through newWindow() and reads back whole from listPanes() and paneCwd()",
+    async () => {
+      sessionName = uniqueName("cmd-pcwd-nl");
+      client = await attachSession(socketName, sessionName);
+      const sessionId = await sessionIdOf(client, sessionName);
+      const base = realpathSync(mkdtempSync(join(tmpdir(), "pcwd-nl-")));
+      const cwd = join(base, "a\nb\tc\\d");
+      mkdirSync(cwd);
+
+      try {
+        const made = await newWindow(client, {
+          sessionId,
+          cwd,
+          command: "sleep 60",
+        });
+
+        await waitForPane(
+          client,
+          (p) => p.paneId === made.paneId && running(p)?.cwd === cwd,
+        );
+        expect(await settledPaneCwd(client, made.paneId)).toBe(cwd);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
       }
     },
     15000,

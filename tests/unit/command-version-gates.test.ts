@@ -24,6 +24,8 @@ import {
   UnsupportedTmuxVersionError,
 } from "../../src/errors.js";
 import type { TmuxConnection } from "../../src/client.js";
+import { tmuxEscape } from "../../src/protocol/encoder.js";
+import { escapeFreeTextField } from "../../src/protocol/free-text.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 
 // Minimal TmuxConnection fake: records every command string and answers the
@@ -247,8 +249,13 @@ describe("paneCwd version gate", () => {
 
     await expect(paneCwd(conn, 4)).resolves.toBe("/srv/café");
     expect(sent.filter((c) => c.includes("#{pane_current_path}"))).toEqual([
-      'display-message -p -t %4 "#{pane_current_path}"',
+      `display-message -p -t %4 ${tmuxEscape(escapeFreeTextField("#{pane_current_path}"))}`,
     ]);
+  });
+
+  it("reads a path holding a tab, a newline and a backslash from its escaped form", async () => {
+    const { conn } = fakeConnection("3.8", ["/srv/a\\tb\\nc\\\\d"]);
+    await expect(paneCwd(conn, 4)).resolves.toBe("/srv/a\tb\nc\\d");
   });
 
   it("drops CRLF residue from the path", async () => {

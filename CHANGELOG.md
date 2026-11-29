@@ -76,6 +76,12 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- `newWindow` and `respawnPane` start a process whose `cwd`, `command` or
+  `environment` holds a newline. They rejected it with a `RangeError`; a NUL
+  still rejects. `paneCwd` reads a path holding a newline, which it rejected
+  with a `TmuxReplyFormatError`. Every argument the library quotes carries a
+  newline the same way.
+
 - `./window-terminal`: a capture whose pane-state reply is malformed fails
   as a `TmuxReplyFormatError` on the `seed` error seam, and the pane keeps
   what it showed. It used to be drawn anyway, with the cursor at the end of
