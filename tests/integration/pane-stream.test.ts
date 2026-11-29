@@ -115,8 +115,14 @@ describe.skipIf(!RUN_INTEGRATION)(
 
       // Put a known marker on the pane so the seed is non-empty. printf
       // assembles it, so only the command's output, not the typed command
-      // line, carries the whole marker.
-      await sendKeys(client, `%${paneId}`, "printf 'HELLO_%s\\n' SEED_MARKER");
+      // line, carries the whole marker. `read` then holds the shell with the
+      // cursor after the marker: no prompt follows it, so the capture and the
+      // cursor read below see one screen.
+      await sendKeys(
+        client,
+        `%${paneId}`,
+        "printf 'HELLO_%s' SEED_MARKER; read",
+      );
       await client.execute(`send-keys -t %${paneId} Enter`);
       await waitForPaneText(client, paneId, "HELLO_SEED_MARKER");
 
