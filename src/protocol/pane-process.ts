@@ -3,6 +3,7 @@
 // through tmux's stand-ins for a pane with no process.
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 
+import { readFlag } from "./flag.js";
 import { parseUint } from "./uint.js";
 
 /**
@@ -36,9 +37,10 @@ export function readPaneProcess(
   dead: string,
   pid: string,
 ): PaneProcessStatus | undefined {
-  if (dead !== "0" && dead !== "1") return undefined;
+  const isDead = readFlag(dead);
+  if (isDead === undefined) return undefined;
   if (pid === "0") return { state: "empty" };
-  if (dead === "1") return { state: "dead" };
+  if (isDead) return { state: "dead" };
   const running = readPanePid(pid);
   if (running === undefined) return undefined;
   return running === null

@@ -97,6 +97,10 @@ All notable changes to this project are documented here. Format follows
 - `paneCwd` reads a path that ends in a carriage return whole. It dropped
   the carriage return as line-ending residue.
 
+- A connection tmux refuses at its start closes with every line tmux wrote
+  before refusing, in order, in `exit` and in every rejection. It kept only
+  the last.
+
 - `./window-terminal`: a pane report tmux sends that cannot be read is a
   `subscribe` error on `lastError`. It was skipped.
 

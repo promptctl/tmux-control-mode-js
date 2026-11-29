@@ -17,7 +17,7 @@ import {
   SESSION_RECORD_FIELDS,
   WINDOW_RECORD_FIELDS,
 } from "./protocol/encoder.js";
-import { unescapeFreeTextField } from "./protocol/free-text.js";
+import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
 import { recordFields as readRecordFields } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
@@ -995,12 +995,6 @@ function recordFields(
   return fields?.length === format.length ? fields : null;
 }
 
-// A free-text field as text, or undefined when the escape did not write it.
-function decodeFreeText(field: string): string | undefined {
-  const text = unescapeFreeTextField(field);
-  return text === undefined ? undefined : decodeField(text);
-}
-
 // [LAW:parse-dont-validate] A record whose every field parsed, or null: a
 // field parser answers undefined for a value it cannot read, and one such
 // field makes the whole line unreadable, never a record holding NaN.
@@ -1044,8 +1038,8 @@ function parsePaneProcess(
 ): PaneProcessState | undefined {
   const status = readPaneProcess(dead, pid);
   if (status?.state !== "running") return status;
-  const path = cwd === "" ? null : decodeFreeText(cwd);
-  const command = decodeFreeText(currentCommand);
+  const path = cwd === "" ? null : readFreeText(cwd);
+  const command = readFreeText(currentCommand);
   return path === undefined || command === undefined
     ? undefined
     : { ...status, cwd: path, currentCommand: command };
@@ -1126,7 +1120,7 @@ export function parseNewWindowReply(
 export function parsePaneCwdReply(lines: readonly string[]): string | null {
   const fields =
     lines.length === 1 ? recordFields(lines[0], PANE_CWD_REPLY_FIELDS) : null;
-  return (fields && decodeFreeText(fields[0])) ?? null;
+  return (fields && readFreeText(fields[0])) ?? null;
 }
 
 /**

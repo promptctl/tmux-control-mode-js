@@ -26,7 +26,28 @@ describe("WebGLGridSink", () => {
     // The seed's row separator saves and restores the cursor around a line
     // feed; a sink that skipped the save/restore would step two rows each.
     const sink = new WebGLGridSink({ cols: 10, rows: 5 });
-    const state = parseSeedState("0;4;1;0;0;0;0;1;0;5;0;0;4;10;4242");
+    // tmux's state reply: every field followed by a tab.
+    const state = parseSeedState(
+      [
+        "0",
+        "4",
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "1",
+        "0",
+        "5",
+        "0",
+        "0",
+        "4",
+        "10",
+        "4242",
+      ]
+        .map((field) => `${field}\t`)
+        .join(""),
+    );
     if (state === null) throw new Error("state line rejected");
     sink.seed(buildSeed(["a", "b", "c", "d", "e"], state, 0).captured, []);
     expect([0, 1, 2, 3, 4].map((r) => row(sink, r))).toEqual([

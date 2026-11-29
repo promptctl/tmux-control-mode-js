@@ -52,7 +52,7 @@ export function seedStateLine({
     pane_width: cols,
     pane_pid: pid,
   };
-  return SEED_STATE_FIELDS.map((f) => values[f]).join(";");
+  return SEED_STATE_FIELDS.map((f) => `${values[f]}\t`).join("");
 }
 
 /** PaneStream's subscription report of a pane's size and process. */

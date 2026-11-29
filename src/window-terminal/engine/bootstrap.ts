@@ -13,10 +13,7 @@
 import type { PaneRecord } from "../../browser.js";
 import { TmuxReplyFormatError } from "../../browser.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
-import {
-  escapeFreeTextField,
-  unescapeFreeTextField,
-} from "../../protocol/free-text.js";
+import { escapeFreeTextField, readFreeText } from "../../protocol/free-text.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
 import { tmuxEscape, windowLayoutFields } from "../../protocol/index.js";
 import {
@@ -109,27 +106,26 @@ export const PANE_META_FORMAT = recordFormat([
 
 export function parsePaneMeta(value: string): PaneMeta | null {
   const fields = recordFields(value);
-  const command =
-    fields?.length === 2 ? unescapeFreeTextField(fields[1]) : undefined;
+  const command = fields?.length === 2 ? readFreeText(fields[1]) : undefined;
   return fields === undefined || command === undefined
     ? null
     : {
         title: latin1ToText(fields[0]),
-        command: printableCommand(latin1ToText(command)),
+        command: printableCommand(command),
       };
 }
 
-const SNAPSHOT_FORMAT = [
+const SNAPSHOT_FIELDS = [
   "#{window_layout}",
   "#{window_visible_layout}",
   "#{window_raw_flags}",
   "#{window_name}",
   "#{pane_id}",
   FLAGS_FORMAT,
-].join("\t");
+];
 
 export function snapshotCommand(id: WindowId): string {
-  return `display-message -p -t ${id} ${tmuxEscape(SNAPSHOT_FORMAT)}`;
+  return `display-message -p -t ${id} ${tmuxEscape(recordFormat(SNAPSHOT_FIELDS))}`;
 }
 
 function metaOf(p: PaneRecord): PaneMeta {
@@ -145,7 +141,7 @@ function metaOf(p: PaneRecord): PaneMeta {
 /**
  * The window's snapshot from `snapshotCommand`'s reply and `listPanes()`'s
  * records. A window name cannot hold a tab (tmux refuses one), so the reply
- * splits into exactly six fields.
+ * is one record of the snapshot's fields.
  */
 export function parseSnapshot(
   id: WindowId,
@@ -155,8 +151,8 @@ export function parseSnapshot(
   const fail = (): never => {
     throw new TmuxReplyFormatError(snapshotCommand(id), output);
   };
-  const fields = output.length === 1 ? output[0].split("\t") : [];
-  if (fields.length !== 6) return fail();
+  const fields = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (fields?.length !== SNAPSHOT_FIELDS.length) return fail();
   const [layout, visible, rawFlags, name, pane, flagBits] = fields;
   const active = replyId(parsePaneId, pane, snapshotCommand(id), output);
   const flags = parseFlags(flagBits);

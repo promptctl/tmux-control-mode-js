@@ -31,7 +31,7 @@ export function scriptedTmux(world: World): FakeTmuxClient {
     if (cmd === "list-windows -a -F '#{window_id}'")
       return world.all.join("\n");
     if (cmd.startsWith("display-message -p -t @1")) {
-      return `${world.layout}\t${world.visible}\t${world.flags}\teditor\t${world.active}\t000`;
+      return `${world.layout}\t${world.visible}\t${world.flags}\teditor\t${world.active}\t000\t`;
     }
     if (cmd.startsWith("list-panes -a")) {
       return [

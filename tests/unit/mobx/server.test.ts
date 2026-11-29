@@ -124,7 +124,8 @@ const fields = (...values: (string | number)[]): string =>
   values.map((value) => `${value}\t`).join("");
 
 // Session $0 "main", window @0 with panes %0 (active) and %1.
-const LISTING = fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1, "P", 1, 0);
+const LISTING_RECORDS = ["S", 0, "main", "W", 0, 0, 1, "P", 0, 1, "P", 1, 0];
+const LISTING = fields(...LISTING_RECORDS);
 // A client's record in the clients report: pid, name, tty, flags, session,
 // window, width, height and the view's offset.
 const OWN = [
@@ -230,6 +231,24 @@ describe("the model's subscriptions", () => {
     first();
   });
 
+  it("takes the first report of a new generation that reaches the model with its reply", async () => {
+    const { server, gate, report } = await model();
+    gate.hold();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    // tmux's timer reports the new subscription right after the reply, and
+    // the two reach the model in one read.
+    report("mobx-listing.1", LISTING);
+    gate.release();
+    await settle();
+
+    expect(server.held.subscriptions).toEqual([
+      { name: "mobx-listing.1", ids: [0] },
+    ]);
+    expect(server.sessions?.map((session) => session.name)).toEqual(["main"]);
+    stop();
+  });
+
   it("sends nothing until something is observed", async () => {
     const { tmux } = await model();
     await settle();
@@ -272,6 +291,41 @@ describe("a subscription tmux refuses", () => {
     expect(server.failures.has("title")).toBe(false);
     listing();
     first();
+  });
+});
+
+describe("a line tmux refuses, sent while more was observed", () => {
+  it("sends what was observed while it was out", async () => {
+    const refuse = (command: string): CommandReply | undefined =>
+      command.startsWith("refresh-client -B 'mobx-title.2'")
+        ? { kind: "error", output: ["too many subscriptions"] }
+        : undefined;
+    const { server, gate, subscriptions, report } = await model({
+      respond: refuse,
+    });
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", fields(...LISTING_RECORDS, "P", 2, 0));
+    const first = autorun(() => void server.pane(0)?.title);
+    await settle();
+
+    gate.hold();
+    const second = autorun(() => void server.pane(1)?.title);
+    await settle();
+    const third = autorun(() => void server.pane(2)?.title);
+    await settle();
+    gate.release();
+    await settle();
+
+    expect(subscriptions().at(-1)).toMatch(
+      /^refresh-client -B 'mobx-title\.3':'':'.*\|0\|1\|2\|.*' ; refresh-client -B 'mobx-title\.1'$/,
+    );
+    expect(server.held.subscriptions).toContainEqual({
+      name: "mobx-title.3",
+      ids: [0, 1, 2],
+    });
+    expect(server.failures.has("title")).toBe(false);
+    for (const stop of [listing, first, second, third]) stop();
   });
 });
 
@@ -334,17 +388,43 @@ describe("the model's values", () => {
 
   it("shows nothing on a client whose terminal tmux has not started", async () => {
     const { server, report } = await model();
-    const stop = autorun(() => void server.panesOnScreen);
+    const stop = autorun(() => void [server.panesOnScreen, server.focus]);
     await settle();
     report("mobx-listing.1", LISTING);
     report("mobx-clients.1", fields(...OWN, ...terminal(0, "")));
-    await settle();
-    report("mobx-window-size.1", fields(0, 80, 23, 0));
     expect(server.panesOnScreen).toEqual([]);
+    expect(server.focus).toMatchObject({
+      kind: "client",
+      paneId: 0,
+      cell: null,
+    });
     expect(server.clients?.[0]).toMatchObject({
       kind: "terminal",
       height: null,
     });
+    stop();
+  });
+
+  it("moves a client to the session tmux names it in, before any report", async () => {
+    const { server, tmux, report } = await model();
+    const stop = autorun(
+      () => void [server.sessions, server.clients?.[0]?.session],
+    );
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "other", "W", 1, 0, 1, "P", 2, 1),
+    );
+    report("mobx-clients.1", CLIENTS);
+    expect(server.clients?.[0]?.session?.name).toBe("main");
+
+    tmux.emit({
+      type: "client-session-changed",
+      clientName: "/dev/ttys1",
+      sessionId: 1,
+      name: "other",
+    });
+    expect(server.clients?.[0]?.session?.name).toBe("other");
     stop();
   });
 
@@ -430,6 +510,19 @@ describe("the model's connection", () => {
     expect(server.version).toEqual({ major: 3, minor: 8 });
   });
 
+  it("lists no failure once closed with a line tmux had not answered", async () => {
+    const { server, gate } = await model();
+    const stop = autorun(() => void server.failures);
+    gate.hold();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    server.dispose();
+    await settle();
+    expect(server.failures).toEqual(new Map());
+    listing();
+    stop();
+  });
+
   it("reads nothing and holds nothing once disposed", async () => {
     const { server, report } = await model();
     const seen: (number | undefined)[] = [];
@@ -464,5 +557,18 @@ describe("a pane's screen", () => {
     stop();
     await settle();
     expect(server.failures.has("screen %0")).toBe(false);
+  });
+  it("stops a pane's screen as the listing drops the pane", async () => {
+    const { server, tmux, report } = await model();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const stop = autorun(() => void server.pane(1)?.content?.screen.rows);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    expect(server.held.panes).toEqual([1]);
+
+    report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1));
+    expect(server.held.panes).toEqual([]);
+    stop();
   });
 });

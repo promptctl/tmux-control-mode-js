@@ -3,6 +3,8 @@
 // group per family of facts, each a format and a reader.
 
 import { compareStructural } from "mobx";
+import { readFlag } from "../protocol/flag.js";
+import { readFreeText } from "../protocol/free-text.js";
 import {
   readPaneProcess,
   type PaneProcessStatus,
@@ -10,25 +12,20 @@ import {
 import { recordFields, recordFormat } from "../protocol/record.js";
 import type { PaneGeometry } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
+import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
 import {
   clientRecords,
-  Feed,
   freeText,
   inClientSession,
   PANE_ID,
   paneRecords,
-  readFlag,
-  readOffset,
   readRecords,
-  readText,
   SESSION_ID,
   sessionRecords,
   sigilFree,
   WINDOW_ID,
   windowRecords,
-  type FeedHub,
-  type FeedSpec,
-} from "./feed.js";
+} from "./records.js";
 import { parseVariableName, type VariableName } from "./variable.js";
 
 const name = parseVariableName;
@@ -46,11 +43,19 @@ export interface ListedLink {
 export interface ListedSession {
   readonly name: string;
   readonly links: readonly ListedLink[];
+  /**
+   * The window tmux has current. A notification moves it before the next
+   * report, so it can name a window that report is the first to list.
+   */
   readonly currentWindowId: number;
 }
 
 export interface ListedWindow {
   readonly paneIds: readonly number[];
+  /**
+   * The pane tmux has active. A notification moves it before the next
+   * report, so it can name a pane that report is the first to list.
+   */
   readonly activePaneId: number;
   readonly sessionIds: readonly number[];
 }
@@ -98,8 +103,8 @@ interface DraftWindow {
  * unknown kind, short of fields or out of place, or a session with no current
  * window or a window with no active pane, which tmux never has.
  */
-// [LAW:parse-dont-validate] A Listing is whole: every session has its current
-//   window and every window its active pane.
+// [LAW:parse-dont-validate] A Listing is whole: every session names its
+//   current window and every window its active pane.
 export function readListing(value: string): Listing | undefined {
   const fields = recordFields(value);
   if (fields === undefined) return undefined;
@@ -122,7 +127,7 @@ export function readListing(value: string): Listing | undefined {
     if (id === undefined) return undefined;
     switch (kind) {
       case "S": {
-        const sessionName = readText(f[1]);
+        const sessionName = readFreeText(f[1]);
         if (sessionName === undefined) return undefined;
         session = { id, draft: { name: sessionName, links: [] } };
         sessions.set(id, session.draft);
@@ -190,7 +195,7 @@ export const LISTING: FeedSpec<Listing, 0> = {
   },
 };
 
-/** A session's current window, as the listing holds it. */
+/** A session's current window, once the listing holds it. */
 export interface CurrentWindow {
   readonly id: number;
   readonly listed: ListedWindow;
@@ -208,7 +213,7 @@ export function currentWindow(
 }
 
 // ---------------------------------------------------------------------------
-// The clients: every client with a session, keyed by pid.
+// The clients: every client with a session, keyed by its identity.
 // ---------------------------------------------------------------------------
 
 interface ListedClientBase {
@@ -245,7 +250,8 @@ export type ListedClient =
     });
 
 /** A client's identity: one pid and name, of one kind. */
-// [LAW:one-source-of-truth] Every entity, memo and prune keys a client so.
+// [LAW:one-source-of-truth] The clients report, every entity, memo and prune
+//   key a client so.
 export function clientKey(
   client: Pick<ListedClient, "kind" | "pid" | "name">,
 ): string {
@@ -263,6 +269,15 @@ const CLIENT_FIELDS = [
   "#{window_offset_x}",
   "#{window_offset_y}",
 ];
+
+/**
+ * A view's offset into its window. tmux writes none when the window fits
+ * the client (`format_cb_window_offset_x` and `_y` give nothing when
+ * `tty_window_offset` says the client sees all of it), which is offset 0.
+ */
+function readOffset(field: string): number | undefined {
+  return field === "" ? 0 : parseUint(field);
+}
 
 // tmux writes a client's height only while its terminal is started
 // (`format_cb_client_height` reads it under TTY_STARTED, which
@@ -301,8 +316,8 @@ function readClient(
   f: readonly string[],
   pid: number,
 ): ListedClient | undefined {
-  const clientName = readText(f[0]);
-  const tty = readText(f[1]);
+  const clientName = readFreeText(f[0]);
+  const tty = readFreeText(f[1]);
   const flags = f[2] === "" ? [] : f[2].split(",");
   const sessionId = parseUint(f[3]);
   if (
@@ -328,15 +343,23 @@ function readClient(
     : { kind: "terminal", ...base, focused: flags.includes("focused"), view };
 }
 
-/** The clients feed: every client with a session, by pid, as its one id `0`. */
-export const CLIENTS: FeedSpec<ReadonlyMap<number, ListedClient>, 0> = {
+/** Every client with a session, each by its `clientKey`. */
+export type ListedClients = ReadonlyMap<string, ListedClient>;
+
+/** The clients feed: every client with a session, as its one id `0`. */
+export const CLIENTS: FeedSpec<ListedClients, 0> = {
   stem: "clients",
   format: () =>
     inClientSession(recordFormat(["#{client_pid}", ...CLIENT_FIELDS])),
   equals: compareStructural,
   read: (value) => {
     const listed = readRecords(value, CLIENT_FIELDS.length, readClient);
-    return listed && new Map([[0, listed] as const]);
+    const byKey: ListedClients | undefined =
+      listed &&
+      new Map(
+        [...listed.values()].map((client) => [clientKey(client), client]),
+      );
+    return byKey && new Map([[0, byKey] as const]);
   },
 };
 
@@ -497,7 +520,7 @@ function textGroup(
     stem,
     owner,
     fields: [freeText(variable)],
-    read: (f) => readText(f[0]),
+    read: (f) => readFreeText(f[0]),
   };
 }
 
@@ -511,7 +534,7 @@ function optionalTextGroup(
     stem,
     owner,
     fields: [freeText(variable)],
-    read: (f) => (f[0] === "" ? null : readText(f[0])),
+    read: (f) => (f[0] === "" ? null : readFreeText(f[0])),
   };
 }
 
@@ -570,38 +593,27 @@ export function variableGroup(
   return textGroup(`variable-${owner}-${variable}`, owner, variable);
 }
 
+/** A feed for every field group the model reads. */
 // [LAW:one-source-of-truth] Every field group the model reads is one entry
-//   here: its feed, and the type entities read it through, follow from it.
-const FIELD_GROUPS = {
-  geometry: PANE_GEOMETRY,
-  cursor: CURSOR,
-  process: PROCESS,
-  title: TITLE,
-  command: COMMAND,
-  path: PATH,
-  tty: TTY,
-  mode: MODE,
-  windowName: WINDOW_NAME,
-  windowSize: WINDOW_SIZE,
-  status: STATUS_LINES,
-  activity: ACTIVITY,
-} as const;
-
-type Groups = typeof FIELD_GROUPS;
-type GroupValue<G> = G extends FieldGroup<infer V> ? V : never;
+//   here, and the type entities read each through is inferred from it.
+export function fieldFeeds(hub: FeedHub) {
+  const feed = <V>(group: FieldGroup<V>): Feed<V> =>
+    new Feed(fieldSpec(group), hub);
+  return {
+    geometry: feed(PANE_GEOMETRY),
+    cursor: feed(CURSOR),
+    process: feed(PROCESS),
+    title: feed(TITLE),
+    command: feed(COMMAND),
+    path: feed(PATH),
+    tty: feed(TTY),
+    mode: feed(MODE),
+    windowName: feed(WINDOW_NAME),
+    windowSize: feed(WINDOW_SIZE),
+    status: feed(STATUS_LINES),
+    activity: feed(ACTIVITY),
+  } as const;
+}
 
 /** The feed of every field group. */
-export type Fields = {
-  readonly [K in keyof Groups]: Feed<GroupValue<Groups[K]>>;
-};
-
-/** A feed for every field group. */
-export function fieldFeeds(hub: FeedHub): Fields {
-  // The one place each group's value type is joined back to its key.
-  return Object.fromEntries(
-    Object.entries(FIELD_GROUPS).map(([key, group]) => [
-      key,
-      new Feed(fieldSpec<unknown>(group), hub),
-    ]),
-  ) as unknown as Fields;
-}
+export type Fields = ReturnType<typeof fieldFeeds>;

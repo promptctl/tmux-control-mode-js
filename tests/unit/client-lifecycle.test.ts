@@ -333,6 +333,19 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
     await expect(late).rejects.toMatchObject({ reason });
   });
 
+  it("keeps every line written before tmux refuses its start, in order", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const exits = vi.fn();
+    client.on("exit", exits);
+    const pending = client.execute("list-sessions");
+    t.feed("first line\n\nsecond line\n%exit\n");
+    t.triggerClose("exit 1");
+    const reason = "first line\nsecond line";
+    expect(exits).toHaveBeenCalledWith({ type: "exit", reason });
+    await expect(pending).rejects.toMatchObject({ reason });
+  });
+
   it("a command issued before the startup reply gets its own reply, not the startup one", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);

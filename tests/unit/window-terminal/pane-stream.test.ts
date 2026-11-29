@@ -415,8 +415,8 @@ describe("PaneStream — state machine", () => {
     // a scrollback row into view, rendering the cursor one row above its true
     // position. PaneStream pads trailing blank rows back up to the true grid
     // height (history rows + pane_height) so the visible screen is exactly
-    // pane_height rows. State line: cursor_x;cursor_y;...flags;pane_height;
-    // history_size — here 8 rows, no scrollback, cursor on visible row 1.
+    // pane_height rows. The state line's pane_height and history_size give
+    // the rows: here 8, no scrollback, cursor on visible row 1.
     const { stream } = makeStream({
       capture: "AA\nBB", // two content rows; trailing 6 blanks elided by tmux
       state: seedStateLine({ rows: 8, cursor: { col: 0, row: 1 } }),

@@ -8,22 +8,13 @@ import type { ConnectionState } from "../connection-state.js";
 import type { EmitterMessage, TmuxEventMap } from "../emitter.js";
 import type { AttachOptions, BytesSink } from "../pane-output.js";
 import type { CommandResponse } from "../protocol/types.js";
-import { parseUint } from "../protocol/uint.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
+import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
 
 /** One subscription held open on the server, and the ids it reads. */
 export interface HeldSubscription {
   readonly name: string;
   readonly ids: readonly number[];
-}
-
-// A pane's subscription target, `%N`, as the pane's id.
-function paneTarget(what: string): number {
-  const id = what.startsWith("%") ? parseUint(what.slice(1)) : undefined;
-  if (id === undefined) {
-    throw new RangeError(`a screen subscribes to a pane, not ${what}`);
-  }
-  return id;
 }
 
 /**
@@ -102,7 +93,7 @@ export class Seam implements TerminalConnection {
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    const paneId = paneTarget(what);
+    const paneId = paneNumber(parsePaneId(what));
     return this.client.subscribeRaw(name, what, format).then((response) => {
       runInAction(() => this.held.set(name, [paneId]));
       return response;

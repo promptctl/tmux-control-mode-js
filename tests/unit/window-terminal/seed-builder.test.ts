@@ -31,6 +31,14 @@ const text = (bytes: Uint8Array): string =>
 // then G0 ASCII, G1 DEC Special Graphics, SI.
 const CLEAR = `${ESC}[r${ESC}[H${ESC}[0m${ESC}[2J${ESC}[3J${ESC}(B${ESC})0\x0f`;
 
+// A state reply as tmux writes it, from its fields separated by `;` here for
+// reading: every field followed by a tab.
+const reply = (fields: string): string =>
+  fields
+    .split(";")
+    .map((field) => `${field}\t`)
+    .join("");
+
 const parsed = (line: string): SeedState => {
   const state = parseSeedState(line);
   if (state === null) throw new Error(`state line rejected: ${line}`);
@@ -53,7 +61,9 @@ const body = (bytes: Uint8Array): string => {
 
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {
-    expect(parseSeedState("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")).toEqual({
+    expect(
+      parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")),
+    ).toEqual({
       cursor: { col: 3, row: 5 },
       size: { cols: 80, rows: 24 },
       pid: 4242,
@@ -70,13 +80,14 @@ describe("parseSeedState", () => {
   });
 
   it("reads an empty pid as a pane with no process", () => {
-    expect(parseSeedState("0;0;0;1;0;0;0;1;0;24;0;0;23;80;")?.pid).toBeNull();
+    expect(
+      parseSeedState(reply("0;0;0;1;0;0;0;1;0;24;0;0;23;80;"))?.pid,
+    ).toBeNull();
   });
 
   // [LAW:parse-dont-validate] Every malformed shape is a malformed reply, not
   // a picture with that field missing.
   it.each([
-    ["an empty reply", ""],
     ["cursor only", "0;0"],
     ["a field short", "0;0;0;1;0;0;0;1;0;24;0;0;23;80"],
     ["a field over", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;4242;1"],
@@ -113,7 +124,14 @@ describe("parseSeedState", () => {
     ["a pid that is not digits", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;x"],
     ["a trailing newline", "0;0;0;1;0;0;0;1;0;24;0;0;23;80;4242\n"],
   ])("rejects %s", (_, line) => {
-    expect(parseSeedState(line)).toBeNull();
+    expect(parseSeedState(reply(line))).toBeNull();
+  });
+
+  it("rejects an empty reply, and one whose last field ends with no tab", () => {
+    expect(parseSeedState("")).toBeNull();
+    expect(
+      parseSeedState(reply("0;0;0;1;0;0;0;1;0;24;0;0;23;80;4242").slice(0, -1)),
+    ).toBeNull();
   });
 });
 
@@ -193,7 +211,7 @@ describe("buildSeed: terminal-mode escapes", () => {
     // cursor_flag=0, insert=1, app-cursor=1, keypad=1, wrap=0, origin=1,
     // region rows 0..0, cursor at the origin → ?7l before; 1;1r, ?6h, ?25l,
     // 4h, ?1h, ESC=, SI, SGR 0, then the CUP after.
-    const state = parsed("0;0;0;0;1;1;1;0;1;1;0;0;0;20;4242");
+    const state = parsed(reply("0;0;0;0;1;1;1;0;1;1;0;0;0;20;4242"));
     expect(text(buildSeed(["x"], state, 0).captured)).toBe(
       `${ESC}[?1049l${CLEAR}${ESC}[?7l` +
         "x" +
@@ -203,7 +221,7 @@ describe("buildSeed: terminal-mode escapes", () => {
 
   it("restores tmux's scroll region after the content, 1-indexed", () => {
     // scroll_region_upper=1, scroll_region_lower=2 (0-indexed).
-    const state = parsed("0;0;0;1;0;0;0;1;0;3;0;1;2;20;4242");
+    const state = parsed(reply("0;0;0;1;0;0;0;1;0;3;0;1;2;20;4242"));
     expect(text(buildSeed(["x"], state, 0).captured)).toContain(`${ESC}[2;3r`);
   });
 });

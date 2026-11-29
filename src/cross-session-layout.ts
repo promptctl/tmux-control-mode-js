@@ -25,7 +25,9 @@ import {
   TmuxCommandError,
 } from "./errors.js";
 import { tmuxEscape } from "./protocol/encoder.js";
+import { sameIds } from "./protocol/id-list.js";
 import { windowLayoutFields } from "./protocol/layout.js";
+import { recordFields, recordFormat } from "./protocol/record.js";
 import type { SubscriptionChangedMessage } from "./protocol/types.js";
 import {
   CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME as SUBSCRIPTION_NAME,
@@ -155,10 +157,16 @@ function readBaselineCommand(): string {
  * killed is still found through the sessions it remains in. Tab-separated
  * like the list formats in protocol/encoder.ts; no field can contain a tab.
  */
+// The fetch's record: a window's session, its layouts and its flags.
+const FETCH_FIELDS = [
+  "#{session_id}",
+  "#{window_layout}",
+  "#{window_visible_layout}",
+  "#{window_flags}",
+];
+
 function fetchLayoutCommand(windowId: number): string {
-  return `display-message -p -t @${windowId} ${tmuxEscape(
-    "#{session_id}\t#{window_layout}\t#{window_visible_layout}\t#{window_flags}",
-  )}`;
+  return `display-message -p -t @${windowId} ${tmuxEscape(recordFormat(FETCH_FIELDS))}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,11 +284,6 @@ function failureReason(err: unknown): string {
   return err instanceof TmuxCommandError
     ? err.response.output.join("\n")
     : String(err);
-}
-
-/** Both sides come from {@link decodeDelivery}: sorted and distinct. */
-function sameIds(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((id, i) => id === b[i]);
 }
 
 // ---------------------------------------------------------------------------
@@ -564,15 +567,15 @@ export class CrossSessionLayoutRelay {
     // [LAW:no-silent-failure] A reply that doesn't match the requested
     // format is unexpected from a live window — report it rather than
     // emitting a half-parsed layout.
-    const [session, windowLayout, windowVisibleLayout, windowFlags, extra] =
-      line.split("\t");
+    const fields = recordFields(line);
+    const [session, windowLayout, windowVisibleLayout, windowFlags] =
+      fields?.length === FETCH_FIELDS.length ? fields : [];
     const sessionMatch = /^\$(\d+)$/.exec(session ?? "");
     if (
       sessionMatch === null ||
       !windowLayout ||
       windowVisibleLayout === undefined ||
-      windowFlags === undefined ||
-      extra !== undefined
+      windowFlags === undefined
     ) {
       return {
         type: "cross-session-layout-fetch-failed",

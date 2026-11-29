@@ -53,6 +53,7 @@ import {
   sendKeyBytes,
   TmuxReplyFormatError,
 } from "../../browser.js";
+import { tmuxEscape } from "../../protocol/encoder.js";
 import type { CommandResponse } from "../../protocol/index.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
@@ -792,8 +793,10 @@ export class PaneStream implements ReseedTarget {
    * The pane moved past every picture of it this stream holds: drop the cache
    * and mark an in-flight capture stale. The triggers are a reconnect,
    * `%pause` and a byte while detached. [LAW:single-enforcer]
-   * The only place a capture is marked stale, and it always drops the cache
-   * with it, so a stale capture never has a cache to fall back on. (A byte
+   * One of the two places a capture is marked stale: here, whatever its
+   * `%begin`, and `resumed`, which counts a `%continue` that stales only a
+   * capture whose `%begin` came before it. Both drop the cache with it, so a
+   * stale capture never has a cache to fall back on. (A byte
    * behind an attached capture moves the pane past the cache but not the
    * capture — the capture's buffer holds it — so there the byte path drops
    * only the cache.)
@@ -831,7 +834,7 @@ export class PaneStream implements ReseedTarget {
     // at. capture-pane -e emits SGR colour/attrs and SO/SI, never DEC private
     // modes — so a TUI pane (vim/less) would seed with the wrong input modes
     // unless we restore them explicitly.
-    const stateCmd = `display-message -p -t %${this.paneId} '${SEED_STATE_FORMAT}'`;
+    const stateCmd = `display-message -p -t %${this.paneId} ${tmuxEscape(SEED_STATE_FORMAT)}`;
 
     // One command line: tmux runs both commands without parsing pane bytes
     // in between, so the cursor and modes describe the captured grid. Its

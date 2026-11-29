@@ -305,13 +305,18 @@ export class TmuxClient
     this.parser.onOutputLine = (_commandNumber, line) => {
       this.openBlock?.output.push(line);
     };
-    // [LAW:no-silent-failure] Before the connection is up such a line is why
-    //   tmux refused its start; after, it is announced, never dropped.
+    // [LAW:no-silent-failure] Before the connection is up such lines are why
+    //   tmux refused its start, every one kept in the reason, unless tmux's
+    //   reply to its start says why (see startupReplied); after, each is
+    //   announced.
     this.parser.onUnguardedLine = (line) => {
       if (this.currentConnectionState.status !== "connecting") {
         this.delivery.step(() => this.emit({ type: "unguarded-line", line }));
       } else if (line !== "") {
-        this.startupFailure = line;
+        this.startupFailure =
+          this.startupFailure === undefined
+            ? line
+            : `${this.startupFailure}\n${line}`;
       }
     };
 

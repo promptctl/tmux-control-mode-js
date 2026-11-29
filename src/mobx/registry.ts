@@ -13,7 +13,12 @@ import {
   type Model,
   type PaneContent,
 } from "./entities.js";
-import { clientKey, type ListedClient, type Listing } from "./feeds.js";
+import {
+  clientKey,
+  type ListedClient,
+  type ListedClients,
+  type Listing,
+} from "./feeds.js";
 import { PaneScreen, type ScreenHost } from "./screen.js";
 import type { Seam } from "./seam.js";
 
@@ -78,8 +83,7 @@ export class Registry {
 
   /**
    * Drop every entity whose id the listing no longer holds: tmux never
-   * reuses an id, so it is gone. A pane's content goes once its screen has
-   * stopped drawing, which the reconcile that follows its last observer does.
+   * reuses an id, so it is gone, and a gone pane's screen stops drawing.
    */
   prune(listing: Listing): void {
     for (const id of this.sessions.keys()) {
@@ -92,15 +96,16 @@ export class Registry {
       if (!listing.panes.has(id)) this.panes.delete(id);
     }
     for (const [id, { screen }] of this.contents) {
-      if (!listing.panes.has(id) && !screen.drawing) this.contents.delete(id);
+      if (listing.panes.has(id)) continue;
+      screen.stop();
+      this.contents.delete(id);
     }
   }
 
   /** Drop every client the clients report no longer lists. */
-  pruneClients(listed: ReadonlyMap<number, ListedClient>): void {
-    const keys = new Set([...listed.values()].map(clientKey));
+  pruneClients(listed: ListedClients): void {
     for (const key of this.clients.keys()) {
-      if (!keys.has(key)) this.clients.delete(key);
+      if (!listed.has(key)) this.clients.delete(key);
     }
   }
 }

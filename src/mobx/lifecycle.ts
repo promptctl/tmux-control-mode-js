@@ -51,6 +51,22 @@ export type Lifecycle =
   | { readonly phase: "live"; readonly startup: Startup }
   | { readonly phase: "closed"; readonly connection: ClosedConnection };
 
+/** Where a lifecycle can go: live once tmux answers, or closed. */
+export type Settled = Exclude<Lifecycle, { readonly phase: "starting" }>;
+
+/**
+ * The lifecycle `from` moves to on `to`: a model goes live only from
+ * starting, and the first close is its close, so a closed one stays as it
+ * closed.
+ */
+// [LAW:single-enforcer] The one rule of which moves the model's life makes.
+export function advance(from: Lifecycle, to: Settled): Lifecycle {
+  const legal =
+    from.phase === "starting" ||
+    (from.phase === "live" && to.phase === "closed");
+  return legal ? to : from;
+}
+
 export function connectionOf(lifecycle: Lifecycle): ServerConnection {
   switch (lifecycle.phase) {
     case "starting":
@@ -67,12 +83,7 @@ export function connectionOf(lifecycle: Lifecycle): ServerConnection {
  * floor before anything else is asked, then the model's own client and the
  * server's pid.
  */
-export async function readStartup(
-  client: TmuxConnection,
-): Promise<
-  | { readonly phase: "live"; readonly startup: Startup }
-  | { readonly phase: "closed"; readonly connection: ClosedConnection }
-> {
+export async function readStartup(client: TmuxConnection): Promise<Settled> {
   try {
     const check = await checkTmuxVersion(client, CLIENT_LOOP_MIN_VERSION);
     if (check.kind === "short") {

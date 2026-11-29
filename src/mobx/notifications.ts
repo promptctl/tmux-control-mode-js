@@ -8,7 +8,7 @@ import type { ConnectionState } from "../connection-state.js";
 import type { TmuxEventMap } from "../emitter.js";
 import { latin1ToText } from "../protocol/byte-codec.js";
 import type { Feed } from "./feed.js";
-import type { ListedClient, Listing } from "./feeds.js";
+import type { ListedClients, Listing } from "./feeds.js";
 
 /** What the model's events write into. */
 export interface Writes {
@@ -18,7 +18,7 @@ export interface Writes {
   /** A subscription's report, for the feed that holds it. */
   report(name: string, value: string): void;
   readonly listing: Feed<Listing, 0>;
-  readonly clients: Feed<ReadonlyMap<number, ListedClient>, 0>;
+  readonly clients: Feed<ListedClients, 0>;
   readonly windowNames: Feed<string>;
 }
 
@@ -93,15 +93,16 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
     writes.windowNames.set(windowId, latin1ToText(name));
   on("window-renamed", renamed);
   on("unlinked-window-renamed", renamed);
+  // tmux names the client only by its name, which no two clients share.
   on("client-session-changed", ({ clientName, sessionId }) => {
     const clients = writes.clients.get(0);
     const name = latin1ToText(clientName);
-    const pid =
-      clients && [...clients.values()].find((c) => c.name === name)?.pid;
+    const key =
+      clients && [...clients].find(([, client]) => client.name === name)?.[0];
     const edited =
       clients &&
-      pid !== undefined &&
-      editEntry(clients, pid, (listed) => ({ ...listed, sessionId }));
+      key !== undefined &&
+      editEntry(clients, key, (listed) => ({ ...listed, sessionId }));
     if (edited) writes.clients.set(0, edited);
   });
   return () => {

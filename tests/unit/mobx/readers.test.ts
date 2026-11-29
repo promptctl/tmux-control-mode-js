@@ -3,7 +3,6 @@
 // which client is looked at — tmux-reactive-51u.s60.
 
 import { describe, expect, it } from "vitest";
-import { readRecords } from "../../../src/mobx/feed.js";
 import {
   CLIENTS,
   CURSOR,
@@ -16,6 +15,7 @@ import {
 } from "../../../src/mobx/feeds.js";
 import { choose } from "../../../src/mobx/focus.js";
 import { onScreen, placement } from "../../../src/mobx/placement.js";
+import { readRecords } from "../../../src/mobx/records.js";
 import { parseVariableName } from "../../../src/mobx/variable.js";
 
 // A report as tmux writes it: every field followed by a tab.
@@ -109,7 +109,7 @@ describe("the clients report", () => {
         ...[2, 7, 120, 40, 0, 5],
       ),
     );
-    expect(listed?.get(41)).toEqual({
+    expect(listed?.get("terminal 41 /dev/ttys3")).toEqual({
       kind: "terminal",
       name: "/dev/ttys3",
       pid: 41,
@@ -125,7 +125,7 @@ describe("the clients report", () => {
     const listed = clients(
       report(41, "c", "t", "attached", 0, 0, 80, 24, "", ""),
     );
-    expect(listed?.get(41)).toMatchObject({
+    expect(listed?.get("terminal 41 c")).toMatchObject({
       focused: false,
       view: { offsetX: 0, offsetY: 0 },
     });
@@ -146,7 +146,7 @@ describe("the clients report", () => {
         "",
       ),
     );
-    expect(listed?.get(9)).toEqual({
+    expect(listed?.get("control 9 client-9")).toEqual({
       kind: "control",
       name: "client-9",
       pid: 9,
@@ -163,8 +163,13 @@ describe("the clients report", () => {
         ...[42, "d", "u", "attached", 0, 0, 80, 24, "", ""],
       ),
     );
-    expect(listed?.get(41)).toMatchObject({ kind: "terminal", view: null });
-    expect(listed?.get(42)).toMatchObject({ view: { height: 24 } });
+    expect(listed?.get("terminal 41 c")).toMatchObject({
+      kind: "terminal",
+      view: null,
+    });
+    expect(listed?.get("terminal 42 d")).toMatchObject({
+      view: { height: 24 },
+    });
   });
 
   it("reads nothing when a client's view is unreadable", () => {
@@ -253,7 +258,7 @@ describe("field groups", () => {
 
 describe("readRecords", () => {
   it("reads an empty report as no values", () => {
-    expect(readRecords("", 1, (f) => f[0])?.size).toBe(0);
+    expect(readRecords("", 1, (f: readonly string[]) => f[0])?.size).toBe(0);
   });
 });
 
@@ -267,7 +272,7 @@ describe("placement", () => {
   };
 
   it("places a pane at its place in the window, below status lines at the top", () => {
-    const pane = { x: 41, y: 3, width: 39, height: 10 };
+    const pane = { paneId: 1, x: 41, y: 3, width: 39, height: 10 };
     expect(placement(view, pane)).toEqual({ row: 3, column: 41 });
     expect(
       placement({ ...view, status: { lines: 2, top: true } }, pane),
@@ -278,7 +283,7 @@ describe("placement", () => {
   });
 
   it("places a pane relative to the client's view of a larger window", () => {
-    const pane = { x: 100, y: 30, width: 20, height: 10 };
+    const pane = { paneId: 1, x: 100, y: 30, width: 20, height: 10 };
     expect(placement({ ...view, offsetX: 90, offsetY: 25 }, pane)).toEqual({
       row: 5,
       column: 10,
@@ -287,9 +292,16 @@ describe("placement", () => {
 
   it("counts a pane on screen while any of it is inside the view", () => {
     const larger = { ...view, offsetX: 90, offsetY: 0 };
-    expect(onScreen(larger, { x: 0, y: 0, width: 80, height: 23 })).toBe(false);
-    expect(onScreen(larger, { x: 81, y: 0, width: 20, height: 23 })).toBe(true);
-    expect(onScreen(view, { x: 0, y: 23, width: 80, height: 5 })).toBe(false);
+    const at = (x: number, y: number, width: number, height: number) => ({
+      paneId: 1,
+      x,
+      y,
+      width,
+      height,
+    });
+    expect(onScreen(larger, at(0, 0, 80, 23))).toBe(false);
+    expect(onScreen(larger, at(81, 0, 20, 23))).toBe(true);
+    expect(onScreen(view, at(0, 23, 80, 5))).toBe(false);
   });
 });
 
@@ -299,29 +311,54 @@ describe("choose", () => {
     ["b", 200],
     ["c", 200],
   ]);
-  const lastInput = (client: string) => activity.get(client);
+  const read: string[] = [];
+  const lastInput = (client: string) => {
+    read.push(client);
+    return activity.get(client);
+  };
+  // Each client looks at its own pane, named after it.
+  const flagged = (...clients: string[]) =>
+    clients.map((client) => ({ client, looking: `${client}'s pane` }));
 
   it("is none with no client flagged", () => {
     expect(choose([], lastInput)).toEqual({ kind: "none" });
   });
 
-  it("is the one flagged client, whatever its activity", () => {
-    expect(choose(["z"], lastInput)).toEqual({ kind: "one", client: "z" });
+  it("is the one flagged client, at what it looks at, reading no activity", () => {
+    read.length = 0;
+    expect(choose(flagged("z"), lastInput)).toEqual({
+      kind: "one",
+      client: "z",
+      looking: "z's pane",
+    });
+    expect(read).toEqual([]);
   });
 
   it("is the flagged client with the latest input", () => {
-    expect(choose(["a", "b"], lastInput)).toEqual({ kind: "one", client: "b" });
+    expect(choose(flagged("a", "b"), lastInput)).toEqual({
+      kind: "one",
+      client: "b",
+      looking: "b's pane",
+    });
   });
 
   it("is ambiguous between flagged clients with input at the same time", () => {
-    expect(choose(["a", "b", "c"], lastInput)).toEqual({
+    expect(choose(flagged("a", "b", "c"), lastInput)).toEqual({
       kind: "ambiguous",
       clients: ["b", "c"],
     });
   });
 
   it("is unknown while a flagged client's activity is unreported", () => {
-    expect(choose(["a", "z"], lastInput)).toBeUndefined();
+    expect(choose(flagged("a", "z"), lastInput)).toBeUndefined();
+  });
+
+  it("is unknown while what the chosen client looks at is unreported", () => {
+    const unreported = [
+      { client: "a", looking: "a's pane" },
+      { client: "b", looking: undefined },
+    ];
+    expect(choose(unreported, lastInput)).toBeUndefined();
   });
 });
 

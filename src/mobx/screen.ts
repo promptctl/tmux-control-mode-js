@@ -4,7 +4,6 @@
 
 import headless from "@xterm/headless";
 import {
-  _isComputingDerivation,
   compareStructural,
   computed,
   createAtom,
@@ -21,6 +20,7 @@ import {
   type TerminalConnection,
 } from "../window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
+import { observedEntry } from "./observed-entry.js";
 import type { Cell } from "./placement.js";
 
 // @xterm/headless is CommonJS: Node gives it to an ES module whole, as its
@@ -113,11 +113,6 @@ export class PaneScreen implements Screen {
     return this.failureBox.get();
   }
 
-  /** Whether a drawing is open, which pruning the screen would leak. */
-  get drawing(): boolean {
-    return this.drawn.kind === "drawing";
-  }
-
   /**
    * Every place `text` appears within a row: its row, and the column of the
    * cell its first character is in. "Saw this string" is a non-empty answer.
@@ -126,24 +121,22 @@ export class PaneScreen implements Screen {
    */
   find(text: string): readonly Cell[] | undefined {
     if (text === "") throw new RangeError("find needs text to find");
+    const found = observedEntry(this.found, text, () => {
+      const answer = computed(
+        () => {
+          const screen = this.text.get();
+          return screen && positions(screen, text);
+        },
+        { equals: compareStructural },
+      );
+      onBecomeUnobserved(answer, () => this.found.delete(text));
+      return answer;
+    });
     // A read outside a derivation keeps nothing: only an observed answer
     // has anything to update.
-    if (!_isComputingDerivation()) {
-      const screen = this.text.get();
-      return screen && positions(screen, text);
-    }
-    const held = this.found.get(text);
-    if (held !== undefined) return held.get();
-    const found = computed(
-      () => {
-        const screen = this.text.get();
-        return screen && positions(screen, text);
-      },
-      { equals: compareStructural },
-    );
-    onBecomeUnobserved(found, () => this.found.delete(text));
-    this.found.set(text, found);
-    return found.get();
+    if (found !== undefined) return found.get();
+    const screen = this.text.get();
+    return screen && positions(screen, text);
   }
 
   /**

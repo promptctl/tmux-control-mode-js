@@ -1,0 +1,205 @@
+// src/mobx/reconcile.ts
+// What the model holds on the server follows what is observed: the reconcile
+// that steps every feed and screen, and the ledger of what they hold and
+// what failed.
+
+import {
+  compareStructural,
+  computed,
+  createAtom,
+  runInAction,
+  type IComputedValue,
+} from "mobx";
+import type { TmuxConnection } from "../client.js";
+import { asError, isConnectionGone } from "../errors.js";
+import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
+import {
+  CLIENTS,
+  fieldFeeds,
+  fieldSpec,
+  LISTING,
+  variableGroup,
+  type Fields,
+  type ListedClients,
+  type Listing,
+  type Owner,
+} from "./feeds.js";
+import { observedEntry } from "./observed-entry.js";
+import type { Registry } from "./registry.js";
+import type { HeldSubscription, Seam } from "./seam.js";
+import type { VariableName } from "./variable.js";
+
+// The model's core holds no Node or DOM types; the microtask queue is in
+// every host.
+declare const queueMicrotask: (callback: () => void) => void;
+
+/** What the model holds open on the server. */
+export interface Held {
+  readonly subscriptions: readonly HeldSubscription[];
+  /** The panes whose output the model receives. */
+  readonly panes: readonly number[];
+}
+
+// What the reconcile asks of every feed, whatever it reads.
+interface Reconciled {
+  readonly held: Generation | undefined;
+  readonly failures: readonly (readonly [string, Error])[];
+  step(): Step | undefined;
+  report(name: string, value: string): boolean;
+}
+
+const NOTHING_HELD: Held = { subscriptions: [], panes: [] };
+
+function sameFailures(
+  a: ReadonlyMap<string, Error>,
+  b: ReadonlyMap<string, Error>,
+): boolean {
+  return (
+    a.size === b.size && [...a].every(([key, error]) => b.get(key) === error)
+  );
+}
+
+/**
+ * The model's feeds and screens, each held open on the server while
+ * something observes it, and the ledger of what they hold and what failed.
+ */
+export class Reconciler implements FeedHub {
+  readonly listing: Feed<Listing, 0>;
+  readonly clients: Feed<ListedClients, 0>;
+  readonly fields: Fields;
+  private readonly variables = new Map<string, Feed<string>>();
+  // A feed or screen made in a derivation is seen by `held` and `failures`
+  // from the reconcile that follows, the first that can open anything for it.
+  private readonly members = createAtom("members");
+  private readonly heldValue: IComputedValue<Held>;
+  private readonly failuresValue: IComputedValue<ReadonlyMap<string, Error>>;
+  private scheduled = false;
+
+  constructor(
+    private readonly client: TmuxConnection,
+    private readonly seam: Seam,
+    private readonly registry: Registry,
+    private readonly lifecycle: { readonly live: boolean },
+  ) {
+    this.listing = new Feed(LISTING, this, (feed) => {
+      const listing = feed.get(0);
+      if (listing !== undefined) registry.prune(listing);
+    });
+    this.clients = new Feed(CLIENTS, this, (feed) => {
+      const listed = feed.get(0);
+      if (listed !== undefined) registry.pruneClients(listed);
+    });
+    this.fields = fieldFeeds(this);
+    this.heldValue = computed(() => this.readHeld(), {
+      equals: compareStructural,
+    });
+    this.failuresValue = computed(() => this.readFailures(), {
+      equals: sameFailures,
+    });
+  }
+
+  get live(): boolean {
+    return this.lifecycle.live;
+  }
+
+  /** What the model holds open on the server. */
+  get held(): Held {
+    return this.heldValue.get();
+  }
+
+  /** The failures of every feed and screen, by source. */
+  get failures(): ReadonlyMap<string, Error> {
+    return this.failuresValue.get();
+  }
+
+  /** `#{name}` for one owner's id, read by a feed of its own. */
+  variable(owner: Owner, name: VariableName, id: number): string | undefined {
+    // Read while the model is not live, it observes the lifecycle, so it
+    // makes its feed once the model is.
+    if (!this.live) return undefined;
+    // The feed goes with the reconcile that finds it idle.
+    return observedEntry(
+      this.variables,
+      `${owner} ${name}`,
+      () => new Feed(fieldSpec(variableGroup(owner, name)), this),
+    )?.get(id);
+  }
+
+  /** Write a subscription's report into the feed that holds it. */
+  report(name: string, value: string): void {
+    for (const feed of this.feeds()) if (feed.report(name, value)) return;
+  }
+
+  schedule(): void {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    queueMicrotask(() => this.reconcile());
+  }
+
+  private reconcile(): void {
+    this.scheduled = false;
+    if (!this.live) return;
+    runInAction(() => {
+      for (const feed of this.feeds()) {
+        const step = feed.step();
+        if (step !== undefined) this.send(step);
+      }
+      for (const [key, feed] of this.variables) {
+        if (feed.idle) this.variables.delete(key);
+      }
+      for (const screen of this.registry.screens()) {
+        screen.reconcile(this.seam);
+      }
+      this.members.reportChanged();
+    });
+  }
+
+  private send(step: Step): void {
+    this.client.execute(step.command).then(
+      () => runInAction(() => step.settle(undefined)),
+      (error: unknown) => {
+        // [LAW:no-silent-failure] A line the connection ended before tmux
+        //   answered it has no verdict: the end is the model's close, which
+        //   its connection reports.
+        if (isConnectionGone(error)) return;
+        runInAction(() => step.settle(asError(error)));
+      },
+    );
+  }
+
+  private feeds(): readonly Reconciled[] {
+    return [
+      this.listing,
+      this.clients,
+      ...Object.values(this.fields),
+      ...this.variables.values(),
+    ];
+  }
+
+  // [LAW:single-enforcer] The ledger lists nothing while the model is not
+  //   live, as every value then reads undefined.
+  private readHeld(): Held {
+    this.members.reportObserved();
+    if (!this.live) return NOTHING_HELD;
+    const feeds = this.feeds().flatMap(({ held }) =>
+      held === undefined ? [] : [{ name: held.name, ids: held.ids }],
+    );
+    return {
+      subscriptions: [...feeds, ...this.seam.subscriptions],
+      panes: this.seam.panes,
+    };
+  }
+
+  private readFailures(): ReadonlyMap<string, Error> {
+    this.members.reportObserved();
+    if (!this.live) return new Map();
+    const failures = new Map(this.feeds().flatMap((feed) => feed.failures));
+    for (const screen of this.registry.screens()) {
+      const failure = screen.failure;
+      if (failure !== undefined) {
+        failures.set(`screen %${screen.paneId}`, failure);
+      }
+    }
+    return failures;
+  }
+}

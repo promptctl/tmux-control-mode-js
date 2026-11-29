@@ -8,9 +8,11 @@ import type { PaneGeometry } from "../protocol/types.js";
 import {
   clientKey,
   currentWindow,
+  type CurrentWindow,
   type Cursor,
   type Fields,
   type ListedClient,
+  type ListedClients,
   type Listing,
   type Owner,
   type PaneExit,
@@ -27,7 +29,7 @@ import type { VariableName } from "./variable.js";
 /** What an entity reads from the model it belongs to. */
 export interface Model {
   readonly listing: Listing | undefined;
-  readonly listedClients: ReadonlyMap<number, ListedClient> | undefined;
+  readonly listedClients: ListedClients | undefined;
   readonly fields: Fields;
   /** `#{name}` for one owner's id. */
   variable(owner: Owner, name: VariableName, id: number): string | undefined;
@@ -223,11 +225,12 @@ export interface VisiblePane {
 /**
  * The pane a client's window has active: by id at once, as an entity once
  * listed, and with the client's cell where its top left is once its place is
- * reported. The cell is outside the terminal for a pane scrolled out of view.
+ * reported, null while the client shows nothing. The cell is outside the
+ * terminal for a pane scrolled out of view.
  */
 export type ActivePane = { readonly paneId: number } & (
   | { readonly pane: undefined; readonly cell: undefined }
-  | { readonly pane: Pane; readonly cell: Cell | undefined }
+  | { readonly pane: Pane; readonly cell: Cell | null | undefined }
 );
 
 type Kind = ListedClient["kind"];
@@ -257,10 +260,9 @@ abstract class ClientBase<K extends Kind> {
   }
 
   protected get listed(): Listed<K> | undefined {
-    const listed = this.model.listedClients?.get(this.pid);
-    return listed !== undefined &&
-      clientKey(listed) === this.key &&
-      isKind(listed, this.kind)
+    const listed = this.model.listedClients?.get(this.key);
+    // The key holds the kind, so this only narrows the type.
+    return listed !== undefined && isKind(listed, this.kind)
       ? listed
       : undefined;
   }
@@ -325,49 +327,48 @@ export class TerminalClient extends ClientBase<"terminal"> {
   get activePane(): ActivePane | undefined {
     // [LAW:dataflow-not-control-flow] Every input is read before any is
     //   judged: a value is observed only once read, so judging one first
-    //   would wait a report for each in turn instead of one for all.
-    const listed = this.listed;
-    const current =
-      listed && currentWindow(this.model.listing, listed.sessionId);
-    const paneId = current?.listed.activePaneId;
-    const view = listed && current && this.view(listed, current.id);
+    //   would wait a report for each in turn instead of one for all. A
+    //   client that shows nothing places no pane, so then no place is read.
+    const shown = this.shown;
+    const paneId = shown?.window.listed.activePaneId;
     const geometry =
-      paneId === undefined ? undefined : this.model.fields.geometry.get(paneId);
-    if (paneId === undefined) return undefined;
+      paneId === undefined || shown?.view === null
+        ? undefined
+        : this.model.fields.geometry.get(paneId);
+    if (shown === undefined || paneId === undefined) return undefined;
     const pane = this.model.pane(paneId);
     if (pane === undefined) return { paneId, pane, cell: undefined };
-    const cell = view && geometry && placement(view, geometry);
-    return { paneId, pane, cell: cell ?? undefined };
+    const { view } = shown;
+    const cell =
+      view === null ? null : view && geometry && placement(view, geometry);
+    return { paneId, pane, cell };
   }
 
   /** The panes on its terminal, each with where its top left is. */
   get visiblePanes(): readonly VisiblePane[] | undefined {
     // Every input is read before any is judged (see activePane).
-    const listed = this.listed;
-    const current =
-      listed && currentWindow(this.model.listing, listed.sessionId);
-    const view = listed && current && this.view(listed, current.id);
-    const size = current && this.model.fields.windowSize.get(current.id);
-    const panes = current?.listed.paneIds.map((id) => ({
+    const shown = this.shown;
+    if (shown?.view === null) return [];
+    const size = shown && this.model.fields.windowSize.get(shown.window.id);
+    const panes = shown?.window.listed.paneIds.map((id) => ({
       id,
       geometry: this.model.fields.geometry.get(id),
     }));
     if (
-      current === undefined ||
-      view === undefined ||
+      shown?.view === undefined ||
       size === undefined ||
       panes === undefined
     ) {
       return undefined;
     }
-    if (view === null) return [];
+    const { window, view } = shown;
     const visible: VisiblePane[] = [];
     // [LAW:dataflow-not-control-flow] A zoomed window shows its active pane
     //   only: one predicate, true of every pane of a window that is not.
-    const shown = panes.filter(
-      ({ id }) => !size.zoomed || id === current.listed.activePaneId,
+    const shownPanes = panes.filter(
+      ({ id }) => !size.zoomed || id === window.listed.activePaneId,
     );
-    for (const { id, geometry } of shown) {
+    for (const { id, geometry } of shownPanes) {
       if (geometry === undefined) return undefined;
       if (onScreen(view, geometry)) {
         visible.push({
@@ -379,18 +380,31 @@ export class TerminalClient extends ClientBase<"terminal"> {
     return visible;
   }
 
-  // What it shows of window `windowId`: null while it shows nothing, and
-  // undefined until its view of that window, and its session's status
-  // lines, are reported.
-  private view(
-    listed: Listed<"terminal">,
-    windowId: number,
-  ): ClientView | null | undefined {
-    if (listed.view === null) return null;
-    const status = this.model.fields.status.get(listed.sessionId);
-    return status && listed.view.windowId === windowId
-      ? { ...listed.view, status }
-      : undefined;
+  // [LAW:one-source-of-truth] What it shows: its session's current window,
+  //   once listed, and its view of that window, null while it shows nothing
+  //   and undefined until the view, and its session's status lines, are
+  //   reported.
+  private get shown():
+    | {
+        readonly window: CurrentWindow;
+        readonly view: ClientView | null | undefined;
+      }
+    | undefined {
+    // Every input is read before any is judged (see activePane).
+    const listed = this.listed;
+    const window =
+      listed && currentWindow(this.model.listing, listed.sessionId);
+    const status =
+      listed === undefined || listed.view === null
+        ? undefined
+        : this.model.fields.status.get(listed.sessionId);
+    if (listed === undefined || window === undefined) return undefined;
+    if (listed.view === null) return { window, view: null };
+    const view =
+      status && listed.view.windowId === window.id
+        ? { ...listed.view, status }
+        : undefined;
+    return { window, view };
   }
 }
 

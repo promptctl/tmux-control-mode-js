@@ -3,6 +3,8 @@
 // tab-separated, one-line record, and the reverse of that writing.
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 
+import { latin1ToText } from "./byte-codec.js";
+
 // One real backslash, tab and newline byte, used to build the `s///` pattern
 // and replacement arguments below without hand-counting backslashes in a
 // template literal: tmux's replacement-text parser consumes a backslash to
@@ -67,4 +69,17 @@ export function unescapeFreeTextField(field: string): string | undefined {
     out += escaped;
   }
   return out;
+}
+
+/**
+ * A field {@link escapeFreeTextField} wrote, as text: the escape read back,
+ * then tmux's bytes decoded from the latin1 they arrive in.
+ *
+ * @returns undefined when the escape did not write the field.
+ */
+// [LAW:one-source-of-truth] The one reader of a free-text field, for every
+//   record that carries one.
+export function readFreeText(field: string): string | undefined {
+  const bytes = unescapeFreeTextField(field);
+  return bytes === undefined ? undefined : latin1ToText(bytes);
 }

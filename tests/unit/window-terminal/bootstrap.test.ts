@@ -66,7 +66,7 @@ describe("bootstrap — subscription values", () => {
 
 describe("bootstrap — snapshot", () => {
   it("reads the layout, name, active pane, flags and this window's pane meta", () => {
-    const reply = [`${TWO_PANES}\t${TWO_PANES}\t*\tcafÃ©\t%1\t100`];
+    const reply = [`${TWO_PANES}\t${TWO_PANES}\t*\tcafÃ©\t%1\t100\t`];
     const snap = parseSnapshot("@1", reply, [
       pane(1, 0, "left"),
       pane(1, 1, "right"),
@@ -83,7 +83,7 @@ describe("bootstrap — snapshot", () => {
   });
 
   it("a command's control bytes read ?, as the meta subscription delivers them", () => {
-    const reply = [`${TWO_PANES}\t${TWO_PANES}\t*\tw\t%0\t000`];
+    const reply = [`${TWO_PANES}\t${TWO_PANES}\t*\tw\t%0\t000\t`];
     const named = pane(1, 0, "t");
     const snap = parseSnapshot("@1", reply, [
       {
@@ -95,7 +95,13 @@ describe("bootstrap — snapshot", () => {
   });
 
   it("a reply of the wrong shape throws, carrying the command", () => {
-    for (const reply of [[], ["a\tb"], [`x\tx\t*\tn\tnot-a-pane\t000`]]) {
+    for (const reply of [
+      [],
+      ["a\tb"],
+      [`x\tx\t*\tn\tnot-a-pane\t000\t`],
+      // Every field, but the last with no tab after it.
+      [`x\tx\t*\tn\t%0\t000`],
+    ]) {
       expect(() => parseSnapshot("@1", reply, [])).toThrow(
         expect.objectContaining({ command: snapshotCommand("@1") }),
       );

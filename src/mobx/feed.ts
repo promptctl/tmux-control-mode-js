@@ -3,7 +3,6 @@
 // ids something observes, and exists on the server only while something does.
 
 import {
-  _isComputingDerivation,
   observable,
   onBecomeObserved,
   onBecomeUnobserved,
@@ -11,18 +10,12 @@ import {
   type IObservableValue,
 } from "mobx";
 import { TmuxReplyFormatError } from "../errors.js";
-import { latin1ToText } from "../protocol/byte-codec.js";
 import {
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../protocol/encoder.js";
-import {
-  escapeFreeTextField,
-  unescapeFreeTextField,
-} from "../protocol/free-text.js";
-import { recordFields, recordFormat } from "../protocol/record.js";
-import { parseUint } from "../protocol/uint.js";
-import { parseVariableName, type VariableName } from "./variable.js";
+import { sameIds } from "../protocol/id-list.js";
+import { observedEntry } from "./observed-entry.js";
 
 /**
  * What one feed reads. A feed whose facts are not per id (the server's
@@ -65,14 +58,20 @@ export interface FeedHub {
   schedule(): void;
 }
 
-// What tmux holds for one feed, as its replies say.
+// A line tmux refused, and the ids it was sent for.
+interface Refusal<Id extends number> {
+  readonly ids: readonly Id[];
+  readonly error: Error;
+}
+
+// What tmux holds for one feed, as its replies and reports say.
 interface Subscription<Id extends number> {
-  /** The generation tmux holds: opened by the last line it ran. */
+  /** The generation tmux holds. */
   readonly held: Generation<Id> | undefined;
   /** A line sent and not yet answered, and the generation it opens. */
   readonly requested: { readonly next: Generation<Id> | undefined } | undefined;
-  /** Why tmux refused the last line it answered. */
-  readonly refusal: Error | undefined;
+  /** The last line tmux refused, until it runs one or holds what is observed. */
+  readonly refusal: Refusal<Id> | undefined;
   /** Why the last report of `held` was unreadable. */
   readonly misread: Error | undefined;
 }
@@ -80,10 +79,6 @@ interface Subscription<Id extends number> {
 // Every subscription the model opens is named with this, so none is taken
 // for a consumer's own.
 const PREFIX = "mobx-";
-
-function sameIds(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((id, i) => id === b[i]);
-}
 
 /**
  * One feed: a value per id, each in a box whose observation is the feed's.
@@ -95,10 +90,10 @@ function sameIds(a: readonly number[], b: readonly number[]): boolean {
 export class Feed<V, Id extends number = number> {
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
-  // [LAW:single-enforcer] The subscription is written from tmux's replies and
+  // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
-  //   `held` lists.
+  //   `held` lists. `step` writes only what it asks of tmux.
   private readonly subscription = observable.box<Subscription<Id>>(
     {
       held: undefined,
@@ -129,7 +124,9 @@ export class Feed<V, Id extends number = number> {
   get failures(): readonly (readonly [string, Error])[] {
     const { refusal, misread } = this.subscription.get();
     return [
-      ...(refusal === undefined ? [] : [[this.spec.stem, refusal] as const]),
+      ...(refusal === undefined
+        ? []
+        : [[this.spec.stem, refusal.error] as const]),
       ...(misread === undefined
         ? []
         : [[`${this.spec.stem} report`, misread] as const]),
@@ -149,12 +146,8 @@ export class Feed<V, Id extends number = number> {
     // A read while the model is not live observes its lifecycle, so it reads
     // again, and observes the box, once the model is.
     if (!this.hub.live) return undefined;
-    // [LAW:no-ambient-temporal-coupling] Only a read inside a derivation can
-    //   observe a box, so only such a read makes one: a read outside leaves
-    //   nothing behind, and every box is gone once nothing observes it.
-    return _isComputingDerivation()
-      ? this.boxOf(id).get()
-      : this.boxes.get(id)?.get();
+    // A box goes with the reconcile that follows its last observer.
+    return observedEntry(this.boxes, id, () => this.box(id))?.get();
   }
 
   /**
@@ -168,9 +161,9 @@ export class Feed<V, Id extends number = number> {
 
   /**
    * The line that moves tmux to the generation the observed ids need, or
-   * undefined when tmux holds it or has not answered the last line. A box
-   * nothing observes goes with its value, so the next observation starts
-   * from undefined. Run in an action.
+   * undefined when tmux holds it, has not answered the last line, or refused
+   * a line for these ids. A box nothing observes goes with its value, so the
+   * next observation starts from undefined. Run in an action.
    */
   step(): Step | undefined {
     for (const id of this.boxes.keys()) {
@@ -179,15 +172,17 @@ export class Feed<V, Id extends number = number> {
     const subscription = this.subscription.get();
     if (subscription.requested !== undefined) return undefined;
     const ids = [...this.observed].sort((a, b) => a - b);
-    const held = subscription.held;
+    const { held, refusal } = subscription;
     if (sameIds(ids, held?.ids ?? [])) {
-      // tmux holds what is observed, so a refusal of another generation no
-      // longer keeps anything from being read.
-      if (subscription.refusal !== undefined) {
+      // tmux holds what is observed, so a refusal of other ids no longer
+      // keeps anything from being read.
+      if (refusal !== undefined) {
         this.subscription.set({ ...subscription, refusal: undefined });
       }
       return undefined;
     }
+    // tmux refused a line for these ids, and another would ask it the same.
+    if (refusal !== undefined && sameIds(ids, refusal.ids)) return undefined;
     // [LAW:dataflow-not-control-flow] Subscribe, unsubscribe or both: each
     //   half is present or not, and the same line is assembled either way.
     //   It is built before anything moves, so a builder that throws leaves
@@ -206,20 +201,26 @@ export class Feed<V, Id extends number = number> {
     const next =
       subscribe === undefined ? undefined : { name, ids, command: subscribe };
     this.subscription.set({ ...subscription, requested: { next } });
-    return { command, settle: (refusal) => this.settle(next, refusal) };
+    return { command, settle: (error) => this.settle(ids, next, error) };
   }
 
   /**
-   * Write a report of the held generation: each id it reads that something
-   * observes takes its value, undefined for an id the report omits, which
-   * tmux no longer has. A report of the generation a line is closing is as
-   * fresh as when tmux wrote it, so it is written too.
+   * Write a report of the generation tmux holds: each id it reads that
+   * something observes takes its value, undefined for an id the report
+   * omits, which tmux no longer has. A report of the generation a line is
+   * closing is as fresh as when tmux wrote it, so it is written too.
    *
-   * @returns whether `name` is the held generation's.
+   * A report of the generation a line opens is tmux's word that it holds
+   * it, and that the line has run: tmux runs a line's commands before its
+   * timer reports anything. So the generation is held from that report on,
+   * where tmux's output puts it, though the line's reply is still to settle.
+   *
+   * @returns whether `name` is a generation of the feed's that tmux holds.
    */
   report(name: string, value: string): boolean {
     const subscription = this.subscription.get();
-    const { held } = subscription;
+    const next = subscription.requested?.next;
+    const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
     const values = this.spec.read(value);
     if (values !== undefined) {
@@ -229,32 +230,39 @@ export class Feed<V, Id extends number = number> {
       values === undefined
         ? new TmuxReplyFormatError(held.command, [value])
         : undefined;
-    this.subscription.set({ ...subscription, misread });
+    this.subscription.set({ ...subscription, held, misread });
     this.written(this);
     return true;
   }
 
-  // A line tmux ran holds the generation it opened. One it refused ran none
-  // of its commands: tmux runs none of a line it cannot parse, and stops at
-  // the first command that fails, the subscribe. The held generation then
-  // still is, and the next reconcile that finds the ids changed sends again.
+  // A line tmux ran holds the generation it opened, which a report of it may
+  // already have shown. One it refused ran none of its commands: tmux runs
+  // none of a line it cannot parse, and stops at the first command that
+  // fails, the subscribe, while `refresh-client -B` refuses a subscribe and
+  // an unsubscribe alike (only a client not in control mode). The held
+  // generation then still is, and the refusal stands for the ids sent.
   private settle(
+    ids: readonly Id[],
     next: Generation<Id> | undefined,
-    refusal: Error | undefined,
+    error: Error | undefined,
   ): void {
     const subscription = this.subscription.get();
     this.subscription.set(
-      refusal === undefined
-        ? { held: next, requested: undefined, refusal, misread: undefined }
-        : { ...subscription, requested: undefined, refusal },
+      error === undefined
+        ? {
+            held: next,
+            requested: undefined,
+            refusal: undefined,
+            misread:
+              subscription.held === next ? subscription.misread : undefined,
+          }
+        : { ...subscription, requested: undefined, refusal: { ids, error } },
     );
-    // What was observed while the line was out is sent once tmux holds it.
-    if (refusal === undefined) this.hub.schedule();
+    // What was observed while the line was out is sent now.
+    this.hub.schedule();
   }
 
-  private boxOf(id: Id): IObservableValue<V | undefined> {
-    const held = this.boxes.get(id);
-    if (held !== undefined) return held;
+  private box(id: Id): IObservableValue<V | undefined> {
     const box = observable.box<V | undefined>(undefined, {
       deep: false,
       equals: this.spec.equals,
@@ -267,141 +275,6 @@ export class Feed<V, Id extends number = number> {
       this.observed.delete(id);
       this.hub.schedule();
     });
-    this.boxes.set(id, box);
     return box;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Formats. Subscriptions run no strftime, but no format here holds a literal
-// `%` either way: an id is compared without its sigil. A loop body holds no
-// top-level comma, which would split it.
-// ---------------------------------------------------------------------------
-
-/** The variable names the formats here are built on. */
-export const SESSION_ID = parseVariableName("session_id");
-export const WINDOW_ID = parseVariableName("window_id");
-export const PANE_ID = parseVariableName("pane_id");
-
-/** `#{name}` with its sigil (`$`, `@`, `%`) dropped. */
-export function sigilFree(name: VariableName): string {
-  return `#{s/^.//:#{${name}}}`;
-}
-
-/** `#{name}` written to fit one field: see `escapeFreeTextField`. */
-export function freeText(name: VariableName): string {
-  return escapeFreeTextField(`#{${name}}`);
-}
-
-/** True in a loop for the ids listed: `idFormat` expands to one of them. */
-export function oneOf(idFormat: string, ids: readonly number[]): string {
-  return `#{m:*|${idFormat}|*,|${ids.join("|")}|}`;
-}
-
-/** `body` when `condition` is true, else nothing. */
-export function when(condition: string, body: string): string {
-  return `#{?${condition},${body},}`;
-}
-
-/** Every pane on the server, one record each for the listed ids. */
-export function paneRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(PANE_ID);
-  return `#{S:#{W:#{P:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}}}`;
-}
-
-/** Every window on the server, one record each for the listed ids. */
-export function windowRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(WINDOW_ID);
-  return `#{S:#{W:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}}`;
-}
-
-/** Every session on the server, one record each for the listed ids. */
-export function sessionRecords(
-  ids: readonly number[],
-  fields: readonly string[],
-): string {
-  const id = sigilFree(SESSION_ID);
-  return `#{S:${when(oneOf(id, ids), recordFormat([id, ...fields]))}}`;
-}
-
-/**
- * Every client with a session, `body` evaluated in that client's own
- * session, window and pane: inside `#{L:}` session formats are the
- * subscription's, and a session loop matched on `client_session` keeps the
- * loop's client.
- */
-export function inClientSession(body: string): string {
-  return `#{L:#{S:${when("#{==:#{session_name},#{client_session}}", body)}}}`;
-}
-
-/** One record per listed client (by pid), in its own session. */
-export function clientRecords(
-  pids: readonly number[],
-  fields: readonly string[],
-): string {
-  return inClientSession(
-    when(
-      oneOf("#{client_pid}", pids),
-      recordFormat(["#{client_pid}", ...fields]),
-    ),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Reading. A report is records, each field followed by a tab.
-// ---------------------------------------------------------------------------
-
-/** A field written by `freeText`, as text; undefined when not so written. */
-export function readText(field: string): string | undefined {
-  const text = unescapeFreeTextField(field);
-  return text === undefined ? undefined : latin1ToText(text);
-}
-
-/** A `0`/`1` field. */
-export function readFlag(field: string): boolean | undefined {
-  return field === "1" ? true : field === "0" ? false : undefined;
-}
-
-/**
- * A view's offset into its window. tmux writes none when the window fits
- * the client (`format_cb_window_offset_x` and `_y` give nothing when
- * `tty_window_offset` says the client sees all of it), which is offset 0.
- */
-export function readOffset(field: string): number | undefined {
-  return field === "" ? 0 : parseUint(field);
-}
-
-/**
- * Each record's id and its fields read by `read`, the first record of an id
- * winning (a window linked to several sessions is listed in each), or
- * undefined when any record is unreadable.
- */
-// [LAW:parse-dont-validate] A report becomes values for every id it names,
-//   or nothing: no id takes a value from a report that was misread.
-export function readRecords<V>(
-  value: string,
-  width: number,
-  read: (fields: readonly string[], id: number) => V | undefined,
-): ReadonlyMap<number, V> | undefined {
-  const fields = recordFields(value);
-  if (fields === undefined || fields.length % (width + 1) !== 0) {
-    return undefined;
-  }
-  const values = new Map<number, V>();
-  for (let at = 0; at < fields.length; at += width + 1) {
-    const id = parseUint(fields[at]);
-    const v =
-      id === undefined
-        ? undefined
-        : read(fields.slice(at + 1, at + 1 + width), id);
-    if (id === undefined || v === undefined) return undefined;
-    if (!values.has(id)) values.set(id, v);
-  }
-  return values;
 }
