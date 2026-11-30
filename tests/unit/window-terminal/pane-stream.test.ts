@@ -328,7 +328,7 @@ describe("PaneStream — state machine", () => {
     expect(cause).toBeInstanceOf(TmuxReplyFormatError);
     expect(cause).toMatchObject({ output: [truncated] });
     expect((cause as TmuxReplyFormatError).command).toMatch(
-      /^capture-pane .* ; display-message -p -t %7 /,
+      /^capture-pane .* ; display-message -p -t '%7' /,
     );
 
     client.setExecuteResponse((cmd) =>

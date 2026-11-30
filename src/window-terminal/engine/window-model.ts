@@ -113,7 +113,7 @@ export interface PaneMeta {
   readonly command: string;
 }
 
-interface LayoutPane {
+export interface LayoutPane {
   readonly id: PaneId;
   readonly rect: PaneRect;
 }
@@ -154,15 +154,26 @@ const rectOf = (g: PaneGeometry): PaneRect => ({
   rows: g.height,
 });
 
+/** Each pane's cell in a window's layout, or why the layout cannot be read. */
+export type LaidOut =
+  | {
+      readonly kind: "laid-out";
+      /** Layout order; a zoomed pane's rect is the whole window. */
+      readonly panes: readonly LayoutPane[];
+      readonly size: { readonly cols: number; readonly rows: number };
+      readonly zoomed: PaneId | null;
+    }
+  | { readonly kind: "malformed"; readonly reason: string };
+
 /**
- * The layout arm. `#{window_layout}` holds every tiled pane at its pre-zoom
- * cell; when the window is zoomed (`Z` in its flags) `#{window_visible_layout}`
- * holds only the zoomed pane, at the whole window's size.
+ * `#{window_layout}` holds every tiled pane at its pre-zoom cell; when the
+ * window is zoomed (`Z` in its flags) `#{window_visible_layout}` holds only
+ * the zoomed pane, at the whole window's size.
  */
-function applyLayout(
-  facts: Omit<WindowFacts, "panes" | "size" | "zoomed">,
-  layout: WindowLayoutFields,
-): Reduced {
+// [LAW:one-source-of-truth] A pane's cell in a zoomed window is decided here
+//   only: the window engine's facts and the reactive model's screens both
+//   take a pane's cell from here.
+export function layoutPanes(layout: WindowLayoutFields): LaidOut {
   if (layout.layout.kind === "malformed") {
     return { kind: "malformed", reason: layout.layout.reason };
   }
@@ -192,6 +203,17 @@ function applyLayout(
     cols: Math.max(0, ...tiled.map((g) => g.x + g.width)),
     rows: Math.max(0, ...tiled.map((g) => g.y + g.height)),
   };
+  return { kind: "laid-out", panes, size, zoomed };
+}
+
+/** The layout arm. */
+function applyLayout(
+  facts: Omit<WindowFacts, "panes" | "size" | "zoomed">,
+  layout: WindowLayoutFields,
+): Reduced {
+  const laid = layoutPanes(layout);
+  if (laid.kind === "malformed") return laid;
+  const { panes, size, zoomed } = laid;
   const ids = new Set(panes.map((p) => p.id));
   const meta = new Map([...facts.meta].filter(([id]) => ids.has(id)));
   return { kind: "facts", facts: { ...facts, meta, panes, size, zoomed } };
@@ -246,10 +268,17 @@ export function paneDiff(
 }
 
 /**
- * The panes in both `prev` and `next` whose cell changed size. A cell is not
+ * Whether a pane whose cell was `was` changed size in `now`. A cell is not
  * the pane's size (border status and scrollbars shrink a pane inside it), but
  * a cell that changes size changes the pane's.
  */
+// [LAW:one-source-of-truth] The window engine and the reactive model's
+//   screens decide here whether a layout resized a pane whose cell they knew.
+export function cellResized(was: PaneRect, now: PaneRect): boolean {
+  return was.cols !== now.cols || was.rows !== now.rows;
+}
+
+/** The panes in both `prev` and `next` whose cell changed size. */
 export function resizedPanes(
   prev: WindowFacts,
   next: WindowFacts,
@@ -258,9 +287,7 @@ export function resizedPanes(
   return next.panes
     .filter(({ id, rect }) => {
       const was = before.get(id);
-      return (
-        was !== undefined && (was.cols !== rect.cols || was.rows !== rect.rows)
-      );
+      return was !== undefined && cellResized(was, rect);
     })
     .map((p) => p.id);
 }

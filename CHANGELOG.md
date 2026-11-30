@@ -12,6 +12,28 @@ All notable changes to this project are documented here. Format follows
   row to the last column keeps that row whole, and the program's next
   character starts the next row, as it does in tmux. It overwrote the row's
   last character.
+- A command's reply carries names, paths and a pane's captured text as tmux
+  holds them, whatever the locale the library runs in. `spawnTmux`, and so
+  `watchServer`, starts tmux's control client as UTF-8 (`-u`). Before, in a
+  locale without UTF-8, as under launchd or systemd, tmux replaced each
+  non-ASCII character, tab and escape of a reply with `_`: a pane could not
+  be drawn, and every read of the reactive model failed.
+- `./mobx`: a pane's screen is drawn at the pane's new size as soon as tmux
+  announces a resize, split or zoom that changes the pane's size. Before,
+  output after a resize was drawn at the old width for up to a second, so
+  `find` could place text wrongly.
+- `./mobx`: in the watcher's own session a pane's `geometry`, and its window's
+  size and `zoomed`, are read again as soon as tmux announces a new layout, so
+  they move with a resize, split or zoom at once and stay tmux's own, with
+  `pane-border-status` or scrollbars too. A layout tmux sends that cannot be
+  read is listed in `failures` as `layout @<window>`, until a readable one
+  comes or the window is gone.
+- `./mobx`: `focus` follows a switch to a window or session made that moment at
+  once, and a client's view is read again as a switch moves it. Before, focus
+  read `undefined` until tmux's next report, up to a second later.
+- `./mobx`: an observed screen reads each cell once per output into one string
+  and one list of columns per row. Before, every output also built a new array
+  for each cell.
 
 ## [0.5.0] - 2026-11-29
 

@@ -30,7 +30,7 @@ export function scriptedTmux(world: World): FakeTmuxClient {
       return world.attached.join("\n");
     if (cmd === "list-windows -a -F '#{window_id}'")
       return world.all.join("\n");
-    if (cmd.startsWith("display-message -p -t @1")) {
+    if (cmd.startsWith("display-message -p -t '@1'")) {
       return `${world.layout}\t${world.visible}\t${world.flags}\teditor\t${world.active}\t000\t`;
     }
     if (cmd.startsWith("list-panes -a")) {
@@ -41,7 +41,7 @@ export function scriptedTmux(world: World): FakeTmuxClient {
       ].join("\n");
     }
     // Each pane's state at the size the visible layout gives it, as tmux's.
-    const pane = /^display-message -p -t %(\d+) /.exec(cmd);
+    const pane = /^display-message -p -t '%(\d+)' /.exec(cmd);
     if (pane !== null) {
       const layout = parseWindowLayout(world.visible);
       const cell =

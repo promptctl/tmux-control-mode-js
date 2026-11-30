@@ -420,14 +420,14 @@ export function refreshClientQueryClipboard(): string {
 // across the entire supported range. In control mode the reply is a single
 // %output line carrying the version string (e.g. `3.5a`).
 export function displayMessageVersion(): string {
-  return `display-message -p ${tmuxEscape("#{version}")}`;
+  return displayMessageFormat("#{version}");
 }
 
 // [LAW:one-source-of-truth] The server-pid probe wire format lives here only;
 // its reply grammar lives in commands/index.ts (serverPid). `#{pid}` is the
 // server's own pid.
 export function displayMessageServerPid(): string {
-  return `display-message -p ${tmuxEscape("#{pid}")}`;
+  return displayMessageFormat("#{pid}");
 }
 
 // [LAW:one-source-of-truth] The pane-cwd read wire format lives here only;
@@ -438,7 +438,18 @@ export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
 ];
 
 export function displayMessagePaneCwd(paneId: number): string {
-  return `display-message -p -t ${tmuxEscape(`%${paneId}`)} ${tmuxEscape(recordFormat(PANE_CWD_REPLY_FIELDS))}`;
+  return displayMessageFormat(
+    recordFormat(PANE_CWD_REPLY_FIELDS),
+    `%${paneId}`,
+  );
+}
+
+// [LAW:one-source-of-truth] A one-off read of a format, expanded for
+// `target` or the client's own current pane, is built here only: the value
+// a subscription with that format reports, read once.
+export function displayMessageFormat(format: string, target?: string): string {
+  const at = target === undefined ? "" : ` -t ${tmuxEscape(target)}`;
+  return `display-message -p${at} ${tmuxEscape(format)}`;
 }
 
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
@@ -446,7 +457,7 @@ export function displayMessagePaneCwd(paneId: number): string {
 // last because it is the only field that is not a single space-free token: a
 // control client is `client-<pid>`, a terminal client is its tty path.
 export function displayMessageOwnClient(): string {
-  return `display-message -p ${tmuxEscape("#{client_pid} #{client_flags} #{client_name}")}`;
+  return displayMessageFormat("#{client_pid} #{client_flags} #{client_name}");
 }
 
 // [LAW:one-source-of-truth] Detach byte sequence lives here only.

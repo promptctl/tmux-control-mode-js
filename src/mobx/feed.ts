@@ -9,8 +9,10 @@ import {
   type IEqualsComparer,
   type IObservableValue,
 } from "mobx";
-import { TmuxReplyFormatError } from "../errors.js";
+import type { Outcome } from "../delivery-queue.js";
+import { asError, TmuxReplyFormatError } from "../errors.js";
 import {
+  displayMessageFormat,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../protocol/encoder.js";
@@ -46,8 +48,8 @@ export interface Generation<Id extends number = number> {
 /** The command a reconcile sends for one feed, and what to do with its reply. */
 export interface Step {
   readonly command: string;
-  /** tmux ran the line, or refused it with `refusal`. */
-  settle(refusal: Error | undefined): void;
+  /** tmux ran the line and wrote what it wrote, or refused it. */
+  settle(reply: Outcome<readonly string[]>): void;
 }
 
 /** What a feed needs from the model that owns it. */
@@ -64,6 +66,13 @@ interface Refusal<Id extends number> {
   readonly error: Error;
 }
 
+// Why the feed's values may not be tmux's, until tmux next reports them: its
+// last report could not be read, or a read of it failed.
+interface Fault {
+  readonly seam: "report" | "read";
+  readonly error: Error;
+}
+
 // What tmux holds for one feed, as its replies and reports say.
 interface Subscription<Id extends number> {
   /** The generation tmux holds. */
@@ -72,9 +81,19 @@ interface Subscription<Id extends number> {
   readonly requested: { readonly next: Generation<Id> | undefined } | undefined;
   /** The last line tmux refused, until it runs one or holds what is observed. */
   readonly refusal: Refusal<Id> | undefined;
-  /** Why the last report of `held` was unreadable. */
-  readonly misread: Error | undefined;
+  readonly fault: Fault | undefined;
 }
+
+// A read of the held generation that a notification asked for: wanted, or
+// sent when the feed had taken `writes` writes. `again` is a notification
+// heard while it was out, which it may not have seen.
+type Read =
+  | { readonly kind: "none" }
+  | { readonly kind: "wanted" }
+  | { readonly kind: "sent"; readonly writes: number; readonly again: boolean };
+
+const NO_READ: Read = { kind: "none" };
+const WANTED: Read = { kind: "wanted" };
 
 // Every subscription the model opens is named with this, so none is taken
 // for a consumer's own.
@@ -88,8 +107,8 @@ const PREFIX = "mobx-";
 // [LAW:one-type-per-behavior] Every fact family of the model is this one type
 //   with its own spec; none has its own subscription code.
 export class Feed<V, Id extends number = number> {
-  // [LAW:one-source-of-truth] A value is tmux's: reports and notifications
-  //   of the generation tmux holds write it, and it is cleared once tmux
+  // [LAW:one-source-of-truth] A value is tmux's: reports, reads and
+  //   notifications of the generation tmux holds write it, and it is cleared once tmux
   //   holds one that does not read its id. A box only keeps it, while its id
   //   is observed or a generation tmux holds or is opening reads it, so a
   //   report always finds the box its value goes in.
@@ -98,17 +117,21 @@ export class Feed<V, Id extends number = number> {
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
-  //   `held` lists. `step` writes only what it asks of tmux.
+  //   `held` lists. `step` never moves it: it records the line it sends.
   private readonly subscription = observable.box<Subscription<Id>>(
     {
       held: undefined,
       requested: undefined,
       refusal: undefined,
-      misread: undefined,
+      fault: undefined,
     },
     { deep: false },
   );
   private generation = 0;
+  private read: Read = NO_READ;
+  // Every write of a value, a report's or a notification's: a read written
+  // after one would put an older word over a newer one.
+  private writes = 0;
 
   /**
    * @param written Called after each report is written, with the feed.
@@ -127,14 +150,14 @@ export class Feed<V, Id extends number = number> {
 
   /** The feed's failures, each by its key. */
   get failures(): readonly (readonly [string, Error])[] {
-    const { refusal, misread } = this.subscription.get();
+    const { refusal, fault } = this.subscription.get();
     return [
       ...(refusal === undefined
         ? []
         : [[this.spec.stem, refusal.error] as const]),
-      ...(misread === undefined
+      ...(fault === undefined
         ? []
-        : [[`${this.spec.stem} report`, misread] as const]),
+        : [[`${this.spec.stem} ${fault.seam}`, fault.error] as const]),
     ];
   }
 
@@ -160,13 +183,29 @@ export class Feed<V, Id extends number = number> {
    * notification for an id the feed does not read changes nothing.
    */
   set(id: Id, value: V): void {
-    if (this.held?.ids.includes(id)) this.boxes.get(id)?.set(value);
+    if (!this.held?.ids.includes(id)) return;
+    this.boxes.get(id)?.set(value);
+    this.writes += 1;
   }
 
   /**
-   * The line that moves tmux to the generation the observed ids need, or
-   * undefined when tmux holds it, has not answered the last line, or refused
-   * a line for these ids. A box goes once nothing observes its id and no
+   * A notification said the values of `ids` changed without saying to what,
+   * or named one the feed's value lacks: if the held generation reads any of
+   * them, it is read once at the next reconcile. With none held, the first
+   * report of the next generation is fresh.
+   */
+  want(ids: readonly Id[]): void {
+    if (!ids.some((id) => this.held?.ids.includes(id))) return;
+    this.read =
+      this.read.kind === "sent" ? { ...this.read, again: true } : WANTED;
+    this.hub.schedule();
+  }
+
+  /**
+   * The line that moves tmux to the generation the observed ids need, or,
+   * once tmux holds it, the read a notification wanted. Undefined when tmux
+   * has not answered the last line, or refused a line for these ids, and no
+   * read is wanted. A box goes once nothing observes its id and no
    * generation tmux holds or is opening reads it: until then an id observed
    * again reads what tmux last sent. Run in an action.
    */
@@ -188,10 +227,12 @@ export class Feed<V, Id extends number = number> {
       if (refusal !== undefined) {
         this.subscription.set({ ...subscription, refusal: undefined });
       }
-      return undefined;
+      return this.reading(held);
     }
     // tmux refused a line for these ids, and another would ask it the same.
-    if (refusal !== undefined && sameIds(ids, refusal.ids)) return undefined;
+    if (refusal !== undefined && sameIds(ids, refusal.ids)) {
+      return this.reading(held);
+    }
     // [LAW:dataflow-not-control-flow] Subscribe, unsubscribe or both: each
     //   half is present or not, and the same line is assembled either way.
     //   It is built before anything moves, so a builder that throws leaves
@@ -210,7 +251,42 @@ export class Feed<V, Id extends number = number> {
     const next =
       subscribe === undefined ? undefined : { name, ids, command: subscribe };
     this.subscription.set({ ...subscription, requested: { next } });
-    return { command, settle: (error) => this.settle(ids, next, error) };
+    return {
+      command,
+      settle: (reply) =>
+        this.settle(ids, next, reply.ok ? undefined : asError(reply.error)),
+    };
+  }
+
+  // The read a notification wanted of the generation tmux holds: a line that
+  // adds the subscription again, then reads its format once. tmux keeps no
+  // copy of the value it last reported for a subscription added again, so
+  // it reports the generation whole at its next check, and a value written
+  // from this read, or from a notification, is never left standing where
+  // tmux would report no change. The add comes first because tmux stops a
+  // line at its first failing command: a read refused still added it.
+  // [LAW:one-source-of-truth] The read is written only if nothing wrote the
+  //   feed while it was out: a write then may be newer than the read, which
+  //   tmux's whole report after it then replaces.
+  private reading(held: Generation<Id> | undefined): Step | undefined {
+    if (this.read.kind !== "wanted" || held === undefined) return undefined;
+    const sent = { kind: "sent", writes: this.writes, again: false } as const;
+    this.read = sent;
+    const command = `${held.command} ; ${displayMessageFormat(this.spec.format(held.ids))}`;
+    return {
+      command,
+      settle: (reply) => {
+        const unanswered = this.read.kind === "sent" && this.read.again;
+        this.read = unanswered ? WANTED : NO_READ;
+        if (!reply.ok) {
+          // [LAW:no-silent-failure] Listed until tmux next reports the feed.
+          this.fault({ seam: "read", error: asError(reply.error) });
+        } else if (this.held === held && this.writes === sent.writes) {
+          this.write(held, reply.value.join("\n"), { seam: "read", command });
+        }
+        this.hub.schedule();
+      },
+    };
   }
 
   /**
@@ -232,16 +308,43 @@ export class Feed<V, Id extends number = number> {
     const next = subscription.requested?.next;
     const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
+    this.write(held, value, { seam: "report", command: held.command });
+    // tmux wrote the report after every notification before it, so it
+    // answers each read they wanted.
+    this.read =
+      this.read.kind === "sent" ? { ...this.read, again: false } : NO_READ;
+    return true;
+  }
+
+  // Write tmux's value of `held`, which it now holds: each id it reads takes
+  // its value. A value that cannot be read is the fault of the seam it came
+  // by, naming the line whose reply it is.
+  private write(
+    held: Generation<Id>,
+    value: string,
+    from: { readonly seam: Fault["seam"]; readonly command: string },
+  ): void {
+    const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
     for (const id of held.ids) this.boxes.get(id)?.set(values?.get(id));
-    const misread =
-      values === undefined
-        ? new TmuxReplyFormatError(held.command, [value])
-        : undefined;
-    this.subscription.set({ ...subscription, held, misread });
+    this.writes += 1;
+    this.subscription.set({
+      ...subscription,
+      held,
+      fault:
+        values === undefined
+          ? {
+              seam: from.seam,
+              error: new TmuxReplyFormatError(from.command, [value]),
+            }
+          : undefined,
+    });
     this.written(this);
-    return true;
+  }
+
+  private fault(fault: Fault): void {
+    this.subscription.set({ ...this.subscription.get(), fault });
   }
 
   // A line tmux ran holds the generation it opened, which a report of it may
@@ -262,8 +365,7 @@ export class Feed<V, Id extends number = number> {
             held: next,
             requested: undefined,
             refusal: undefined,
-            misread:
-              subscription.held === next ? subscription.misread : undefined,
+            fault: subscription.held === next ? subscription.fault : undefined,
           }
         : { ...subscription, requested: undefined, refusal: { ids, error } };
     this.clearUnread(subscription.held, settled.held);

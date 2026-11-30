@@ -398,8 +398,8 @@ export function parseSeedState(line: string): SeedState | null {
   };
   // The cursor is on the screen; its column is the width while a wrap is
   // pending. A region spans two rows or more (tmux refuses a one-row
-  // DECSTBM) or is the whole screen. The epilogue's DECSTBM and DECOM-relative
-  // CUP rely on both.
+  // DECSTBM) or is the whole screen. The seed's DECSTBM, and its cursor
+  // move relative to the region under DECOM, rely on both.
   if (
     f.cursor_y >= size.rows ||
     f.cursor_x > size.cols ||

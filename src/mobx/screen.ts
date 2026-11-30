@@ -19,6 +19,10 @@ import {
   PaneStream,
   type TerminalConnection,
 } from "../window-terminal/engine/pane-stream.js";
+import {
+  cellResized,
+  type PaneRect,
+} from "../window-terminal/engine/window-model.js";
 import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
 import { observedEntry } from "./observed-entry.js";
 import type { Cell } from "./placement.js";
@@ -37,7 +41,9 @@ export interface ScreenHost {
 }
 
 /** The screen's rows, and for each row the cell of each UTF-16 code unit. */
-interface Text {
+// [LAW:one-source-of-truth] Read in one pass at one moment: a row's text
+//   and its cells cannot come from two reads of the terminal.
+interface Picture {
   readonly rows: readonly string[];
   readonly columns: readonly (readonly number[])[];
 }
@@ -65,13 +71,17 @@ export class PaneScreen implements Screen {
   private readonly atom: IAtom;
   // [LAW:single-enforcer] The atom is observed exactly while the screen is
   //   both observed and one the model can draw, so its observation alone
-  //   says whether to draw, and `reconcile` alone starts and stops it.
+  //   says whether to draw: `reconcile` alone starts it. It stops as the
+  //   reconcile finds it unobserved, as its pane goes, or as the model closes.
   private observed = false;
   private drawn: Drawn = { kind: "idle" };
+  // The pane's cell in the last layout of its window tmux sent, drawn or
+  // not, so a drawing starts knowing it.
+  private cell: PaneRect | undefined;
   private readonly failureBox = observable.box<Error | undefined>(undefined, {
     deep: false,
   });
-  private readonly text: IComputedValue<Text | undefined>;
+  private readonly picture: IComputedValue<Picture | undefined>;
   private readonly found = new Map<
     string,
     IComputedValue<readonly Cell[] | undefined>
@@ -92,7 +102,7 @@ export class PaneScreen implements Screen {
         host.schedule();
       },
     );
-    this.text = computed(
+    this.picture = computed(
       () => {
         if (!host.shows(paneId)) return undefined;
         this.atom.reportObserved();
@@ -105,7 +115,7 @@ export class PaneScreen implements Screen {
   }
 
   get rows(): readonly string[] | undefined {
-    return this.text.get()?.rows;
+    return this.picture.get()?.rows;
   }
 
   /** What drawing the pane failed at, while it has not recovered. */
@@ -124,8 +134,8 @@ export class PaneScreen implements Screen {
     const found = observedEntry(this.found, text, () => {
       const answer = computed(
         () => {
-          const screen = this.text.get();
-          return screen && positions(screen, text);
+          const picture = this.picture.get();
+          return picture && positions(picture, text);
         },
         { equals: compareStructural },
       );
@@ -135,8 +145,8 @@ export class PaneScreen implements Screen {
     // A read outside a derivation keeps nothing: only an observed answer
     // has anything to update.
     if (found !== undefined) return found.get();
-    const screen = this.text.get();
-    return screen && positions(screen, text);
+    const picture = this.picture.get();
+    return picture && positions(picture, text);
   }
 
   /**
@@ -146,6 +156,24 @@ export class PaneScreen implements Screen {
   reconcile(connection: TerminalConnection): void {
     if (this.observed && this.drawn.kind === "idle") this.start(connection);
     else if (!this.observed && this.drawn.kind !== "idle") this.stop();
+  }
+
+  /**
+   * tmux laid the pane's window out again, with the pane in `cell`. Called
+   * by the model, in an action.
+   */
+  laidOut(cell: PaneRect): void {
+    const was = this.cell;
+    this.cell = cell;
+    // [LAW:one-source-of-truth] The window engine's rule, `cellResized`. A
+    //   screen that has heard no layout of its pane cannot tell whether
+    //   this one moved it, so it takes the pane again.
+    if (
+      this.drawn.kind === "drawing" &&
+      (was === undefined || cellResized(was, cell))
+    ) {
+      this.drawn.drawing.resized();
+    }
   }
 
   /** Stop drawing. Called by the reconcile, and as the model closes. */
@@ -179,11 +207,11 @@ export class PaneScreen implements Screen {
   }
 }
 
-function positions(screen: Text, text: string): Cell[] {
+function positions(picture: Picture, text: string): Cell[] {
   const cells: Cell[] = [];
-  for (const [row, line] of screen.rows.entries()) {
+  for (const [row, line] of picture.rows.entries()) {
     for (let i = line.indexOf(text); i !== -1; i = line.indexOf(text, i + 1)) {
-      cells.push({ row, column: screen.columns[row][i] });
+      cells.push({ row, column: picture.columns[row][i] });
     }
   }
   return cells;
@@ -255,9 +283,14 @@ class Drawing {
     }
   }
 
-  /** The screen as text, or undefined while it is not drawn. */
-  read(): Text | undefined {
-    return this.drawn ? readText(this.terminal) : undefined;
+  /** The screen's rows, or undefined while it is not drawn. */
+  read(): Picture | undefined {
+    return this.drawn ? readPicture(this.terminal) : undefined;
+  }
+
+  /** The pane may have changed size: take its picture again. */
+  resized(): void {
+    this.stream.resized();
   }
 
   dispose(): void {
@@ -266,7 +299,9 @@ class Drawing {
   }
 }
 
-function readText(terminal: HeadlessTerminal): Text {
+// Each row's text, a cell's characters or a space for an empty one, and the
+// cell of each of its UTF-16 code units, as `indexOf` counts them.
+function readPicture(terminal: HeadlessTerminal): Picture {
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
   const rows: string[] = [];
@@ -284,8 +319,7 @@ function readText(terminal: HeadlessTerminal): Text {
       if (cell.getWidth() === 0) continue;
       const chars = cell.getChars() || " ";
       row += chars;
-      // A column per UTF-16 code unit, as `indexOf` counts them.
-      at.push(...new Array<number>(chars.length).fill(x));
+      for (let units = chars.length; units > 0; units--) at.push(x);
     }
     rows.push(row);
     columns.push(at);

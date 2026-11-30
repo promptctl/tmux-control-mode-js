@@ -17,6 +17,11 @@ import { terminateLine } from "./line-termination.js";
 // tcgetattr(stdin) at startup (SPEC §12) and child_process.spawn supplies pipes,
 // so `-CC` is not representable here; it belongs in a separate PTY-backed
 // transport (e.g., one built on node-pty), never a flag this constructor rejects.
+// [LAW:one-source-of-truth] `-u`: the library reads every reply as UTF-8
+// (`latin1ToText`), so its control client is UTF-8 whatever the locale it is
+// spawned in. tmux replaces each non-ASCII byte of a reply to a client
+// without it with `_` (cmd-queue.c, server-client.c `utf8_sanitize`), so a
+// name, a path or a captured row would read differently than its report.
 function buildArgv(
   socketPath: string | undefined,
   userArgs: readonly string[],
@@ -27,7 +32,7 @@ function buildArgv(
       : socketPath.includes("/")
         ? ["-S", socketPath]
         : ["-L", socketPath];
-  return ["-C", ...socketArgs, ...userArgs];
+  return ["-C", "-u", ...socketArgs, ...userArgs];
 }
 
 // How much of a silent child's stderr is kept as its close reason.

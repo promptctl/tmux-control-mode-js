@@ -24,7 +24,7 @@ import {
   isConnectionGone,
   TmuxCommandError,
 } from "./errors.js";
-import { tmuxEscape } from "./protocol/encoder.js";
+import { displayMessageFormat, tmuxEscape } from "./protocol/encoder.js";
 import { sameIds } from "./protocol/id-list.js";
 import { windowLayoutFields } from "./protocol/layout.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
@@ -147,7 +147,7 @@ const UNCOVERED_RE = /^(?:@\d+,)*$/;
 const SUBSCRIPTION_FORMAT = `${EPOCH_FORMAT}|${UNCOVERED_FORMAT}|#{${OPTION_NAME}}`;
 
 function readBaselineCommand(): string {
-  return `display-message -p ${tmuxEscape(`#{${SEQ_OPTION_NAME}}|${EPOCH_FORMAT}`)}`;
+  return displayMessageFormat(`#{${SEQ_OPTION_NAME}}|${EPOCH_FORMAT}`);
 }
 
 /**
@@ -166,7 +166,7 @@ const FETCH_FIELDS = [
 ];
 
 function fetchLayoutCommand(windowId: number): string {
-  return `display-message -p -t @${windowId} ${tmuxEscape(recordFormat(FETCH_FIELDS))}`;
+  return displayMessageFormat(recordFormat(FETCH_FIELDS), `@${windowId}`);
 }
 
 // ---------------------------------------------------------------------------

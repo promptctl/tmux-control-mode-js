@@ -260,7 +260,7 @@ describe("CrossSessionLayoutRelay", () => {
     fake.deliver("1:@4,");
     await settle();
     expect(fake.sent).toContainEqual(
-      expect.stringContaining("display-message -p -t @4 "),
+      expect.stringContaining("display-message -p -t '@4' "),
     );
     expect(layoutEvents(emitted)).toEqual([
       {
@@ -390,7 +390,7 @@ describe("CrossSessionLayoutRelay", () => {
     const fake = fakeConnection();
     const { relay, emitted } = relayOver(fake);
     await relay.enable();
-    fake.fail("display-message -p -t @9 ");
+    fake.fail("display-message -p -t '@9' ");
     fake.deliver("1:@9,");
     await settle();
     expect(layoutEvents(emitted)).toEqual([
@@ -423,7 +423,7 @@ describe("CrossSessionLayoutRelay", () => {
     const fake = fakeConnection();
     const { relay, emitted } = relayOver(fake);
     await relay.enable();
-    fake.fail("display-message -p -t @9 ", new TransportClosedError("gone"));
+    fake.fail("display-message -p -t '@9' ", new TransportClosedError("gone"));
     fake.deliver("1:@9,");
     await settle();
     expect(layoutEvents(emitted)).toEqual([]);
@@ -433,7 +433,7 @@ describe("CrossSessionLayoutRelay", () => {
     const fake = fakeConnection();
     const { relay, emitted } = relayOver(fake);
     await relay.enable();
-    fake.fail("display-message -p -t @9 ", new Error("malformed guard"));
+    fake.fail("display-message -p -t '@9' ", new Error("malformed guard"));
     fake.deliver("1:@9,");
     await settle();
     expect(layoutEvents(emitted)).toEqual([

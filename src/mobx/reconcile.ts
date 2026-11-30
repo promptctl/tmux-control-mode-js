@@ -7,11 +7,13 @@ import {
   compareStructural,
   computed,
   createAtom,
+  observable,
   runInAction,
   type IComputedValue,
 } from "mobx";
 import type { TmuxConnection } from "../client.js";
-import { asError } from "../errors.js";
+import { paneNumber } from "../window-terminal/ids.js";
+import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
 import {
   CLIENTS,
@@ -73,6 +75,13 @@ export class Reconciler implements FeedHub {
   private readonly members = createAtom("members");
   private readonly heldValue: IComputedValue<Held>;
   private readonly failuresValue: IComputedValue<ReadonlyMap<string, Error>>;
+  // [LAW:no-silent-failure] Each window whose last layout tmux sent could not
+  //   be read. A layout is no feed's report, so it is listed here, until a
+  //   readable one comes or the window is gone.
+  private readonly unreadLayouts = observable.map<number, Error>(
+    {},
+    { deep: false },
+  );
   private scheduled = false;
 
   constructor(
@@ -83,7 +92,13 @@ export class Reconciler implements FeedHub {
   ) {
     this.listing = new Feed(LISTING, this, (feed) => {
       const listing = feed.get(0);
-      if (listing !== undefined) registry.prune(listing);
+      if (listing === undefined) return;
+      registry.prune(listing);
+      // tmux never reuses an id, so a window gone from the listing sends
+      // no layout that could be read.
+      for (const windowId of this.unreadLayouts.keys()) {
+        if (!listing.windows.has(windowId)) this.unreadLayouts.delete(windowId);
+      }
     });
     this.clients = new Feed(CLIENTS, this, (feed) => {
       const listed = feed.get(0);
@@ -154,9 +169,39 @@ export class Reconciler implements FeedHub {
     });
   }
 
+  /**
+   * tmux laid a window's panes out again: each pane's geometry is read
+   * again, and each drawn screen of one is told its cell. Called in an
+   * action.
+   */
+  // [LAW:one-source-of-truth] A pane's geometry, and the window's size and
+  //   zoom, are tmux's `pane_*` and `window_*`, read after the notice. A cell
+  //   is not a pane's geometry: border status and scrollbars shrink a pane
+  //   inside its cell.
+  layout(windowId: number, laid: LaidOut): void {
+    this.fields.windowSize.want([windowId]);
+    if (laid.kind === "malformed") {
+      this.unreadLayouts.set(
+        windowId,
+        new Error(`window @${windowId}'s layout: ${laid.reason}`),
+      );
+      return;
+    }
+    this.unreadLayouts.delete(windowId);
+    const cells = new Map(
+      laid.panes.map(({ id, rect }) => [paneNumber(id), rect]),
+    );
+    this.fields.geometry.want([...cells.keys()]);
+    for (const screen of this.registry.screens()) {
+      const cell = cells.get(screen.paneId);
+      if (cell !== undefined) screen.laidOut(cell);
+    }
+  }
+
   private send(step: Step): void {
     this.client.execute(step.command).then(
-      () => runInAction(() => step.settle(undefined)),
+      (reply) =>
+        runInAction(() => step.settle({ ok: true, value: reply.output })),
       (error: unknown) => {
         // [LAW:no-silent-failure] A line the model's close cut off has no
         //   verdict: the close is the model's, which its connection reports.
@@ -164,7 +209,7 @@ export class Reconciler implements FeedHub {
         //   rejection, so a line refused while it is live, even unsent, is
         //   that line's failure.
         if (!this.live) return;
-        runInAction(() => step.settle(asError(error)));
+        runInAction(() => step.settle({ ok: false, error }));
       },
     );
   }
@@ -201,6 +246,9 @@ export class Reconciler implements FeedHub {
       if (failure !== undefined) {
         failures.set(`screen %${screen.paneId}`, failure);
       }
+    }
+    for (const [windowId, failure] of this.unreadLayouts) {
+      failures.set(`layout @${windowId}`, failure);
     }
     return failures;
   }
