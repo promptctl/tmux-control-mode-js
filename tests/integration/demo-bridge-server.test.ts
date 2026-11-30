@@ -6,7 +6,7 @@
 // has attached it, and no bad frame or broken socket takes the server down.
 // Needs the network, not tmux, so it is not gated on TMUX_INTEGRATION.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { connect } from "node:net";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -303,6 +303,47 @@ describe("the demo bridge server", () => {
     const { client, state } = await pageState(rig.port);
     await client.close();
     expect(state.status).toBe("ready");
+  });
+
+  it("survives another site's page resetting the socket it was refused on", async () => {
+    const rig = await startRig();
+    const heard = deferred<string>();
+    const warn = vi
+      .spyOn(console, "warn")
+      .mockImplementation((message: unknown) => {
+        if (
+          typeof message === "string" &&
+          message.startsWith("[bridge] upgrade socket:")
+        ) {
+          heard.resolve(message);
+        }
+      });
+    try {
+      const raw = connect(rig.port, "127.0.0.1", () => {
+        raw.write(
+          [
+            `GET ${TMUX_WS_PATH} HTTP/1.1`,
+            `Host: 127.0.0.1:${rig.port}`,
+            `Origin: ${EVIL}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "",
+            "",
+          ].join("\r\n"),
+        );
+      });
+      raw.on("error", () => undefined);
+      // The peer resets once it has read the 403: the server's end of the
+      // socket is still open to read, so the reset reaches it as an error.
+      raw.once("data", () => raw.resetAndDestroy());
+
+      expect(await heard.promise).toMatch(/ECONNRESET/);
+      expect(await upgradeStatus(rig.port, TMUX_WS_PATH, EVIL)).toBe(403);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("refuses the copilot to another site's page, and calls no LLM", async () => {

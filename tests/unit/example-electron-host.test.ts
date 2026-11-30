@@ -18,6 +18,7 @@ import {
   DemoHost,
   invokeHandlers,
   parseSocketName,
+  type AskingPage,
   type InvokeHandlers,
 } from "../../examples/web-multiplexer/electron/demo-host.js";
 import {
@@ -34,9 +35,52 @@ interface Attach {
   readonly client: TmuxClient;
 }
 
+/** The page shown, as main hands it to the host; the test ends it. */
+interface Page extends AskingPage {
+  end(): void;
+  /** How many watches of the page's end are still on. */
+  watches(): number;
+}
+
+function shownPage(): Page {
+  const watching = new Set<() => void>();
+  return {
+    watchEnd(onEnd) {
+      watching.add(onEnd);
+      return () => watching.delete(onEnd);
+    },
+    end() {
+      const ends = [...watching];
+      watching.clear();
+      ends.forEach((onEnd) => onEnd());
+    },
+    watches: () => watching.size,
+  };
+}
+
+/** The host's invoke handlers, as `page` calls them. */
+type Asked = {
+  readonly [K in keyof InvokeHandlers]: (
+    ...args: unknown[]
+  ) => ReturnType<InvokeHandlers[K]>;
+};
+
+function askedBy(handlers: InvokeHandlers, page: AskingPage): Asked {
+  return {
+    listSockets: (...args) => handlers.listSockets(page, ...args),
+    hostConnection: (...args) => handlers.hostConnection(page, ...args),
+    switchSocket: (...args) => handlers.switchSocket(page, ...args),
+    startFirehose: (...args) => handlers.startFirehose(page, ...args),
+    stopFirehose: (...args) => handlers.stopFirehose(page, ...args),
+    copilotSuggest: (...args) => handlers.copilotSuggest(page, ...args),
+  };
+}
+
 interface HostRig {
   readonly host: DemoHost;
-  readonly handlers: InvokeHandlers;
+  /** The page shown, which asks through `handlers`. */
+  readonly page: Page;
+  readonly handlers: Asked;
   /** What the host did to bridges, firehoses and the page, in order. */
   readonly log: string[];
   /** Each connection the host pushed to the page, in order. */
@@ -113,9 +157,11 @@ function hostRig(
     "a",
     "main",
   );
+  const page = shownPage();
   return {
     host,
-    handlers: invokeHandlers(host),
+    page,
+    handlers: askedBy(invokeHandlers(host), page),
     log,
     pushed,
     attaches,
@@ -357,6 +403,41 @@ describe("DemoHost: the firehose across a switch", () => {
     await r.handlers.startFirehose();
     await r.handlers.stopFirehose();
     expect(r.log.slice(1)).toEqual(["firehose start", "firehose stop"]);
+  });
+});
+
+describe("DemoHost: the taps and the page that asked", () => {
+  it("untaps when the page that asked ends, with nobody to tell", async () => {
+    const r = await connectedRig();
+    await r.handlers.startFirehose();
+
+    r.page.end();
+
+    expect(r.log.slice(1)).toEqual(["firehose start", "firehose stop"]);
+    expect(r.host.view()).toEqual({ kind: "connected", socket: "a" });
+
+    await r.handlers.startFirehose();
+    expect(r.sinks).toHaveLength(2);
+  });
+
+  it("stops watching the page once the page asks to untap", async () => {
+    const r = await connectedRig();
+    await r.handlers.startFirehose();
+
+    await r.handlers.stopFirehose();
+    r.page.end();
+
+    expect(r.page.watches()).toBe(0);
+    expect(r.log.slice(1)).toEqual(["firehose start", "firehose stop"]);
+  });
+
+  it("stops watching the page once tmux ends the client", async () => {
+    const r = await connectedRig();
+    await r.handlers.startFirehose();
+
+    exit(attach(r, 0).server, "server exited");
+
+    expect(r.page.watches()).toBe(0);
   });
 });
 

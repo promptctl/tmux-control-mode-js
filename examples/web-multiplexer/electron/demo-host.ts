@@ -34,6 +34,16 @@ export interface InstalledBridge {
   dispose(): void;
 }
 
+/**
+ * The page that asked, shown when it asked. `watchEnd` runs `onEnd` once
+ * that page ends, never during the call, and returns a function that stops
+ * watching it. [LAW:parse-dont-validate] Main makes one only for a message
+ * from the page shown now, so the host never acts for a page that has ended.
+ */
+export interface AskingPage {
+  watchEnd(onEnd: () => void): () => void;
+}
+
 /** What main pushes to the page. */
 export interface PagePort {
   firehoseBytes(paneId: number, data: Uint8Array): void;
@@ -60,9 +70,17 @@ interface Link {
   readonly bridge: InstalledBridge;
 }
 
+/** Taps a page asked for, held while that page is shown. */
+interface Tapping {
+  readonly firehose: Firehose;
+  /** Stops watching the page's end. */
+  readonly unwatch: () => void;
+}
+
 /**
  * The host's connection. [LAW:types-are-the-program] The firehose exists only
- * on a connected link, so it cannot outlive the client whose panes it taps.
+ * on a connected link, so it cannot outlive the client whose panes it taps,
+ * and only while the page that asked for it is shown.
  */
 type Connection =
   | {
@@ -73,7 +91,7 @@ type Connection =
   | {
       readonly kind: "connected";
       readonly link: Link;
-      readonly firehose: Firehose | null;
+      readonly firehose: Tapping | null;
     }
   // tmux ended a connected client. Its bridge stays installed until the next
   // switch or quit, so the page's proxies hear the close through it.
@@ -160,28 +178,25 @@ export class DemoHost {
     return viewOf(this.connection);
   }
 
-  /** Tap every pane of the connected client, pushing its bytes to the page. */
-  async startFirehose(): Promise<void> {
+  /**
+   * Tap every pane of the connected client, pushing its bytes to the page,
+   * until `page` asks to stop or ends.
+   */
+  async startFirehose(page: AskingPage): Promise<void> {
     const c = this.connection;
     if (c.kind !== "connected") {
       throw new Error(`no tmux connection: ${reasonOf(c)}`);
     }
-    const client = c.link.client;
-    const firehose =
-      c.firehose ??
-      this.deps.startFirehose(
-        (command) => client.execute(command),
-        (paneId, data) => this.deps.page.firehoseBytes(paneId, data),
-      );
-    this.connection = { ...c, firehose };
-    await firehose.start();
+    const tapping = c.firehose ?? this.tap(c.link.client, page);
+    this.connection = { ...c, firehose: tapping };
+    await tapping.firehose.start();
   }
 
   /** Untap, as the page asked: it is not told the taps ended. */
   stopFirehose(): void {
     const c = this.connection;
     if (c.kind !== "connected" || c.firehose === null) return;
-    c.firehose.stop();
+    untap(c.firehose);
     this.connection = { ...c, firehose: null };
   }
 
@@ -213,6 +228,32 @@ export class DemoHost {
   private move(next: Connection): void {
     this.connection = next;
     this.deps.page.hostConnection(viewOf(next));
+  }
+
+  /**
+   * Taps over `client`'s panes for `page`.
+   * [LAW:no-ambient-temporal-coupling] The taps end with the page that asked
+   *   for them, as a firehose socket's do, so a reload leaves none running
+   *   for a page nobody shows.
+   */
+  private tap(client: TmuxClient, page: AskingPage): Tapping {
+    const firehose = this.deps.startFirehose(
+      (command) => client.execute(command),
+      (paneId, data) => this.deps.page.firehoseBytes(paneId, data),
+    );
+    const tapping: Tapping = {
+      firehose,
+      unwatch: page.watchEnd(() => this.pageEnded(tapping)),
+    };
+    return tapping;
+  }
+
+  /** The page `tapping` was for has ended: untap, with nobody to tell. */
+  private pageEnded(tapping: Tapping): void {
+    const c = this.connection;
+    if (c.kind !== "connected" || c.firehose !== tapping) return;
+    tapping.firehose.stop();
+    this.connection = { ...c, firehose: null };
   }
 
   /**
@@ -273,7 +314,7 @@ export class DemoHost {
     this.move({ kind: "ended", link: c.link, reason: why });
     console.warn(`[electron] ${why}`);
     if (c.firehose !== null) {
-      c.firehose.stop();
+      untap(c.firehose);
       this.deps.page.firehoseEnded(why);
     }
   }
@@ -285,7 +326,7 @@ export class DemoHost {
         c.client.close();
         return;
       case "connected":
-        c.firehose?.stop();
+        if (c.firehose !== null) untap(c.firehose);
         releaseLink(c.link);
         return;
       case "ended":
@@ -320,6 +361,11 @@ function socketOf(c: Connection): string {
   return c.kind === "connected" || c.kind === "ended"
     ? c.link.socket
     : c.socket;
+}
+
+function untap(tapping: Tapping): void {
+  tapping.unwatch();
+  tapping.firehose.stop();
 }
 
 function releaseLink(link: Link): void {
@@ -362,12 +408,14 @@ export function parseSocketName(value: unknown): string {
 }
 
 /**
- * Each invoke the page makes, answered by the host, by `DemoIpc` method.
+ * Each invoke the page makes, answered by the host, by `DemoIpc` method: the
+ * page that asked, then what it sent.
  * [LAW:one-source-of-truth] A handler answers with what the page's method
  * resolves with, read off `DemoIpc` itself.
  */
 export type InvokeHandlers = {
   readonly [K in DemoInvoke]: (
+    page: AskingPage,
     ...args: unknown[]
   ) => ReturnType<DemoIpc[K]> | Awaited<ReturnType<DemoIpc[K]>>;
 };
@@ -380,9 +428,9 @@ export function invokeHandlers(host: DemoHost): InvokeHandlers {
   return {
     listSockets: () => host.listSockets(),
     hostConnection: () => host.view(),
-    switchSocket: (name) => host.switchTo(parseSocketName(name)),
-    startFirehose: () => host.startFirehose(),
+    switchSocket: (_page, name) => host.switchTo(parseSocketName(name)),
+    startFirehose: (page) => host.startFirehose(page),
     stopFirehose: () => host.stopFirehose(),
-    copilotSuggest: (payload) => host.copilotSuggest(payload),
+    copilotSuggest: (_page, payload) => host.copilotSuggest(payload),
   };
 }

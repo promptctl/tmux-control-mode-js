@@ -58,6 +58,7 @@ import {
 import { readBoundedBody, suggest, type CompleteChat } from "./copilot.js";
 import { chatCompletion, llmConfigFromEnv } from "./llm-client.js";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
+import { describeError } from "../shared/describe-error.js";
 
 // ---------------------------------------------------------------------------
 // Pane viewers: /mirror-ws (read-only) and /collab-ws (read-write)
@@ -351,6 +352,13 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
   //   upgrade and abort the other's handshake, hence `noServer`.)
   const wss = new WebSocketServer({ noServer: true });
   httpServer.on("upgrade", (request, socket, head) => {
+    // [LAW:no-silent-failure] Node takes its own 'error' listener off a socket
+    //   before it emits `upgrade`, and an unheard 'error' is an uncaught
+    //   exception: a peer resetting the socket it was refused on would end
+    //   the process. The socket is heard here until `ws` takes it over.
+    const onSocketError = (err: Error): void =>
+      console.warn(`[bridge] upgrade socket: ${describeError(err)}`);
+    socket.on("error", onSocketError);
     const admission = admitUpgrade(request);
     if (admission.kind === "refused") {
       console.warn(`[bridge] refused upgrade: ${admission.reason}`);
@@ -360,6 +368,7 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
       return;
     }
     wss.handleUpgrade(request, socket, head, (ws) => {
+      socket.off("error", onSocketError);
       // [LAW:no-silent-failure] `ws` throws an unheard 'error' as an uncaught
       // exception, so every socket gets its listener here, once, before any
       // route sees it.
