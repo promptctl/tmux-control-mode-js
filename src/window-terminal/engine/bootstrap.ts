@@ -15,7 +15,8 @@ import { TmuxReplyFormatError } from "../../browser.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
 import { escapeFreeTextField, readFreeText } from "../../protocol/free-text.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
-import { tmuxEscape, windowLayoutFields } from "../../protocol/index.js";
+import { windowLayoutFields } from "../../protocol/index.js";
+import { displayMessageFormat } from "../../protocol/encoder.js";
 import {
   paneIdOf,
   parsePaneId,
@@ -125,7 +126,7 @@ const SNAPSHOT_FIELDS = [
 ];
 
 export function snapshotCommand(id: WindowId): string {
-  return `display-message -p -t ${id} ${tmuxEscape(recordFormat(SNAPSHOT_FIELDS))}`;
+  return displayMessageFormat(recordFormat(SNAPSHOT_FIELDS), id);
 }
 
 function metaOf(p: PaneRecord): PaneMeta {

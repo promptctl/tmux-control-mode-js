@@ -222,8 +222,15 @@ describe.skipIf(!RUN_INTEGRATION)(
         : focus?.kind;
     };
 
-    const clientPane = (name: string) =>
-      paneNumber(run("display-message", "-p", "-c", name, "#{pane_id}"));
+    // `list-clients` formats each client in its own session; a bare
+    // `display-message -c` takes tmux's best session for its target.
+    const clientPane = (name: string) => {
+      const line = run("list-clients", "-F", "#{client_name} #{pane_id}")
+        .split("\n")
+        .find((listed) => listed.startsWith(`${name} `));
+      if (line === undefined) throw new Error(`no client ${name}`);
+      return paneNumber(line.slice(name.length + 1));
+    };
 
     // ---------------------------------------------------------------------------
 
@@ -327,7 +334,21 @@ describe.skipIf(!RUN_INTEGRATION)(
           AT_ONCE,
         ],
       ];
+      // A session made while nothing else changes is in the listing's next
+      // report; once it arrives, tmux's next check is a second away, so a
+      // focus that follows a switch within AT_ONCE came from no report.
+      const reported = () =>
+        new Promise<void>((resolve) => {
+          const heard = (ev: { name: string }) => {
+            if (!ev.name.startsWith("mobx-listing.")) return;
+            model.client.off("subscription-changed", heard);
+            resolve();
+          };
+          model.client.on("subscription-changed", heard);
+          start(uniqueName("tick"));
+        });
       for (const [what, change, ms] of switches) {
+        await reported();
         change();
         await until(read, equalTo(at()), what, ms);
       }
@@ -750,51 +771,74 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
     });
 
-    it("holds a pane's new size and takes its screen again as tmux's layout notice arrives", async () => {
+    it("reads a pane's geometry and takes its screen again as tmux's layout notice arrives", async () => {
       const a = uniqueName("a");
       start(a, "exec sleep 600");
+      // A border status line puts each pane a row inside its layout cell.
+      run("set-option", "-w", "-t", a, "pane-border-status", "top");
       const id = paneIdOf(a);
       const windowId = Number(
         run("display-message", "-p", "-t", a, "#{s/@//:window_id}"),
       );
       const model = watch(a);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane"));
-      const width = () => model.pane(id)?.geometry?.width;
+        sent.filter((command) => command.startsWith("capture-pane")).length;
+      const geometry = () => model.pane(id)?.geometry;
+      const asTmux = (pane: number) => {
+        const [x, y, width, height] = run(
+          "display-message",
+          "-p",
+          "-t",
+          `%${pane}`,
+          "#{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+        )
+          .split(" ")
+          .map(Number);
+        return { paneId: pane, x, y, width, height };
+      };
       const rows = () => model.pane(id)?.content?.screen.rows;
-      hold(width);
+      hold(geometry);
       hold(rows);
       await until(
-        () => [width(), rows()?.[0]?.length],
-        equalTo([100, 100]),
+        () => [geometry(), rows()?.[0]?.length],
+        equalTo([asTmux(id), 100]),
         "the pane and its screen",
         STARTUP,
       );
-      expect(captures()).toHaveLength(1);
+      expect(captures()).toBe(1);
 
-      // Read by a listener after the model's: what the model holds as the
-      // notice reaches it, before tmux's next report of anything.
-      const atNotice: unknown[] = [];
+      // Read by a listener after the model's, as the notice reaches it.
+      const atNotice: number[] = [];
       model.client.on("layout-change", (ev) => {
-        if (ev.windowId === windowId) {
-          atNotice.push([width(), captures().length]);
-        }
+        if (ev.windowId === windowId) atNotice.push(captures());
       });
+      // A line sent now is answered after the model's read of the notice.
+      const answered = async (notices: number) => {
+        await readUntil(
+          () => atNotice.length,
+          (count) => count >= notices,
+          "the layout notice",
+        );
+        await model.client.execute("display-message -p ''");
+      };
       run("split-window", "-h", "-t", a, "exec sleep 600");
-      const split = Number(
-        run("display-message", "-p", "-t", `%${id}`, "#{pane_width}"),
-      );
-      await readUntil(
-        () => atNotice.length,
-        (count) => count > 0,
-        "the layout notice",
-      );
-      expect(atNotice[0]).toEqual([split, 2]);
+      await answered(1);
+      expect(atNotice[0]).toBe(2);
+      expect(geometry()).toEqual(asTmux(id));
       await until(
         () => rows()?.[0]?.length,
-        equalTo(split),
+        equalTo(asTmux(id).width),
         "the screen at its new width",
       );
+
+      // A split beside it leaves the pane's cell as it was: its geometry
+      // stays tmux's, and its screen is not taken again.
+      const right = paneIdOf(`${a}.1`);
+      run("split-window", "-v", "-t", `%${right}`, "exec sleep 600");
+      await answered(2);
+      expect(atNotice[1]).toBe(2);
+      expect(geometry()).toEqual(asTmux(id));
+      expect(captures()).toBe(2);
     });
 
     it("draws a pane's output as tmux sends it, piece by piece, and is sent none once released", async () => {

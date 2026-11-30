@@ -13,17 +13,20 @@ All notable changes to this project are documented here. Format follows
   character starts the next row, as it does in tmux. It overwrote the row's
   last character.
 - `./mobx`: a pane's screen is drawn at the pane's new size as soon as tmux
-  announces a resize, split or zoom. Before, output after a resize was drawn at
-  the old width for up to a second, so `find` could place text wrongly. In the
-  watcher's own session a pane's `geometry` moves with the same announcement.
-  A layout tmux sends that cannot be read is listed in `failures` as
-  `layout @<window>`.
+  announces a resize, split or zoom that changes the pane's size. Before,
+  output after a resize was drawn at the old width for up to a second, so
+  `find` could place text wrongly.
+- `./mobx`: in the watcher's own session a pane's `geometry` is read again as
+  soon as tmux announces a new layout, so it moves with a resize, split or
+  zoom at once and stays tmux's own, with `pane-border-status` or scrollbars
+  too. A layout tmux sends that cannot be read is listed in `failures` as
+  `layout @<window>`, until a readable one comes or the window is gone.
 - `./mobx`: `focus` follows a switch to a window or session made that moment at
   once. Before, it read `undefined` until tmux's next report, up to a second
   later.
-- `./mobx`: an observed screen reads each row once per output, and a `find`
-  maps columns only for the rows its text is on. Before, every output re-read
-  each cell of the screen into new strings and arrays.
+- `./mobx`: an observed screen reads each cell once per output into one string
+  and one list of columns per row. Before, every output also built a new array
+  for each cell.
 
 ## [0.5.0] - 2026-11-29
 

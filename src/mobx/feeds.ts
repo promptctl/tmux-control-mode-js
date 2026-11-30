@@ -38,19 +38,13 @@ export interface ListedLink {
 export interface ListedSession {
   readonly name: string;
   readonly links: readonly ListedLink[];
-  /**
-   * The window tmux has current. A notification moves it before the next
-   * report, so it can name a window that report is the first to list.
-   */
+  /** The window tmux has current: one of `links`. */
   readonly currentWindowId: number;
 }
 
 export interface ListedWindow {
   readonly paneIds: readonly number[];
-  /**
-   * The pane tmux has active. A notification moves it before the next
-   * report, so it can name a pane that report is the first to list.
-   */
+  /** The pane tmux has active: one of `paneIds`. */
   readonly activePaneId: number;
   readonly sessionIds: readonly number[];
 }

@@ -2,7 +2,7 @@
 // A pane's screen as text: tmux's picture of it, drawn into a headless
 // terminal that counts cells as tmux does, read only while observed.
 
-import headless, { type IBufferLine } from "@xterm/headless";
+import headless from "@xterm/headless";
 import {
   compareStructural,
   computed,
@@ -19,6 +19,7 @@ import {
   PaneStream,
   type TerminalConnection,
 } from "../window-terminal/engine/pane-stream.js";
+import type { PaneRect } from "../window-terminal/engine/window-model.js";
 import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
 import { observedEntry } from "./observed-entry.js";
 import type { Cell } from "./placement.js";
@@ -36,16 +37,12 @@ export interface ScreenHost {
   schedule(): void;
 }
 
-/** The screen's rows, as the drawing that holds them reads them. */
+/** The screen's rows, and for each row the cell of each UTF-16 code unit. */
+// [LAW:one-source-of-truth] Read in one pass at one moment: a row's text
+//   and its cells cannot come from two reads of the terminal.
 interface Picture {
   readonly rows: readonly string[];
-  readonly drawing: Drawing;
-}
-
-// One drawing's rows read again are the same picture when their text is:
-// a row's text places its cells.
-function samePicture(a: Picture | undefined, b: Picture | undefined): boolean {
-  return a?.drawing === b?.drawing && compareStructural(a?.rows, b?.rows);
+  readonly columns: readonly (readonly number[])[];
 }
 
 /**
@@ -71,7 +68,8 @@ export class PaneScreen implements Screen {
   private readonly atom: IAtom;
   // [LAW:single-enforcer] The atom is observed exactly while the screen is
   //   both observed and one the model can draw, so its observation alone
-  //   says whether to draw, and `reconcile` alone starts and stops it.
+  //   says whether to draw: `reconcile` alone starts it. It stops as the
+  //   reconcile finds it unobserved, as its pane goes, or as the model closes.
   private observed = false;
   private drawn: Drawn = { kind: "idle" };
   private readonly failureBox = observable.box<Error | undefined>(undefined, {
@@ -106,7 +104,7 @@ export class PaneScreen implements Screen {
           ? this.drawn.drawing.read()
           : undefined;
       },
-      { equals: samePicture },
+      { equals: compareStructural },
     );
   }
 
@@ -155,11 +153,11 @@ export class PaneScreen implements Screen {
   }
 
   /**
-   * The pane's cell in its window's layout changed: take its picture again,
-   * at the size tmux now draws it. Called by the model, in an action.
+   * tmux laid the pane's window out again, with the pane in `cell`. Called
+   * by the model, in an action.
    */
-  resized(): void {
-    if (this.drawn.kind === "drawing") this.drawn.drawing.resized();
+  laidOut(cell: PaneRect): void {
+    if (this.drawn.kind === "drawing") this.drawn.drawing.laidOut(cell);
   }
 
   /** Stop drawing. Called by the reconcile, and as the model closes. */
@@ -193,15 +191,11 @@ export class PaneScreen implements Screen {
   }
 }
 
-// Only a row the text is in has its cells read: every output re-reads the
-// rows, and most rows hold no answer.
 function positions(picture: Picture, text: string): Cell[] {
   const cells: Cell[] = [];
   for (const [row, line] of picture.rows.entries()) {
-    let columns: readonly number[] | undefined;
     for (let i = line.indexOf(text); i !== -1; i = line.indexOf(text, i + 1)) {
-      columns ??= picture.drawing.columns(row);
-      cells.push({ row, column: columns[i] });
+      cells.push({ row, column: picture.columns[row][i] });
     }
   }
   return cells;
@@ -216,6 +210,8 @@ class Drawing {
   private readonly terminal: HeadlessTerminal;
   private readonly stream: PaneStream;
   private drawn = false;
+  // The pane's cell in the last layout tmux sent while it was drawn.
+  private cell: PaneRect | undefined;
 
   constructor(
     paneId: number,
@@ -275,32 +271,19 @@ class Drawing {
 
   /** The screen's rows, or undefined while it is not drawn. */
   read(): Picture | undefined {
-    return this.drawn
-      ? { rows: readRows(this.terminal), drawing: this }
-      : undefined;
+    return this.drawn ? readPicture(this.terminal) : undefined;
   }
 
-  /**
-   * The cell of each UTF-16 code unit of `row`, as `indexOf` counts them.
-   * Read in the derivation that read the rows: the terminal parses output
-   * only between tasks, and each parse marks the rows changed.
-   */
-  columns(row: number): number[] {
-    const line = screenLine(this.terminal, row);
-    const cell = this.terminal.buffer.active.getNullCell();
-    const at: number[] = [];
-    for (let x = 0; x < line.length; x++) {
-      line.getCell(x, cell);
-      // The second cell of a wide character holds nothing of its own.
-      if (cell.getWidth() === 0) continue;
-      const units = (cell.getChars() || " ").length;
-      for (let unit = 0; unit < units; unit++) at.push(x);
+  // [LAW:one-source-of-truth] The picture is taken again when the pane's
+  //   cell changes size, as the window engine's `resizedPanes` rule has it:
+  //   a cell that changes size changes the pane's. The cell the drawing
+  //   began at is not known, so the first one it hears of takes it again.
+  laidOut(cell: PaneRect): void {
+    const was = this.cell;
+    this.cell = cell;
+    if (was?.cols !== cell.cols || was.rows !== cell.rows) {
+      this.stream.resized();
     }
-    return at;
-  }
-
-  resized(): void {
-    this.stream.resized();
   }
 
   dispose(): void {
@@ -309,19 +292,30 @@ class Drawing {
   }
 }
 
-// Each row's text as xterm reads it: a cell's characters, a space for an
-// empty cell, and nothing for the second cell of a wide character.
-function readRows(terminal: HeadlessTerminal): string[] {
-  return Array.from({ length: terminal.rows }, (_, row) =>
-    screenLine(terminal, row).translateToString(false),
-  );
-}
-
-function screenLine(terminal: HeadlessTerminal, row: number): IBufferLine {
+// Each row's text, a cell's characters or a space for an empty one, and the
+// cell of each of its UTF-16 code units, as `indexOf` counts them.
+function readPicture(terminal: HeadlessTerminal): Picture {
   const buffer = terminal.buffer.active;
-  const line = buffer.getLine(buffer.baseY + row);
-  if (line === undefined) {
-    throw new Error(`screen row ${row} is missing from the terminal buffer`);
+  const cell = buffer.getNullCell();
+  const rows: string[] = [];
+  const columns: number[][] = [];
+  for (let y = 0; y < terminal.rows; y++) {
+    const line = buffer.getLine(buffer.baseY + y);
+    if (line === undefined) {
+      throw new Error(`screen row ${y} is missing from the terminal buffer`);
+    }
+    let row = "";
+    const at: number[] = [];
+    for (let x = 0; x < line.length; x++) {
+      line.getCell(x, cell);
+      // The second cell of a wide character holds nothing of its own.
+      if (cell.getWidth() === 0) continue;
+      const chars = cell.getChars() || " ";
+      row += chars;
+      for (let units = chars.length; units > 0; units--) at.push(x);
+    }
+    rows.push(row);
+    columns.push(at);
   }
-  return line;
+  return { rows, columns };
 }

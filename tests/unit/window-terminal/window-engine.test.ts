@@ -206,7 +206,7 @@ describe("WindowEngine — arrival", () => {
   it("a bootstrap tmux refuses is gone(bootstrap-failed), not a wait, and then reaches onError(bootstrap)", async () => {
     const client = scriptedTmux(world());
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("display-message -p -t @1")
+      cmd.startsWith("display-message -p -t '@1'")
         ? new TmuxCommandError({
             commandNumber: 1,
             timestamp: 0,
@@ -564,8 +564,9 @@ describe("WindowEngine — the connection", () => {
     client.setConnectionState({ status: "connecting" });
     expect(engine.state).toMatchObject({ phase: "stale", since: 100 });
     const bootstraps = () =>
-      client.commands().filter((c) => c.startsWith("display-message -p -t @1"))
-        .length;
+      client
+        .commands()
+        .filter((c) => c.startsWith("display-message -p -t '@1'")).length;
     expect(bootstraps()).toBe(1);
     client.setConnectionState({ status: "ready" });
     await settle();

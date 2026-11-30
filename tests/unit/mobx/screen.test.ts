@@ -76,3 +76,51 @@ it("shows nothing once a capture fails, and lists why until one draws", async ()
   expect(screen.failure).toBe(refused);
   stop();
 });
+
+it("finds text at the cell it is drawn in, after a blank inserted into a wide character", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "",
+  );
+  const screen = screenOver(client);
+  const stop = autorun(() => void screen.find("b"));
+  await ticks();
+
+  // `中中b`, then a blank inserted at column 1, inside the first `中`: the
+  // first leaves a cell of no width behind, and `b` moves to column 5.
+  client.injectOutput(
+    0,
+    new TextEncoder().encode("\x1b[H中中b\x1b[1;2H\x1b[@"),
+  );
+  await ticks();
+  expect(screen.find("b")).toEqual([{ row: 0, column: 5 }]);
+  expect(screen.find("中b")).toEqual([{ row: 0, column: 3 }]);
+  stop();
+});
+
+it("takes its picture again when its cell changes size, and not when a layout leaves the size alone", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "hello",
+  );
+  const screen = screenOver(client);
+  const stop = autorun(() => void screen.rows);
+  await ticks();
+  const captures = () =>
+    client.commands().filter((command) => command.startsWith("capture-pane"))
+      .length;
+  expect(captures()).toBe(1);
+
+  const cell = { x: 0, y: 0, cols: 80, rows: 24 };
+  // The first cell it hears of: the capture may predate it.
+  runInAction(() => screen.laidOut(cell));
+  await ticks();
+  expect(captures()).toBe(2);
+  runInAction(() => screen.laidOut({ ...cell, x: 41 }));
+  await ticks();
+  expect(captures()).toBe(2);
+  runInAction(() => screen.laidOut({ ...cell, cols: 39 }));
+  await ticks();
+  expect(captures()).toBe(3);
+  stop();
+});

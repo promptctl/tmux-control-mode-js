@@ -2799,7 +2799,7 @@ describe("Electron IPC bridge — each proxy on a page is its own peer", () => {
       send(cmd) {
         const result = t.transport.send(cmd);
         // A pane capture's line prints its state line last, as tmux does.
-        const output = cmd.includes("display-message -p -t %")
+        const output = cmd.includes("display-message -p -t '%")
           ? [seedStateLine()]
           : [];
         queueMicrotask(() => t.answer(output));

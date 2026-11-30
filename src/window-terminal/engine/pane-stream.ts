@@ -53,7 +53,7 @@ import {
   sendKeyBytes,
   TmuxReplyFormatError,
 } from "../../browser.js";
-import { tmuxEscape } from "../../protocol/encoder.js";
+import { displayMessageFormat } from "../../protocol/encoder.js";
 import type { CommandResponse } from "../../protocol/index.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
@@ -837,7 +837,7 @@ export class PaneStream implements ReseedTarget {
     // at. capture-pane -e emits SGR colour/attrs and SO/SI, never DEC private
     // modes — so a TUI pane (vim/less) would seed with the wrong input modes
     // unless we restore them explicitly.
-    const stateCmd = `display-message -p -t %${this.paneId} ${tmuxEscape(SEED_STATE_FORMAT)}`;
+    const stateCmd = displayMessageFormat(SEED_STATE_FORMAT, `%${this.paneId}`);
 
     // One command line: tmux runs both commands without parsing pane bytes
     // in between, so the cursor and modes describe the captured grid. Its
