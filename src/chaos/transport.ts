@@ -44,6 +44,19 @@ export interface ChaosClock {
   schedule(fn: () => void, delayMs: number): void;
 }
 
+/**
+ * A clock that reads its time and sets a timer it can take back: the shape a
+ * deadline or a backoff kept outside the library runs on, so a test can run
+ * it on a {@link ManualClock}.
+ */
+export interface Clock {
+  /** This clock's time, in milliseconds. */
+  now(): number;
+  /** Run `fn` once `ms` of this clock's time has elapsed. Returns a function
+   *  that takes the callback back; after that it never runs. */
+  after(ms: number, fn: () => void): () => void;
+}
+
 const realClock: ChaosClock = {
   schedule: (fn, delayMs) => {
     setTimeout(fn, delayMs);
@@ -57,12 +70,11 @@ const realClock: ChaosClock = {
  * (a later chunk with a shorter delay overtaking an earlier one) is exactly
  * reproducible. The owner of time, made explicit. [LAW:no-shared-mutable-globals]
  *
- * It also reads its time ({@link now}) and schedules a callback it can take
- * back ({@link after}), so a deadline built on a `now`/`after` clock is
- * crossed by {@link advance} with the same firing order.
+ * It is also a {@link Clock}, so a deadline kept on one is crossed by
+ * {@link advance} in the same order as its `schedule`d callbacks.
  * [LAW:one-source-of-truth]
  */
-export class ManualClock implements ChaosClock {
+export class ManualClock implements ChaosClock, Clock {
   private time = 0;
   private seq = 0;
   private readonly queue: { dueAt: number; seq: number; fn: () => void }[] = [];
@@ -80,10 +92,6 @@ export class ManualClock implements ChaosClock {
     return this.time;
   }
 
-  /**
-   * Run `fn` once `ms` of this clock's time has elapsed. Returns a function
-   * that takes the callback back; after that it never runs.
-   */
   after(ms: number, fn: () => void): () => void {
     const seq = this.seq;
     this.schedule(fn, ms);

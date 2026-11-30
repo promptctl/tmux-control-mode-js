@@ -11,6 +11,7 @@ export type {
   ChaosOptions,
   ChaosClock,
   ChaosPlan,
+  Clock,
   LatencyWindow,
 } from "./transport.js";
 
