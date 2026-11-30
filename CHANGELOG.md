@@ -13,6 +13,12 @@ All notable changes to this project are documented here. Format follows
   beside the bridge's.
 - `./electron/renderer`: `IPC`, the bridge's channel names, so a preload can
   let its page use exactly those channels.
+- `./electron/main`: `sentByLivePage(event)` and `watchPageEnd(event, onEnd)`,
+  the page life the bridge's proxies follow. A host whose own IPC opens
+  something for a page can refuse a message from a page that has ended, and
+  close what it opened when the page ends: its WebContents is destroyed, it
+  commits a new document, its renderer dies, or a failed load commits an
+  error page.
 - `./chaos`: `Clock`, a clock that reads its time (`now()`) and sets a timer
   it can take back (`after(ms, fn)`). `ManualClock` is one, so a deadline or
   a backoff kept on a `Clock` runs on it in a test, in the same order as its
