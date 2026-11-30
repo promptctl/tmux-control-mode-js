@@ -7,9 +7,9 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+import { drawnSeed } from "../../helpers/drawn-terminal.js";
 import {
   paneReport,
-  SEED_NEWLINE,
   SEED_PANE_PID,
   seedStateLine,
 } from "../../helpers/seed-state.js";
@@ -47,13 +47,15 @@ const isSubscribe = (cmd: string): boolean =>
 class RecordingSink implements TerminalSink {
   readonly events: string[] = [];
   readonly writes: Uint8Array[] = [];
-  readonly seedTexts: string[] = [];
+  readonly seeds: Uint8Array[] = [];
   private visible = true;
+  // seed carries raw bytes (same kind as write); decode Latin-1 (lossless
+  // for the ASCII fixtures these tests use) for human-readable assertions.
+  get seedTexts(): string[] {
+    return this.seeds.map((b) => new TextDecoder("latin1").decode(b));
+  }
   seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
-    // seed carries raw bytes (same kind as write); decode Latin-1 (lossless
-    // for the ASCII fixtures these tests use) for human-readable assertions.
-    const text = new TextDecoder("latin1").decode(captured);
-    this.seedTexts.push(text);
+    this.seeds.push(captured);
     this.events.push(`seed(${captured.byteLength} bytes)`);
     // Trailing live bytes are applied after the snapshot, in order — record
     // them as the same behavioral write events a renderer would emit.
@@ -396,16 +398,19 @@ describe("PaneStream — state machine", () => {
     // A two-row pane: the trailer kept would make the seed three rows.
     const { stream } = makeStream({
       capture: "row-0\nrow-1\n",
-      state: seedStateLine({ rows: 2 }),
+      state: seedStateLine({ pane_height: 2 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
     await flushTicks();
     expect(stream.state).toBe("live");
     expect(sink.seedTexts).toHaveLength(1);
-    const rows = sink.seedTexts[0]?.split(SEED_NEWLINE) ?? [];
-    expect(rows).toHaveLength(2);
-    expect(rows[1]?.startsWith("row-1\x1b")).toBe(true);
+    const drawn = await drawnSeed(sink.seeds[0] ?? new Uint8Array(), {
+      cols: 80,
+      rows: 2,
+    });
+    expect(drawn.rows).toEqual(["row-0", "row-1"]);
+    expect(drawn.cursor).toEqual({ col: 0, row: 0 });
   });
 
   it("normalizes the seed to exactly pane_height rows so the cursor aligns", async () => {
@@ -419,25 +424,21 @@ describe("PaneStream — state machine", () => {
     // the rows: here 8, no scrollback, cursor on visible row 1.
     const { stream } = makeStream({
       capture: "AA\nBB", // two content rows; trailing 6 blanks elided by tmux
-      state: seedStateLine({ rows: 8, cursor: { col: 0, row: 1 } }),
+      state: seedStateLine({ pane_height: 8, cursor_y: 1 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
     await flushTicks();
     expect(stream.state).toBe("live");
     // The seed must carry exactly 8 rows — AA, BB, then 6 padded blank rows
-    // (rows 2–7). The row COUNT is the invariant the cursor alignment needs.
-    // Row 0 carries the autowrap preamble prefix; the 6th padded blank (row 7)
-    // carries the trailing mode epilogue, so only rows 2–6 are asserted as
-    // pure empties and row 7 is asserted to be blank-but-for the epilogue.
-    const rows = sink.seedTexts[0]?.split(SEED_NEWLINE) ?? [];
-    expect(rows).toHaveLength(8);
-    expect(rows[0]?.endsWith("AA")).toBe(true);
-    expect(rows[1]).toBe("BB");
-    expect(rows.slice(2, 7)).toEqual(["", "", "", "", ""]);
-    // Row 7 is the final padded blank; its only content is the mode epilogue
-    // (an ESC sequence), never seeded grid text.
-    expect(rows[7]?.startsWith("\x1b")).toBe(true);
+    // (rows 2–7). The row COUNT is the invariant the cursor alignment needs:
+    // drawn into an 8-row terminal, nothing scrolls into the scrollback.
+    const drawn = await drawnSeed(sink.seeds[0] ?? new Uint8Array(), {
+      cols: 80,
+      rows: 8,
+    });
+    expect(drawn.rows).toEqual(["AA", "BB", "", "", "", "", "", ""]);
+    expect(drawn.cursor).toEqual({ col: 0, row: 1 });
   });
 
   it("seed preamble opens with ?1049l for main-screen pane (alternate_on=0)", async () => {
@@ -449,7 +450,7 @@ describe("PaneStream — state machine", () => {
     const { stream } = makeStream({
       capture: "row-0\nrow-1",
       // alternate_on=0, cursor visible, no insert/keypad, autowrap, 3 rows
-      state: seedStateLine({ rows: 3 }),
+      state: seedStateLine({ pane_height: 3 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -462,7 +463,7 @@ describe("PaneStream — state machine", () => {
   it("seed preamble opens with ?1049h for alt-screen pane (alternate_on=1)", async () => {
     const { stream } = makeStream({
       capture: "alt-row-0\nalt-row-1",
-      state: seedStateLine({ rows: 3, alternate: true }),
+      state: seedStateLine({ pane_height: 3, alternate_on: 1 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -480,7 +481,7 @@ describe("PaneStream — state machine", () => {
     const client = new FakeTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine({ rows: 3, alternate: true })
+        ? seedStateLine({ pane_height: 3, alternate_on: 1 })
         : "alt-content",
     );
     const stream = new PaneStream({ client, paneId: PANE_ID });
@@ -496,7 +497,7 @@ describe("PaneStream — state machine", () => {
     // Reconnect: pane is now on main screen.
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine({ rows: 3 })
+        ? seedStateLine({ pane_height: 3 })
         : "main-content",
     );
     client.setConnectionState({ status: "reconnecting", attempt: 1 });
@@ -1131,7 +1132,13 @@ describe("PaneStream — floods (pause/continue)", () => {
     const pane = { cols, rows, pid: SEED_PANE_PID, failCapture: false };
     const client = new FakeTmuxClient();
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine(pane) : "hello",
+      cmd.startsWith("display-message")
+        ? seedStateLine({
+            pane_width: pane.cols,
+            pane_height: pane.rows,
+            pane_pid: pane.pid,
+          })
+        : "hello",
     );
     client.setExecuteFailure((cmd) =>
       pane.failCapture && cmd.startsWith("capture-pane")
@@ -1218,7 +1225,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(new RecordingSink());
     await flushTicks();
     stream.detach();
-    state = seedStateLine({ cols: 100, rows: 30 });
+    state = seedStateLine({ pane_width: 100, pane_height: 30 });
     client.injectOutput(PANE_ID, new TextEncoder().encode("x")); // drops the cache
     const sink = new RecordingSink();
     stream.attach(sink);

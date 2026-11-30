@@ -57,22 +57,19 @@ export interface TerminalSink {
    * inside the snapshot, and are not repeated here.) See the lifecycle above
    * for when it is called.
    *
-   * `captured` is RAW BYTES: the joined `capture-pane` rows as tmux produced
-   * them, wrapped by library-synthesized escapes (before the grid: alt-screen,
-   * a scroll-region reset, cursor home, SGR reset, an erase of the screen and
-   * of the scrollback, autowrap; after it: tmux's scroll region, which homes
-   * the cursor, then cursor/keypad/insert, then the cursor's position) that
-   * PaneStream derives from
-   * `display-message` state — those escapes are injected by the library, not
-   * emitted by `capture-pane`. The grid is the pane's history above its
-   * screen, and the erase acts on the screen buffer the seed draws into: a
-   * main-screen seed replaces the sink's scrollback with tmux's, so a pane
-   * recaptured any number of times holds its history once. (The alternate
-   * screen has no scrollback; the main buffer keeps what it held until the
-   * next main-screen seed.) Each element of
-   * `trailing` is the same raw byte stream `write()` carries, so the renderer
-   * is the single decoding authority; the library never interprets the
-   * captured grid bytes.
+   * `captured` is RAW BYTES: the `capture-pane` rows as tmux produced them,
+   * wrapped in escapes the library synthesizes from the `display-message`
+   * state (`buildSeed` lays them out). A sink owes those escapes what xterm.js
+   * gives them, among them: CSI s and CSI u save and restore the cursor with
+   * its pen's colours and attributes and its character set, and under origin
+   * mode a CUP addresses rows within the scroll region. The grid is the pane's
+   * history above its screen, and the seed's erase acts on the screen buffer
+   * it draws into: a main-screen seed replaces the sink's scrollback with
+   * tmux's, so a pane recaptured any number of times holds its history once.
+   * (The alternate screen has no scrollback; the main buffer keeps what it
+   * held until the next main-screen seed.) Each element of `trailing` is the
+   * same raw byte stream `write()` carries, so the renderer is the single
+   * decoding authority; the library never interprets the captured grid bytes.
    *
    * `captured` is the pane's whole picture as of the capture: every byte the
    * sink was given before this call is already inside it, so nothing the sink

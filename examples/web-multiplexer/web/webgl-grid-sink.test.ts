@@ -9,6 +9,7 @@ import {
   buildSeed,
   parseSeedState,
 } from "../../../src/window-terminal/engine/seed-builder.ts";
+import { seedStateLine } from "../../../tests/helpers/seed-state.ts";
 
 const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
 
@@ -26,27 +27,8 @@ describe("WebGLGridSink", () => {
     // The seed's row separator saves and restores the cursor around a line
     // feed; a sink that skipped the save/restore would step two rows each.
     const sink = new WebGLGridSink({ cols: 10, rows: 5 });
-    // tmux's state reply: every field followed by a tab.
     const state = parseSeedState(
-      [
-        "0",
-        "4",
-        "1",
-        "0",
-        "0",
-        "0",
-        "0",
-        "1",
-        "0",
-        "5",
-        "0",
-        "0",
-        "4",
-        "10",
-        "4242",
-      ]
-        .map((field) => `${field}\t`)
-        .join(""),
+      seedStateLine({ pane_width: 10, pane_height: 5, cursor_y: 4 }),
     );
     if (state === null) throw new Error("state line rejected");
     sink.seed(buildSeed(["a", "b", "c", "d", "e"], state, 0).captured, []);
@@ -56,6 +38,33 @@ describe("WebGLGridSink", () => {
       "c",
       "d",
       "e",
+    ]);
+  });
+
+  it.each([
+    ["off", {}],
+    ["on, in a region from row 1", { origin_flag: 1, scroll_region_upper: 1 }],
+  ])("keeps the wrap a seed's tmux had pending, origin mode %s", (_, mode) => {
+    // cursor_x == pane_width: the program filled row 1, and its next
+    // character starts row 2.
+    const sink = new WebGLGridSink({ cols: 10, rows: 3 });
+    const state = parseSeedState(
+      seedStateLine({
+        pane_width: 10,
+        pane_height: 3,
+        cursor_x: 10,
+        cursor_y: 1,
+        ...mode,
+      }),
+    );
+    if (state === null) throw new Error("state line rejected");
+    sink.seed(buildSeed(["a", "0123456789", "c"], state, 0).captured, [
+      bytes("X"),
+    ]);
+    expect([0, 1, 2].map((r) => row(sink, r))).toEqual([
+      "a",
+      "0123456789",
+      "X",
     ]);
   });
 

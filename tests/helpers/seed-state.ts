@@ -5,6 +5,7 @@
 // Fakes answer the state command with this so a capture parses as a real
 // one does.
 
+import { recordFormat } from "../../src/protocol/record.js";
 import {
   SEED_STATE_FIELDS,
   type SeedStateField,
@@ -13,32 +14,20 @@ import {
 /** The pane process every fake capture reports unless told otherwise. */
 export const SEED_PANE_PID = 4242;
 
-export interface SeedStateFields {
-  readonly pid?: number;
-  readonly cols?: number;
-  readonly rows?: number;
-  readonly cursor?: { readonly col: number; readonly row: number };
-  readonly alternate?: boolean;
-  readonly historySize?: number;
-}
-
 /**
- * A full state line: cursor visible, autowrap on, other modes off, scroll
- * region the whole screen. Defaults to an 80x24 main-screen pane with the
- * cursor at the origin and no history.
+ * A full state line: each field `fields` names, by tmux's format name, and
+ * otherwise an 80x24 main-screen pane with the cursor visible at the origin,
+ * autowrap on, the other modes off, no history, and the scroll region the
+ * whole screen.
  */
-export function seedStateLine({
-  pid = SEED_PANE_PID,
-  cols = 80,
-  rows = 24,
-  cursor = { col: 0, row: 0 },
-  alternate = false,
-  historySize = 0,
-}: SeedStateFields = {}): string {
+export function seedStateLine(
+  fields: Partial<Record<SeedStateField, number>> = {},
+): string {
+  const rows = fields.pane_height ?? 24;
   const values: Record<SeedStateField, number> = {
-    cursor_x: cursor.col,
-    cursor_y: cursor.row,
-    alternate_on: alternate ? 1 : 0,
+    cursor_x: 0,
+    cursor_y: 0,
+    alternate_on: 0,
     cursor_flag: 1,
     insert_flag: 0,
     keypad_cursor_flag: 0,
@@ -46,13 +35,14 @@ export function seedStateLine({
     wrap_flag: 1,
     origin_flag: 0,
     pane_height: rows,
-    history_size: historySize,
+    history_size: 0,
     scroll_region_upper: 0,
     scroll_region_lower: rows - 1,
-    pane_width: cols,
-    pane_pid: pid,
+    pane_width: 80,
+    pane_pid: SEED_PANE_PID,
+    ...fields,
   };
-  return SEED_STATE_FIELDS.map((f) => `${values[f]}\t`).join("");
+  return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
 }
 
 /** PaneStream's subscription report of a pane's size and process. */
@@ -61,8 +51,5 @@ export function paneReport(
   rows: number,
   pid: number = SEED_PANE_PID,
 ): string {
-  return `${cols}\t${rows}\t${pid}\t`;
+  return recordFormat([cols, rows, pid].map(String));
 }
-
-/** What a seed writes between rows: SCOSC, SGR 49, LF, SCORC, CR, CUD. */
-export const SEED_NEWLINE = "\x1b[s\x1b[49m\n\x1b[u\r\x1b[B";
