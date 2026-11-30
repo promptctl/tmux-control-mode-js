@@ -20,18 +20,29 @@ import type {
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
-/**
- * One command the page sent, as the wire log shows it. A size call logs as the
- * `execute` of the `refresh-client` command it amounts to.
- */
-export type BridgeCall =
-  | { readonly kind: "execute"; readonly id: string; readonly command: string }
+/** One call the page made on its connection: a `TmuxBridge` method and its arguments. */
+export type BridgeRequest =
+  | { readonly kind: "execute"; readonly command: string }
   | {
       readonly kind: "sendKeys";
-      readonly id: string;
       readonly target: string;
       readonly keys: string;
-    };
+    }
+  | {
+      readonly kind: "setSize";
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly kind: "setWindowSize";
+      readonly windowId: number;
+      readonly width: number;
+      readonly height: number;
+    }
+  | { readonly kind: "clearWindowSize"; readonly windowId: number };
+
+/** A request as the wire log shows it, numbered so its reply can name it. */
+export type BridgeCall = BridgeRequest & { readonly id: string };
 
 /**
  * One entry per thing that crossed the bridge in either direction. Powers
@@ -79,7 +90,7 @@ export type WireHandler = (entry: WireEntry) => void;
  * One chunk of firehose pane bytes: which pane it came from, and the raw bytes
  * (Latin-1 decodable). The firehose taps EVERY pane in EVERY session — not just
  * the attached one — so its bytes are a separate stream from `onEvent`'s
- * attached `%output`. See `startFirehose`.
+ * attached `%output`. See `onFirehose`.
  */
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
 
@@ -95,6 +106,8 @@ export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
  * when there is none or the last one has closed, and does nothing while one
  * is live; the transport's address is fixed when the bridge is built.
  * `onState` reports the library's `ConnectionState`, as both connectors do.
+ * `detach()` is the keymap's detach: the page lets go of its tmux client where
+ * the transport allows it, and reports why where it does not.
  *
  * Every command method keeps the library's `TmuxConnection` contract: a tmux
  * `%error` rejects with `TmuxCommandError`, whose `.response` carries tmux's
@@ -107,6 +120,7 @@ export interface TmuxBridge extends ClientSizeSurface {
 
   connect(): void;
   disconnect(): void;
+  detach(): void;
 
   onEvent(handler: EventHandler): () => void;
   onError(handler: ErrorHandler): () => void;
@@ -127,12 +141,9 @@ export interface TmuxBridge extends ClientSizeSurface {
    * here so the attached session's bytes never double-count.
    * [LAW:one-source-of-truth]
    *
-   * `startFirehose` opens the taps (idempotent); `stopFirehose` closes them.
-   * Over WebSocket the taps live exactly as long as their own socket.
-   * Bytes are delivered to every handler registered via `onFirehose` until the
-   * returned disposer is called.
+   * A subscription is the want: the taps are open while any handler is
+   * subscribed and close when the last disposer runs, and taps that end
+   * without being asked reopen while still wanted (./firehose-feed.ts).
    */
-  startFirehose(): void;
-  stopFirehose(): void;
   onFirehose(handler: FirehoseHandler): () => void;
 }

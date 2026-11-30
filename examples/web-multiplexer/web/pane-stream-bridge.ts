@@ -140,9 +140,11 @@ export class BridgePaneStreamClient
       this.router.onTransportReady(run);
       this.retire = () => this.router.onTransportLost(run);
     }
-    const changed = state.status !== this._connectionState.status;
+    // [LAW:one-source-of-truth] Every transition the bridge reports is
+    //   announced: which states differ is the library's rule, applied where
+    //   the transitions are made, not a second rule here.
     this._connectionState = state;
-    if (changed) this.announce({ type: "connection-state", state });
+    this.announce({ type: "connection-state", state });
     if (state.status !== "ready") return;
     if (this.everReady) {
       // [LAW:single-enforcer] The only place that decides "this is a

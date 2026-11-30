@@ -16,6 +16,7 @@ import { useEffect, useState } from "react";
 import { observer } from "mobx-react-lite";
 import { Badge, Menu, Tooltip, Text } from "@mantine/core";
 
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
 import type { DemoStore } from "../store.ts";
 import { getDemoIpc, type DemoIpc } from "../demo-ipc.ts";
 
@@ -32,38 +33,55 @@ export const SocketBadge = observer(function SocketBadge({ demoStore }: Props) {
   return <PickerBadge demoStore={demoStore} ipc={ipc} />;
 });
 
+interface ReconnectView {
+  readonly tooltip: string;
+  readonly ariaLabel: string;
+  readonly canReconnect: boolean;
+}
+
+/** What the badge says and offers in `state`. [LAW:one-source-of-truth] The
+ *  badge's one reading of the state. */
+function reconnectView(state: ConnectionState): ReconnectView {
+  if (state.status !== "closed") {
+    return {
+      tooltip: `Bridge is ${state.status}`,
+      ariaLabel: `Bridge status: ${state.status}`,
+      canReconnect: false,
+    };
+  }
+  const why =
+    state.reason === "refused"
+      ? `Refused: ${state.error.message}`
+      : `Closed (${state.reason})`;
+  return {
+    tooltip: `${why}. Click to reconnect`,
+    ariaLabel: "Reconnect to the tmux bridge",
+    canReconnect: true,
+  };
+}
+
 const ReconnectBadge = observer(function ReconnectBadge({ demoStore }: Props) {
   const state = demoStore.connectionState;
-  const status = state.status;
-  const label =
-    state.status !== "closed"
-      ? `Bridge is ${status}`
-      : state.reason === "refused"
-        ? `Refused: ${state.error.message}. Click to reconnect`
-        : `Closed (${state.reason}). Click to reconnect`;
+  const view = reconnectView(state);
   return (
-    <Tooltip label={label}>
+    <Tooltip label={view.tooltip}>
       <Badge
         component="button"
         type="button"
         color={demoStore.statusColor}
         variant="light"
-        disabled={status !== "closed"}
-        aria-label={
-          status === "closed"
-            ? "Reconnect to the tmux bridge"
-            : `Bridge status: ${status}`
-        }
+        disabled={!view.canReconnect}
+        aria-label={view.ariaLabel}
         style={{
-          cursor: status === "closed" ? "pointer" : "default",
+          cursor: view.canReconnect ? "pointer" : "default",
           userSelect: "none",
           border: "none",
         }}
-        onClick={() => {
-          if (status === "closed") demoStore.connect();
-        }}
+        // [LAW:single-enforcer] The bridge's connect() is the gate: it does
+        //   nothing while a connection is live.
+        onClick={() => demoStore.connect()}
       >
-        bridge: {status}
+        bridge: {state.status}
       </Badge>
     </Tooltip>
   );
@@ -92,14 +110,17 @@ const PickerBadge = observer(function PickerBadge({
       .then((cur) => {
         if (!cancelled) setCurrent(cur);
       })
-      .catch(() => {
-        // Best-effort. The badge falls back to "bridge: <state>" when
-        // current is null.
-      });
+      // [LAW:no-silent-failure] The badge falls back to "bridge: <state>",
+      //   and the error log says why.
+      .catch((err: unknown) =>
+        demoStore.reportError(
+          `current socket: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     return () => {
       cancelled = true;
     };
-  }, [status, ipc]);
+  }, [status, ipc, demoStore]);
 
   // Refresh the LIST whenever the menu opens. Cheap (one IPC + one
   // readdir on the main side); doing it lazily keeps the badge cost

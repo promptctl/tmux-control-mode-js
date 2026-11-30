@@ -14,6 +14,7 @@ import "@xterm/xterm/css/xterm.css";
 import "./fonts.css";
 import "./window-terminal.css";
 import { App } from "./App.tsx";
+import { pageRoot } from "./page-root.ts";
 import { electronBridge } from "./electron-bridge.ts";
 import { getDemoIpc } from "./demo-ipc.ts";
 import { IpcLlmClient } from "./llm-client.ts";
@@ -45,10 +46,10 @@ if (demoIpc === null) {
     "Electron entry: window.demoIpc is missing — preload did not expose it",
   );
 }
-const bridge = electronBridge(window.tmuxIpc, demoIpc);
+const root = pageRoot(electronBridge(window.tmuxIpc, demoIpc));
 
 mountRoot(
   <MantineProvider theme={theme} defaultColorScheme="dark">
-    <App bridge={bridge} llm={new IpcLlmClient(demoIpc)} />
+    <App root={root} llm={new IpcLlmClient(demoIpc)} />
   </MantineProvider>,
 );

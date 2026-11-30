@@ -1,9 +1,16 @@
 // examples/web-multiplexer/web/library-bridge.test.ts
 //
 // LibraryBridge over a hand-written connection whose replies the test settles:
-// what the page sees of calls, the wire log, state and reconnects. A call is
-// answered on the connection it was sent on, or not at all; nothing is ever
-// replayed onto the next one.
+// what the page sees of calls, the wire log, state, reconnects, the
+// connection's own facts, detach and the firehose. A call is answered on the
+// connection it was sent on, or not at all; nothing is ever replayed onto the
+// next one.
+//
+// FakeConnection models the library's connector connections
+// (WebSocketTmuxClient, TmuxClientProxy): replies a test gates, and a close
+// that fails what it still owed with BRIDGE_CLOSED. The shared FakeTmuxClient
+// (tests/helpers/fake-tmux-client.ts) models a TmuxClient, which answers on a
+// timer and has no sendKeys, so it is not this seam's double.
 //
 // The file reads the package's built dist/ as the demo does: run
 // `pnpm run build` first.
@@ -17,11 +24,13 @@ import type {
 } from "@promptctl/tmux-control-mode-js/browser";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
 import type { WireEntry } from "./bridge.ts";
+import type { FirehoseTapEvents } from "./firehose-feed.ts";
 import {
   LibraryBridge,
   type BridgeConnection,
-  type Firehose,
+  type Detach,
 } from "./library-bridge.ts";
 import { deferred, tick, type Deferred } from "./test-utils.ts";
 
@@ -87,29 +96,48 @@ class FakeConnection implements BridgeConnection {
   }
 }
 
-const noFirehose = (): Firehose => ({
-  start: () => undefined,
-  stop: () => undefined,
-});
+/** One firehose tap the test drives. */
+interface Tap {
+  readonly events: FirehoseTapEvents;
+  closed: boolean;
+}
 
-function rig(): {
+function rig(detach: Detach = { kind: "disconnect" }): {
   bridge: LibraryBridge;
   connections: FakeConnection[];
+  taps: Tap[];
+  clock: ManualClock;
   wire: WireEntry[];
   errors: string[];
   states: ConnectionState[];
   observerErrors: unknown[];
 } {
   const connections: FakeConnection[] = [];
+  const taps: Tap[] = [];
+  const clock = new ManualClock();
   const observerErrors: unknown[] = [];
   const bridge = new LibraryBridge(
-    () => {
-      const c = new FakeConnection();
-      connections.push(c);
-      return c;
+    {
+      openConnection: () => {
+        const c = new FakeConnection();
+        connections.push(c);
+        return c;
+      },
+      openFirehose: (events) => {
+        const tap: Tap = { events, closed: false };
+        taps.push(tap);
+        return {
+          close: () => {
+            tap.closed = true;
+          },
+        };
+      },
+      detach,
     },
-    noFirehose,
-    { now: () => 100, onObserverError: (err) => observerErrors.push(err) },
+    {
+      clock,
+      onObserverError: (err) => observerErrors.push(err),
+    },
   );
   const wire: WireEntry[] = [];
   const errors: string[] = [];
@@ -117,19 +145,48 @@ function rig(): {
   bridge.onWire((entry) => wire.push(entry));
   bridge.onError((message) => errors.push(message));
   bridge.onState((state) => states.push(state));
-  return { bridge, connections, wire, errors, states, observerErrors };
+  return {
+    bridge,
+    connections,
+    taps,
+    clock,
+    wire,
+    errors,
+    states,
+    observerErrors,
+  };
 }
 
 describe("LibraryBridge calls", () => {
-  it("rejects a call made before any connection with BRIDGE_CLOSED, and logs it as a bridge error", async () => {
+  it("rejects a call made before any connection with BRIDGE_CLOSED, and logs the call and its failure", async () => {
     const { bridge, wire, errors } = rig();
 
     const call = bridge.execute("list-panes");
 
     await expect(call).rejects.toBeInstanceOf(BridgeError);
     await expect(call).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
-    expect(wire.map((w) => w.dir)).toEqual(["in-error"]);
+    expect(wire).toMatchObject([
+      {
+        dir: "out",
+        call: { kind: "execute", id: "e1", command: "list-panes" },
+      },
+      { dir: "in-error", id: "e1" },
+    ]);
     expect(errors).toHaveLength(1);
+  });
+
+  it("logs a size call as the call the page made", async () => {
+    const { bridge, connections, wire } = rig();
+    bridge.connect();
+
+    const call = bridge.setWindowSize(3, 80, 24);
+    connections[0].calls[0].reply.resolve(OK);
+
+    await expect(call).resolves.toBe(OK);
+    expect(wire.map((w) => w.dir === "out" && w.call)).toEqual([
+      { kind: "setWindowSize", id: "e1", windowId: 3, width: 80, height: 24 },
+      false,
+    ]);
   });
 
   it("logs a tmux %error as the response it is, and reports no bridge error", async () => {
@@ -187,8 +244,10 @@ describe("LibraryBridge state", () => {
     connections[0].becomes({ status: "ready" });
     connections[0].becomes(refused);
 
+    // Before connect() nothing has been opened, which the library spells
+    // `connecting`.
     expect(states).toEqual([
-      { status: "closed", reason: "disposed" },
+      { status: "connecting" },
       { status: "connecting" },
       { status: "ready" },
       refused,
@@ -211,6 +270,34 @@ describe("LibraryBridge state", () => {
     expect(states.at(-1)).toEqual({ status: "connecting" });
   });
 
+  it("tells every state handler each transition in order when one reconnects on closed", () => {
+    const { bridge, connections } = rig();
+    bridge.connect();
+    bridge.onState((s) => {
+      if (s.status === "closed") bridge.connect();
+    });
+    const heard: ConnectionState["status"][] = [];
+    bridge.onState((s) => heard.push(s.status));
+
+    connections[0].becomes({ status: "closed", reason: "transport-error" });
+
+    expect(connections).toHaveLength(2);
+    expect(heard).toEqual(["connecting", "closed", "connecting"]);
+  });
+
+  it("reports disposed once on disconnect(), and nothing for a second", () => {
+    const { bridge, states } = rig();
+    bridge.connect();
+    const before = states.length;
+
+    bridge.disconnect();
+    bridge.disconnect();
+
+    expect(states.slice(before)).toEqual([
+      { status: "closed", reason: "disposed" },
+    ]);
+  });
+
   it("hears nothing more from a connection it has let go", () => {
     const { bridge, connections, states } = rig();
     bridge.connect();
@@ -222,6 +309,97 @@ describe("LibraryBridge state", () => {
     first.becomes({ status: "ready" });
 
     expect(states).toHaveLength(before);
+  });
+});
+
+describe("LibraryBridge connection facts", () => {
+  it("reports a failure the connection reports beside tmux's messages", () => {
+    const { bridge, connections, errors, wire } = rig();
+    bridge.connect();
+
+    connections[0].emit({
+      type: "protocol-error",
+      kind: "terminator",
+      commandNumber: 4,
+      line: "%end garbage",
+    });
+    connections[0].emit({
+      type: "topology-error",
+      error: new Error("no pane"),
+    });
+
+    expect(errors).toEqual([
+      "tmux reply stream: command 4's reply ended on an unreadable line: %end garbage",
+      "pane table: no pane",
+    ]);
+    expect(wire.map((w) => w.dir)).toEqual(["in-error", "in-error"]);
+  });
+
+  it("reports nothing for a fact that is not a failure", () => {
+    const { bridge, connections, errors } = rig();
+    bridge.connect();
+
+    connections[0].emit({ type: "reconnected" });
+    connections[0].emit({ type: "unsolicited-response", response: OK });
+
+    expect(errors).toEqual([]);
+  });
+});
+
+describe("LibraryBridge detach", () => {
+  it("lets go of the connection where that detaches the page's tmux client", () => {
+    const { bridge, connections, states } = rig({ kind: "disconnect" });
+    bridge.connect();
+
+    bridge.detach();
+
+    expect(connections[0].closed).toBe(true);
+    expect(states.at(-1)).toEqual({ status: "closed", reason: "disposed" });
+  });
+
+  it("reports why where the transport cannot detach, and keeps the connection", () => {
+    const { bridge, connections, errors } = rig({
+      kind: "unavailable",
+      reason: "the main process owns the tmux client",
+    });
+    bridge.connect();
+
+    bridge.detach();
+
+    expect(connections[0].closed).toBe(false);
+    expect(errors).toEqual([
+      "detach is unavailable: the main process owns the tmux client",
+    ]);
+  });
+});
+
+describe("LibraryBridge firehose", () => {
+  it("opens the firehose while any handler is subscribed, and closes it after the last", () => {
+    const { bridge, taps } = rig();
+    const received: number[] = [];
+
+    const first = bridge.onFirehose((paneId) => received.push(paneId));
+    const second = bridge.onFirehose(() => undefined);
+    taps[0].events.bytes(5, new Uint8Array([0x61]));
+    first();
+    second();
+
+    expect(taps).toHaveLength(1);
+    expect(received).toEqual([5]);
+    expect(taps[0].closed).toBe(true);
+  });
+
+  it("reports a firehose that ends unasked, and reopens it on the schedule it was given", () => {
+    const { bridge, taps, clock, errors } = rig();
+    bridge.onFirehose(() => undefined);
+
+    taps[0].events.ended("socket closed (1011: tmux connection lost)");
+    clock.advance(500);
+
+    expect(errors).toEqual([
+      "firehose ended: socket closed (1011: tmux connection lost); reopening in 0.5s",
+    ]);
+    expect(taps).toHaveLength(2);
   });
 });
 

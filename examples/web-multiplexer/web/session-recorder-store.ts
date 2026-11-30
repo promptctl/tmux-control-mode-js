@@ -27,7 +27,7 @@
 //   `panes`, `durationMs`, and the activity histogram are DERIVED from it by the
 //   engine, never tracked as parallel state.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
   EMPTY_RECORDING,
@@ -49,8 +49,22 @@ const TICK_INTERVAL_MS = 33;
  */
 const MAX_RECORDING_BYTES = 16 * 1024 * 1024;
 
-/** Discrete recorder lifecycle. [LAW:no-mode-explosion] three states, no flags. */
-export type RecorderPhase = "idle" | "recording" | "review";
+/**
+ * Where the recorder stands. [LAW:no-mode-explosion] One union, no flags:
+ * only a recording in review can have been ended by the byte cap, or play.
+ */
+export type RecorderState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "recording" }
+  | {
+      readonly kind: "review";
+      readonly limitHit: boolean;
+      readonly playing: boolean;
+    };
+
+export type RecorderPhase = RecorderState["kind"];
+
+const IDLE: RecorderState = { kind: "idle" };
 
 /** Available playback speeds. */
 export const PLAYBACK_RATES = [0.5, 1, 2, 4] as const;
@@ -73,24 +87,21 @@ function now(): number {
 }
 
 export class SessionRecorderStore {
-  phase: RecorderPhase = "idle";
-  /** True while the firehose taps are open (record mode is active). */
-  active = false;
+  state: RecorderState = IDLE;
+  /** The firehose subscription, held while record mode is active. */
+  private tap: (() => void) | null = null;
 
   /** The frozen artifact, available in the `review` phase. */
   recording: Recording = EMPTY_RECORDING;
 
   /** Elapsed capture time, ticked live so the UI can show a duration counter. */
   liveDurationMs = 0;
-  /** Set when a recording auto-stopped at the byte cap. */
-  limitHit = false;
 
   /** Which recorded pane the replay surface renders. */
   selectedPaneId: number | null = null;
 
   /** Playback position (ms into the recording) — what the terminal reconstructs. */
   scrubMs = 0;
-  playing = false;
   rate: PlaybackRate = 1;
 
   // --- capture buffer (non-observable; frozen into `recording` on stop) ---
@@ -104,9 +115,6 @@ export class SessionRecorderStore {
   private lastTickAt = 0;
   private readonly ticker: ReturnType<typeof setInterval>;
 
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
-
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
       this,
@@ -118,9 +126,10 @@ export class SessionRecorderStore {
       | "geometryRequested"
       | "lastTickAt"
       | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
+      | "tap"
     >(this, {
+      state: observable.ref,
+      tap: observable.ref,
       bridge: false,
       buffer: false,
       capturedBytes: false,
@@ -129,18 +138,6 @@ export class SessionRecorderStore {
       geometryRequested: false,
       lastTickAt: false,
       ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
-    });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-
-    // A reconnect drops the previous server's taps; re-open the firehose if the
-    // mode is still active so a new recording can capture the new server.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
     });
 
     this.lastTickAt = now();
@@ -148,67 +145,96 @@ export class SessionRecorderStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+  }
+
+  get phase(): RecorderPhase {
+    return this.state.kind;
+  }
+
+  /** True while record mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
+
+  /** Whether the byte cap ended the recording now in review. */
+  get limitHit(): boolean {
+    return this.state.kind === "review" && this.state.limitHit;
+  }
+
+  /** True while review plays the recording forward. */
+  get playing(): boolean {
+    return this.state.kind === "review" && this.state.playing;
+  }
+
+  /** Run or stop the playhead; only a review has one. */
+  private setPlaying(playing: boolean): void {
+    const state = this.state;
+    if (state.kind === "review") this.state = { ...state, playing };
   }
 
   // -------------------------------------------------------------------------
   // Firehose lifecycle (mode active)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering record mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering record mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
   }
 
   /**
-   * Close the firehose taps. Called on leaving record mode — idle panes
+   * Unsubscribe from the firehose. Called on leaving record mode — idle panes
    * shouldn't keep paying the pipe-pane cost. A finished recording (review
    * state) is kept so re-entering the tab still shows it; an in-progress
    * recording is frozen first so bytes aren't lost.
    */
   stop(): void {
-    if (!this.active) return;
-    if (this.phase === "recording") this.stopRecording();
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    if (this.state.kind === "recording") this.stopRecording();
+    this.tap();
+    this.tap = null;
   }
 
   // -------------------------------------------------------------------------
   // Recording lifecycle
   // -------------------------------------------------------------------------
 
-  /** Begin capturing the firehose into a fresh timestamped buffer. */
+  /**
+   * Begin capturing the firehose into a fresh timestamped buffer. A Record
+   * outside the mode has no bytes to take.
+   */
   startRecording(): void {
-    if (this.phase === "recording") return;
+    if (this.tap === null || this.state.kind === "recording") return;
     this.buffer = [];
     this.capturedBytes = 0;
     this.geometry.clear();
     this.geometryRequested.clear();
     this.captureStartedAt = now();
     runInAction(() => {
-      this.phase = "recording";
+      this.state = { kind: "recording" };
       this.liveDurationMs = 0;
-      this.limitHit = false;
       this.recording = EMPTY_RECORDING;
       this.selectedPaneId = null;
-      this.playing = false;
       this.scrubMs = 0;
     });
   }
 
   /** Freeze the capture buffer into an immutable `Recording` and open review. */
   stopRecording(): void {
-    if (this.phase !== "recording") return;
+    this.freeze(false);
+  }
+
+  /** Freeze the capture for review; `byLimit` says the byte cap ended it. */
+  private freeze(byLimit: boolean): void {
+    if (this.state.kind !== "recording") return;
     const rec = buildRecording(this.buffer, this.geometry);
     runInAction(() => {
       this.recording = rec;
-      this.phase = "review";
-      this.playing = false;
+      this.state = { kind: "review", limitHit: byLimit, playing: false };
       this.selectedPaneId = busiestPane(rec);
       // Open on the final frame so the capture is visibly non-empty; the user
       // scrubs back from there or hits play to replay from the start.
@@ -219,29 +245,22 @@ export class SessionRecorderStore {
   /** Discard the current recording and return to the idle (armed) state. */
   reset(): void {
     runInAction(() => {
-      this.phase = "idle";
+      this.state = IDLE;
       this.recording = EMPTY_RECORDING;
       this.selectedPaneId = null;
-      this.playing = false;
       this.scrubMs = 0;
       this.liveDurationMs = 0;
-      this.limitHit = false;
     });
   }
 
   private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (this.phase !== "recording") return;
+    if (this.state.kind !== "recording") return;
     // Own the bytes immutably — the transport may reuse its backing buffer.
     const bytes = data.slice();
     this.buffer.push({ paneId, tMs: now() - this.captureStartedAt, bytes });
     this.capturedBytes += bytes.length;
     this.requestGeometry(paneId);
-    if (this.capturedBytes >= MAX_RECORDING_BYTES) {
-      runInAction(() => {
-        this.limitHit = true;
-      });
-      this.stopRecording();
-    }
+    if (this.capturedBytes >= MAX_RECORDING_BYTES) this.freeze(true);
   }
 
   /**
@@ -281,15 +300,15 @@ export class SessionRecorderStore {
   }
 
   play(): void {
-    if (this.phase !== "review" || this.recording.durationMs <= 0) return;
+    if (this.state.kind !== "review" || this.recording.durationMs <= 0) return;
     // Pressing play at the end restarts from the top — standard transport UX.
     if (this.scrubMs >= this.recording.durationMs) this.scrubMs = 0;
     this.lastTickAt = now();
-    this.playing = true;
+    this.setPlaying(true);
   }
 
   pause(): void {
-    this.playing = false;
+    this.setPlaying(false);
   }
 
   /** Scrub to an absolute position (ms), clamped. Dragging does not pause. */
@@ -313,7 +332,7 @@ export class SessionRecorderStore {
     const t = now();
     const dt = t - this.lastTickAt;
     this.lastTickAt = t;
-    if (this.phase === "recording") {
+    if (this.state.kind === "recording") {
       runInAction(() => {
         this.liveDurationMs = t - this.captureStartedAt;
       });
@@ -324,7 +343,7 @@ export class SessionRecorderStore {
       const next = this.scrubMs + dt * this.rate;
       if (next >= this.recording.durationMs) {
         this.scrubMs = this.recording.durationMs;
-        this.playing = false;
+        this.setPlaying(false);
       } else {
         this.scrubMs = next;
       }

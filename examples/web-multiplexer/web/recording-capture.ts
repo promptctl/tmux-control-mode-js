@@ -74,6 +74,38 @@ export function parsePaneList(lines: readonly string[]): PaneInfo[] {
 }
 
 /**
+ * Where a seed+record capture stands. [LAW:types-are-the-program] Each fact
+ * lives in the one phase where it can hold: seeds are in flight only while
+ * `seeding`, the pane cap's truncation is known from `recording` on, and only
+ * a capture in `review` can have been ended by the byte cap. `Review` is what
+ * a store adds to its review phase, such as a playback's play/pause.
+ */
+export type CapturePhase<Review = unknown> =
+  | { readonly kind: "idle" }
+  | { readonly kind: "seeding" }
+  | { readonly kind: "recording"; readonly seedTruncated: boolean }
+  | ({
+      readonly kind: "review";
+      readonly seedTruncated: boolean;
+      readonly limitHit: boolean;
+    } & Review);
+
+export const IDLE = { kind: "idle" } as const;
+
+/** Whether the pane cap clipped the capture's seeds. */
+export function seedTruncated(phase: CapturePhase): boolean {
+  return (
+    (phase.kind === "recording" || phase.kind === "review") &&
+    phase.seedTruncated
+  );
+}
+
+/** Whether the byte cap ended the capture now in review. */
+export function limitHit(phase: CapturePhase): boolean {
+  return phase.kind === "review" && phase.limitHit;
+}
+
+/**
  * The outcome of one seed pass: the per-pane snapshots, and whether the pane cap
  * clipped the set. `truncated` is returned (not set as a side effect) so each
  * store can surface it through its own observable. [LAW:no-silent-failure]

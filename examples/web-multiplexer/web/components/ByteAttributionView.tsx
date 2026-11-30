@@ -56,7 +56,7 @@ export const ByteAttributionView = observer(function ByteAttributionView({
   demoStore,
   store,
 }: Props) {
-  const ready = demoStore.connectionState.status === "ready";
+  const ready = demoStore.ready;
   const [hovered, setHovered] = useState<CellRef | null>(null);
   const [pinned, setPinned] = useState<CellRef | null>(null);
   const [colorByChunk, setColorByChunk] = useState(false);

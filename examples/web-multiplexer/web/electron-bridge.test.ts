@@ -4,6 +4,9 @@
 // a tmux %error rejects with TmuxCommandError and is logged as the response it
 // is; only a bridge failure reaches onError; the bridge is ready while main's
 // tmux client is. The library's renderer proxy runs for real over a fake IPC.
+// The firehose rides the demo's own IPC, opened while a handler is subscribed
+// and reopened when main ends it; detach is main's, so the page reports it
+// unavailable.
 // Over the in-memory IPC hub to a real main bridge, a page's pane streams
 // follow every move the library does and re-route against the new server
 // after a socket swap; those cases drive real tmux and are gated behind
@@ -30,6 +33,7 @@ import type {
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { IPC } from "../../../src/connectors/electron/types.ts";
 import { createIpcHub } from "../../../tests/unit/_helpers/ipc-hub.ts";
+import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
 import {
   readUntil,
   tmux,
@@ -50,8 +54,10 @@ import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
 import type { WireEntry } from "./bridge.ts";
 import type { DemoIpc } from "./demo-ipc.ts";
 import { electronBridge } from "./electron-bridge.ts";
+import { FIRST_REOPEN_MS } from "./firehose-feed.ts";
 import type { LibraryBridge } from "./library-bridge.ts";
 import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
+import { deferred, tick, type Deferred } from "./test-utils.ts";
 
 const unused = (): Promise<never> =>
   Promise.reject(new Error("not used by these cases"));
@@ -63,6 +69,7 @@ const demoIpc: DemoIpc = {
   startFirehose: unused,
   stopFirehose: unused,
   onFirehose: () => () => undefined,
+  onFirehoseEnded: () => () => undefined,
   copilotSuggest: unused,
 };
 
@@ -415,3 +422,127 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     }, 20000);
   },
 );
+
+/** Main's side of the firehose IPC, as the test drives it. */
+interface MainFirehose {
+  readonly ipc: DemoIpc;
+  readonly starts: Deferred<void>[];
+  stops: number;
+  bytes(paneId: number, data: Uint8Array): void;
+  ended(reason: string): void;
+  /** How many byte and end listeners the page holds. */
+  listeners(): number;
+}
+
+function mainFirehose(): MainFirehose {
+  const onBytes = new Set<(paneId: number, data: Uint8Array) => void>();
+  const onEnded = new Set<(reason: string) => void>();
+  const main: MainFirehose = {
+    ipc: {
+      ...demoIpc,
+      startFirehose: () => {
+        const started: Deferred<void> = deferred();
+        main.starts.push(started);
+        return started.promise;
+      },
+      stopFirehose: () => {
+        main.stops += 1;
+        return Promise.resolve();
+      },
+      onFirehose: (h) => {
+        onBytes.add(h);
+        return () => onBytes.delete(h);
+      },
+      onFirehoseEnded: (h) => {
+        onEnded.add(h);
+        return () => onEnded.delete(h);
+      },
+    },
+    starts: [],
+    stops: 0,
+    bytes: (paneId, data) => onBytes.forEach((h) => h(paneId, data)),
+    ended: (reason) => onEnded.forEach((h) => h(reason)),
+    listeners: () => onBytes.size + onEnded.size,
+  };
+  return main;
+}
+
+function firehoseBridge(): {
+  bridge: LibraryBridge;
+  main: MainFirehose;
+  clock: ManualClock;
+  errors: string[];
+} {
+  const main = mainFirehose();
+  const clock = new ManualClock();
+  const unusedIpc: IpcRendererLike = {
+    invoke: unused,
+    send: () => undefined,
+    on: () => undefined,
+    removeListener: () => undefined,
+  };
+  const bridge = electronBridge(unusedIpc, main.ipc, {
+    clock,
+  });
+  const errors: string[] = [];
+  bridge.onError((message) => errors.push(message));
+  return { bridge, main, clock, errors };
+}
+
+describe("the Electron bridge's firehose", () => {
+  it("asks main for the taps while a handler is subscribed, and lets them go after the last", () => {
+    const { bridge, main } = firehoseBridge();
+    const received: number[] = [];
+
+    const dispose = bridge.onFirehose((paneId) => received.push(paneId));
+    main.bytes(6, new Uint8Array([0x61]));
+    dispose();
+    main.bytes(7, new Uint8Array([0x62]));
+
+    expect(main.starts).toHaveLength(1);
+    expect(received).toEqual([6]);
+    expect(main.stops).toBe(1);
+    expect(main.listeners()).toBe(0);
+  });
+
+  it("reports the taps main ended once, and asks for them again after the backoff", () => {
+    const { bridge, main, clock, errors } = firehoseBridge();
+    bridge.onFirehose(() => undefined);
+
+    main.ended("tmux connection ended");
+    clock.advance(FIRST_REOPEN_MS);
+
+    expect(errors).toEqual([
+      "firehose ended: tmux connection ended; reopening in 0.5s",
+    ]);
+    expect(main.starts).toHaveLength(2);
+    // The ended taps' listeners went with them.
+    expect(main.listeners()).toBe(2);
+  });
+
+  it("takes a start main refused as an end", async () => {
+    const { bridge, main, errors } = firehoseBridge();
+    bridge.onFirehose(() => undefined);
+
+    main.starts[0].reject(new Error("no active tmux client"));
+    await tick();
+
+    expect(errors).toEqual([
+      "firehose ended: no active tmux client; reopening in 0.5s",
+    ]);
+  });
+});
+
+describe("the Electron bridge's detach", () => {
+  it("reports detach unavailable, and keeps the connection", () => {
+    const { bridge, errors, states } = connectedBridge(undefined, [READY]);
+
+    bridge.detach();
+
+    expect(errors).toEqual([
+      "detach is unavailable: the main process owns the tmux client",
+    ]);
+    expect(states.at(-1)).toBe("ready");
+    bridge.disconnect();
+  });
+});

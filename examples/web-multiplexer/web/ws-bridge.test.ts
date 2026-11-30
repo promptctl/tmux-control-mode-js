@@ -1,47 +1,68 @@
 // examples/web-multiplexer/web/ws-bridge.test.ts
 //
-// The web entry's bridge: the library WebSocket connector on /ws, over the
-// library's own mock socket hub, and the firehose socket beside it.
+// The web entry's bridge: the library WebSocket connector on /ws and the
+// firehose socket beside it, both over the library's own mock socket hub,
+// with the page's location and socket constructor injected as main.tsx
+// injects them.
 //
 // The file reads the package's built dist/ as the demo does: run
 // `pnpm run build` first.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   encodePaneOutput,
   encodeServerFrame,
 } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
-import { MockWebSocketHub } from "../../../tests/unit/_helpers/websocket-hub.ts";
-import { FIREHOSE_WS_PATH, TMUX_WS_PATH } from "../shared/config.ts";
 import {
-  FirehoseSocket,
-  webSocketBridge,
-  type FirehoseWebSocket,
-} from "./ws-bridge.ts";
+  MockWebSocketHub,
+  type MockWS,
+} from "../../../tests/unit/_helpers/websocket-hub.ts";
+import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
+import { FIREHOSE_WS_PATH, TMUX_WS_PATH } from "../shared/config.ts";
+import { FIRST_REOPEN_MS } from "./firehose-feed.ts";
+import type { LibraryBridge } from "./library-bridge.ts";
+import { webSocketBridge, type CreateWebSocket } from "./ws-bridge.ts";
 import { tick } from "./test-utils.ts";
+
+const PAGE = { protocol: "http:", host: "localhost:44173" };
+const TMUX_URL = `ws://localhost:44173${TMUX_WS_PATH}`;
+const FIREHOSE_URL = `ws://localhost:44173${FIREHOSE_WS_PATH}`;
 
 /** A binary frame as a browser hands it over with binaryType "arraybuffer". */
 function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
-describe("webSocketBridge", () => {
-  let hub: MockWebSocketHub;
-  beforeEach(() => {
-    hub = new MockWebSocketHub();
-    const factory = hub.factory;
-    vi.stubGlobal("location", { protocol: "http:", host: "localhost:44173" });
-    vi.stubGlobal("WebSocket", function MockWebSocket(url: string) {
-      return factory(url);
-    } as unknown as typeof WebSocket);
-  });
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+function paneOutput(paneId: number, bytes: number[]): ArrayBuffer {
+  return arrayBuffer(encodePaneOutput({ paneId, data: new Uint8Array(bytes) }));
+}
 
+let hub: MockWebSocketHub;
+let clock: ManualClock;
+let bridge: LibraryBridge;
+let errors: string[];
+
+beforeEach(() => {
+  hub = new MockWebSocketHub();
+  clock = new ManualClock();
+  // [LAW:types-are-the-program] exception: the hub's MockWS models the
+  //   socket events the client uses, not the whole browser surface.
+  const createWebSocket = hub.factory as unknown as CreateWebSocket;
+  bridge = webSocketBridge(PAGE, createWebSocket, {
+    clock,
+  });
+  errors = [];
+  bridge.onError((message) => errors.push(message));
+});
+
+/** The sockets the bridge opened to `url`, oldest first. */
+function socketsTo(url: string): MockWS[] {
+  return hub.sockets.filter((s) => s.url === url);
+}
+
+describe("webSocketBridge /ws", () => {
   it("dials /ws on the page's host and is ready once the server welcomes it", async () => {
-    const bridge = webSocketBridge();
     const states: ConnectionState["status"][] = [];
     bridge.onState((s) => states.push(s.status));
 
@@ -50,13 +71,12 @@ describe("webSocketBridge", () => {
     hub.welcome();
     await tick();
 
-    expect(hub.latest().url).toBe(`ws://localhost:44173${TMUX_WS_PATH}`);
+    expect(hub.latest().url).toBe(TMUX_URL);
     expect(states.at(-1)).toBe("ready");
     bridge.disconnect();
   });
 
   it("delivers a pane-output frame on onPaneOutput", async () => {
-    const bridge = webSocketBridge();
     const chunks: { paneId: number; bytes: number[] }[] = [];
     bridge.onPaneOutput(({ paneId, data }) =>
       chunks.push({ paneId, bytes: [...data] }),
@@ -66,28 +86,29 @@ describe("webSocketBridge", () => {
     hub.welcome();
     await tick();
 
-    hub.latest().fire("message", {
-      data: arrayBuffer(
-        encodePaneOutput({ paneId: 4, data: new Uint8Array([0x68, 0x69]) }),
-      ),
-    });
+    hub.latest().fire("message", { data: paneOutput(4, [0x68, 0x69]) });
     await tick();
 
     expect(chunks).toEqual([{ paneId: 4, bytes: [0x68, 0x69] }]);
     bridge.disconnect();
   });
 
-  it("opens the firehose on its own socket at /firehose-ws", () => {
-    const bridge = webSocketBridge();
+  it("keeps trying when the server ends the page's socket with a retryable close", async () => {
+    const states: ConnectionState["status"][] = [];
+    bridge.onState((s) => states.push(s.status));
+    bridge.connect();
+    hub.open();
+    hub.welcome();
+    await tick();
 
-    bridge.startFirehose();
+    hub.fireClose(-1, 1011, "tmux connection lost");
+    await tick();
 
-    expect(hub.latest().url).toBe(`ws://localhost:44173${FIREHOSE_WS_PATH}`);
-    bridge.stopFirehose();
+    expect(states.at(-1)).toBe("reconnecting");
+    bridge.disconnect();
   });
 
   it("is refused, with the server's reason, when the server sends no welcome but a fatal error", async () => {
-    const bridge = webSocketBridge();
     const states: ConnectionState[] = [];
     bridge.onState((s) => states.push(s));
     bridge.connect();
@@ -116,111 +137,69 @@ describe("webSocketBridge", () => {
   });
 });
 
-/** A socket the test drives: what it was sent, and its close. */
-interface FakeSocket extends FirehoseWebSocket {
-  closed: boolean;
-  message(data: unknown): void;
-  serverClose(code: number, reason: string): void;
-}
+describe("webSocketBridge firehose", () => {
+  it("opens its own socket at /firehose-ws while a handler is subscribed, and closes it after", () => {
+    const dispose = bridge.onFirehose(() => undefined);
 
-function fakeSocket(): FakeSocket {
-  const onMessage: ((ev: { data: unknown }) => void)[] = [];
-  const onClose: ((ev: { code: number; reason: string }) => void)[] = [];
-  const socket: FakeSocket = {
-    binaryType: "blob",
-    closed: false,
-    addEventListener(type: string, listener: never) {
-      if (type === "message") onMessage.push(listener);
-      else onClose.push(listener);
-    },
-    close() {
-      socket.closed = true;
-    },
-    message(data) {
-      onMessage.forEach((l) => l({ data }));
-    },
-    serverClose(code, reason) {
-      onClose.forEach((l) => l({ code, reason }));
-    },
-  };
-  return socket;
-}
+    const [socket] = socketsTo(FIREHOSE_URL);
+    expect((socket as MockWS & { binaryType?: string }).binaryType).toBe(
+      "arraybuffer",
+    );
+    expect(socket.readyState).not.toBe(3);
 
-function firehose(): {
-  fh: FirehoseSocket;
-  sockets: FakeSocket[];
-  received: { paneId: number; bytes: number[] }[];
-  errors: string[];
-} {
-  const sockets: FakeSocket[] = [];
-  const received: { paneId: number; bytes: number[] }[] = [];
-  const errors: string[] = [];
-  const fh = new FirehoseSocket(
-    "ws://page/firehose-ws",
-    (paneId, data) => received.push({ paneId, bytes: [...data] }),
-    (message) => errors.push(message),
-    () => {
-      const s = fakeSocket();
-      sockets.push(s);
-      return s;
-    },
-  );
-  return { fh, sockets, received, errors };
-}
+    dispose();
 
-describe("FirehoseSocket", () => {
-  it("delivers each pane-output frame to its sink, and opens one socket however often it is started", () => {
-    const { fh, sockets, received } = firehose();
-    fh.start();
-    fh.start();
+    expect(socket.readyState).toBe(3);
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
 
-    sockets[0].message(
-      arrayBuffer(encodePaneOutput({ paneId: 2, data: new Uint8Array([1]) })),
+  it("delivers each pane-output frame to every handler", () => {
+    const received: { paneId: number; bytes: number[] }[] = [];
+    bridge.onFirehose((paneId, data) =>
+      received.push({ paneId, bytes: [...data] }),
     );
 
-    expect(sockets).toHaveLength(1);
-    expect(sockets[0].binaryType).toBe("arraybuffer");
+    socketsTo(FIREHOSE_URL)[0].fire("message", { data: paneOutput(2, [1]) });
+
     expect(received).toEqual([{ paneId: 2, bytes: [1] }]);
   });
 
   it.each([
-    { name: "a text frame", data: "hello" },
+    { name: "a text frame", data: "hello", reason: "not binary" },
     {
       name: "a binary frame that is not pane output",
       data: arrayBuffer(new Uint8Array([0x01, 0x02])),
+      reason: "pane-output frame",
     },
-  ])("reports $name and closes the socket", ({ data }) => {
-    const { fh, sockets, received, errors } = firehose();
-    fh.start();
+  ])(
+    "ends the socket on $name, reports it once, and reopens",
+    ({ data, reason }) => {
+      const received: number[] = [];
+      bridge.onFirehose((paneId) => received.push(paneId));
+      const [socket] = socketsTo(FIREHOSE_URL);
 
-    sockets[0].message(data);
+      socket.fire("message", { data });
 
-    expect(received).toEqual([]);
-    expect(errors).toHaveLength(1);
-    expect(sockets[0].closed).toBe(true);
-  });
+      expect(received).toEqual([]);
+      expect(socket.readyState).toBe(3);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain(reason);
 
-  it("delivers nothing that arrives after stop()", () => {
-    const { fh, sockets, received } = firehose();
-    fh.start();
-    fh.stop();
+      clock.advance(FIRST_REOPEN_MS);
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+    },
+  );
 
-    sockets[0].message(
-      arrayBuffer(encodePaneOutput({ paneId: 2, data: new Uint8Array([1]) })),
-    );
+  it("reports a close it did not ask for once, and reopens on a fresh socket", () => {
+    bridge.onFirehose(() => undefined);
 
-    expect(sockets[0].closed).toBe(true);
-    expect(received).toEqual([]);
-  });
+    hub.fireClose(-1, 1011, "tmux connection lost");
+    clock.advance(FIRST_REOPEN_MS);
 
-  it("reports a close it did not ask for, and opens a fresh socket on the next start", () => {
-    const { fh, sockets, errors } = firehose();
-    fh.start();
-
-    sockets[0].serverClose(1011, "tmux connection lost");
-    fh.start();
-
-    expect(errors).toEqual(["socket closed (1011: tmux connection lost)"]);
-    expect(sockets).toHaveLength(2);
+    expect(errors).toEqual([
+      "firehose ended: socket closed (1011: tmux connection lost); reopening in 0.5s",
+    ]);
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
   });
 });

@@ -50,8 +50,6 @@ export type { CommandSuggestion } from "./copilot-engine.ts";
 export type { CommandRecord } from "./prompt-store.ts";
 
 export class CopilotStore {
-  /** True while the firehose taps are open (co-pilot mode is active). */
-  active = false;
   /** The pane whose history drives suggestions (null = none picked yet). */
   selectedPaneId: number | null = null;
   /** The current suggestion request state. */
@@ -88,15 +86,17 @@ export class CopilotStore {
   // Lifecycle — delegated to the composed history store
   // -------------------------------------------------------------------------
 
+  /** True while co-pilot mode is active: the history store is subscribed. */
+  get active(): boolean {
+    return this.history.active;
+  }
+
   start(): void {
-    if (this.active) return;
-    this.active = true;
     this.history.start();
   }
 
   stop(): void {
     if (!this.active) return;
-    this.active = false;
     this.history.stop();
     this.selectedPaneId = null;
     this.clearSuggestion();

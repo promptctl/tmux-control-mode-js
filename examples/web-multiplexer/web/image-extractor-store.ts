@@ -6,16 +6,15 @@
 // ImageExtractEngine on a ticker. The decode/parse logic it drives is pure and
 // unit-tested in isolation.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker) lives here; the engine is a pure function of the byte
-//   stream. Blob URLs and <canvas>/<img> rendering live one layer further out
-//   in the view.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker) lives
+//   here; the engine is a pure function of the byte stream. Blob URLs and
+//   <canvas>/<img> rendering live one layer further out in the view.
 // [LAW:one-source-of-truth] The engine's ring IS the image feed. `version` is a
 //   change-signal (the engine isn't observable), not a second copy of it.
 // [LAW:dataflow-not-control-flow] Every firehose chunk is accumulated; every
 //   tick drains the accumulator through the same engine.pushBytes pipeline.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
   ImageExtractEngine,
@@ -30,8 +29,12 @@ const IMAGE_CAP = 400;
 export type { ExtractedImage, ImagePayload } from "./image-extract-engine.ts";
 
 export class ImageExtractorStore {
-  /** True while the firehose taps are open (image mode is active). */
-  active = false;
+  /** The firehose subscription, held while image mode is active. */
+  private tap: (() => void) | null = null;
+  /** True while image mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick so the `images` computed recomputes without
@@ -42,29 +45,17 @@ export class ImageExtractorStore {
   private readonly engine = new ImageExtractEngine(IMAGE_CAP);
   private readonly accum = new Map<number, Uint8Array[]>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
-    makeAutoObservable<this, "engine" | "accum" | "bridge" | "timerHandle">(
+    makeAutoObservable<
       this,
-      { engine: false, accum: false, bridge: false, timerHandle: false },
-    );
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      // The firehose chunk is a shared/transient buffer; copy before retaining.
-      chunks.push(data.slice());
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // image mode is still active so the feed survives a socket swap / reconnect.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
+      "engine" | "accum" | "bridge" | "timerHandle" | "tap"
+    >(this, {
+      tap: observable.ref,
+      engine: false,
+      accum: false,
+      bridge: false,
+      timerHandle: false,
     });
 
     this.timerHandle = setInterval(
@@ -74,37 +65,42 @@ export class ImageExtractorStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering image mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering image mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      // The firehose chunk is a shared/transient buffer; copy before retaining.
+      chunks.push(data.slice());
+    });
   }
 
   /**
-   * Close the firehose taps and free the feed. Called on leaving image mode —
+   * Unsubscribe from the firehose and free the feed. Called on leaving image mode —
    * idle panes shouldn't keep paying the pipe-pane cost. The decoded gallery
    * repopulates live on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    this.tap();
+    this.tap = null;
     this.accum.clear();
     this.engine.clear();
     this.version++;

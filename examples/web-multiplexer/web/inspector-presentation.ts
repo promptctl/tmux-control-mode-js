@@ -9,7 +9,7 @@
 // the same shape for every entry; per-direction variation lives here as
 // data (the Presentation record), not as branches in the view.
 
-import type { WireEntry } from "./bridge.ts";
+import type { BridgeRequest, WireEntry } from "./bridge.ts";
 import { prettyBytes, escapeByte } from "./format-bytes.ts";
 import { notificationType, summarizeNotification } from "./event-summary.ts";
 
@@ -57,6 +57,25 @@ export function presentFor(
   };
 }
 
+/**
+ * A call's arguments as one line. [LAW:one-source-of-truth] The timeline row
+ * and the inspector's search read the same text.
+ */
+export function summarizeCall(call: BridgeRequest): string {
+  switch (call.kind) {
+    case "execute":
+      return call.command;
+    case "sendKeys":
+      return `${call.target}  ${escapeForDisplay(call.keys)}`;
+    case "setSize":
+      return `${call.width}x${call.height}`;
+    case "setWindowSize":
+      return `@${call.windowId} ${call.width}x${call.height}`;
+    case "clearWindowSize":
+      return `@${call.windowId}`;
+  }
+}
+
 function describe(
   w: WireEntry,
   paneLabels: Map<number, string>,
@@ -66,11 +85,7 @@ function describe(
     // [LAW:dataflow-not-control-flow] Every outbound kind labels the same
     // way — `<kind> #<id>` — so the type is derived from the value, not a
     // per-branch literal. Only the summary carries payload-specific detail.
-    const summary =
-      call.kind === "execute"
-        ? call.command
-        : `${call.target}  ${escapeForDisplay(call.keys)}`;
-    return { type: `${call.kind} #${call.id}`, summary };
+    return { type: `${call.kind} #${call.id}`, summary: summarizeCall(call) };
   }
   if (w.dir === "in-event" || w.dir === "in-output") {
     return {

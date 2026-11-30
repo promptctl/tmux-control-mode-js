@@ -37,6 +37,15 @@ import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 
 /**
+ * Where the store hears that the bridge reconnected: the page's
+ * BridgePaneStreamClient, the one place that decides a `ready` is a reconnect.
+ */
+export interface ReconnectSource {
+  on(event: "reconnected", handler: () => void): void;
+  off(event: "reconnected", handler: () => void): void;
+}
+
+/**
  * The byte mirror. Raw mode disables the line discipline (no echo, no canonical
  * buffering, no signal generation) so `cat` copies stdin to stdout byte-for-byte
  * and the bytes we send render exactly once.
@@ -92,8 +101,6 @@ export class EscapePlaygroundStore {
   private windowId: number | null = null;
   /** The window the control client was viewing before we hijacked its view. */
   private prevWindowId: number | null = null;
-  private everReady = false;
-  private readonly disposeOnState: () => void;
   // Monotonic id identifying which send() call currently owns
   // `lastSentBytes` — an identity guard, not a value guard. Two distinct
   // sends can produce the same byte count (e.g. "ab" and "cd" are both 2
@@ -101,39 +108,34 @@ export class EscapePlaygroundStore {
   // ABA hazard; a monotonic token can't collide. [LAW:types-are-the-program]
   private sendToken = 0;
 
-  constructor(private readonly bridge: TmuxBridge) {
+  constructor(
+    private readonly bridge: TmuxBridge,
+    private readonly reconnects: ReconnectSource,
+  ) {
     makeAutoObservable<
       this,
-      | "bridge"
-      | "windowId"
-      | "prevWindowId"
-      | "everReady"
-      | "disposeOnState"
-      | "sendToken"
+      "bridge" | "windowId" | "prevWindowId" | "reconnects" | "sendToken"
     >(this, {
       bridge: false,
       windowId: false,
       prevWindowId: false,
-      everReady: false,
-      disposeOnState: false,
+      reconnects: false,
       sendToken: false,
     });
-
-    // A reconnect lands us on a (possibly new) server where the previous scratch
-    // pane no longer exists. Re-spawn if the playground is still active so the
-    // round-trip survives a socket swap / reconnect.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status !== "ready") return;
-      const wasReady = this.everReady;
-      this.everReady = true;
-      if (wasReady && this.isActive) void this.respawn();
-    });
+    reconnects.on("reconnected", this.onReconnected);
   }
 
   dispose(): void {
-    this.disposeOnState();
+    this.reconnects.off("reconnected", this.onReconnected);
     this.stop();
   }
+
+  // A reconnect lands us on a (possibly new) server where the previous scratch
+  // pane no longer exists. Re-spawn if the playground is still active so the
+  // round-trip survives a socket swap / reconnect.
+  private readonly onReconnected = (): void => {
+    if (this.isActive) void this.respawn();
+  };
 
   /** True from the moment a spawn begins until `stop` tears it down. */
   get isActive(): boolean {

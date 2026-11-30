@@ -11,8 +11,8 @@
 // [LAW:no-ambient-temporal-coupling] ORDERING IS OWNED, NOT INCIDENTAL: the seed
 //   capture must COMPLETE before firehose buffering opens, or a forward byte
 //   would be counted twice (once baked into a later seed, once in the stream).
-//   `startRecording` awaits every `capture-pane`, THEN flips `phase` to
-//   "recording"; only from that flip does `onFirehoseBytes` buffer.
+//   `startRecording` awaits every `capture-pane`, THEN moves `capture` to
+//   "recording"; only from that move does `onFirehoseBytes` buffer.
 // [LAW:effects-at-boundaries] The firehose subscription + buffering live here;
 //   the wall clock too. The seed capture (list-panes + capture-pane) is shared
 //   IO lifted to `recording-capture`, and the diff math (`diffMoments`) is pure.
@@ -26,7 +26,7 @@
 //   from .9's (a static two-playhead diff vs a single playhead with a playback
 //   clock), so it is not forced into a shared base. [LAW:no-mode-explosion]
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
   EMPTY_RECORDING,
@@ -39,22 +39,26 @@ import {
 import { type ScrollbackSnapshot, type Timeline } from "./scrollback-engine.ts";
 import { diffMoments, type MomentDiff } from "./moment-diff-engine.ts";
 import {
+  IDLE,
   MAX_RECORDING_BYTES,
   captureSeeds,
   firstKey,
+  limitHit,
   now,
+  seedTruncated,
+  type CapturePhase,
 } from "./recording-capture.ts";
 
 /** Cadence of the live elapsed-time counter shown while recording. */
 const TICK_INTERVAL_MS = 100;
 
-/** Discrete lifecycle. [LAW:no-mode-explosion] three states, no flags. */
-export type DiffPhase = "idle" | "recording" | "review";
+export type DiffPhase = CapturePhase["kind"];
 
 export class MomentDiffStore {
-  phase: DiffPhase = "idle";
-  /** True while the firehose taps are open (the mode is active). */
-  active = false;
+  /** Where the capture stands. [LAW:no-mode-explosion] One union, no flags. */
+  capture: CapturePhase = IDLE;
+  /** The firehose subscription, held while the mode is active. */
+  private tap: (() => void) | null = null;
 
   /** The frozen forward artifact, available in `review`. */
   recording: Recording = EMPTY_RECORDING;
@@ -63,12 +67,6 @@ export class MomentDiffStore {
 
   /** Elapsed capture time, ticked live so the UI can show a duration counter. */
   liveDurationMs = 0;
-  /** Set when a recording auto-stopped at the byte cap. */
-  limitHit = false;
-  /** Set when more panes existed than `MAX_SEEDED_PANES` and some were skipped. */
-  seedTruncated = false;
-  /** True while the seed `capture-pane` burst is in flight (record is arming). */
-  seeding = false;
 
   /** Which recorded pane the diff renders. */
   selectedPaneId: number | null = null;
@@ -91,9 +89,6 @@ export class MomentDiffStore {
 
   private readonly ticker: ReturnType<typeof setInterval>;
 
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
-
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
       this,
@@ -104,9 +99,10 @@ export class MomentDiffStore {
       | "pendingSeeds"
       | "geometry"
       | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
+      | "tap"
     >(this, {
+      capture: observable.ref,
+      tap: observable.ref,
       bridge: false,
       buffer: false,
       capturedBytes: false,
@@ -114,47 +110,55 @@ export class MomentDiffStore {
       pendingSeeds: false,
       geometry: false,
       ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
-    });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-
-    // A reconnect drops the previous server's taps; re-open if the mode is still
-    // active so a new recording can capture the new server.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
     });
 
     this.ticker = setInterval(() => this.tick(), TICK_INTERVAL_MS);
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+  }
+
+  get phase(): DiffPhase {
+    return this.capture.kind;
+  }
+
+  /** True while the mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
+
+  get limitHit(): boolean {
+    return limitHit(this.capture);
+  }
+
+  get seedTruncated(): boolean {
+    return seedTruncated(this.capture);
   }
 
   // -------------------------------------------------------------------------
   // Firehose lifecycle (mode active)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering the mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering the mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
   }
 
-  /** Close the firehose taps on leaving the mode; freeze any in-progress capture. */
+  /**
+   * Unsubscribe on leaving the mode: a capture in progress is frozen for
+   * review, and one still seeding is abandoned.
+   */
   stop(): void {
-    if (!this.active) return;
-    if (this.phase === "recording") this.stopRecording();
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    if (this.capture.kind === "recording") this.stopRecording();
+    if (this.capture.kind === "seeding") this.capture = IDLE;
+    this.tap();
+    this.tap = null;
   }
 
   // -------------------------------------------------------------------------
@@ -165,14 +169,15 @@ export class MomentDiffStore {
    * Arm and begin recording: FIRST capture every pane's scrollback seed, THEN
    * open forward buffering. The await between the two halves is the whole point —
    * it guarantees no forward byte is both seeded and streamed. A double Record is
-   * ignored while seeding or recording.
+   * ignored while seeding or recording. A Record outside the mode has no bytes
+   * to take.
    */
   startRecording(): void {
-    if (this.phase === "recording" || this.seeding) return;
+    const kind = this.capture.kind;
+    if (this.tap === null || kind === "seeding" || kind === "recording") return;
+    const seeding = { kind: "seeding" } as const;
     runInAction(() => {
-      this.seeding = true;
-      this.limitHit = false;
-      this.seedTruncated = false;
+      this.capture = seeding;
       this.recording = EMPTY_RECORDING;
       this.snapshots = new Map();
       this.selectedPaneId = null;
@@ -180,13 +185,8 @@ export class MomentDiffStore {
     });
     void captureSeeds(this.bridge, "moment diff").then(
       ({ seeds, truncated }) => {
-        // The mode may have been left while seeds were in flight — abandon if so.
-        if (!this.active) {
-          runInAction(() => {
-            this.seeding = false;
-          });
-          return;
-        }
+        // Leaving the mode or a reset while seeds were in flight abandoned them.
+        if (this.capture !== seeding) return;
         this.pendingSeeds = seeds;
         this.geometry.clear();
         for (const [paneId, snap] of seeds)
@@ -195,9 +195,7 @@ export class MomentDiffStore {
         this.capturedBytes = 0;
         this.captureStartedAt = now();
         runInAction(() => {
-          this.seeding = false;
-          this.seedTruncated = truncated;
-          this.phase = "recording";
+          this.capture = { kind: "recording", seedTruncated: truncated };
         });
       },
     );
@@ -205,7 +203,13 @@ export class MomentDiffStore {
 
   /** Freeze the forward buffer + seeds into the review artifacts. */
   stopRecording(): void {
-    if (this.phase !== "recording") return;
+    this.freeze(false);
+  }
+
+  /** Freeze the capture for review; `byLimit` says the byte cap ended it. */
+  private freeze(byLimit: boolean): void {
+    const capture = this.capture;
+    if (capture.kind !== "recording") return;
     const rec = buildRecording(this.buffer, this.geometry);
     const seeds = this.pendingSeeds;
     // The diffable panes are the SEEDED ones; prefer the busiest among them so
@@ -216,7 +220,11 @@ export class MomentDiffStore {
     runInAction(() => {
       this.recording = rec;
       this.snapshots = seeds;
-      this.phase = "review";
+      this.capture = {
+        kind: "review",
+        seedTruncated: capture.seedTruncated,
+        limitHit: byLimit,
+      };
       this.selectedPaneId = selected;
       // Open spanning the whole clip: A at the start, B at the end.
       this.posA = 0;
@@ -227,30 +235,23 @@ export class MomentDiffStore {
   /** Discard the current recording and return to idle (armed). */
   reset(): void {
     runInAction(() => {
-      this.phase = "idle";
+      this.capture = IDLE;
       this.recording = EMPTY_RECORDING;
       this.snapshots = new Map();
       this.selectedPaneId = null;
       this.posA = 0;
       this.posB = 1;
       this.liveDurationMs = 0;
-      this.limitHit = false;
-      this.seedTruncated = false;
     });
   }
 
   private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (this.phase !== "recording") return;
+    if (this.capture.kind !== "recording") return;
     // Own the bytes immutably — the transport may reuse its backing buffer.
     const bytes = data.slice();
     this.buffer.push({ paneId, tMs: now() - this.captureStartedAt, bytes });
     this.capturedBytes += bytes.length;
-    if (this.capturedBytes >= MAX_RECORDING_BYTES) {
-      runInAction(() => {
-        this.limitHit = true;
-      });
-      this.stopRecording();
-    }
+    if (this.capturedBytes >= MAX_RECORDING_BYTES) this.freeze(true);
   }
 
   // -------------------------------------------------------------------------
@@ -321,7 +322,7 @@ export class MomentDiffStore {
    * [LAW:no-ambient-temporal-coupling] one owner for the only clock this store has.
    */
   private tick(): void {
-    if (this.phase !== "recording") return;
+    if (this.capture.kind !== "recording") return;
     runInAction(() => {
       this.liveDurationMs = now() - this.captureStartedAt;
     });

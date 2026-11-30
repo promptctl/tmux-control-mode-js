@@ -7,28 +7,53 @@ import {
   type IpcRendererLike,
 } from "@promptctl/tmux-control-mode-js/electron/renderer";
 import type { DemoIpc } from "./demo-ipc.ts";
-import { LibraryBridge } from "./library-bridge.ts";
+import type { FirehoseTapEvents, OpenFirehose } from "./firehose-feed.ts";
+import { LibraryBridge, type LibraryBridgeOptions } from "./library-bridge.ts";
 
 export function electronBridge(
   ipcRenderer: IpcRendererLike,
   demoIpc: DemoIpc,
+  options: LibraryBridgeOptions = {},
 ): LibraryBridge {
   return new LibraryBridge(
-    () => createRendererBridge(ipcRenderer),
-    (sink, reportError) => {
-      // One IPC subscription for the page's lifetime; the main process taps
-      // panes only between start and stop.
-      demoIpc.onFirehose(sink);
-      const report = (err: unknown): void =>
-        reportError(err instanceof Error ? err.message : String(err));
-      return {
-        start: () => {
-          demoIpc.startFirehose().catch(report);
-        },
-        stop: () => {
-          demoIpc.stopFirehose().catch(report);
-        },
-      };
+    {
+      openConnection: () => createRendererBridge(ipcRenderer),
+      openFirehose: ipcFirehose(demoIpc),
+      // The proxy's close is the renderer's own: main's tmux client stays
+      // attached whatever the page does.
+      detach: {
+        kind: "unavailable",
+        reason: "the main process owns the tmux client",
+      },
     },
+    options,
   );
+}
+
+/**
+ * The main process's taps as one firehose tap: its bytes and its ends come
+ * over IPC for as long as the tap is open.
+ */
+export function ipcFirehose(demoIpc: DemoIpc): OpenFirehose {
+  return (events: FirehoseTapEvents) => {
+    const offBytes = demoIpc.onFirehose(events.bytes);
+    const offEnded = demoIpc.onFirehoseEnded(events.ended);
+    // A start main refuses opened nothing: the tap has ended.
+    demoIpc
+      .startFirehose()
+      .catch((err: unknown) => events.ended(describe(err)));
+    return {
+      close: () => {
+        offBytes();
+        offEnded();
+        demoIpc
+          .stopFirehose()
+          .catch((err: unknown) => events.failed(describe(err)));
+      },
+    };
+  };
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }

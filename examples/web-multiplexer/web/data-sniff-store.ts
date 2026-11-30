@@ -7,15 +7,15 @@
 // the pure DataSniffEngine on a ticker. The detection logic it drives is pure
 // and unit-tested in isolation.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker) lives here; the DataSniffEngine is pure.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker) lives
+//   here; the DataSniffEngine is pure.
 // [LAW:one-source-of-truth] The engine's ring IS the block feed. `version` is a
 //   change-signal for the non-observable engine, not a second copy of the feed.
 // [LAW:dataflow-not-control-flow] Every firehose chunk is accumulated; every
 //   tick drains the accumulator through the same engine.pushBytes pipeline.
 //   "No structured data yet" is the empty-feed case, not a skipped branch.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 import { DataSniffEngine, type SniffedBlock } from "./data-sniff-engine.ts";
@@ -32,8 +32,12 @@ export type {
 } from "./data-sniff-engine.ts";
 
 export class DataSnifferStore {
-  /** True while the firehose taps are open (sniffer mode is active). */
-  active = false;
+  /** The firehose subscription, held while sniffer mode is active. */
+  private tap: (() => void) | null = null;
+  /** True while sniffer mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick so the `blocks` computed recomputes without
@@ -52,34 +56,18 @@ export class DataSnifferStore {
    */
   private lastActive = new Set<number>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
       this,
-      "engine" | "accum" | "bridge" | "timerHandle" | "lastActive"
+      "engine" | "accum" | "bridge" | "timerHandle" | "lastActive" | "tap"
     >(this, {
+      tap: observable.ref,
       engine: false,
       accum: false,
       bridge: false,
       timerHandle: false,
       lastActive: false,
-    });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // sniffer mode is still active so the feed survives a socket swap.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
     });
 
     this.timerHandle = setInterval(
@@ -89,37 +77,41 @@ export class DataSnifferStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering sniffer mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering sniffer mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(bytesToLatin1(data));
+    });
   }
 
   /**
-   * Close the firehose taps and free the feed. Called on leaving sniffer mode —
+   * Unsubscribe from the firehose and free the feed. Called on leaving sniffer mode —
    * idle panes shouldn't keep paying the pipe-pane cost. Blocks repopulate live
    * on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    this.tap();
+    this.tap = null;
     this.accum.clear();
     this.engine.clear();
     this.selectedId = null;

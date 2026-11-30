@@ -24,7 +24,7 @@
 //   case. "Frozen" is a value that gates whether the ticker rebuilds, not a
 //   second code path.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
   emulate,
@@ -78,8 +78,8 @@ function parseGeometry(line: string | undefined): GridSize | null {
 }
 
 export class ByteAttributionStore {
-  /** True while the firehose taps are open (attribution mode is active). */
-  active = false;
+  /** The firehose subscription, held while attribution mode is active. */
+  private tap: (() => void) | null = null;
   /** Which pane the attribution grid reconstructs. */
   selectedPaneId: number | null = null;
   /** When frozen, the grid holds still so cells can be hovered steadily. */
@@ -98,8 +98,6 @@ export class ByteAttributionStore {
   private nextChunkId = 1;
   private dirty = false;
   private readonly ticker: ReturnType<typeof setInterval>;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
@@ -113,9 +111,9 @@ export class ByteAttributionStore {
       | "nextChunkId"
       | "dirty"
       | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
+      | "tap"
     >(this, {
+      tap: observable.ref,
       bridge: false,
       perPane: false,
       chunkById: false,
@@ -125,45 +123,40 @@ export class ByteAttributionStore {
       nextChunkId: false,
       dirty: false,
       ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
     });
 
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-    // A reconnect drops the previous server's taps; re-open if still active.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
-    });
     this.captureStartedAt = now();
     this.ticker = setInterval(() => this.tick(), REBUILD_INTERVAL_MS);
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+  }
+
+  /** True while attribution mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
   }
 
   // -------------------------------------------------------------------------
   // Firehose lifecycle (mode active)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps and start the capture clock. Idempotent. */
+  /** Subscribe to the firehose and start the capture clock. Idempotent. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
+    if (this.tap !== null) return;
     this.captureStartedAt = now();
-    this.bridge.startFirehose();
+    this.tap = this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
   }
 
-  /** Close the firehose taps — idle panes shouldn't pay the pipe-pane cost. */
+  /** Unsubscribe — idle panes shouldn't pay the pipe-pane cost. */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    this.tap();
+    this.tap = null;
   }
 
   // -------------------------------------------------------------------------
@@ -171,7 +164,6 @@ export class ByteAttributionStore {
   // -------------------------------------------------------------------------
 
   private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (!this.active) return;
     // Own the bytes immutably — the transport may reuse its backing buffer.
     const bytes = data.slice();
     let buf = this.perPane.get(paneId);

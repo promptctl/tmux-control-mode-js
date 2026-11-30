@@ -19,9 +19,7 @@ import {
   Modal,
   Button,
 } from "@mantine/core";
-import type { TmuxBridge } from "./bridge.ts";
-import { DemoStore } from "./store.ts";
-import { UiStore } from "./ui-store.ts";
+import type { PageRoot } from "./page-root.ts";
 import { APP_MODES, parseAppMode } from "./app-mode.ts";
 import { InspectorStore } from "./inspector-store.ts";
 import { HeatmapStore } from "./heatmap-store.ts";
@@ -83,30 +81,18 @@ import { SegmentedControl } from "@mantine/core";
 
 export interface AppProps {
   /**
-   * The transport-agnostic bridge the renderer talks to. Constructed at
-   * module scope by the entry point — App does not own its lifecycle
-   * across React StrictMode remounts; it just calls connect/disconnect.
-   * The bridge tolerates any number of connect/disconnect cycles, so
-   * the StrictMode dev double-mount is benign.
+   * The page's long-lived stores over its bridge, built at module scope by the
+   * entry point (./page-root.ts): App does not own their lifecycle across
+   * remounts; it just calls connect/disconnect, which the bridge tolerates
+   * any number of times.
    */
-  readonly bridge: TmuxBridge;
+  readonly root: PageRoot;
   /** Where the co-pilot's chat completions go: the bridge, or Electron main. */
   readonly llm: LlmClient;
 }
 
-export const App = observer(function App({ bridge, llm }: AppProps) {
-  const uiStore = useMemo(() => new UiStore(), []);
-  // Demo-side policy hooks: the library's keymap emits `choose-session`
-  // for C-b s, but the demo handles it by popping the sidebar open rather
-  // than firing tmux's `choose-tree` (which renders inside a pane and
-  // doesn't translate well to the browser UX).
-  const demoStore = useMemo(
-    () =>
-      new DemoStore(bridge, {
-        onChooseSession: () => uiStore.expandNavbar(),
-      }),
-    [bridge, uiStore],
-  );
+export const App = observer(function App({ root, llm }: AppProps) {
+  const { uiStore, demoStore } = root;
   // [LAW:one-source-of-truth] InspectorStore subscribes to the SAME
   // TmuxBridge as DemoStore and is the sole event ring in the app —
   // DebugPanel reads events from it too (SD5, tmux-complexity-lkg.15).
@@ -147,7 +133,8 @@ export const App = observer(function App({ bridge, llm }: AppProps) {
   // path: it spawns one scratch pane and sends user-composed bytes to it via
   // `sendKeys`. Its lifecycle (spawn/kill) is owned by the appMode effect below.
   const playgroundStore = useMemo(
-    () => new EscapePlaygroundStore(demoStore.client),
+    () =>
+      new EscapePlaygroundStore(demoStore.client, demoStore.paneStreamClient),
     [demoStore],
   );
   // [LAW:one-source-of-truth] SessionRecorderStore drives the SAME bridge as the
@@ -805,7 +792,7 @@ export const App = observer(function App({ bridge, llm }: AppProps) {
           <ConformanceView store={conformanceStore} uiStore={uiStore} />
         ) : currentSession === null ? (
           <Text c="dimmed">
-            {connectionState.status === "ready"
+            {demoStore.ready
               ? sessions.length === 0
                 ? "No sessions visible — tmux returned an empty list."
                 : "Pick a session from the sidebar."

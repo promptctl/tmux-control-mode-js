@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import "./fonts.css";
 import "./window-terminal.css";
 import { App } from "./App.tsx";
+import { pageRoot } from "./page-root.ts";
 import { webSocketBridge } from "./ws-bridge.ts";
 import { HttpLlmClient } from "./llm-client.ts";
 
@@ -13,13 +14,15 @@ const theme = createTheme({
   defaultRadius: "sm",
 });
 
-// [LAW:single-enforcer] One bridge per page load. App calls connect/
-// disconnect through React lifecycles; both are idempotent so React
-// StrictMode's intentional double-mount in dev is benign.
-const bridge = webSocketBridge();
+// [LAW:single-enforcer] One bridge and one set of page stores per page load.
+// App calls connect/disconnect through React lifecycles; both are idempotent,
+// so a remount is benign.
+const root = pageRoot(
+  webSocketBridge(location, (url, protocols) => new WebSocket(url, protocols)),
+);
 
 mountRoot(
   <MantineProvider theme={theme} defaultColorScheme="dark">
-    <App bridge={bridge} llm={new HttpLlmClient()} />
+    <App root={root} llm={new HttpLlmClient()} />
   </MantineProvider>,
 );

@@ -2,92 +2,105 @@
 // The web entry's bridge: the library's WebSocket connector on `/ws`, and the
 // firehose on its own socket at `/firehose-ws`.
 //
-// [LAW:no-ambient-temporal-coupling] The server taps every pane for exactly as
-//   long as the firehose socket is open, so `start` opens it and `stop` closes
-//   it. A socket the server closes is forgotten; the stores start the
-//   firehose again on their next `ready`, which opens a fresh one.
+// [LAW:effects-at-boundaries] The page's location and its WebSocket
+//   constructor come from the entry point (main.tsx), so a test serves both.
 
-import { WebSocketTmuxClient } from "@promptctl/tmux-control-mode-js/websocket/client";
 import {
-  decodePaneOutput,
-  isPaneOutputFrame,
-} from "@promptctl/tmux-control-mode-js/websocket/protocol";
+  WebSocketTmuxClient,
+  type WebSocketTmuxClientOptions,
+} from "@promptctl/tmux-control-mode-js/websocket/client";
+import { decodePaneOutput } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import { FIREHOSE_WS_PATH, TMUX_WS_PATH } from "../shared/config.ts";
-import type { FirehoseHandler } from "./bridge.ts";
-import { LibraryBridge, type Firehose } from "./library-bridge.ts";
+import type { FirehoseTapEvents, OpenFirehose } from "./firehose-feed.ts";
+import { LibraryBridge, type LibraryBridgeOptions } from "./library-bridge.ts";
 
-/** `ws://` or `wss://` to `path` on the page's own host, as Vite proxies it. */
-function socketUrl(path: string): string {
-  const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}${path}`;
+/** Where the page was served from; both sockets go to the same host. */
+export interface PageLocation {
+  readonly protocol: string;
+  readonly host: string;
 }
 
-export function webSocketBridge(): LibraryBridge {
+/** Open a browser WebSocket, as the library's client takes it. */
+export type CreateWebSocket = NonNullable<
+  WebSocketTmuxClientOptions["createWebSocket"]
+>;
+
+/** `ws://` or `wss://` to `path` on the page's own host, as Vite proxies it. */
+function socketUrl(page: PageLocation, path: string): string {
+  const scheme = page.protocol === "https:" ? "wss" : "ws";
+  return `${scheme}://${page.host}${path}`;
+}
+
+/** The server ends a page's socket with a retryable close when its tmux
+ *  client fails to start or is lost; the page keeps trying. */
+export const PAGE_RECONNECT: NonNullable<
+  WebSocketTmuxClientOptions["reconnect"]
+> = { maxAttempts: Infinity };
+
+export function webSocketBridge(
+  page: PageLocation,
+  createWebSocket: CreateWebSocket,
+  options: LibraryBridgeOptions = {},
+): LibraryBridge {
   return new LibraryBridge(
-    (reportError) =>
-      new WebSocketTmuxClient({
-        url: socketUrl(TMUX_WS_PATH),
-        onError: (err) => reportError(err.message),
-      }),
-    (sink, reportError) =>
-      new FirehoseSocket(socketUrl(FIREHOSE_WS_PATH), sink, reportError),
+    {
+      openConnection: (reportError) =>
+        new WebSocketTmuxClient({
+          url: socketUrl(page, TMUX_WS_PATH),
+          createWebSocket,
+          reconnect: PAGE_RECONNECT,
+          onError: (err) => reportError(err.message),
+        }),
+      openFirehose: firehoseSocket(
+        socketUrl(page, FIREHOSE_WS_PATH),
+        createWebSocket,
+      ),
+      // The server disposes the page's tmux client when its socket goes.
+      detach: { kind: "disconnect" },
+    },
+    options,
   );
 }
 
-/** The part of a browser WebSocket the firehose uses. */
-export interface FirehoseWebSocket {
-  binaryType: BinaryType;
-  addEventListener(
-    type: "message",
-    listener: (ev: { readonly data: unknown }) => void,
-  ): void;
-  addEventListener(
-    type: "close",
-    listener: (ev: { readonly code: number; readonly reason: string }) => void,
-  ): void;
-  close(): void;
-}
-
-export class FirehoseSocket implements Firehose {
-  private socket: FirehoseWebSocket | null = null;
-
-  constructor(
-    private readonly url: string,
-    private readonly sink: FirehoseHandler,
-    private readonly reportError: (message: string) => void,
-    private readonly createSocket: (url: string) => FirehoseWebSocket = (url) =>
-      new WebSocket(url),
-  ) {}
-
-  start(): void {
-    if (this.socket !== null) return;
-    const socket = this.createSocket(this.url);
+/**
+ * One firehose socket per tap. [LAW:single-enforcer] The server taps every
+ * pane for exactly as long as the socket is open, so closing it is the tap's
+ * close, and the server closing it is the tap's end.
+ */
+export function firehoseSocket(
+  url: string,
+  createWebSocket: CreateWebSocket,
+): OpenFirehose {
+  return (events: FirehoseTapEvents) => {
+    const socket = createWebSocket(url);
     socket.binaryType = "arraybuffer";
+    // `close` follows an `error` and says what ended; a socket with no
+    // `error` listener may throw in its host instead.
+    socket.addEventListener("error", () => undefined);
     socket.addEventListener("message", (ev) => {
-      if (this.socket !== socket) return;
-      const frame =
-        ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
-      if (frame === null || !isPaneOutputFrame(frame)) {
-        this.stop();
-        this.reportError("the server sent a frame that is not pane output");
+      let output: ReturnType<typeof decodePaneOutput>;
+      try {
+        output = decodeFrame(ev.data);
+      } catch (err) {
+        events.ended(err instanceof Error ? err.message : String(err));
         return;
       }
-      const { paneId, data } = decodePaneOutput(frame);
-      this.sink(paneId, data);
+      events.bytes(output.paneId, output.data);
     });
-    socket.addEventListener("close", (ev) => {
-      if (this.socket !== socket) return;
-      this.socket = null;
-      this.reportError(
-        `socket closed (${ev.code}${ev.reason === "" ? "" : `: ${ev.reason}`})`,
-      );
-    });
-    this.socket = socket;
-  }
+    socket.addEventListener("close", (ev) =>
+      events.ended(
+        `socket closed (${ev.code ?? "no code"}${ev.reason ? `: ${ev.reason}` : ""})`,
+      ),
+    );
+    return { close: () => socket.close() };
+  };
+}
 
-  stop(): void {
-    const socket = this.socket;
-    this.socket = null;
-    socket?.close();
+/** A firehose frame's pane bytes; throws on anything but a pane-output frame.
+ *  [LAW:parse-dont-validate] The decoder is the frame's one check. */
+function decodeFrame(data: unknown): ReturnType<typeof decodePaneOutput> {
+  if (!(data instanceof ArrayBuffer)) {
+    throw new Error("the server sent a firehose frame that is not binary");
   }
+  return decodePaneOutput(new Uint8Array(data));
 }

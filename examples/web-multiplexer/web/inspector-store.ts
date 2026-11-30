@@ -25,7 +25,7 @@ import {
   notificationType,
   summarizeNotification,
 } from "./event-summary.ts";
-import { WIRE_DIRECTIONS } from "./inspector-presentation.ts";
+import { WIRE_DIRECTIONS, summarizeCall } from "./inspector-presentation.ts";
 
 /**
  * One row in the inspector timeline. Wraps a raw WireEntry with a
@@ -261,8 +261,8 @@ const NO_LABELS = new Map<number, string>();
 
 /**
  * Flatten a wire entry to a single searchable string. Includes the
- * type/direction, pane/window/session ids where relevant, and for
- * outbound `execute` the literal command text. The inspector's search
+ * type/direction, pane/window/session ids where relevant, and for an
+ * outbound call its arguments (an `execute`'s command text). The inspector's search
  * box matches against this string so users can type `resize-pane`,
  * `%output`, `r12`, or a pane id like `%5` and get hits.
  *
@@ -273,10 +273,7 @@ const NO_LABELS = new Map<number, string>();
  */
 function summarizeForSearch(w: WireEntry): string {
   if (w.dir === "out") {
-    const call = w.call;
-    return call.kind === "execute"
-      ? `out execute ${call.id} ${call.command}`
-      : `out sendKeys ${call.id} ${call.target} ${call.keys}`;
+    return `out ${w.call.kind} ${w.call.id} ${summarizeCall(w.call)}`;
   }
   if (isNotification(w)) {
     return `in ${WIRE_DIRECTIONS[w.dir].label} %${notificationType(w)} ${summarizeNotification(w, NO_LABELS)}`;

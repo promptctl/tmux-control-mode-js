@@ -8,8 +8,8 @@
 // is NO write path — reader mode only observes (a `pipe-pane` tap injects
 // nothing), so unlike the command palette / co-pilot it never calls `sendKeys`.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker) lives here; the ReaderEngine is pure.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker) lives
+//   here; the ReaderEngine is pure.
 // [LAW:one-source-of-truth] The engine's per-pane lines are canonical;
 //   `version` is a change-signal for the non-observable engine, not a second
 //   copy. The reflowed `segments` are derived from (lines, width) on demand.
@@ -20,7 +20,7 @@
 //   its `\n`, an explicit event. A silent pane is simply not redrained — the
 //   tick only DRAINS, it never finalizes.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 import { ReaderEngine, reflow, type ReaderSegment } from "./reader-engine.ts";
@@ -37,8 +37,12 @@ export const MAX_WIDTH = 160;
 export type { ReaderSegment } from "./reader-engine.ts";
 
 export class ReaderStore {
-  /** True while the firehose taps are open (reader mode is active). */
-  active = false;
+  /** The firehose subscription, held while reader mode is active. */
+  private tap: (() => void) | null = null;
+  /** True while reader mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick so the `segments` computed recomputes without
@@ -53,28 +57,17 @@ export class ReaderStore {
   private readonly engine = new ReaderEngine(PER_PANE_LINE_CAP);
   private readonly accum = new Map<number, string[]>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
-    makeAutoObservable<this, "engine" | "accum" | "bridge" | "timerHandle">(
+    makeAutoObservable<
       this,
-      { engine: false, accum: false, bridge: false, timerHandle: false },
-    );
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // reader mode is still active so the feed survives a socket swap.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
+      "engine" | "accum" | "bridge" | "timerHandle" | "tap"
+    >(this, {
+      tap: observable.ref,
+      engine: false,
+      accum: false,
+      bridge: false,
+      timerHandle: false,
     });
 
     this.timerHandle = setInterval(
@@ -84,37 +77,41 @@ export class ReaderStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering reader mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering reader mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(bytesToLatin1(data));
+    });
   }
 
   /**
-   * Close the firehose taps and free the accumulated text. Called on leaving the
+   * Unsubscribe from the firehose and free the accumulated text. Called on leaving the
    * mode — idle panes shouldn't keep paying the pipe-pane cost. Text repopulates
    * live on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    this.tap();
+    this.tap = null;
     this.accum.clear();
     this.engine.clear();
     this.selectedPaneId = null;

@@ -38,7 +38,10 @@ function sendKeysBridge(): { bridge: TmuxBridge; calls: Call[] } {
 
 function readyStore(): { store: EscapePlaygroundStore; calls: Call[] } {
   const { bridge, calls } = sendKeysBridge();
-  const store = new EscapePlaygroundStore(bridge);
+  const store = new EscapePlaygroundStore(bridge, {
+    on: () => undefined,
+    off: () => undefined,
+  });
   // send() requires status "ready" and a paneId; drive them directly rather
   // than exercising the full spawn() IO flow, which is orthogonal to this
   // race.

@@ -23,7 +23,7 @@
 //   playback ticker live here. The byte math the view paints — `paintAt`,
 //   `forwardDelta`, `syncFrame` — is pure and unit-tested in `sync-engine`.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
   EMPTY_RECORDING,
@@ -39,22 +39,35 @@ import {
   groupDuration,
   linkablePanes,
 } from "./sync-engine.ts";
-import { MAX_RECORDING_BYTES, captureSeeds, now } from "./recording-capture.ts";
+import {
+  IDLE,
+  MAX_RECORDING_BYTES,
+  captureSeeds,
+  limitHit,
+  now,
+  seedTruncated,
+  type CapturePhase,
+} from "./recording-capture.ts";
 
 /** Playback ticker cadence — ~30fps is smooth for a scrubbing terminal. */
 const TICK_INTERVAL_MS = 33;
 
-/** Discrete lifecycle. [LAW:no-mode-explosion] three states, no flags. */
-export type RecorderPhase = "idle" | "recording" | "review";
+export type RecorderPhase = CapturePhase["kind"];
+
+/** What review adds to a capture: whether the playhead is running. */
+interface Playback {
+  readonly playing: boolean;
+}
 
 /** Available playback speeds. */
 export const PLAYBACK_RATES = [0.5, 1, 2, 4] as const;
 export type PlaybackRate = (typeof PLAYBACK_RATES)[number];
 
 export class SyncScrollStore {
-  phase: RecorderPhase = "idle";
-  /** True while the firehose taps are open (the mode is active). */
-  active = false;
+  /** Where the capture stands. [LAW:no-mode-explosion] One union, no flags. */
+  capture: CapturePhase<Playback> = IDLE;
+  /** The firehose subscription, held while the mode is active. */
+  private tap: (() => void) | null = null;
 
   /** The frozen forward artifact, available in `review`. */
   recording: Recording = EMPTY_RECORDING;
@@ -69,16 +82,9 @@ export class SyncScrollStore {
 
   /** Elapsed capture time, ticked live so the UI can show a duration counter. */
   liveDurationMs = 0;
-  /** Set when a recording auto-stopped at the byte cap. */
-  limitHit = false;
-  /** Set when more panes existed than the seed cap and some were skipped. */
-  seedTruncated = false;
-  /** True while the seed `capture-pane` burst is in flight (record is arming). */
-  seeding = false;
 
   /** The one shared scrub position on the `[0,1]` recorded-time axis. */
   pos = 0;
-  playing = false;
   rate: PlaybackRate = 1;
 
   // --- capture buffer (non-observable; frozen into `recording` on stop) ---
@@ -92,9 +98,6 @@ export class SyncScrollStore {
   private lastTickAt = 0;
   private readonly ticker: ReturnType<typeof setInterval>;
 
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
-
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
       this,
@@ -106,9 +109,10 @@ export class SyncScrollStore {
       | "geometry"
       | "lastTickAt"
       | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
+      | "tap"
     >(this, {
+      capture: observable.ref,
+      tap: observable.ref,
       bridge: false,
       buffer: false,
       capturedBytes: false,
@@ -117,18 +121,6 @@ export class SyncScrollStore {
       geometry: false,
       lastTickAt: false,
       ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
-    });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-
-    // A reconnect drops the previous server's taps; re-open if the mode is still
-    // active so a new recording can capture the new server.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
     });
 
     this.lastTickAt = now();
@@ -136,29 +128,60 @@ export class SyncScrollStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+  }
+
+  get phase(): RecorderPhase {
+    return this.capture.kind;
+  }
+
+  /** True while the mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
+
+  get limitHit(): boolean {
+    return limitHit(this.capture);
+  }
+
+  get seedTruncated(): boolean {
+    return seedTruncated(this.capture);
+  }
+
+  /** True while review plays the recording forward. */
+  get playing(): boolean {
+    return this.capture.kind === "review" && this.capture.playing;
+  }
+
+  /** Run or stop the playhead; only a review has one. */
+  private setPlaying(playing: boolean): void {
+    const capture = this.capture;
+    if (capture.kind === "review") this.capture = { ...capture, playing };
   }
 
   // -------------------------------------------------------------------------
   // Firehose lifecycle (mode active)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering the mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering the mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
   }
 
-  /** Close the firehose taps on leaving the mode; freeze any in-progress capture. */
+  /**
+   * Unsubscribe on leaving the mode: a capture in progress is frozen for
+   * review, and one still seeding is abandoned.
+   */
   stop(): void {
-    if (!this.active) return;
-    if (this.phase === "recording") this.stopRecording();
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    if (this.capture.kind === "recording") this.stopRecording();
+    if (this.capture.kind === "seeding") this.capture = IDLE;
+    this.tap();
+    this.tap = null;
   }
 
   // -------------------------------------------------------------------------
@@ -169,30 +192,25 @@ export class SyncScrollStore {
    * Arm and begin recording: FIRST capture every pane's scrollback seed, THEN
    * open forward buffering. The await between the two halves guarantees no forward
    * byte is both seeded and streamed. A double Record is ignored while seeding or
-   * recording.
+   * recording. A Record outside the mode has no bytes
+   * to take.
    */
   startRecording(): void {
-    if (this.phase === "recording" || this.seeding) return;
+    const kind = this.capture.kind;
+    if (this.tap === null || kind === "seeding" || kind === "recording") return;
+    const seeding = { kind: "seeding" } as const;
     runInAction(() => {
-      this.seeding = true;
-      this.limitHit = false;
-      this.seedTruncated = false;
+      this.capture = seeding;
       this.recording = EMPTY_RECORDING;
       this.snapshots = new Map();
       this.linked = new Set();
-      this.playing = false;
       this.pos = 0;
       this.liveDurationMs = 0;
     });
     void captureSeeds(this.bridge, "sync scrollback").then(
       ({ seeds, truncated }) => {
-        // The mode may have been left while seeds were in flight — abandon if so.
-        if (!this.active) {
-          runInAction(() => {
-            this.seeding = false;
-          });
-          return;
-        }
+        // Leaving the mode or a reset while seeds were in flight abandoned them.
+        if (this.capture !== seeding) return;
         this.pendingSeeds = seeds;
         this.geometry.clear();
         for (const [paneId, snap] of seeds)
@@ -201,9 +219,7 @@ export class SyncScrollStore {
         this.capturedBytes = 0;
         this.captureStartedAt = now();
         runInAction(() => {
-          this.seeding = false;
-          this.seedTruncated = truncated;
-          this.phase = "recording";
+          this.capture = { kind: "recording", seedTruncated: truncated };
         });
       },
     );
@@ -211,7 +227,13 @@ export class SyncScrollStore {
 
   /** Freeze the forward buffer + seeds into the review artifacts; link every pane. */
   stopRecording(): void {
-    if (this.phase !== "recording") return;
+    this.freeze(false);
+  }
+
+  /** Freeze the capture for review; `byLimit` says the byte cap ended it. */
+  private freeze(byLimit: boolean): void {
+    const capture = this.capture;
+    if (capture.kind !== "recording") return;
     const rec = buildRecording(this.buffer, this.geometry);
     const seeds = this.pendingSeeds;
     runInAction(() => {
@@ -222,8 +244,12 @@ export class SyncScrollStore {
       this.linked = new Set(
         linkablePanes({ recording: rec, snapshots: seeds, linked: new Set() }),
       );
-      this.phase = "review";
-      this.playing = false;
+      this.capture = {
+        kind: "review",
+        seedTruncated: capture.seedTruncated,
+        limitHit: byLimit,
+        playing: false,
+      };
       // Open at the end (the latest moment) so the first drag rewinds every pane
       // together — the synchronized-rewind story is visible immediately.
       this.pos = 1;
@@ -233,30 +259,22 @@ export class SyncScrollStore {
   /** Discard the current recording and return to idle (armed). */
   reset(): void {
     runInAction(() => {
-      this.phase = "idle";
+      this.capture = IDLE;
       this.recording = EMPTY_RECORDING;
       this.snapshots = new Map();
       this.linked = new Set();
-      this.playing = false;
       this.pos = 0;
       this.liveDurationMs = 0;
-      this.limitHit = false;
-      this.seedTruncated = false;
     });
   }
 
   private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (this.phase !== "recording") return;
+    if (this.capture.kind !== "recording") return;
     // Own the bytes immutably — the transport may reuse its backing buffer.
     const bytes = data.slice();
     this.buffer.push({ paneId, tMs: now() - this.captureStartedAt, bytes });
     this.capturedBytes += bytes.length;
-    if (this.capturedBytes >= MAX_RECORDING_BYTES) {
-      runInAction(() => {
-        this.limitHit = true;
-      });
-      this.stopRecording();
-    }
+    if (this.capturedBytes >= MAX_RECORDING_BYTES) this.freeze(true);
   }
 
   // -------------------------------------------------------------------------
@@ -305,11 +323,11 @@ export class SyncScrollStore {
     // Restart from the beginning when parked at the end — standard transport UX.
     if (this.pos >= 1) this.pos = 0;
     this.lastTickAt = now();
-    this.playing = true;
+    this.setPlaying(true);
   }
 
   pause(): void {
-    this.playing = false;
+    this.setPlaying(false);
   }
 
   /** Scrub to an absolute fraction `[0,1]`, clamped. Dragging does not pause. */
@@ -332,7 +350,7 @@ export class SyncScrollStore {
     const t = now();
     const dt = t - this.lastTickAt;
     this.lastTickAt = t;
-    if (this.phase === "recording") {
+    if (this.capture.kind === "recording") {
       runInAction(() => {
         this.liveDurationMs = t - this.captureStartedAt;
       });
@@ -341,14 +359,14 @@ export class SyncScrollStore {
     if (!this.playing) return;
     const dur = groupDuration(this.group);
     if (dur <= 0) {
-      this.playing = false;
+      this.setPlaying(false);
       return;
     }
     runInAction(() => {
       const next = this.pos + (dt * this.rate) / dur;
       if (next >= 1) {
         this.pos = 1;
-        this.playing = false;
+        this.setPlaying(false);
       } else {
         this.pos = next;
       }

@@ -29,10 +29,9 @@ export class ConnectionController {
   // install side-effect, so the field is private and read through a getter.
   // [LAW:one-source-of-truth] The library's ConnectionState, as the bridge
   // reports it: the closed reason and a refusal's error reach the UI whole.
-  private _connectionState: ConnectionState = {
-    status: "closed",
-    reason: "disposed",
-  };
+  // The bridge replays its state on subscribe; until then nothing has been
+  // opened, which the library spells `connecting`.
+  private _connectionState: ConnectionState = { status: "connecting" };
 
   constructor(
     private readonly client: TmuxBridge,

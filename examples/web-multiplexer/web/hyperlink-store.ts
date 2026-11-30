@@ -7,15 +7,15 @@
 // accumulated bytes into the pure HyperlinkEngine on a ticker. The framing and
 // aggregation it drives are pure and unit-tested in isolation.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker) lives here; the HyperlinkEngine is pure.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker) lives
+//   here; the HyperlinkEngine is pure.
 // [LAW:one-source-of-truth] The engine's registry IS the link list. `version` is
 //   a change-signal for the non-observable engine, not a second copy.
 // [LAW:dataflow-not-control-flow] Every firehose chunk is accumulated; every tick
 //   drains the accumulator through the same engine.pushBytes pipeline. "No links
 //   yet" is the empty-registry case, not a skipped branch.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import { HyperlinkEngine, type LinkEntry } from "./hyperlink-engine.ts";
 
@@ -27,8 +27,12 @@ const LINK_CAP = 2000;
 export type { LinkEntry } from "./hyperlink-engine.ts";
 
 export class HyperlinkStore {
-  /** True while the firehose taps are open (hyperlink mode is active). */
-  active = false;
+  /** The firehose subscription, held while hyperlink mode is active. */
+  private tap: (() => void) | null = null;
+  /** True while hyperlink mode is active. */
+  get active(): boolean {
+    return this.tap !== null;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick so the `links` computed recomputes without making
@@ -48,34 +52,18 @@ export class HyperlinkStore {
    */
   private lastActive = new Set<number>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
       this,
-      "engine" | "accum" | "bridge" | "timerHandle" | "lastActive"
+      "engine" | "accum" | "bridge" | "timerHandle" | "lastActive" | "tap"
     >(this, {
+      tap: observable.ref,
       engine: false,
       accum: false,
       bridge: false,
       timerHandle: false,
       lastActive: false,
-    });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(data);
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // hyperlink mode is still active so the registry keeps growing past a swap.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state.status === "ready" && this.active) this.bridge.startFirehose();
     });
 
     this.timerHandle = setInterval(
@@ -85,37 +73,41 @@ export class HyperlinkStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering hyperlink mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering hyperlink mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    if (this.tap !== null) return;
+    this.tap = this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(data);
+    });
   }
 
   /**
-   * Close the firehose taps and free the registry. Called on leaving the mode —
+   * Unsubscribe from the firehose and free the registry. Called on leaving the mode —
    * idle panes shouldn't keep paying the pipe-pane cost. Links repopulate live
    * on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    if (this.tap === null) return;
+    this.tap();
+    this.tap = null;
     this.accum.clear();
     this.engine.clear();
     this.selectedUri = null;

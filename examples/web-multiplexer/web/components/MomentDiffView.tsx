@@ -64,7 +64,7 @@ export const MomentDiffView = observer(function MomentDiffView({
   demoStore,
   store,
 }: Props) {
-  const ready = demoStore.connectionState.status === "ready";
+  const ready = demoStore.ready;
   const diff = store.diff;
 
   return (
@@ -144,17 +144,12 @@ const PhaseBadge = observer(function PhaseBadge({
         bridge connecting
       </Badge>
     );
-  if (store.seeding)
-    return (
-      <Badge variant="light" color="grape">
-        capturing scrollback…
-      </Badge>
-    );
   const map: Record<
     MomentDiffStore["phase"],
     { color: string; label: string }
   > = {
     idle: { color: "gray", label: "ready to record" },
+    seeding: { color: "grape", label: "capturing scrollback…" },
     recording: { color: "red", label: "● recording" },
     review: { color: "green", label: "review" },
   };
@@ -192,7 +187,7 @@ const RecordControls = observer(function RecordControls({
       <Button
         size="xs"
         color="red"
-        disabled={!ready || store.seeding}
+        disabled={!ready || store.phase === "seeding"}
         onClick={() => store.startRecording()}
       >
         Record ●
@@ -259,7 +254,7 @@ const DiffArea = observer(function DiffArea({
   diff: MomentDiff | null;
 }) {
   if (!ready) return <Centered>Connecting to bridge…</Centered>;
-  if (store.seeding)
+  if (store.phase === "seeding")
     return <Centered>Capturing every pane's scrollback…</Centered>;
   if (store.phase === "idle")
     return (
