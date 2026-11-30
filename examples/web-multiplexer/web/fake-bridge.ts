@@ -34,6 +34,7 @@ export function fakeBridge(overrides: Partial<TmuxBridge> = {}): TmuxBridge {
     onState: noopUnsub,
     onWire: noopUnsub,
     onFirehose: noopUnsub,
+    onFirehoseStatus: noopUnsub,
     setSize: unmodeled("setSize"),
     setWindowSize: unmodeled("setWindowSize"),
     clearWindowSize: unmodeled("clearWindowSize"),

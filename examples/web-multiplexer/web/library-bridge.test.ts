@@ -24,7 +24,7 @@ import type {
 } from "@promptctl/tmux-control-mode-js/browser";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
-import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
+import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";
 import type { WireEntry } from "./bridge.ts";
 import type { FirehoseTapEvents } from "./firehose-feed.ts";
 import {
@@ -285,6 +285,88 @@ describe("LibraryBridge state", () => {
     expect(heard).toEqual(["connecting", "closed", "connecting"]);
   });
 
+  it("replays the state to a handler subscribed mid-delivery after the transitions queued before it", () => {
+    const { bridge, connections } = rig();
+    bridge.connect();
+    const log: string[] = [];
+    bridge.onState((s) => {
+      log.push(`a:${s.status}`);
+      if (s.status !== "closed") return;
+      bridge.connect();
+      bridge.onState((t) => log.push(`b:${t.status}`));
+    });
+    bridge.onState((s) => log.push(`x:${s.status}`));
+
+    connections[0].becomes({ status: "closed", reason: "transport-error" });
+
+    // b subscribes while x has yet to hear `closed`, and hears the state
+    //   announced last once every handler before it has.
+    expect(log).toEqual([
+      "a:connecting",
+      "x:connecting",
+      "a:closed",
+      "x:closed",
+      "a:connecting",
+      "x:connecting",
+      "b:connecting",
+    ]);
+  });
+
+  it("hands back the disposer of a handler that throws on hearing the current state, and reports the throw", () => {
+    const { bridge, connections, observerErrors } = rig();
+    bridge.connect();
+    let calls = 0;
+
+    const unsubscribe = bridge.onState(() => {
+      calls += 1;
+      throw new Error("first call");
+    });
+    unsubscribe();
+    connections[0].becomes({ status: "ready" });
+
+    expect(calls).toBe(1);
+    expect(observerErrors.map((e) => (e as Error).message)).toEqual([
+      "first call",
+    ]);
+  });
+
+  it("tells no handler disposed when it reconnects after a close", () => {
+    const connections: FakeConnection[] = [];
+    const joined: ConnectionState[] = [];
+    const bridge: LibraryBridge = new LibraryBridge(
+      {
+        openConnection: () => {
+          // A handler subscribes while the next connection is opening.
+          if (connections.length > 0) bridge.onState((s) => joined.push(s));
+          const c = new FakeConnection();
+          connections.push(c);
+          return c;
+        },
+        openFirehose: () => ({ close: () => undefined }),
+        detach: { kind: "disconnect" },
+      },
+      { clock: new ManualClock() },
+    );
+    const states: ConnectionState[] = [];
+    bridge.onState((s) => states.push(s));
+    bridge.connect();
+    const lost: ConnectionState = {
+      status: "closed",
+      reason: "transport-error",
+    };
+
+    connections[0].becomes(lost);
+    bridge.connect();
+
+    expect(states).toEqual([
+      { status: "connecting" },
+      { status: "connecting" },
+      lost,
+      { status: "connecting" },
+    ]);
+    expect(joined).toEqual([lost, { status: "connecting" }]);
+  });
+
   it("reports disposed once on disconnect(), and nothing for a second", () => {
     const { bridge, states } = rig();
     bridge.connect();
@@ -393,7 +475,10 @@ describe("LibraryBridge firehose", () => {
     const { bridge, taps, clock, errors } = rig();
     bridge.onFirehose(() => undefined);
 
-    taps[0].events.ended("socket closed (1011: tmux connection lost)");
+    taps[0].events.ended({
+      kind: "lost",
+      reason: "socket closed (1011: tmux connection lost)",
+    });
     clock.advance(500);
 
     expect(errors).toEqual([

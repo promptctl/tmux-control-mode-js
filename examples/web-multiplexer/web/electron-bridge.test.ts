@@ -33,7 +33,7 @@ import type {
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { IPC } from "../../../src/connectors/electron/types.ts";
 import { createIpcHub } from "../../../tests/unit/_helpers/ipc-hub.ts";
-import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
+import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";
 import {
   readUntil,
   tmux,
@@ -64,7 +64,7 @@ const unused = (): Promise<never> =>
 
 const demoIpc: DemoIpc = {
   listSockets: unused,
-  currentSocket: unused,
+  hostConnection: unused,
   switchSocket: unused,
   startFirehose: unused,
   stopFirehose: unused,

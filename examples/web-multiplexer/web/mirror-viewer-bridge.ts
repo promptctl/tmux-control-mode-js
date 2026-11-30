@@ -11,12 +11,13 @@
 //   smaller surface, not the same surface with a flag flipped.
 // [LAW:dataflow-not-control-flow] The frame's runtime type is the channel
 //   discriminator: ArrayBuffer → pane bytes (seed then live, written to the
-//   sink unchanged); string → a JSON `MirrorControlFrame` (lifecycle).
+//   sink unchanged); string → a JSON control frame (lifecycle), read by
+//   `parseMirrorControlFrame`.
 
 import { makeAutoObservable, runInAction } from "mobx";
 import {
   mirrorSocketUrl,
-  type MirrorControlFrame,
+  parseMirrorControlFrame,
 } from "../shared/mirror-frame.ts";
 
 /**
@@ -106,22 +107,7 @@ export class MirrorViewerBridge {
   }
 
   private handleControl(raw: string): void {
-    let frame: MirrorControlFrame;
-    try {
-      frame = JSON.parse(raw) as MirrorControlFrame;
-    } catch (err) {
-      // [LAW:no-silent-failure] A malformed control frame is a protocol
-      // violation (the server only ever sends JSON.stringify'd frames), not
-      // something to swallow. The viewer has no separate error channel, so its
-      // status IS the surface — make the break visible in the UI, and log the
-      // offending frame for the developer console.
-      console.warn("[mirror] malformed control frame:", raw, err);
-      runInAction(() => {
-        this.status = "error";
-        this.errorMessage = "malformed control frame from bridge";
-      });
-      return;
-    }
+    const frame = parseMirrorControlFrame(raw);
     runInAction(() => {
       if (frame.kind === "size") {
         this.cols = frame.cols;
@@ -133,6 +119,7 @@ export class MirrorViewerBridge {
       } else if (frame.kind === "gone") {
         this.status = "gone";
       } else {
+        // The server's `error`, or a frame it sent outside the vocabulary.
         this.status = "error";
         this.errorMessage = frame.message;
       }

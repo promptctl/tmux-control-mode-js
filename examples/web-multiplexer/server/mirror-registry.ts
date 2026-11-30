@@ -35,6 +35,7 @@ import {
   spawnDemoClient,
   type SpawnControlClient,
 } from "./control-client.js";
+import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 import {
   buildMirrorSeed,
   type MirrorControlFrame,
@@ -79,7 +80,10 @@ export class MirrorRegistry {
   private checking = false;
   private closed = false;
 
-  constructor(spawn: SpawnControlClient = spawnDemoClient) {
+  constructor(
+    spawn: SpawnControlClient = spawnDemoClient,
+    clock: Clock = SYSTEM_CLOCK,
+  ) {
     // Every tap died with the connection: end each hub, so its viewers learn
     // the stream is over and the next viewer re-taps over a fresh client.
     this.connection = new DedicatedControlClient(
@@ -90,6 +94,7 @@ export class MirrorRegistry {
         }
       },
       spawn,
+      clock,
     );
   }
 

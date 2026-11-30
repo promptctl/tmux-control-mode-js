@@ -23,8 +23,9 @@
 //   live shell. Re-run is never automatic — it fires only on an explicit user
 //   action — and it targets the origin pane (the command's known context).
 
-import { makeAutoObservable, observable, runInAction } from "mobx";
+import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
+import { Subscription } from "./subscription.ts";
 import { PromptEngine, type CommandRecord } from "./prompt-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -38,10 +39,19 @@ export type { CommandRecord, CommandStatus } from "./prompt-engine.ts";
 
 export class PromptStore {
   /** The firehose subscription, held while command-palette mode is active. */
-  private tap: (() => void) | null = null;
+  private readonly tap = new Subscription(() =>
+    this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(data);
+    }),
+  );
   /** True while command-palette mode is active. */
   get active(): boolean {
-    return this.tap !== null;
+    return this.tap.active;
   }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
@@ -63,7 +73,7 @@ export class PromptStore {
       this,
       "engine" | "accum" | "bridge" | "timerHandle" | "tap"
     >(this, {
-      tap: observable.ref,
+      tap: false,
       engine: false,
       accum: false,
       bridge: false,
@@ -92,15 +102,7 @@ export class PromptStore {
 
   /** Subscribe to the firehose. Idempotent. Called on entering palette mode. */
   start(): void {
-    if (this.tap !== null) return;
-    this.tap = this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(data);
-    });
+    this.tap.open();
   }
 
   /**
@@ -109,9 +111,7 @@ export class PromptStore {
    * live on the next `start`.
    */
   stop(): void {
-    if (this.tap === null) return;
-    this.tap();
-    this.tap = null;
+    this.tap.close();
     this.accum.clear();
     this.engine.clear();
     this.selectedId = null;

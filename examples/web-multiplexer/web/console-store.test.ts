@@ -28,10 +28,6 @@ import { deferred, tick, type Deferred } from "./test-utils.ts";
 import { fakeBridge } from "./fake-bridge.ts";
 
 const STORAGE_KEY = "tmux-demo-ui-v1";
-// The auto-persist reaction is debounced; give it room to flush before we
-// reconstruct and read back. [LAW:no-ambient-temporal-coupling] the delay
-// is the store's own scheduler, not an arbitrary sleep we invented.
-const PERSIST_FLUSH_MS = 160;
 
 function makeStorage(): Storage {
   const map = new Map<string, string>();
@@ -45,10 +41,6 @@ function makeStorage(): Storage {
     removeItem: (k: string) => void map.delete(k),
     setItem: (k: string, v: string) => void map.set(k, String(v)),
   };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 interface Call {
@@ -142,20 +134,27 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe("UiStore — console persistence", () => {
-  it("round-trips appMode = 'console' across a reload", async () => {
+  // The auto-persist reaction runs on a debounce timer, which the test fires
+  // itself before it reconstructs and reads back.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it("round-trips appMode = 'console' across a reload", () => {
     const a = new UiStore();
     a.setAppMode("console");
-    await sleep(PERSIST_FLUSH_MS);
+    vi.runOnlyPendingTimers();
 
     const b = new UiStore();
     expect(b.appMode).toBe("console");
   });
 
-  it("round-trips the persisted console slice across a reload", async () => {
+  it("round-trips the persisted console slice across a reload", () => {
     const a = new UiStore();
     a.console = {
       commandHistory: ["list-sessions", "display-message test"],
@@ -163,7 +162,7 @@ describe("UiStore — console persistence", () => {
       lastTarget: { kind: "explicit", target: "%3" },
       lastMode: "subscribed",
     };
-    await sleep(PERSIST_FLUSH_MS);
+    vi.runOnlyPendingTimers();
 
     const b = new UiStore();
     expect(b.console.commandHistory).toEqual([

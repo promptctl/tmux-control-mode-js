@@ -380,7 +380,7 @@ test("socket picker swaps the demo's TmuxClient onto a different live socket", a
 
     // The badge label updates to ALT_SOCKET once the swap completes.
     // The store reconnects, fetches sessions/windows/panes against
-    // ALT_SOCKET, and the badge re-renders with the new currentSocket.
+    // ALT_SOCKET, and the badge re-renders with the host's new socket.
     await expect(
       page.getByRole("button", { name: new RegExp(ALT_SOCKET) }),
     ).toBeVisible({ timeout: 15_000 });

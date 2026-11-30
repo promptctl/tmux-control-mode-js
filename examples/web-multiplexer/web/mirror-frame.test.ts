@@ -4,6 +4,7 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  parseMirrorControlFrame,
   parseMirrorPane,
   mirrorViewerUrl,
   mirrorSocketUrl,
@@ -73,5 +74,53 @@ describe("buildMirrorSeed", () => {
 
   it("emits only the clear for an empty capture (no spurious newline)", () => {
     expect(decode(buildMirrorSeed([]))).toBe("\x1b[H\x1b[2J\x1b[3J");
+  });
+});
+
+describe("parseMirrorControlFrame", () => {
+  it("reads each frame of the vocabulary", () => {
+    expect(
+      parseMirrorControlFrame('{"kind":"size","cols":80,"rows":24}'),
+    ).toEqual({ kind: "size", cols: 80, rows: 24 });
+    expect(parseMirrorControlFrame('{"kind":"viewers","count":2}')).toEqual({
+      kind: "viewers",
+      count: 2,
+    });
+    expect(parseMirrorControlFrame('{"kind":"gone"}')).toEqual({
+      kind: "gone",
+    });
+    expect(
+      parseMirrorControlFrame('{"kind":"error","message":"no pane %9"}'),
+    ).toEqual({ kind: "error", message: "no pane %9" });
+  });
+
+  it("reads JSON null as malformed, naming why", () => {
+    expect(parseMirrorControlFrame("null")).toEqual({
+      kind: "malformed",
+      message: "malformed control frame from bridge (not an object): null",
+    });
+  });
+
+  it("reads a size frame missing a field as malformed, naming why", () => {
+    expect(parseMirrorControlFrame('{"kind":"size","cols":80}')).toEqual({
+      kind: "malformed",
+      message:
+        'malformed control frame from bridge (a size frame needs whole-number cols and rows): {"kind":"size","cols":80}',
+    });
+  });
+
+  it("reads an unknown kind as malformed, naming the kind", () => {
+    expect(parseMirrorControlFrame('{"kind":"resize"}')).toEqual({
+      kind: "malformed",
+      message:
+        'malformed control frame from bridge (unknown kind "resize"): {"kind":"resize"}',
+    });
+  });
+
+  it("reads text that is not JSON as malformed", () => {
+    expect(parseMirrorControlFrame("size 80x24")).toEqual({
+      kind: "malformed",
+      message: "malformed control frame from bridge (not JSON): size 80x24",
+    });
   });
 });

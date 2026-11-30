@@ -11,6 +11,7 @@ import {
 } from "@promptctl/tmux-control-mode-js/websocket/client";
 import { decodePaneOutput } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import { FIREHOSE_WS_PATH, TMUX_WS_PATH } from "../shared/config.ts";
+import { describeError } from "../shared/describe-error.ts";
 import type { FirehoseTapEvents, OpenFirehose } from "./firehose-feed.ts";
 import { LibraryBridge, type LibraryBridgeOptions } from "./library-bridge.ts";
 
@@ -82,15 +83,18 @@ export function firehoseSocket(
       try {
         output = decodeFrame(ev.data);
       } catch (err) {
-        events.ended(err instanceof Error ? err.message : String(err));
+        // A frame the page cannot read is the server breaking the protocol,
+        // which the next socket would do the same way.
+        events.ended({ kind: "protocol-error", reason: describeError(err) });
         return;
       }
       events.bytes(output.paneId, output.data);
     });
     socket.addEventListener("close", (ev) =>
-      events.ended(
-        `socket closed (${ev.code ?? "no code"}${ev.reason ? `: ${ev.reason}` : ""})`,
-      ),
+      events.ended({
+        kind: "lost",
+        reason: `socket closed (${ev.code ?? "no code"}${ev.reason ? `: ${ev.reason}` : ""})`,
+      }),
     );
     return { close: () => socket.close() };
   };

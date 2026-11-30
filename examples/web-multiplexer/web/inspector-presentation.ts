@@ -98,7 +98,7 @@ function describe(
     const more =
       w.response.output.length > 1 ? ` …+${w.response.output.length - 1}` : "";
     return {
-      type: `response #${w.id}${w.response.success ? "" : " !err"}`,
+      type: `response #${w.call.id}${w.response.success ? "" : " !err"}`,
       summary: `${head}${more}`,
     };
   }

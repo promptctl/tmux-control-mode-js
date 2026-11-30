@@ -9,12 +9,13 @@
 
 import {
   LLM_DEADLINE_MS,
+  completionReply,
   type ChatMessage,
-  type CopilotRefusal,
   type CopilotSuggestRequest,
   type CopilotSuggestResponse,
 } from "../shared/copilot-frame.js";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
+import { describeError } from "../shared/describe-error.js";
 
 /** One LLM completion. It stops when `signal` aborts. */
 export type CompleteChat = (
@@ -25,8 +26,8 @@ export type CompleteChat = (
 /**
  * Answer one request. Never rejects: an LLM failure, the deadline included,
  * is an `{ ok: false }` reply.
- * [LAW:single-enforcer] The one place the LLM's deadline is kept and its
- * failure logged, for both carriers.
+ * [LAW:single-enforcer] The one place the LLM's deadline is kept and a failed
+ * reply logged, for both carriers.
  */
 export async function suggest(
   request: CopilotSuggestRequest,
@@ -48,47 +49,45 @@ export async function suggest(
       new Error(`the LLM did not answer within ${LLM_DEADLINE_MS / 1000}s`),
     ),
   );
+  let reply: CopilotSuggestResponse;
   try {
-    const content = await Promise.race([
-      complete(request.messages, controller.signal),
-      aborted,
-    ]);
-    return { ok: true, content };
+    reply = completionReply(
+      await Promise.race([
+        complete(request.messages, controller.signal),
+        aborted,
+      ]),
+    );
   } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    console.warn(`[copilot] ${error}`);
-    return { ok: false, error };
+    reply = { ok: false, error: describeError(err) };
   } finally {
     cancelDeadline();
   }
+  if (!reply.ok) console.warn(`[copilot] ${reply.error}`);
+  return reply;
 }
 
-/** A request body as the HTTP route reads it: its text, or over the cap. */
-export type CappedBody =
-  | { readonly kind: "text"; readonly text: string }
-  | {
-      readonly kind: "refused";
-      readonly refusal: Extract<CopilotRefusal, "too-large">;
-    };
-
 /**
- * Read a request body, holding at most `maxBytes` of it: the same cap
- * `parseCopilotRequest` keeps, met here before the body is held. Past it the
- * rest is read and dropped rather than the socket destroyed, because the 413
- * that reports it goes out on that same socket; the server's `requestTimeout`
- * bounds how long that takes. Rejects if the body's stream fails.
+ * Read a request body, holding at most `maxBytes + 1` of it: enough for the
+ * parse to see that a body is over a `maxBytes` limit, without holding the
+ * rest. Past that the rest is read and dropped rather than the socket
+ * destroyed, because the 413 that reports it goes out on that same socket;
+ * the server's `requestTimeout` bounds how long that takes. Rejects if the
+ * body's stream fails.
+ * [LAW:single-enforcer] It bounds memory and decides nothing: whether the
+ * body is too large is `parseCopilotRequest`'s call.
  */
-export async function readCappedBody(
+export async function readBoundedBody(
   body: AsyncIterable<Buffer>,
   maxBytes: number,
-): Promise<CappedBody> {
+): Promise<Uint8Array> {
   const chunks: Buffer[] = [];
-  let size = 0;
+  let held = 0;
   for await (const chunk of body) {
-    size += chunk.length;
-    if (size <= maxBytes) chunks.push(chunk);
+    const room = maxBytes + 1 - held;
+    if (room <= 0) continue;
+    const kept = chunk.subarray(0, room);
+    chunks.push(kept);
+    held += kept.length;
   }
-  return size > maxBytes
-    ? { kind: "refused", refusal: "too-large" }
-    : { kind: "text", text: Buffer.concat(chunks).toString("utf8") };
+  return Buffer.concat(chunks);
 }

@@ -18,7 +18,7 @@ import {
   MockWebSocketHub,
   type MockWS,
 } from "../../../tests/unit/_helpers/websocket-hub.ts";
-import { ManualClock } from "../../../tests/helpers/manual-clock.ts";
+import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";
 import { FIREHOSE_WS_PATH, TMUX_WS_PATH } from "../shared/config.ts";
 import { FIRST_REOPEN_MS } from "./firehose-feed.ts";
 import type { LibraryBridge } from "./library-bridge.ts";
@@ -173,9 +173,11 @@ describe("webSocketBridge firehose", () => {
       reason: "pane-output frame",
     },
   ])(
-    "ends the socket on $name, reports it once, and reopens",
+    "stops the firehose on $name, reports it once, and shows it failed",
     ({ data, reason }) => {
       const received: number[] = [];
+      const statuses: string[] = [];
+      bridge.onFirehoseStatus((status) => statuses.push(status.kind));
       bridge.onFirehose((paneId) => received.push(paneId));
       const [socket] = socketsTo(FIREHOSE_URL);
 
@@ -184,14 +186,19 @@ describe("webSocketBridge firehose", () => {
       expect(received).toEqual([]);
       expect(socket.readyState).toBe(3);
       expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(/^firehose stopped: /);
       expect(errors[0]).toContain(reason);
+      expect(statuses).toEqual(["closed", "open", "failed"]);
 
+      // A server that sent one unreadable frame would send another.
       clock.advance(FIRST_REOPEN_MS);
-      expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
     },
   );
 
   it("reports a close it did not ask for once, and reopens on a fresh socket", () => {
+    const statuses: string[] = [];
+    bridge.onFirehoseStatus((status) => statuses.push(status.kind));
     bridge.onFirehose(() => undefined);
 
     hub.fireClose(-1, 1011, "tmux connection lost");
@@ -201,5 +208,6 @@ describe("webSocketBridge firehose", () => {
       "firehose ended: socket closed (1011: tmux connection lost); reopening in 0.5s",
     ]);
     expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+    expect(statuses).toEqual(["closed", "open", "reopening", "open"]);
   });
 });

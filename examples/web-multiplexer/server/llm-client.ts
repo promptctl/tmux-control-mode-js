@@ -4,17 +4,17 @@
 // completion text. This is the only network call in the whole demo that leaves
 // the tmux world.
 //
-// [LAW:effects-at-boundaries] This module IS the effect — a single `fetch`.
-//   Everything around it (building the messages, parsing the reply) is pure and
-//   lives in the browser engine. The bridge holds the endpoint + key so the
-//   browser never does.
+// [LAW:effects-at-boundaries] This module IS the effect — a single `fetch`,
+//   and the read of the completion out of the endpoint's JSON. The messages
+//   are built, and the completion parsed into suggestions, by the page's pure
+//   engine. The bridge holds the endpoint + key so the browser never does.
 // [LAW:no-mode-explosion] One HTTP shape (OpenAI-compatible chat), not a
 //   per-provider matrix. The default is a local Ollama; ANY OpenAI-compatible
 //   server is reachable by setting three env vars — no code change, no variant.
 // [LAW:no-silent-failure] A non-2xx response or a reply missing the expected
 //   `choices[0].message.content` THROWS with a specific message. The bridge
-//   turns that into a `{ ok: false, error }` the UI shows; it is never
-//   smoothed into an empty-but-successful completion.
+//   turns that into a `{ ok: false, error }` the UI shows, and an empty
+//   completion into one too (`completionReply`).
 
 import type { ChatMessage } from "../shared/copilot-frame.js";
 
@@ -89,7 +89,7 @@ export async function chatCompletion(
 }
 
 /** Pull `choices[0].message.content` out of an OpenAI-compatible response
- *  body; an empty completion is none. */
+ *  body. Whether an empty one is a suggestion is `completionReply`'s call. */
 function extractContent(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const choices = (body as { choices?: unknown }).choices;
@@ -99,5 +99,5 @@ function extractContent(body: unknown): string | null {
   const message = (first as { message?: unknown }).message;
   if (typeof message !== "object" || message === null) return null;
   const content = (message as { content?: unknown }).content;
-  return typeof content === "string" && content !== "" ? content : null;
+  return typeof content === "string" ? content : null;
 }

@@ -16,7 +16,7 @@
 //
 // [LAW:effects-at-boundaries] Pure: TextEncoder / string math only, zero IO,
 //   zero Node deps. Imported by both the Node bridge server (build the seed,
-//   parse the pane param) and the browser viewer (parse the param, type the
+//   parse the pane param) and the browser viewer (parse the param, read the
 //   control frames).
 // [LAW:one-source-of-truth] This module is the authoritative shape of the
 //   mirror wire. Server and viewer both import it; neither re-declares it.
@@ -62,6 +62,73 @@ export type MirrorControlFrame =
   | MirrorViewersFrame
   | MirrorGoneFrame
   | MirrorErrorFrame;
+
+/**
+ * A text frame the viewer could not read as a control frame. Never sent: it is
+ * what the reader makes of a frame outside the vocabulary, and `message` says
+ * what was wrong with it, shown as the connection's error.
+ */
+export interface MalformedControlFrame {
+  readonly kind: "malformed";
+  readonly message: string;
+}
+
+/** What the viewer reads from one JSON text frame. */
+export type ControlFrameReading = MirrorControlFrame | MalformedControlFrame;
+
+/** How much of a malformed frame its message quotes. */
+const FRAME_EXCERPT_CHARS = 200;
+
+/**
+ * Read one JSON text frame from the bridge, on the mirror and the
+ * collaborative channel alike.
+ * [LAW:parse-dont-validate] The one reader of the control vocabulary: what it
+ *   returns is a frame of the shape its kind names, or a `malformed` reading
+ *   naming what the frame lacked.
+ * [LAW:no-silent-failure] A frame outside the vocabulary is the server
+ *   breaking the protocol, so it is read as an error the viewer shows.
+ */
+export function parseMirrorControlFrame(raw: string): ControlFrameReading {
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return malformed("not JSON", raw);
+  }
+  if (typeof json !== "object" || json === null) {
+    return malformed("not an object", raw);
+  }
+  const f = json as Record<string, unknown>;
+  switch (f.kind) {
+    case "size":
+      return isCount(f.cols) && isCount(f.rows)
+        ? { kind: "size", cols: f.cols, rows: f.rows }
+        : malformed("a size frame needs whole-number cols and rows", raw);
+    case "viewers":
+      return isCount(f.count)
+        ? { kind: "viewers", count: f.count }
+        : malformed("a viewers frame needs a whole-number count", raw);
+    case "gone":
+      return { kind: "gone" };
+    case "error":
+      return typeof f.message === "string"
+        ? { kind: "error", message: f.message }
+        : malformed("an error frame needs a message", raw);
+    default:
+      return malformed(`unknown kind ${JSON.stringify(f.kind)}`, raw);
+  }
+}
+
+function isCount(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+function malformed(problem: string, raw: string): MalformedControlFrame {
+  return {
+    kind: "malformed",
+    message: `malformed control frame from bridge (${problem}): ${raw.slice(0, FRAME_EXCERPT_CHARS)}`,
+  };
+}
 
 /** Query-parameter key naming the watched pane in the mirror connect URL. */
 export const MIRROR_PANE_PARAM = "pane";

@@ -8,15 +8,17 @@
 //     checks it against the contract main-electron.tsx hands to
 //     electronBridge with no casts.
 //
-//   window.demoIpc — demo-specific RPC for the socket picker. Strict
-//     allowlist of methods (no generic invoke escape hatch). Lives on a
+//   window.demoIpc — the demo's own RPC (`DemoIpc`): the socket picker, the
+//     firehose and the co-pilot relay. A fixed set of methods, each over its
+//     own `demo:*` channel, with no generic invoke escape hatch. Lives on a
 //     separate object so the library's bridge contract stays clean.
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
-import type {
-  AddressedEvent,
-  IpcRendererLike,
-  IpcRendererOnListener,
+import {
+  IPC,
+  type AddressedEvent,
+  type IpcRendererLike,
+  type IpcRendererOnListener,
 } from "@promptctl/tmux-control-mode-js/electron/renderer";
 import { createWrapperTracker } from "./wrapper-tracker.ts";
 import {
@@ -24,14 +26,19 @@ import {
   type ChatMessage,
   type CopilotSuggestResponse,
 } from "../shared/copilot-frame.ts";
+import {
+  DEMO_INVOKE,
+  DEMO_PUSH,
+  parseEndedReason,
+  parseFirehoseChunk,
+  parseHostConnection,
+  parseSocketNames,
+  type HostConnection,
+} from "../shared/demo-ipc-channels.ts";
+import type { DemoIpc } from "../web/demo-ipc.ts";
 
-const TMUX_CHANNELS = new Set([
-  "tmux:event",
-  "tmux:invoke",
-  "tmux:register",
-  "tmux:unregister",
-  "tmux:ack",
-]);
+// [LAW:one-source-of-truth] The library's own channel names, not a copy.
+const TMUX_CHANNELS: ReadonlySet<string> = new Set(Object.values(IPC));
 
 function assertChannel(channel: string): void {
   if (!TMUX_CHANNELS.has(channel)) {
@@ -75,62 +82,64 @@ const tmuxIpc: IpcRendererLike = {
 };
 contextBridge.exposeInMainWorld("tmuxIpc", tmuxIpc);
 
-// Demo-only RPC for the socket picker. Each method is a fixed wrapper
-// over its own ipcRenderer.invoke channel — no generic invoke surface
-// is exposed, so the renderer can't reach anything outside this list.
-contextBridge.exposeInMainWorld("demoIpc", {
-  listSockets(): Promise<readonly string[]> {
-    return ipcRenderer.invoke("demo:list-sockets") as Promise<
-      readonly string[]
-    >;
+// [LAW:parse-dont-validate] Each reply and push from main crosses a process
+//   boundary, so it is parsed here, once, into the type the page reads.
+async function hostConnection(): Promise<HostConnection> {
+  return parseHostConnection(
+    await ipcRenderer.invoke(DEMO_INVOKE.hostConnection),
+  );
+}
+
+const demoIpc = {
+  async listSockets(): Promise<readonly string[]> {
+    return parseSocketNames(await ipcRenderer.invoke(DEMO_INVOKE.listSockets));
   },
-  currentSocket(): Promise<string | null> {
-    return ipcRenderer.invoke("demo:current-socket") as Promise<string | null>;
+  hostConnection,
+  async switchSocket(name: string): Promise<void> {
+    await ipcRenderer.invoke(DEMO_INVOKE.switchSocket, name);
   },
-  switchSocket(name: string): Promise<void> {
-    return ipcRenderer.invoke("demo:switch-socket", name) as Promise<void>;
+  async startFirehose(): Promise<void> {
+    await ipcRenderer.invoke(DEMO_INVOKE.startFirehose);
   },
-  startFirehose(): Promise<void> {
-    return ipcRenderer.invoke("demo:firehose-start") as Promise<void>;
+  async stopFirehose(): Promise<void> {
+    await ipcRenderer.invoke(DEMO_INVOKE.stopFirehose);
   },
-  stopFirehose(): Promise<void> {
-    return ipcRenderer.invoke("demo:firehose-stop") as Promise<void>;
-  },
-  // The request crosses as the same text the page POSTs, and the reply is
+  // The request crosses as the bytes the page would POST, and the reply is
   // parsed as the page parses the bridge's. [LAW:single-enforcer]
   async copilotSuggest(
     messages: readonly ChatMessage[],
   ): Promise<CopilotSuggestResponse> {
     return readCopilotResponse(
       await ipcRenderer.invoke(
-        "demo:copilot-suggest",
-        JSON.stringify({ messages }),
+        DEMO_INVOKE.copilotSuggest,
+        new TextEncoder().encode(JSON.stringify({ messages })),
       ),
     );
   },
+  // Each subscription gets its own wrapper, so its disposer detaches exactly
+  // that handler, and no generic listener surface escapes.
   onFirehose(handler: (paneId: number, data: Uint8Array) => void): () => void {
-    // Fixed wrapper over one channel — no generic listener surface escapes.
-    // Each subscription gets its own wrapper so the disposer detaches exactly
-    // this handler. [LAW:single-enforcer]
     const wrapped = (
       _event: IpcRendererEvent,
-      paneId: number,
-      data: Uint8Array,
+      paneId: unknown,
+      data: unknown,
     ): void => {
-      handler(paneId, data);
+      const chunk = parseFirehoseChunk(paneId, data);
+      handler(chunk.paneId, chunk.data);
     };
-    ipcRenderer.on("demo:firehose-bytes", wrapped);
+    ipcRenderer.on(DEMO_PUSH.firehoseBytes, wrapped);
     return () => {
-      ipcRenderer.removeListener("demo:firehose-bytes", wrapped);
+      ipcRenderer.removeListener(DEMO_PUSH.firehoseBytes, wrapped);
     };
   },
   onFirehoseEnded(handler: (reason: string) => void): () => void {
-    const wrapped = (_event: IpcRendererEvent, reason: string): void => {
-      handler(reason);
+    const wrapped = (_event: IpcRendererEvent, reason: unknown): void => {
+      handler(parseEndedReason(reason));
     };
-    ipcRenderer.on("demo:firehose-ended", wrapped);
+    ipcRenderer.on(DEMO_PUSH.firehoseEnded, wrapped);
     return () => {
-      ipcRenderer.removeListener("demo:firehose-ended", wrapped);
+      ipcRenderer.removeListener(DEMO_PUSH.firehoseEnded, wrapped);
     };
   },
-});
+} satisfies DemoIpc;
+contextBridge.exposeInMainWorld("demoIpc", demoIpc);

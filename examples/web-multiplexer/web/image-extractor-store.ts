@@ -14,8 +14,9 @@
 // [LAW:dataflow-not-control-flow] Every firehose chunk is accumulated; every
 //   tick drains the accumulator through the same engine.pushBytes pipeline.
 
-import { makeAutoObservable, observable, runInAction } from "mobx";
+import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
+import { Subscription } from "./subscription.ts";
 import {
   ImageExtractEngine,
   type ExtractedImage,
@@ -30,10 +31,20 @@ export type { ExtractedImage, ImagePayload } from "./image-extract-engine.ts";
 
 export class ImageExtractorStore {
   /** The firehose subscription, held while image mode is active. */
-  private tap: (() => void) | null = null;
+  private readonly tap = new Subscription(() =>
+    this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      // The firehose chunk is a shared/transient buffer; copy before retaining.
+      chunks.push(data.slice());
+    }),
+  );
   /** True while image mode is active. */
   get active(): boolean {
-    return this.tap !== null;
+    return this.tap.active;
   }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
@@ -51,7 +62,7 @@ export class ImageExtractorStore {
       this,
       "engine" | "accum" | "bridge" | "timerHandle" | "tap"
     >(this, {
-      tap: observable.ref,
+      tap: false,
       engine: false,
       accum: false,
       bridge: false,
@@ -80,16 +91,7 @@ export class ImageExtractorStore {
 
   /** Subscribe to the firehose. Idempotent. Called on entering image mode. */
   start(): void {
-    if (this.tap !== null) return;
-    this.tap = this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      // The firehose chunk is a shared/transient buffer; copy before retaining.
-      chunks.push(data.slice());
-    });
+    this.tap.open();
   }
 
   /**
@@ -98,9 +100,7 @@ export class ImageExtractorStore {
    * repopulates live on the next `start`.
    */
   stop(): void {
-    if (this.tap === null) return;
-    this.tap();
-    this.tap = null;
+    this.tap.close();
     this.accum.clear();
     this.engine.clear();
     this.version++;

@@ -7,6 +7,7 @@
 // so no network and no tmux are touched. [LAW:behavior-not-structure]
 
 import { describe, it, expect } from "vitest";
+import { parseSuggestions } from "./copilot-engine.ts";
 import { CopilotStore } from "./copilot-store.ts";
 import type { LlmClient } from "./llm-client.ts";
 import type { TmuxBridge } from "./bridge.ts";
@@ -109,7 +110,7 @@ describe("CopilotStore.insert", () => {
       fakeLlm({ ok: true, content: "[]" }),
     );
     store.selectPane(42);
-    store.insert({ command: "ls -la", reason: "" });
+    store.insert(parseSuggestions('[{"command": "ls -la"}]')[0]);
 
     expect(sent).toEqual([{ target: "%42", keys: "ls -la" }]);
     expect(sent[0].keys).not.toContain("\r");
@@ -121,7 +122,7 @@ describe("CopilotStore.insert", () => {
       recordingBridge(sent),
       fakeLlm({ ok: true, content: "[]" }),
     );
-    store.insert({ command: "rm -rf /", reason: "" });
+    store.insert(parseSuggestions('[{"command": "rm -rf /"}]')[0]);
     expect(sent).toHaveLength(0);
   });
 });

@@ -10,6 +10,9 @@ import type {
   ChatMessage,
   CopilotSuggestResponse,
 } from "../shared/copilot-frame.ts";
+import type { HostConnection } from "../shared/demo-ipc-channels.ts";
+
+export type { HostConnection } from "../shared/demo-ipc-channels.ts";
 
 export interface DemoIpc {
   /**
@@ -19,13 +22,18 @@ export interface DemoIpc {
    */
   listSockets(): Promise<readonly string[]>;
 
-  /** The socket the main process currently has its TmuxClient bound to. */
-  currentSocket(): Promise<string | null>;
+  /**
+   * The main process's tmux connection: the socket it is on, and whether a
+   * client is attached there now or why not.
+   */
+  hostConnection(): Promise<HostConnection>;
 
   /**
    * Detach from the current socket and re-attach the demo's TmuxClient
-   * to the named one. Resolves once the new bridge is installed. Throws
-   * if the name is empty.
+   * to the named one. Resolves once the new bridge is installed. Rejects,
+   * leaving main disconnected, when the attach fails; rejects with nothing
+   * torn down when the name is not a socket file name, its server is not
+   * alive, or another attach is in flight.
    */
   switchSocket(name: string): Promise<void>;
 
@@ -47,8 +55,9 @@ export interface DemoIpc {
 
   /**
    * Subscribe to the main process ending the taps without being asked: its
-   * tmux connection ended, or a socket switch replaced it. The Electron
-   * analogue of the server closing `/firehose-ws`. Returns a disposer.
+   * tmux connection ended, or a socket switch settled (attached to the new
+   * socket, or failed to). The Electron analogue of the server closing
+   * `/firehose-ws`. Returns a disposer.
    */
   onFirehoseEnded(handler: (reason: string) => void): () => void;
 

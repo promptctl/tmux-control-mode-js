@@ -16,6 +16,7 @@ import {
   type ChatMessage,
   type CopilotSuggestResponse,
 } from "../shared/copilot-frame.ts";
+import { describeError } from "../shared/describe-error.ts";
 import type { DemoIpc } from "./demo-ipc.ts";
 
 export interface LlmClient {
@@ -31,7 +32,8 @@ const BRIDGE_DEADLINE_MS = LLM_DEADLINE_MS + 5_000;
  * The production transport: POST the messages to the bridge, which holds the
  * endpoint + key and performs the actual LLM call. The bridge's typed reply
  * is read on any status; a transport failure (offline, proxy down, no reply
- * in time, a body that is not one) is mapped to `{ ok: false }`.
+ * in time) and a body that is not JSON are each mapped to `{ ok: false }`
+ * naming what happened.
  */
 export class HttpLlmClient implements LlmClient {
   constructor(private readonly path: string = COPILOT_PATH) {}
@@ -46,17 +48,33 @@ export class HttpLlmClient implements LlmClient {
         body: JSON.stringify({ messages }),
         signal: AbortSignal.timeout(BRIDGE_DEADLINE_MS),
       });
-      const body: unknown = await res.json().catch(() => undefined);
-      return body === undefined
-        ? { ok: false, error: `bridge returned HTTP ${res.status}` }
-        : readCopilotResponse(body);
+      return readBridgeReply(res.status, await res.text());
     } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : "request failed",
-      };
+      // The deadline's abort lands here, during the request or its body.
+      return { ok: false, error: describeError(err) };
     }
   }
+}
+
+/** How much of a body that is not JSON the error shows. */
+const BODY_EXCERPT_CHARS = 200;
+
+/**
+ * The bridge's reply, from its body's text.
+ * [LAW:parse-dont-validate] The text is parsed here, once; what it parses to
+ * is read by `readCopilotResponse`, on both carriers.
+ */
+function readBridgeReply(status: number, text: string): CopilotSuggestResponse {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      error: `the bridge's HTTP ${status} reply is not JSON: ${JSON.stringify(text.slice(0, BODY_EXCERPT_CHARS))}`,
+    };
+  }
+  return readCopilotResponse(body);
 }
 
 /**
@@ -69,7 +87,7 @@ export class IpcLlmClient implements LlmClient {
   complete(messages: readonly ChatMessage[]): Promise<CopilotSuggestResponse> {
     return this.ipc.copilotSuggest(messages).catch((err: unknown) => ({
       ok: false,
-      error: err instanceof Error ? err.message : "request failed",
+      error: describeError(err),
     }));
   }
 }

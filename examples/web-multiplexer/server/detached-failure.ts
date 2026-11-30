@@ -15,10 +15,11 @@
 //   library's connection-gone predicate, not by assumption.
 
 import { isConnectionGone } from "@promptctl/tmux-control-mode-js";
+import { describeError } from "../shared/describe-error.js";
 
 /** Report the failure of a command nobody awaits; `what` names the work. */
 export function reportDetachedFailure(what: string, err: unknown): void {
   if (isConnectionGone(err)) return;
-  const detail = err instanceof Error ? err.message : String(err);
+  const detail = describeError(err);
   console.warn(`${what} failed: ${detail}`);
 }

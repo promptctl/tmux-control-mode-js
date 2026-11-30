@@ -23,6 +23,8 @@
 //   LM Studio, vLLM) is reachable by configuring the bridge, not by adding a
 //   variant here.
 
+import { describeError } from "./describe-error.js";
+
 /** The HTTP path the browser POSTs a suggestion request to (proxied to the bridge). */
 export const COPILOT_PATH = "/copilot/suggest";
 
@@ -64,10 +66,17 @@ export const COPILOT_MAX_REQUEST_BYTES = 64 * 1024;
 /** Why the relay answered a request without asking the LLM. */
 export type CopilotRefusal = "too-large" | "malformed";
 
+/** A request the relay answered without asking the LLM, and what was wrong. */
+export interface RefusedCopilotRequest {
+  readonly kind: "refused";
+  readonly refusal: CopilotRefusal;
+  readonly detail: string;
+}
+
 /** A request body as the relay reads it: chat messages, or its refusal. */
 export type ParsedCopilotRequest =
   | { readonly kind: "request"; readonly request: CopilotSuggestRequest }
-  | { readonly kind: "refused"; readonly refusal: CopilotRefusal };
+  | RefusedCopilotRequest;
 
 // [LAW:one-source-of-truth] Each refusal reads the same on every carrier.
 const REFUSAL_TEXT: Record<CopilotRefusal, string> = {
@@ -77,62 +86,99 @@ const REFUSAL_TEXT: Record<CopilotRefusal, string> = {
 
 /** The reply to a refused request. */
 export function refusalResponse(
-  refusal: CopilotRefusal,
+  refused: RefusedCopilotRequest,
 ): CopilotSuggestResponse {
-  return { ok: false, error: REFUSAL_TEXT[refusal] };
+  return {
+    ok: false,
+    error: `${REFUSAL_TEXT[refused.refusal]}: ${refused.detail}`,
+  };
 }
 
 /**
- * Parse an untrusted request body, as text, into chat messages or a refusal.
- * [LAW:single-enforcer] the relay's ONE trust boundary for copilot input, on
- * either carrier — a non-conforming body is refused here, never read past.
+ * Parse an untrusted request body, the UTF-8 bytes of its JSON, into chat
+ * messages or a refusal. Both carriers hand over bytes: the HTTP route the
+ * body it read, Electron's IPC handler the payload the page sent.
+ * [LAW:single-enforcer] the relay's ONE trust boundary for copilot input, the
+ * size limit included — a non-conforming body is refused here, never read past.
  */
-export function parseCopilotRequest(text: string): ParsedCopilotRequest {
-  if (new TextEncoder().encode(text).length > COPILOT_MAX_REQUEST_BYTES) {
-    return { kind: "refused", refusal: "too-large" };
+export function parseCopilotRequest(body: unknown): ParsedCopilotRequest {
+  if (!(body instanceof Uint8Array)) {
+    return malformed(`expected the request's bytes, got ${typeof body}`);
   }
-  let body: unknown;
+  if (body.length > COPILOT_MAX_REQUEST_BYTES) {
+    return {
+      kind: "refused",
+      refusal: "too-large",
+      detail: `over the ${COPILOT_MAX_REQUEST_BYTES}-byte limit`,
+    };
+  }
+  let text: string;
   try {
-    body = JSON.parse(text);
+    text = UTF8.decode(body);
   } catch {
-    return MALFORMED;
+    return malformed("the body is not UTF-8");
   }
-  if (typeof body !== "object" || body === null) return MALFORMED;
-  const messages = (body as { messages?: unknown }).messages;
-  if (!Array.isArray(messages) || messages.length === 0) return MALFORMED;
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (err) {
+    return malformed(`the body is not JSON: ${describeError(err)}`);
+  }
+  if (typeof json !== "object" || json === null) {
+    return malformed("the body is not a JSON object");
+  }
+  const messages = (json as { messages?: unknown }).messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return malformed("`messages` is not a non-empty array");
+  }
   const validated: ChatMessage[] = [];
-  for (const m of messages) {
-    if (typeof m !== "object" || m === null) return MALFORMED;
+  for (const [i, m] of messages.entries()) {
+    if (typeof m !== "object" || m === null) {
+      return malformed(`message ${i} is not an object`);
+    }
     const role = (m as { role?: unknown }).role;
     const content = (m as { content?: unknown }).content;
     if (role !== "system" && role !== "user" && role !== "assistant") {
-      return MALFORMED;
+      return malformed(`message ${i} has no system, user or assistant role`);
     }
-    if (typeof content !== "string") return MALFORMED;
+    if (typeof content !== "string") {
+      return malformed(`message ${i} has no text content`);
+    }
     validated.push({ role, content });
   }
   return { kind: "request", request: { messages: validated } };
 }
 
-const MALFORMED: ParsedCopilotRequest = {
-  kind: "refused",
-  refusal: "malformed",
-};
+// `fatal`: bytes that are not UTF-8 are a malformed request, not text with
+// replacement characters in it.
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+function malformed(detail: string): RefusedCopilotRequest {
+  return { kind: "refused", refusal: "malformed", detail };
+}
+
+/**
+ * The reply carrying an LLM's completion.
+ * [LAW:single-enforcer] The one rule for what a completion must be, for the
+ * relay that builds replies and the page that reads them: an empty one is no
+ * suggestion, so it is the failure it is.
+ */
+export function completionReply(content: string): CopilotSuggestResponse {
+  return content === ""
+    ? { ok: false, error: "the LLM returned an empty completion" }
+    : { ok: true, content };
+}
 
 /**
  * Parse the relay's reply, as the page receives it over either carrier.
- * [LAW:parse-dont-validate] An `ok` reply with no completion is not a
- * suggestion, so it reads as the failure it is.
+ * [LAW:parse-dont-validate] A completion is read by `completionReply`, the
+ * rule the relay built it by.
  */
 export function readCopilotResponse(body: unknown): CopilotSuggestResponse {
   if (typeof body !== "object" || body === null) return MALFORMED_REPLY;
   const rec = body as Record<string, unknown>;
-  if (
-    rec.ok === true &&
-    typeof rec.content === "string" &&
-    rec.content !== ""
-  ) {
-    return { ok: true, content: rec.content };
+  if (rec.ok === true && typeof rec.content === "string") {
+    return completionReply(rec.content);
   }
   if (rec.ok === false && typeof rec.error === "string") {
     return { ok: false, error: rec.error };

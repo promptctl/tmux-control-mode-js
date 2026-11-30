@@ -68,10 +68,10 @@ export type WireEntry =
   | {
       readonly dir: "in-response";
       readonly ts: number;
-      readonly id: string;
+      // [LAW:one-source-of-truth] The call it answers names it: `call.id`.
+      readonly call: BridgeCall;
       readonly response: CommandResponse;
       readonly latencyMs: number;
-      readonly call: BridgeCall;
     }
   | {
       readonly dir: "in-error";
@@ -93,6 +93,25 @@ export type WireHandler = (entry: WireEntry) => void;
  * attached `%output`. See `onFirehose`.
  */
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
+
+/**
+ * Where the firehose stands. `closed`: nothing subscribes to it. `open`: a tap
+ * is open. `reopening`: the tap ended for `reason`, and the next opens after
+ * `waitMs`; `attempt` counts the ends since a byte last arrived. `failed`: a
+ * tap broke the firehose protocol, and none opens again while it is wanted.
+ */
+export type FirehoseStatus =
+  | { readonly kind: "closed" }
+  | { readonly kind: "open" }
+  | {
+      readonly kind: "reopening";
+      readonly attempt: number;
+      readonly reason: string;
+      readonly waitMs: number;
+    }
+  | { readonly kind: "failed"; readonly reason: string };
+
+export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
 
 /**
  * Transport-agnostic bridge surface consumed by every renderer module.
@@ -146,4 +165,11 @@ export interface TmuxBridge extends ClientSizeSurface {
    * without being asked reopen while still wanted (./firehose-feed.ts).
    */
   onFirehose(handler: FirehoseHandler): () => void;
+
+  /**
+   * Where the firehose stands now, then each move it makes: every end of a
+   * tap is one, so a consumer that must know its bytes have a gap hears it
+   * here. Subscribing does not open the firehose.
+   */
+  onFirehoseStatus(handler: FirehoseStatusHandler): () => void;
 }

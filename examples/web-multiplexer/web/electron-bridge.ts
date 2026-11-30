@@ -6,6 +6,7 @@ import {
   createRendererBridge,
   type IpcRendererLike,
 } from "@promptctl/tmux-control-mode-js/electron/renderer";
+import { describeError } from "../shared/describe-error.ts";
 import type { DemoIpc } from "./demo-ipc.ts";
 import type { FirehoseTapEvents, OpenFirehose } from "./firehose-feed.ts";
 import { LibraryBridge, type LibraryBridgeOptions } from "./library-bridge.ts";
@@ -37,23 +38,24 @@ export function electronBridge(
 export function ipcFirehose(demoIpc: DemoIpc): OpenFirehose {
   return (events: FirehoseTapEvents) => {
     const offBytes = demoIpc.onFirehose(events.bytes);
-    const offEnded = demoIpc.onFirehoseEnded(events.ended);
-    // A start main refuses opened nothing: the tap has ended.
+    const offEnded = demoIpc.onFirehoseEnded((reason) =>
+      events.ended({ kind: "lost", reason }),
+    );
+    // A start main refuses opened nothing: the tap has ended, and a later
+    // start may find a tmux client this one did not.
     demoIpc
       .startFirehose()
-      .catch((err: unknown) => events.ended(describe(err)));
+      .catch((err: unknown) =>
+        events.ended({ kind: "lost", reason: describeError(err) }),
+      );
     return {
       close: () => {
         offBytes();
         offEnded();
         demoIpc
           .stopFirehose()
-          .catch((err: unknown) => events.failed(describe(err)));
+          .catch((err: unknown) => events.failed(describeError(err)));
       },
     };
   };
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

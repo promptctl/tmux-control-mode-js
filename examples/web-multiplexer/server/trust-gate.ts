@@ -36,19 +36,37 @@ export type Route = "tmux" | "firehose" | "mirror" | "collab";
 /** A plain HTTP route. */
 export type HttpRoute = "copilot";
 
-// [LAW:one-source-of-truth] The one table from URL path to route, for each
-// kind of request the bridge serves.
-const UPGRADE_ROUTES: ReadonlyMap<string, Route> = new Map([
-  [TMUX_WS_PATH, "tmux"],
-  [FIREHOSE_WS_PATH, "firehose"],
-  [MIRROR_WS_PATH, "mirror"],
-  [COLLAB_WS_PATH, "collab"],
-]);
+// [LAW:one-source-of-truth] The one table from route to URL path, for each
+// kind of request the bridge serves. [LAW:types-are-the-program] Keyed by
+// route, so a route without a path does not compile.
+const UPGRADE_PATHS: Record<Route, string> = {
+  tmux: TMUX_WS_PATH,
+  firehose: FIREHOSE_WS_PATH,
+  mirror: MIRROR_WS_PATH,
+  collab: COLLAB_WS_PATH,
+};
 
-const HTTP_ROUTES: ReadonlyMap<
-  string,
-  { readonly method: string; readonly route: HttpRoute }
-> = new Map([[COPILOT_PATH, { method: "POST", route: "copilot" }]]);
+interface HttpEndpoint {
+  readonly path: string;
+  readonly method: string;
+}
+
+const HTTP_ENDPOINTS: Record<HttpRoute, HttpEndpoint> = {
+  copilot: { path: COPILOT_PATH, method: "POST" },
+};
+
+/** `table` read the other way: the route each path names. */
+function byPath<R extends string, V>(
+  table: Record<R, V>,
+  pathOfEntry: (value: V) => string,
+): ReadonlyMap<string, R> {
+  // `Object.keys` loses the key type; every key of a `Record<R, V>` is an R.
+  const routes = Object.keys(table) as R[];
+  return new Map(routes.map((route) => [pathOfEntry(table[route]), route]));
+}
+
+const UPGRADE_ROUTES = byPath(UPGRADE_PATHS, (path) => path);
+const HTTP_ROUTES = byPath(HTTP_ENDPOINTS, (endpoint) => endpoint.path);
 
 export interface GateRequest {
   readonly method?: string;
@@ -56,25 +74,39 @@ export interface GateRequest {
   readonly headers: IncomingHttpHeaders;
 }
 
-export type Refusal =
-  | {
-      readonly kind: "refused";
-      readonly status: 403 | 404;
-      readonly reason: string;
-    }
-  | {
-      readonly kind: "refused";
-      readonly status: 405;
-      readonly reason: string;
-      /** The method the path takes, for the `Allow` header. */
-      readonly allow: string;
-    };
+interface Forbidden {
+  readonly kind: "refused";
+  readonly status: 403;
+  readonly reason: string;
+}
 
-export type Admission<R> =
+interface NotFound {
+  readonly kind: "refused";
+  readonly status: 404;
+  readonly reason: string;
+}
+
+interface WrongMethod {
+  readonly kind: "refused";
+  readonly status: 405;
+  readonly reason: string;
+  /** The method the path takes, for the `Allow` header. */
+  readonly allow: string;
+}
+
+/** Why an upgrade was refused: an upgrade has no method to get wrong. */
+export type UpgradeRefusal = Forbidden | NotFound;
+
+/** Why an HTTP request was refused. */
+export type HttpRefusal = Forbidden | NotFound | WrongMethod;
+
+export type Admission<R, F> =
   | { readonly kind: "admitted"; readonly route: R }
-  | Refusal;
+  | F;
 
-export function admitUpgrade(req: GateRequest): Admission<Route> {
+export function admitUpgrade(
+  req: GateRequest,
+): Admission<Route, UpgradeRefusal> {
   const foreign = foreignOrigin(req);
   if (foreign !== undefined) return foreign;
   const path = pathOf(req);
@@ -84,32 +116,33 @@ export function admitUpgrade(req: GateRequest): Admission<Route> {
     : { kind: "admitted", route };
 }
 
-export function admitHttp(req: GateRequest): Admission<HttpRoute> {
+export function admitHttp(req: GateRequest): Admission<HttpRoute, HttpRefusal> {
   const foreign = foreignOrigin(req);
   if (foreign !== undefined) return foreign;
   const path = pathOf(req);
-  const entry = HTTP_ROUTES.get(path);
-  if (entry === undefined) {
+  const route = HTTP_ROUTES.get(path);
+  if (route === undefined) {
     return { kind: "refused", status: 404, reason: `no HTTP route ${path}` };
   }
+  const { method } = HTTP_ENDPOINTS[route];
   // [LAW:types-are-the-program] A 405 carries the method its path takes, so
   //   the reply's `Allow` header cannot be left out.
-  if (req.method !== entry.method) {
+  if (req.method !== method) {
     return {
       kind: "refused",
       status: 405,
-      reason: `${path} takes ${entry.method}, not ${req.method ?? "(none)"}`,
-      allow: entry.method,
+      reason: `${path} takes ${method}, not ${req.method ?? "(none)"}`,
+      allow: method,
     };
   }
-  return { kind: "admitted", route: entry.route };
+  return { kind: "admitted", route };
 }
 
 // [LAW:single-enforcer] The one origin rule, for upgrades and HTTP alike.
 // A missing Origin is refused too: everything that legitimately reaches the
 // bridge is the demo page, and a browser always sends Origin on an upgrade and
 // on a cross-origin POST.
-function foreignOrigin(req: GateRequest): Refusal | undefined {
+function foreignOrigin(req: GateRequest): Forbidden | undefined {
   const origin = req.headers.origin;
   return origin !== undefined && WEB_ORIGINS.includes(origin)
     ? undefined

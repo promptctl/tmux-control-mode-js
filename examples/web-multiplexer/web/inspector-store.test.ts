@@ -114,3 +114,44 @@ describe("InspectorStore search", () => {
     expect(store.visibleEntries.map((e) => e.wire.dir)).toEqual(["in-event"]);
   });
 });
+
+describe("InspectorStore pause", () => {
+  const call = { kind: "execute", id: "e1", command: "list-panes" } as const;
+  const response = {
+    commandNumber: 1,
+    timestamp: 0,
+    output: [],
+    success: true,
+  };
+
+  it("freezes what it shows, and still links a reply to a call made while paused", () => {
+    const { store, emit } = inspector();
+    emit({ dir: "in-event", ts: 0, event: { type: "sessions-changed" } });
+
+    store.togglePause();
+    emit({ dir: "out", ts: 1, call });
+    expect(store.entries.map((e) => e.wire.dir)).toEqual(["in-event"]);
+
+    store.togglePause();
+    emit({ dir: "in-response", ts: 5, call, response, latencyMs: 4 });
+
+    const [, request, reply] = store.entries;
+    expect(store.entries.map((e) => e.wire.dir)).toEqual([
+      "in-event",
+      "out",
+      "in-response",
+    ]);
+    expect(request).toMatchObject({ responseEntryId: reply.id, latencyMs: 4 });
+  });
+
+  it("empties what it shows on clear while paused", () => {
+    const { store, emit } = inspector();
+    emit({ dir: "in-event", ts: 0, event: { type: "sessions-changed" } });
+    store.togglePause();
+
+    store.clear();
+
+    expect(store.paused).toBe(true);
+    expect(store.entries).toEqual([]);
+  });
+});

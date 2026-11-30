@@ -24,8 +24,11 @@
 //   case. "Frozen" is a value that gates whether the ticker rebuilds, not a
 //   second code path.
 
-import { makeAutoObservable, observable, runInAction } from "mobx";
+import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
+import { now, queryPaneGeometry } from "./recording-capture.ts";
+import { Subscription } from "./subscription.ts";
+import { describeError } from "../shared/describe-error.ts";
 import {
   emulate,
   type AttributionGrid,
@@ -63,23 +66,15 @@ interface PaneBuf {
   trimmed: boolean;
 }
 
-function now(): number {
-  return performance.now();
-}
-
-function parseGeometry(line: string | undefined): GridSize | null {
-  if (line === undefined) return null;
-  const m = /^(\d+);(\d+)/.exec(line.trim());
-  if (m === null) return null;
-  const cols = Number(m[1]);
-  const rows = Number(m[2]);
-  if (cols <= 0 || rows <= 0) return null;
-  return { cols, rows };
-}
-
 export class ByteAttributionStore {
-  /** The firehose subscription, held while attribution mode is active. */
-  private tap: (() => void) | null = null;
+  /** The firehose subscription, held while attribution mode is active. Its
+   *  opening starts the capture clock. */
+  private readonly tap = new Subscription(() => {
+    this.captureStartedAt = now();
+    return this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
+  });
   /** Which pane the attribution grid reconstructs. */
   selectedPaneId: number | null = null;
   /** When frozen, the grid holds still so cells can be hovered steadily. */
@@ -113,7 +108,7 @@ export class ByteAttributionStore {
       | "ticker"
       | "tap"
     >(this, {
-      tap: observable.ref,
+      tap: false,
       bridge: false,
       perPane: false,
       chunkById: false,
@@ -125,7 +120,6 @@ export class ByteAttributionStore {
       ticker: false,
     });
 
-    this.captureStartedAt = now();
     this.ticker = setInterval(() => this.tick(), REBUILD_INTERVAL_MS);
   }
 
@@ -136,7 +130,7 @@ export class ByteAttributionStore {
 
   /** True while attribution mode is active. */
   get active(): boolean {
-    return this.tap !== null;
+    return this.tap.active;
   }
 
   // -------------------------------------------------------------------------
@@ -145,18 +139,12 @@ export class ByteAttributionStore {
 
   /** Subscribe to the firehose and start the capture clock. Idempotent. */
   start(): void {
-    if (this.tap !== null) return;
-    this.captureStartedAt = now();
-    this.tap = this.bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
+    this.tap.open();
   }
 
   /** Unsubscribe — idle panes shouldn't pay the pipe-pane cost. */
   stop(): void {
-    if (this.tap === null) return;
-    this.tap();
-    this.tap = null;
+    this.tap.close();
   }
 
   // -------------------------------------------------------------------------
@@ -203,25 +191,22 @@ export class ByteAttributionStore {
   /**
    * Query a pane's geometry once so the grid is sized faithfully. Best-effort: a
    * pane that vanishes before the reply keeps the default size.
-   * [LAW:no-silent-failure] a failed query is logged, not silently mis-sized.
+   * [LAW:no-silent-failure] a failed query, or a reply that is not a size, is
+   * logged, not silently mis-sized.
    */
   private requestGeometry(paneId: number): void {
     if (this.geometryRequested.has(paneId)) return;
     this.geometryRequested.add(paneId);
-    void this.bridge
-      .execute(
-        `display-message -p -t %${paneId} '#{pane_width};#{pane_height}'`,
-      )
-      .then((r) => {
-        const geo = parseGeometry(r.output[0]);
-        if (geo !== null) {
-          this.geometry.set(paneId, geo);
-          if (paneId === this.selectedPaneId) this.dirty = true;
-        }
-      })
-      .catch((err: unknown) =>
-        console.warn(`attribution: geometry query for %${paneId} failed`, err),
-      );
+    void queryPaneGeometry(this.bridge, paneId).then(
+      (geo) => {
+        this.geometry.set(paneId, geo);
+        if (paneId === this.selectedPaneId) this.dirty = true;
+      },
+      (err: unknown) =>
+        console.warn(
+          `attribution: the size of %${paneId} is unknown: ${describeError(err)}`,
+        ),
+    );
   }
 
   private refreshPaneList(): void {

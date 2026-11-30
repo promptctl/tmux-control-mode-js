@@ -20,9 +20,10 @@
 //   its `\n`, an explicit event. A silent pane is simply not redrained — the
 //   tick only DRAINS, it never finalizes.
 
-import { makeAutoObservable, observable, runInAction } from "mobx";
+import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
+import { Subscription } from "./subscription.ts";
 import { ReaderEngine, reflow, type ReaderSegment } from "./reader-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -38,10 +39,19 @@ export type { ReaderSegment } from "./reader-engine.ts";
 
 export class ReaderStore {
   /** The firehose subscription, held while reader mode is active. */
-  private tap: (() => void) | null = null;
+  private readonly tap = new Subscription(() =>
+    this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(bytesToLatin1(data));
+    }),
+  );
   /** True while reader mode is active. */
   get active(): boolean {
-    return this.tap !== null;
+    return this.tap.active;
   }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
@@ -63,7 +73,7 @@ export class ReaderStore {
       this,
       "engine" | "accum" | "bridge" | "timerHandle" | "tap"
     >(this, {
-      tap: observable.ref,
+      tap: false,
       engine: false,
       accum: false,
       bridge: false,
@@ -92,15 +102,7 @@ export class ReaderStore {
 
   /** Subscribe to the firehose. Idempotent. Called on entering reader mode. */
   start(): void {
-    if (this.tap !== null) return;
-    this.tap = this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    });
+    this.tap.open();
   }
 
   /**
@@ -109,9 +111,7 @@ export class ReaderStore {
    * live on the next `start`.
    */
   stop(): void {
-    if (this.tap === null) return;
-    this.tap();
-    this.tap = null;
+    this.tap.close();
     this.accum.clear();
     this.engine.clear();
     this.selectedPaneId = null;
@@ -168,25 +168,22 @@ export class ReaderStore {
   }
 
   /**
-   * The pane actually being read: the explicit selection if it is still tapped,
-   * otherwise the first tapped pane. [LAW:no-defensive-null-guards] absence (no
-   * panes yet, or a selection that aged out) is a represented `null`, handled by
-   * the empty-segment case — not a guard that silently skips work.
+   * The pane being read: the selection, or else the first pane tapped. A
+   * tapped pane stays until the text is cleared, which clears the selection
+   * with it, so the pane being read never changes under the reader. Null until
+   * a pane has produced bytes.
    */
   get activePaneId(): number | null {
     void this.version;
-    const ids = this.engine.tappedPaneIds;
-    if (this.selectedPaneId !== null && ids.includes(this.selectedPaneId)) {
-      return this.selectedPaneId;
-    }
-    return ids.length > 0 ? ids[0] : null;
+    return this.selectedPaneId ?? this.engine.tappedPaneIds[0] ?? null;
   }
 
-  /** Stripped logical-line count for the pane being read. */
-  get activeLineCount(): number {
+  /** Stripped logical-line count for the pane being read; null while no pane
+   *  is being read. */
+  get activeLineCount(): number | null {
     void this.version;
     const id = this.activePaneId;
-    return id === null ? 0 : this.engine.lineCountFor(id);
+    return id === null ? null : this.engine.lineCountFor(id);
   }
 
   /** The reflowed prose for the pane being read, at the current page width. */

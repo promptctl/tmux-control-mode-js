@@ -46,10 +46,15 @@ if (demoIpc === null) {
     "Electron entry: window.demoIpc is missing — preload did not expose it",
   );
 }
-const root = pageRoot(electronBridge(window.tmuxIpc, demoIpc));
+// [LAW:single-enforcer] One bridge and one set of page stores per page load,
+// as the web entry builds them.
+const root = pageRoot(
+  electronBridge(window.tmuxIpc, demoIpc),
+  new IpcLlmClient(demoIpc),
+);
 
 mountRoot(
   <MantineProvider theme={theme} defaultColorScheme="dark">
-    <App root={root} llm={new IpcLlmClient(demoIpc)} />
+    <App root={root} />
   </MantineProvider>,
 );

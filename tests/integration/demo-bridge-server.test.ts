@@ -34,8 +34,9 @@ import { COLLAB_WS_PATH } from "../../examples/web-multiplexer/shared/collab-fra
 import {
   COPILOT_MAX_REQUEST_BYTES,
   COPILOT_PATH,
-  refusalResponse,
 } from "../../examples/web-multiplexer/shared/copilot-frame.js";
+import type { CompleteChat } from "../../examples/web-multiplexer/server/copilot.js";
+import { deferred } from "../../examples/web-multiplexer/web/test-utils.js";
 import { waitForState } from "../helpers/integration.js";
 import { PAGE_RECONNECT } from "../../examples/web-multiplexer/web/ws-bridge.ts";
 
@@ -76,7 +77,10 @@ const NOT_ATTACHED = "no sessions";
  * startup reply the way `spawnTmux` sees it: after the client is handed over,
  * `%exit` with tmux's reason, then the transport's close.
  */
-async function startRig(attached = true): Promise<Rig> {
+async function startRig(
+  attached = true,
+  complete: CompleteChat = () => Promise.resolve("ok"),
+): Promise<Rig> {
   let spawned = 0;
   let llmCalls = 0;
   const bridge = startBridge({
@@ -98,9 +102,9 @@ async function startRig(attached = true): Promise<Rig> {
       start: () => Promise.resolve(),
       stop: () => undefined,
     }),
-    complete: () => {
+    complete: (messages, signal) => {
       llmCalls += 1;
-      return Promise.resolve("ok");
+      return complete(messages, signal);
     },
   });
   const { port } = await bridge.listening;
@@ -317,7 +321,10 @@ describe("the demo bridge server", () => {
     );
     expect([reply.status, JSON.parse(reply.body)]).toEqual([
       413,
-      refusalResponse("too-large"),
+      {
+        ok: false,
+        error: `copilot request too large: over the ${COPILOT_MAX_REQUEST_BYTES}-byte limit`,
+      },
     ]);
     expect(rig.llmCalls()).toBe(0);
   });
@@ -327,7 +334,12 @@ describe("the demo bridge server", () => {
     const reply = await post(rig.port, PAGE, Buffer.from("{not json"));
     expect([reply.status, JSON.parse(reply.body)]).toEqual([
       400,
-      refusalResponse("malformed"),
+      {
+        ok: false,
+        error: expect.stringMatching(
+          /^malformed copilot request: the body is not JSON: /,
+        ) as unknown,
+      },
     ]);
     expect(rig.llmCalls()).toBe(0);
   });
@@ -351,6 +363,22 @@ describe("the demo bridge server", () => {
       body: JSON.stringify({ ok: true, content: "ok" }),
     });
     expect(rig.llmCalls()).toBe(1);
+  });
+
+  it("closes once however many callers ask, without waiting on an LLM that has not answered", async () => {
+    const asked = deferred<undefined>();
+    const rig = await startRig(true, () => {
+      asked.resolve(undefined);
+      return new Promise<string>(() => undefined);
+    });
+    const reply = post(rig.port, PAGE, Buffer.from(MESSAGES));
+    await asked.promise;
+
+    const closing = rig.bridge.close();
+    expect(rig.bridge.close()).toBe(closing);
+    await closing;
+    // The request's socket went with the server.
+    await expect(reply).rejects.toThrow();
   });
 });
 

@@ -15,7 +15,6 @@
 // [LAW:one-way-deps] Browser-safe core only — the `/browser` subpath carries
 // no Node transport coupling (see pane-stream-bridge.ts).
 import {
-  DeliveryQueue,
   TmuxCommandError,
   isTmuxMessage,
   serverScope,
@@ -36,15 +35,23 @@ import type {
   ErrorHandler,
   EventHandler,
   FirehoseHandler,
+  FirehoseStatusHandler,
   PaneOutputHandler,
   StateHandler,
   TmuxBridge,
   WireEntry,
   WireHandler,
 } from "./bridge.ts";
-import { notifyEach, subscribe } from "./fan-out.ts";
+import {
+  StateChannel,
+  notifyEach,
+  subscribe,
+  type Subscriber,
+  type Subscribers,
+} from "./fan-out.ts";
 import { FirehoseFeed, type OpenFirehose } from "./firehose-feed.ts";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.ts";
+import { describeError } from "../shared/describe-error.ts";
 
 /** What both library connections offer the page. */
 export interface BridgeConnection extends TmuxConnection, ClientSizeSurface {
@@ -91,14 +98,14 @@ const NOT_YET_CONNECTED: ConnectionState = { status: "connecting" };
 const DISPOSED: ConnectionState = { status: "closed", reason: "disposed" };
 
 // [LAW:types-are-the-program] A connection and its byte sink exist together
-//   or not at all; with no connection, the state is the bridge's own.
-type Link =
-  | { readonly kind: "none"; readonly state: ConnectionState }
-  | {
-      readonly kind: "open";
-      readonly connection: BridgeConnection;
-      readonly detachBytes: () => void;
-    };
+//   or not at all.
+interface OpenLink {
+  readonly kind: "open";
+  readonly connection: BridgeConnection;
+  readonly detachBytes: () => void;
+}
+
+type Link = { readonly kind: "none" } | OpenLink;
 
 /** A fact the connection reports beside tmux's own messages and its state. */
 type ConnectionFact = Exclude<
@@ -107,19 +114,17 @@ type ConnectionFact = Exclude<
 >;
 
 export class LibraryBridge implements TmuxBridge {
-  private link: Link = { kind: "none", state: NOT_YET_CONNECTED };
+  private link: Link = { kind: "none" };
   private nextId = 0;
-  private readonly eventHandlers = new Set<EventHandler>();
-  private readonly paneOutputHandlers = new Set<PaneOutputHandler>();
-  private readonly errorHandlers = new Set<ErrorHandler>();
-  private readonly stateHandlers = new Set<StateHandler>();
-  private readonly wireHandlers = new Set<WireHandler>();
+  private readonly eventHandlers: Subscribers<EventHandler> = new Set();
+  private readonly paneOutputHandlers: Subscribers<PaneOutputHandler> =
+    new Set();
+  private readonly errorHandlers: Subscribers<ErrorHandler> = new Set();
+  private readonly wireHandlers: Subscribers<WireHandler> = new Set();
   private readonly firehose: FirehoseFeed;
-  // [LAW:no-ambient-temporal-coupling] State handlers hear transitions in the
-  //   order they were made, each after the one before has reached them all:
-  //   a handler that reconnects on `closed` queues its `connecting` behind
-  //   the `closed` the handlers after it have yet to hear.
-  private readonly stateDelivery = new DeliveryQueue();
+  // A handler that reconnects on `closed` queues its `connecting` behind the
+  //   `closed` the handlers after it have yet to hear.
+  private readonly states: StateChannel<ConnectionState>;
   private readonly clock: Clock;
   private readonly onObserverError: (err: unknown) => void;
 
@@ -131,6 +136,7 @@ export class LibraryBridge implements TmuxBridge {
     this.onObserverError =
       options.onObserverError ??
       ((err) => console.error("[bridge] a handler threw:", err));
+    this.states = new StateChannel(NOT_YET_CONNECTED, this.onObserverError);
     this.firehose = new FirehoseFeed(
       transport.openFirehose,
       this.clock,
@@ -182,15 +188,14 @@ export class LibraryBridge implements TmuxBridge {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  private get state(): ConnectionState {
-    return this.link.kind === "open"
-      ? this.link.connection.connectionState
-      : this.link.state;
-  }
-
   connect(): void {
-    if (this.link.kind === "open" && this.state.status !== "closed") return;
-    this.release();
+    const previous = this.link;
+    if (
+      previous.kind === "open" &&
+      previous.connection.connectionState.status !== "closed"
+    ) {
+      return;
+    }
     const connection = this.transport.openConnection((message) =>
       this.reportError(message),
     );
@@ -210,16 +215,22 @@ export class LibraryBridge implements TmuxBridge {
       { scope: serverScope },
     );
     this.link = { kind: "open", connection, detachBytes };
+    // The connection this one replaces has closed, and its handlers heard
+    //   why: letting it go announces nothing, so they hear the new
+    //   connection's state next.
+    if (previous.kind === "open") this.letGo(previous);
     // [LAW:no-ambient-temporal-coupling] The connection delivers its own
     //   transitions at the end of a step, never during this call: read its
     //   state now, and follow its transitions after.
-    this.announceState(connection.connectionState);
+    this.states.announce(connection.connectionState);
   }
 
   disconnect(): void {
-    if (this.link.kind === "none") return;
-    this.release();
-    this.announceState(DISPOSED);
+    const previous = this.link;
+    if (previous.kind === "none") return;
+    this.link = { kind: "none" };
+    this.letGo(previous);
+    this.states.announce(DISPOSED);
   }
 
   detach(): void {
@@ -247,9 +258,7 @@ export class LibraryBridge implements TmuxBridge {
   }
 
   onState(h: StateHandler): () => void {
-    const unsubscribe = subscribe(this.stateHandlers, h);
-    h(this.state);
-    return unsubscribe;
+    return this.states.subscribe(h);
   }
 
   onWire(h: WireHandler): () => void {
@@ -260,27 +269,29 @@ export class LibraryBridge implements TmuxBridge {
     return this.firehose.subscribe(h);
   }
 
+  onFirehoseStatus(h: FirehoseStatusHandler): () => void {
+    return this.firehose.onStatus(h);
+  }
+
   // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
 
   private readonly onMessage = (msg: EmitterMessage): void => {
     if (isTmuxMessage(msg)) return this.deliverEvent(msg);
-    if (msg.type === "connection-state") return this.announceState(msg.state);
+    if (msg.type === "connection-state") return this.states.announce(msg.state);
     // [LAW:nothing-unseen] The connection is the page's own, so a failure it
     //   reports beside tmux's messages reaches the page's error log.
     const failure = describeFailure(msg);
     if (failure !== null) this.reportError(failure);
   };
 
-  private release(): void {
-    const link = this.link;
-    if (link.kind === "none") return;
-    this.link = { kind: "none", state: DISPOSED };
+  /** Stop following `link`'s connection and close it. */
+  private letGo(link: OpenLink): void {
     link.detachBytes();
     link.connection.off("*", this.onMessage);
     Promise.resolve(link.connection.close()).catch((err: unknown) =>
-      this.reportError(`closing the connection failed: ${describe(err)}`),
+      this.reportError(`closing the connection failed: ${describeError(err)}`),
     );
   }
 
@@ -323,15 +334,14 @@ export class LibraryBridge implements TmuxBridge {
     this.emitWire({
       dir: "in-response",
       ts: now,
-      id: call.id,
+      call,
       response,
       latencyMs: now - sentAt,
-      call,
     });
   }
 
   private logFailure(call: BridgeCall, err: unknown): void {
-    const message = describe(err);
+    const message = describeError(err);
     this.emitWire({
       dir: "in-error",
       ts: this.clock.now(),
@@ -356,15 +366,6 @@ export class LibraryBridge implements TmuxBridge {
     this.notifyAll(this.paneOutputHandlers, chunk);
   }
 
-  private announceState(state: ConnectionState): void {
-    this.stateDelivery.step(() =>
-      this.stateDelivery.post(
-        (s: ConnectionState) => this.notifyAll(this.stateHandlers, s),
-        state,
-      ),
-    );
-  }
-
   private emitWire(entry: WireEntry): void {
     this.notifyAll(this.wireHandlers, entry);
   }
@@ -372,7 +373,7 @@ export class LibraryBridge implements TmuxBridge {
   // These run inside the library's own delivery, where one page handler's
   // throw would otherwise stop the rest and surface in the connector.
   private notifyAll<A extends unknown[]>(
-    handlers: ReadonlySet<(...args: A) => void>,
+    handlers: ReadonlySet<Subscriber<(...args: A) => void>>,
     ...args: A
   ): void {
     notifyEach(handlers, this.onObserverError, ...args);
@@ -415,8 +416,4 @@ function describeFailure(fact: ConnectionFact): string | null {
     case "cross-session-layout-uncovered":
       return `cross-session layout: windows not covered: ${fact.windowIds.map((id) => `@${id}`).join(", ")}`;
   }
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

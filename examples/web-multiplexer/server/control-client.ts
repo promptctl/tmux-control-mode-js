@@ -1,7 +1,8 @@
 // examples/web-multiplexer/server/control-client.ts
 // One source of truth for the demo server's DEDICATED tmux control clients: the
-// mirror's output tap and the collaborative input injector each own one for as
-// long as the bridge runs, and tmux may restart under them in that time.
+// mirror's output tap, the collaborative input injector and the firehose
+// endpoint each own one for as long as the bridge runs, and tmux may restart
+// under them in that time.
 //
 // THE COLD-START RACE (see tmux-showcase-bhx.14): the FIRST command issued on a
 // freshly spawned `tmux -C` client can race the control-mode handshake — it may
@@ -24,6 +25,7 @@ import {
   type ConnectionState,
 } from "@promptctl/tmux-control-mode-js";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
+import { describeError } from "../shared/describe-error.js";
 import { demoAttachArgs } from "./tmux-target.js";
 
 /** Start a control client. Injectable so tests can run one over a fake transport. */
@@ -43,6 +45,10 @@ const RESPAWN_DELAY_MS = 1000;
 /** How long tmux has to answer a client's startup before the client is let go. */
 export const STARTUP_DEADLINE_MS = 10_000;
 
+interface Idle {
+  readonly kind: "idle";
+}
+
 interface Live {
   readonly kind: "live";
   readonly client: TmuxClient;
@@ -55,9 +61,16 @@ interface Ended {
   readonly at: number;
 }
 
+/** The owner has closed for good: `ready()` refuses from now on. */
+interface Closed {
+  readonly kind: "closed";
+}
+
+const OWNER_CLOSED = "the demo server closed it";
+
 export class DedicatedControlClient {
-  private slot: Live | Ended | null = null;
-  private closed = false;
+  // [LAW:types-are-the-program] One slot: a closed owner holds no client.
+  private slot: Idle | Live | Ended | Closed = { kind: "idle" };
 
   /**
    * `label` prefixes the warning logged when tmux ends the connection under a
@@ -78,30 +91,34 @@ export class DedicatedControlClient {
    * owner has closed.
    */
   ready(): Promise<TmuxClient> {
-    if (this.closed) return Promise.reject(new TransportClosedError(undefined));
     const slot = this.slot;
-    if (slot?.kind === "live") return slot.ready;
-    if (slot !== null && this.clock.now() - slot.at < RESPAWN_DELAY_MS) {
-      return Promise.reject(slot.error);
+    switch (slot.kind) {
+      case "closed":
+        return Promise.reject(new TransportClosedError(OWNER_CLOSED));
+      case "live":
+        return slot.ready;
+      case "ended":
+        if (this.clock.now() - slot.at < RESPAWN_DELAY_MS) {
+          return Promise.reject(slot.error);
+        }
+        return this.connect();
+      case "idle":
+        return this.connect();
     }
-    return this.connect();
   }
 
   /** Whether `client` is the live one: the client `ready()` hands out now. */
   isLive(client: TmuxClient): boolean {
-    return this.slot?.kind === "live" && this.slot.client === client;
+    return this.slot.kind === "live" && this.slot.client === client;
   }
 
   /** Close the live client for good; `ready()` refuses from now on. */
   close(): void {
-    this.closed = true;
     const slot = this.slot;
-    this.slot = null;
-    if (slot?.kind === "live") slot.client.close();
+    this.slot = { kind: "closed" };
+    if (slot.kind === "live") slot.client.close();
   }
 
-  // [LAW:single-enforcer] Two facts end a live client, each heard once:
-  //   `whenReady` settles its startup, and `exit` ends it after.
   private connect(): Promise<TmuxClient> {
     let client: TmuxClient;
     try {
@@ -109,30 +126,35 @@ export class DedicatedControlClient {
     } catch (err) {
       // [LAW:no-silent-failure] A spawn that throws is an ending like any
       //   other: logged once, and `ready()` rejects rather than throws.
-      const error = new TransportClosedError(describe(err));
+      const error = new TransportClosedError(describeError(err));
       this.slot = { kind: "ended", error, at: this.clock.now() };
-      console.warn(`${this.label} tmux did not start: ${describe(err)}`);
+      console.warn(`${this.label} tmux did not start: ${error.reason}`);
       return Promise.reject(error);
     }
-    const ready = whenReady(client, this.clock);
+    const ready = startup(client, this.clock).then((outcome) => {
+      if (outcome.kind === "ended") {
+        // A command waiting on `ready()` meets a connection gone, as the
+        // library's commands report one.
+        const error = new TransportClosedError(outcome.reason);
+        this.end(client, error);
+        throw error;
+      }
+      return client;
+    });
     this.slot = { kind: "live", client, ready };
     client.on("exit", ({ reason }) =>
       this.end(client, new TransportClosedError(reason)),
     );
-    ready.catch((err: unknown) =>
-      this.end(
-        client,
-        err instanceof TransportClosedError
-          ? err
-          : new TransportClosedError(describe(err)),
-      ),
-    );
     return ready;
   }
 
-  /** The live `client`'s connection has ended, as `error` tells. */
+  /**
+   * The live `client`'s connection has ended, as `error` tells.
+   * [LAW:single-enforcer] A live client's end is recorded here once, whichever
+   *   observer hears it first: its startup ending it, or `exit` after.
+   */
   private end(client: TmuxClient, error: TransportClosedError): void {
-    // Our own `close()`, or an earlier ending, has already let go of it.
+    // Our own `close()`, or the other observer, has already let go of it.
     if (!this.isLive(client)) return;
     this.slot = { kind: "ended", error, at: this.clock.now() };
     // `exit` can come on tmux's `%exit` line, before the transport closes,
@@ -146,51 +168,61 @@ export class DedicatedControlClient {
   }
 }
 
+/** How a client's startup came out: ready for commands, or ended first and
+ *  why, in words a person reads. */
+type Startup =
+  | { readonly kind: "ready" }
+  | { readonly kind: "ended"; readonly reason: string };
+
 /**
- * `client` once it is ready for commands. Rejects with `TransportClosedError`
- * if its connection ends first, or if tmux has not answered its startup
- * within `STARTUP_DEADLINE_MS`; the caller then closes it.
+ * `client` once it is ready for commands. Rejects with "tmux did not attach"
+ * and why if its connection ends first, or if tmux has not answered its
+ * startup within `STARTUP_DEADLINE_MS`.
  * [LAW:single-enforcer] The one definition of "settled" for every client the
- * demo spawns (see THE COLD-START RACE).
+ * demo spawns (see THE COLD-START RACE), and the one place a client whose
+ * startup failed is closed, so no caller can leave it running.
  */
-export function whenReady(
+export async function whenReady(
   client: TmuxClient,
   clock: Clock = SYSTEM_CLOCK,
 ): Promise<TmuxClient> {
-  return new Promise<TmuxClient>((resolve, reject) => {
+  const outcome = await startup(client, clock);
+  if (outcome.kind === "ended") {
+    client.close();
+    throw new Error(`tmux did not attach: ${outcome.reason}`);
+  }
+  return client;
+}
+
+/** How `client`'s startup comes out. Never rejects. */
+function startup(client: TmuxClient, clock: Clock): Promise<Startup> {
+  return new Promise<Startup>((resolve) => {
+    const ended = (reason: string): void => settle({ kind: "ended", reason });
     const onState = ({ state }: { state: ConnectionState }): void => {
-      if (state.status === "ready") settle(() => resolve(client));
+      if (state.status === "ready") settle({ kind: "ready" });
     };
     const onExit = ({ reason }: { reason?: string }): void =>
-      settle(() => reject(new TransportClosedError(reason)));
+      ended(reason ?? "tmux ended the connection with no reason given");
     const cancelDeadline = clock.after(STARTUP_DEADLINE_MS, () =>
-      settle(() =>
-        reject(
-          new TransportClosedError(
-            `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
-          ),
-        ),
+      ended(
+        `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
       ),
     );
-    function settle(outcome: () => void): void {
+    function settle(outcome: Startup): void {
       cancelDeadline();
       client.off("connection-state", onState);
       client.off("exit", onExit);
-      outcome();
+      resolve(outcome);
     }
     client.on("connection-state", onState);
     client.on("exit", onExit);
     // [LAW:no-ambient-temporal-coupling] Read, then follow: a client already
     //   settled when handed over is answered now. TmuxClient's closed state
-    //   keeps no cause, so an ending heard only that way carries none.
+    //   keeps no cause, so an ending heard only that way can name none.
     const state = client.connectionState;
-    if (state.status === "ready") settle(() => resolve(client));
+    if (state.status === "ready") settle({ kind: "ready" });
     else if (state.status === "closed") {
-      settle(() => reject(new TransportClosedError(undefined)));
+      ended("the connection had already closed, with no cause kept");
     }
   });
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

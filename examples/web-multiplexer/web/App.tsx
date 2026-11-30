@@ -1,10 +1,9 @@
 // examples/web-multiplexer/web/App.tsx
-// Top-level component. Two MobX stores:
-//   - DemoStore: tmux model (sessions, windows, panes)
-//   - UiStore:   UI preferences (navbar width, aside collapsed, filters)
-// UiStore auto-persists to sessionStorage.
+// Top-level component: the shell and the active mode's view, over the page's
+// stores (./page-root.ts). Each mode's start/stop is an effect here, keyed on
+// the mode.
 
-import { useEffect, useMemo } from "react";
+import { useEffect } from "react";
 import { observer } from "mobx-react-lite";
 import {
   AppShell,
@@ -21,29 +20,6 @@ import {
 } from "@mantine/core";
 import type { PageRoot } from "./page-root.ts";
 import { APP_MODES, parseAppMode } from "./app-mode.ts";
-import { InspectorStore } from "./inspector-store.ts";
-import { HeatmapStore } from "./heatmap-store.ts";
-import { SearchStore } from "./search-store.ts";
-import { RegexMatcherStore } from "./regex-matcher-store.ts";
-import { ImageExtractorStore } from "./image-extractor-store.ts";
-import { EscapePlaygroundStore } from "./escape-playground-store.ts";
-import { SessionRecorderStore } from "./session-recorder-store.ts";
-import { ByteAttributionStore } from "./byte-attribution-store.ts";
-import { ScrollbackTimeMachineStore } from "./scrollback-store.ts";
-import { MomentDiffStore } from "./moment-diff-store.ts";
-import { BisectStore } from "./bisect-store.ts";
-import { BroadcastStore } from "./broadcast-store.ts";
-import { SyncScrollStore } from "./sync-store.ts";
-import { MirrorStore } from "./mirror-store.ts";
-import { CollabStore } from "./collab-store.ts";
-import { DataSnifferStore } from "./data-sniff-store.ts";
-import { HyperlinkStore } from "./hyperlink-store.ts";
-import { PromptStore } from "./prompt-store.ts";
-import { CopilotStore } from "./copilot-store.ts";
-import type { LlmClient } from "./llm-client.ts";
-import { ReaderStore } from "./reader-store.ts";
-import { WebGLStressStore } from "./webgl-stress-store.ts";
-import { ConsoleStore } from "./console-store.ts";
 import { SessionList } from "./components/SessionList.tsx";
 import { SocketBadge } from "./components/SocketBadge.tsx";
 import { WindowTabs } from "./components/WindowTabs.tsx";
@@ -73,238 +49,21 @@ import { CopilotView } from "./components/CopilotView.tsx";
 import { ReaderView } from "./components/ReaderView.tsx";
 import { WebGLStressView } from "./components/WebGLStressView.tsx";
 import { TutorialView } from "./components/TutorialView.tsx";
-import { TutorialStore } from "./tutorial-store.ts";
 import { ConformanceView } from "./components/ConformanceView.tsx";
-import { ConformanceStore } from "./conformance-store.ts";
 import { ConsoleView } from "./components/ConsoleView.tsx";
 import { SegmentedControl } from "@mantine/core";
 
 export interface AppProps {
-  /**
-   * The page's long-lived stores over its bridge, built at module scope by the
-   * entry point (./page-root.ts): App does not own their lifecycle across
-   * remounts; it just calls connect/disconnect, which the bridge tolerates
-   * any number of times.
-   */
+  /** The page's stores over its bridge, built once by the entry point (./page-root.ts). */
   readonly root: PageRoot;
-  /** Where the co-pilot's chat completions go: the bridge, or Electron main. */
-  readonly llm: LlmClient;
 }
 
-export const App = observer(function App({ root, llm }: AppProps) {
-  const { uiStore, demoStore } = root;
-  // [LAW:one-source-of-truth] InspectorStore subscribes to the SAME
-  // TmuxBridge as DemoStore and is the sole event ring in the app —
-  // DebugPanel reads events from it too (SD5, tmux-complexity-lkg.15).
-  // It also takes uiStore so event-type visibility has one owner instead
-  // of a second copy of its own.
-  const inspectorStore = useMemo(
-    () => new InspectorStore(demoStore.client, uiStore),
-    [demoStore, uiStore],
-  );
-  const heatmapStore = useMemo(
-    () => new HeatmapStore(demoStore.paneStreamClient),
-    [demoStore],
-  );
-  const searchStore = useMemo(
-    () => new SearchStore(demoStore.paneStreamClient),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] RegexMatcherStore drives the SAME bridge as the
-  // rest of the app, sourcing the cross-terminal regex feed exclusively from
-  // the dedicated firehose channel (never the attached %output the terminals
-  // render). The store outlives the view so the feed survives tab switches.
-  const regexStore = useMemo(
-    () => new RegexMatcherStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] ImageExtractorStore drives the SAME bridge as the
-  // rest of the app, sourcing image escape sequences exclusively from the
-  // dedicated firehose channel — tmux strips graphics sequences from the
-  // attached %output the terminals render, so the firehose is the only place
-  // they survive. The store outlives the view so the gallery survives tab
-  // switches.
-  const imageStore = useMemo(
-    () => new ImageExtractorStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] EscapePlaygroundStore drives the SAME bridge as
-  // the rest of the app. Unlike the read-only demos it exercises the OUTBOUND
-  // path: it spawns one scratch pane and sends user-composed bytes to it via
-  // `sendKeys`. Its lifecycle (spawn/kill) is owned by the appMode effect below.
-  const playgroundStore = useMemo(
-    () =>
-      new EscapePlaygroundStore(demoStore.client, demoStore.paneStreamClient),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] SessionRecorderStore drives the SAME bridge as the
-  // rest of the app, capturing the dedicated firehose channel (raw pty bytes of
-  // every pane, view-independent) into a timestamped log. The store outlives the
-  // view so a finished recording survives tab switches.
-  const recorderStore = useMemo(
-    () => new SessionRecorderStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] ByteAttributionStore drives the SAME bridge as the
-  // rest of the app, sourcing the dedicated firehose channel (raw pty bytes of
-  // every pane). It reconstructs the pane's grid from the very bytes it
-  // attributes, so a cell and its provenance can never disagree. The store
-  // outlives the view so the captured window survives tab switches.
-  const attributionStore = useMemo(
-    () => new ByteAttributionStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] ScrollbackTimeMachineStore drives the SAME bridge,
-  // seeding each pane's pre-record scrollback via capture-pane and recording the
-  // forward firehose. The store outlives the view so a captured timeline survives
-  // tab switches.
-  const timeMachineStore = useMemo(
-    () => new ScrollbackTimeMachineStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] MomentDiffStore drives the SAME bridge, seeding
-  // each pane and recording the forward firehose like the time machine, then
-  // diffing two reconstructed moments cell-by-cell. The store outlives the view
-  // so a captured recording survives tab switches.
-  const momentDiffStore = useMemo(
-    () => new MomentDiffStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] BisectStore drives the SAME bridge, seeding each
-  // pane and recording the forward firehose like the moment diff, then
-  // git-bisecting the recorded byte stream to pin the offending escape sequence.
-  // The store outlives the view so a captured recording survives tab switches.
-  const bisectStore = useMemo(
-    () => new BisectStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] BroadcastStore reads the LIVE pane model off the
-  // same DemoStore (built-in `${pane}`/`${title}` bindings derive from it, never
-  // a snapshot) and fans resolved bytes over the SAME `sendKeys` boundary the
-  // rest of the app writes through. It owns no tmux resource, so unlike the
-  // recording stores it needs no lifecycle effect and no dispose.
-  const broadcastStore = useMemo(
-    () => new BroadcastStore(demoStore.client, demoStore),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] SyncScrollStore drives the SAME bridge, seeding each
-  // pane and recording the forward firehose like the time machine, then scrubbing
-  // N linked panes in lockstep on the one shared recorded-time axis. The store
-  // outlives the view so a captured recording survives tab switches.
-  const syncStore = useMemo(
-    () => new SyncScrollStore(demoStore.client),
-    [demoStore],
-  );
-  // The Pane Mirror tab holds only the operator's pane SELECTION. The live
-  // mirror connection (the IO) is owned by the read-only `MirrorViewerBridge`
-  // the view mounts — a separate `/mirror` endpoint that never touches this
-  // bridge — so this store needs no tmux client and no dispose. [LAW:decomposition]
-  const mirrorStore = useMemo(() => new MirrorStore(), []);
-  // The Collaborative Pane tab holds only the operator's pane SELECTION. The
-  // live read-write connection (the IO) is owned by the `CollabBridge` the view
-  // mounts — a separate `/collab-ws` endpoint that never touches this bridge —
-  // so this store needs no tmux client and no dispose. [LAW:decomposition]
-  const collabStore = useMemo(() => new CollabStore(), []);
-  // [LAW:one-source-of-truth] DataSnifferStore drives the SAME bridge as the
-  // rest of the app, sourcing the dedicated firehose channel (raw pty bytes of
-  // every pane). It only observes — a `pipe-pane` tap injects nothing — so it
-  // sits between the user and the terminal without disturbing it. The store
-  // outlives the view so the block feed survives tab switches.
-  const snifferStore = useMemo(
-    () => new DataSnifferStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] HyperlinkStore drives the SAME bridge as the rest
-  // of the app, sourcing the dedicated firehose channel (raw pty bytes of every
-  // pane) to frame OSC 8 hyperlinks. It only observes — a `pipe-pane` tap injects
-  // nothing — so it sits between the user and the terminal. The store outlives
-  // the view so the collected-link registry survives tab switches.
-  const hyperlinkStore = useMemo(
-    () => new HyperlinkStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] PromptStore drives the SAME bridge as the rest of
-  // the app, sourcing the dedicated firehose channel (raw pty bytes of every
-  // pane) to chunk OSC 133 prompt marks into a command history. It observes via
-  // `pipe-pane` (injects nothing) and writes back ONLY on an explicit re-run.
-  // The store outlives the view so the collected history survives tab switches.
-  const promptStore = useMemo(
-    () => new PromptStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:composability] The co-pilot COMPOSES its own command-history pipeline
-  // (a PromptStore over the same bridge) and adds the LLM round-trip via the
-  // entry point's LlmClient — the network effect lives in the bridge or the
-  // Electron main process, which holds the endpoint + key.
-  // [LAW:effects-at-boundaries] the browser sends pure data.
-  const copilotStore = useMemo(
-    () => new CopilotStore(demoStore.client, llm),
-    [demoStore, llm],
-  );
-  // [LAW:one-source-of-truth] ReaderStore drives the SAME bridge as the rest of
-  // the app, sourcing the dedicated firehose channel (raw pty bytes of every
-  // pane) to accumulate each pane's stripped output for reflowed reading. It
-  // only observes — a `pipe-pane` tap injects nothing — so it sits between the
-  // user and the terminal. The store outlives the view so accumulated text
-  // survives tab switches.
-  const readerStore = useMemo(
-    () => new ReaderStore(demoStore.client),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] WebGLStressStore takes the whole DemoStore: live
-  // mode opens a PaneStream (via demoStore.paneStreamClient) per pane of
-  // demoStore.currentWindow and feeds each through a custom WebGL TerminalSink.
-  // The store outlives the view so live taps + metrics survive tab switches.
-  const webglStore = useMemo(
-    () => new WebGLStressStore(demoStore),
-    [demoStore],
-  );
-  // [LAW:one-source-of-truth] ConsoleStore drives the SAME bridge as the
-  // rest of the app and reads its persisted slice from UiStore. The store
-  // outlives the view so an in-flight command resolves across tab switches.
-  const consoleStore = useMemo(
-    () => new ConsoleStore(demoStore.client, uiStore),
-    [demoStore, uiStore],
-  );
-  // [LAW:decomposition] The Protocol Tutorial touches NO bridge and NO tmux — it
-  // runs a MockTmuxServer + TmuxParser in-browser (the library's browser-safe
-  // subpaths). So this store needs no tmux client, no firehose effect, and no
-  // connection lifecycle; it is self-contained, like the Pane Mirror store.
-  const tutorialStore = useMemo(() => new TutorialStore(), []);
-  // Self-contained like the Tutorial store: runs the library conformance
-  // catalogue in-tab, no tmux/bridge connection. [LAW:effects-at-boundaries]
-  const conformanceStore = useMemo(() => new ConformanceStore(), []);
-
-  useEffect(() => {
-    demoStore.connect();
-    return () => {
-      tutorialStore.dispose();
-      conformanceStore.dispose();
-      consoleStore.dispose();
-      webglStore.dispose();
-      readerStore.dispose();
-      copilotStore.dispose();
-      promptStore.dispose();
-      hyperlinkStore.dispose();
-      snifferStore.dispose();
-      syncStore.dispose();
-      bisectStore.dispose();
-      momentDiffStore.dispose();
-      timeMachineStore.dispose();
-      attributionStore.dispose();
-      recorderStore.dispose();
-      playgroundStore.dispose();
-      imageStore.dispose();
-      regexStore.dispose();
-      searchStore.dispose();
-      heatmapStore.dispose();
-      inspectorStore.dispose();
-      demoStore.disconnect();
-    };
-  }, [
+export const App = observer(function App({ root }: AppProps) {
+  const {
+    uiStore,
     demoStore,
-    heatmapStore,
     inspectorStore,
+    heatmapStore,
     searchStore,
     regexStore,
     imageStore,
@@ -314,7 +73,10 @@ export const App = observer(function App({ root, llm }: AppProps) {
     timeMachineStore,
     momentDiffStore,
     bisectStore,
+    broadcastStore,
     syncStore,
+    mirrorStore,
+    collabStore,
     snifferStore,
     hyperlinkStore,
     promptStore,
@@ -324,7 +86,14 @@ export const App = observer(function App({ root, llm }: AppProps) {
     consoleStore,
     tutorialStore,
     conformanceStore,
-  ]);
+  } = root;
+
+  // The stores live as long as the page; App holds only the connection, which
+  // tolerates connect/disconnect any number of times.
+  useEffect(() => {
+    demoStore.connect();
+    return () => demoStore.disconnect();
+  }, [demoStore]);
 
   // Lazily seed the full-scrollback index the first time search mode opens —
   // capturing every pane's history on app load would be wasteful when the

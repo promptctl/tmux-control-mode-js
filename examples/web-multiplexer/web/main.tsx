@@ -19,10 +19,11 @@ const theme = createTheme({
 // so a remount is benign.
 const root = pageRoot(
   webSocketBridge(location, (url, protocols) => new WebSocket(url, protocols)),
+  new HttpLlmClient(),
 );
 
 mountRoot(
   <MantineProvider theme={theme} defaultColorScheme="dark">
-    <App root={root} llm={new HttpLlmClient()} />
+    <App root={root} />
   </MantineProvider>,
 );

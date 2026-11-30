@@ -7,7 +7,7 @@
 //   page -- POST /copilot/suggest --> bridge --> the LLM
 //
 // [LAW:one-source-of-truth] /ws is the library's own bridge and wire
-// (`createWebSocketBridge`, `createWebSocketClient` on the page); the demo
+// (`createWebSocketBridge` here, `WebSocketTmuxClient` on the page); the demo
 // adds no protocol of its own on it.
 
 import {
@@ -37,7 +37,7 @@ import {
   admitHttp,
   admitUpgrade,
   type HttpRoute,
-  type Refusal,
+  type HttpRefusal,
   type Route,
 } from "./trust-gate.js";
 import { MirrorRegistry, type MirrorViewer } from "./mirror-registry.js";
@@ -55,8 +55,9 @@ import {
   refusalResponse,
   type CopilotRefusal,
 } from "../shared/copilot-frame.js";
-import { readCappedBody, suggest, type CompleteChat } from "./copilot.js";
+import { readBoundedBody, suggest, type CompleteChat } from "./copilot.js";
 import { chatCompletion, llmConfigFromEnv } from "./llm-client.js";
+import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 
 // ---------------------------------------------------------------------------
 // Pane viewers: /mirror-ws (read-only) and /collab-ws (read-write)
@@ -162,13 +163,14 @@ export interface BridgeHandle {
    *  A caller waits on this, not on time, before it connects. */
   readonly listening: Promise<AddressInfo>;
   /** Tear down every connection and the listener; resolves once each page's
-   *  tmux client is disposed and the listener has closed. */
+   *  tmux client is disposed and the listener has closed. A second call
+   *  returns the same teardown. */
   close(): Promise<void>;
 }
 
 /** What `startBridge` runs on. Every field defaults to the live demo's.
- *  [LAW:effects-at-boundaries] tmux, the taps and the LLM come in here, so a
- *  test runs the whole server over doubles of each. */
+ *  [LAW:effects-at-boundaries] tmux, the taps, the LLM and time come in here,
+ *  so a test runs the whole server over doubles of each. */
 export interface BridgeOptions {
   /** 0 lets the OS pick a free port (tests). */
   readonly port?: number;
@@ -177,6 +179,8 @@ export interface BridgeOptions {
   readonly startFirehose?: StartFirehose;
   /** The co-pilot's LLM call; by default the env-configured endpoint. */
   readonly complete?: CompleteChat;
+  /** Keeps every deadline and respawn window the server runs. */
+  readonly clock?: Clock;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,18 +211,16 @@ async function handleCopilotRequest(
   req: IncomingMessage,
   res: ServerResponse,
   complete: CompleteChat,
+  clock: Clock,
 ): Promise<void> {
-  const body = await readCappedBody(req, COPILOT_MAX_REQUEST_BYTES);
-  const parsed = body.kind === "text" ? parseCopilotRequest(body.text) : body;
+  const parsed = parseCopilotRequest(
+    await readBoundedBody(req, COPILOT_MAX_REQUEST_BYTES),
+  );
   if (parsed.kind === "refused") {
-    writeJson(
-      res,
-      REFUSAL_STATUS[parsed.refusal],
-      refusalResponse(parsed.refusal),
-    );
+    writeJson(res, REFUSAL_STATUS[parsed.refusal], refusalResponse(parsed));
     return;
   }
-  writeJson(res, 200, await suggest(parsed.request, complete));
+  writeJson(res, 200, await suggest(parsed.request, complete, clock));
 }
 
 /** The LLM endpoint the environment names, logged once as it is chosen. */
@@ -230,7 +232,7 @@ function completeFromEnv(): CompleteChat {
   return (messages, signal) => chatCompletion(messages, config, signal);
 }
 
-function writeRefusal(res: ServerResponse, refusal: Refusal): void {
+function writeRefusal(res: ServerResponse, refusal: HttpRefusal): void {
   res.writeHead(refusal.status, {
     "content-type": "text/plain",
     ...(refusal.status === 405 ? { allow: refusal.allow } : {}),
@@ -254,6 +256,8 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
     options.startFirehose ??
     ((execute, sink) => new PaneFirehose(execute, sink));
   const complete: CompleteChat = options.complete ?? completeFromEnv();
+  // [LAW:no-ambient-temporal-coupling] One clock for every deadline below.
+  const clock = options.clock ?? SYSTEM_CLOCK;
 
   // The AI co-pilot's LLM call is the one plain-HTTP route: a request /
   // response RPC, not a stream. [LAW:decomposition]
@@ -262,7 +266,7 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
     (req: IncomingMessage, res: ServerResponse) => void
   > = {
     copilot: (req, res) => {
-      handleCopilotRequest(req, res, complete).catch((err: unknown) => {
+      handleCopilotRequest(req, res, complete, clock).catch((err: unknown) => {
         // [LAW:no-silent-failure] The request's own stream failed: its client
         //   is gone, so the failure is logged here and the socket let go.
         console.warn("[bridge] copilot request failed:", err);
@@ -286,16 +290,16 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
     },
   );
 
-  const mirrorRegistry = new MirrorRegistry(spawnClient);
+  const mirrorRegistry = new MirrorRegistry(spawnClient, clock);
   // The collaborative endpoint reuses the SAME mirror registry for output
   // (one tap per pane, shared with read-only viewers — a read-only mirror and
   // a writable collaborator of one pane share its byte stream and viewer count)
   // and adds the write side via a dedicated `CollabInput`. [LAW:one-source-of-
   // truth] one pane, one tap, regardless of how each browser connects.
-  const collabInput = new CollabInput(spawnClient);
+  const collabInput = new CollabInput(spawnClient, clock);
 
-  // [LAW:one-source-of-truth] One handler per route; `admitUpgrade` owns the
-  // path-to-route table, so this record cannot name a route the gate lacks.
+  // [LAW:types-are-the-program] One handler per route, keyed by `Route` like
+  // the gate's path table: a route missing from either does not compile.
   // Each page gets its own tmux client, so one page's session never reaches
   // another's. [LAW:no-ambient-temporal-coupling] The library sends its
   // welcome once `createClient` returns, so the client is handed over only
@@ -304,22 +308,15 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
   // server has, so no target can be refused for good: a tmux that ends first,
   // or never answers, is a failure the page retries, carrying tmux's reason.
   const tmuxBridge = createWebSocketBridge({
-    createClient: async () => {
-      const client = spawnClient();
-      try {
-        return await whenReady(client);
-      } catch (err) {
-        client.close();
-        throw new Error(
-          `tmux did not attach: ${err instanceof Error ? err.message : String(err)}`,
-          { cause: err },
-        );
-      }
-    },
+    createClient: async () => whenReady(spawnClient(), clock),
     disposeClient: (client: TmuxClient) => client.close(),
   });
 
-  const firehoseEndpoint = new FirehoseEndpoint(spawnClient, startFirehose);
+  const firehoseEndpoint = new FirehoseEndpoint(
+    spawnClient,
+    startFirehose,
+    clock,
+  );
 
   const routes: Record<
     Route,
@@ -404,18 +401,28 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
   });
   httpServer.listen(port, BRIDGE_HOST);
 
+  async function shutdown(): Promise<void> {
+    firehoseEndpoint.close("bridge shutting down");
+    mirrorRegistry.close();
+    collabInput.close();
+    wss.close();
+    const closed = new Promise<void>((resolve, reject) =>
+      httpServer.close((err) => (err ? reject(err) : resolve())),
+    );
+    // A request still in flight (a copilot call waiting on its LLM) would
+    // hold the listener open until it answered; the server is going, so its
+    // sockets go now.
+    httpServer.closeAllConnections();
+    await Promise.all([tmuxBridge.shutdown(), closed]);
+  }
+
+  // [LAW:single-enforcer] One teardown, however many callers ask for it.
+  let closing: Promise<void> | undefined;
   return {
     listening,
-    async close(): Promise<void> {
-      firehoseEndpoint.close("bridge shutting down");
-      mirrorRegistry.close();
-      collabInput.close();
-      wss.close();
-      const closed = new Promise<void>((resolve, reject) =>
-        httpServer.close((err) => (err ? reject(err) : resolve())),
-      );
-      await tmuxBridge.shutdown();
-      await closed;
+    close(): Promise<void> {
+      closing ??= shutdown();
+      return closing;
     },
   };
 }

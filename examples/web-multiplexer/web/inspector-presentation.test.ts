@@ -73,7 +73,6 @@ describe("presentFor — direction → display shape", () => {
     const w: WireEntry = {
       dir: "in-response",
       ts: 0,
-      id: "3",
       latencyMs: 12,
       call: { kind: "execute", id: "3", command: "list-panes" },
       response: {
@@ -137,7 +136,6 @@ describe("renderPayload", () => {
     const w: WireEntry = {
       dir: "in-response",
       ts: 0,
-      id: "3",
       latencyMs: 5,
       call,
       response: { commandNumber: 3, timestamp: 0, output: [], success: true },

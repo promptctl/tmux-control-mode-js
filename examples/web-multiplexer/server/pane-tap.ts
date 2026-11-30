@@ -28,6 +28,7 @@ import { createReadStream, rmSync, type ReadStream } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import { describeError } from "../shared/describe-error.js";
 
 /** Run a tmux command (over the host's control connection) and resolve its response. */
 export type TapExecute = (command: string) => Promise<CommandResponse>;
@@ -99,7 +100,7 @@ export function tapPaneToFifo(
     rmSync(fifoPath, { force: true });
     execFileSync("mkfifo", [fifoPath]);
   } catch (err) {
-    fail(`mkfifo: ${err instanceof Error ? err.message : String(err)}`);
+    fail(`mkfifo: ${describeError(err)}`);
     return dispose;
   }
 
@@ -115,8 +116,7 @@ export function tapPaneToFifo(
     (resp) => {
       if (!resp.success) fail("pipe-pane returned %error");
     },
-    (err: unknown) =>
-      fail(`pipe-pane: ${err instanceof Error ? err.message : String(err)}`),
+    (err: unknown) => fail(`pipe-pane: ${describeError(err)}`),
   );
 
   return dispose;

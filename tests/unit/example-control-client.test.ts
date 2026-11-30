@@ -17,7 +17,7 @@ import {
   STARTUP_DEADLINE_MS,
   whenReady,
 } from "../../examples/web-multiplexer/server/control-client.js";
-import { ManualClock } from "../helpers/manual-clock.js";
+import { ManualClock } from "../../src/chaos/index.js";
 
 interface Rig {
   readonly client: TmuxClient;
@@ -73,17 +73,12 @@ describe("whenReady", () => {
   });
 
   it("refuses a client tmux ends first, with tmux's reason", async () => {
-    const error = await whenReady(
-      refusedClient("can't find session: main"),
-      new ManualClock(),
-    ).catch((err: unknown) => err);
-    expect(error).toBeInstanceOf(TransportClosedError);
-    expect((error as TransportClosedError).reason).toBe(
-      "can't find session: main",
-    );
+    await expect(
+      whenReady(refusedClient("can't find session: main"), new ManualClock()),
+    ).rejects.toThrow(/^tmux did not attach: can't find session: main$/);
   });
 
-  it("refuses a client tmux never answers once the startup deadline passes, and keeps no timer after", async () => {
+  it("refuses a client tmux never answers once the startup deadline passes, closes it, and keeps no timer after", async () => {
     const clock = new ManualClock();
     const { client } = rig();
     const ready = whenReady(client, clock);
@@ -99,10 +94,14 @@ describe("whenReady", () => {
 
     clock.advance(1);
     await expect(ready).rejects.toThrow(
-      `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
+      `tmux did not attach: tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
     );
     expect(clock.pending).toBe(0);
-    client.close();
+    // No caller has to close what whenReady let go.
+    expect(client.connectionState).toEqual({
+      status: "closed",
+      reason: "disposed",
+    });
   });
 
   it("cancels its deadline once the client is ready", async () => {
@@ -115,12 +114,13 @@ describe("whenReady", () => {
 });
 
 describe("DedicatedControlClient", () => {
-  it("lets go of a client tmux ends at startup, refuses within the respawn delay, then spawns afresh", async () => {
+  it("lets go of a client tmux ends at startup, once, refuses within the respawn delay, then spawns afresh", async () => {
     const clock = new ManualClock();
     const spawns: TmuxClient[] = [];
+    const lost = vi.fn();
     const owner = new DedicatedControlClient(
       "[test]",
-      () => undefined,
+      lost,
       () => {
         const client =
           spawns.length === 0
@@ -136,9 +136,11 @@ describe("DedicatedControlClient", () => {
       expect((first as TransportClosedError).reason).toBe(
         "server exited unexpectedly",
       );
+      // Startup and `exit` both hear the end; it is recorded once.
       expect(warn.mock.calls).toEqual([
         ["[test] tmux connection ended: server exited unexpectedly"],
       ]);
+      expect(lost).toHaveBeenCalledTimes(1);
 
       // Within the delay, the ended connection answers without a spawn.
       clock.advance(999);
@@ -220,5 +222,26 @@ describe("DedicatedControlClient", () => {
       ["[test] tmux did not start: spawn tmux ENOENT"],
     ]);
     owner.close();
+  });
+
+  it("once closed, closes its live client and refuses every later ready()", async () => {
+    const { client } = liveClient();
+    const owner = new DedicatedControlClient(
+      "[test]",
+      () => undefined,
+      () => client,
+      new ManualClock(),
+    );
+    await owner.ready();
+    owner.close();
+    expect(client.connectionState).toEqual({
+      status: "closed",
+      reason: "disposed",
+    });
+    await expect(owner.ready()).rejects.toMatchObject({
+      reason: "the demo server closed it",
+    });
+    // Its own close is no ending to report.
+    expect(warn).not.toHaveBeenCalled();
   });
 });
