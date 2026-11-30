@@ -273,7 +273,7 @@ export function paneDiff(
  * a cell that changes size changes the pane's.
  */
 // [LAW:one-source-of-truth] The window engine and the reactive model's
-//   screens take a pane again on this rule alone.
+//   screens decide here whether a layout resized a pane whose cell they knew.
 export function cellResized(was: PaneRect, now: PaneRect): boolean {
   return was.cols !== now.cols || was.rows !== now.rows;
 }
