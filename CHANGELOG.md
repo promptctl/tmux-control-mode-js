@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-30
+
 ### Fixed
 
 - `./window-terminal`: a pane taken again just after its program filled a
@@ -1315,7 +1317,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.2.0...v0.3.0
