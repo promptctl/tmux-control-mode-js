@@ -460,15 +460,24 @@ describe("the model's values", () => {
     stop();
   });
 
-  it("reads its clients again when a switch moves what one shows, and places the new window's panes", async () => {
-    const { server, tmux, report } = await model({
+  it("reads its clients again when a switch moves what one shows, and places no pane until they show the new window", async () => {
+    const { server, tmux, gate, report } = await model({
       respond: (command) =>
         command === CLIENTS_READ
           ? { kind: "ok", output: [fields(...OWN, ...terminal(1))] }
           : undefined,
     });
     const onScreen = () => server.panesOnScreen?.map((pane) => pane.id);
-    const stop = autorun(() => void server.panesOnScreen);
+    // The new window's size and its pane's geometry are held before the
+    // switch, so only the clients' view can keep its pane off the screen.
+    const stop = autorun(
+      () =>
+        void [
+          server.panesOnScreen,
+          server.window(1)?.width,
+          server.pane(1)?.geometry,
+        ],
+    );
     await settle();
     // $0 with its current window @0 (%0), and @1 (%1).
     report(
@@ -478,17 +487,18 @@ describe("the model's values", () => {
     report("mobx-clients.1", fields(...OWN, ...terminal(0)));
     await settle();
     report("mobx-status.1", fields(0, "on", "bottom"));
-    report("mobx-window-size.1", fields(0, 80, 23, 0));
-    report("mobx-geometry.1", fields(0, 0, 0, 80, 23));
+    report("mobx-window-size.1", fields(0, 80, 23, 0, 1, 80, 23, 0));
+    report("mobx-geometry.1", fields(0, 0, 0, 80, 23, 1, 0, 0, 80, 23));
     expect(onScreen()).toEqual([0]);
 
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    gate.hold();
     await settle();
     expect(tmux.sentCommands.filter((c) => c === CLIENTS_READ)).toHaveLength(1);
-    // The new window's size and geometry are first observed now, and come
-    // with their first reports.
-    report("mobx-window-size.2", fields(1, 80, 23, 0));
-    report("mobx-geometry.2", fields(1, 0, 0, 80, 23));
+    expect(onScreen()).toBeUndefined();
+    expect(server.focus).toMatchObject({ kind: "client", cell: undefined });
+    gate.release();
+    await settle();
     expect(onScreen()).toEqual([1]);
     stop();
   });

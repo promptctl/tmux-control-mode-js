@@ -170,17 +170,16 @@ describe.skipIf(!RUN_INTEGRATION)(
     const equalTo = (expected: unknown) => (value: unknown) =>
       isDeepStrictEqual(value, expected);
 
-    const clientNames = () =>
-      run("list-clients", "-F", "#{client_name}").split("\n").filter(Boolean);
-
     /**
      * A client on a terminal attached to `session`: a `tmux attach` in a window
-     * of the outer server. Returns the outer pane it runs in and its name.
+     * of the outer server, `after` seconds from now. Returns the outer pane it
+     * runs in and its name: the client on that pane's terminal, whatever other
+     * client attaches while it starts.
      */
-    const attachTerminal = async (session: string) => {
-      const before = clientNames();
-      const attach = `env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t =${session}`;
-      const pane =
+    const attachTerminal = async (session: string, after = 0) => {
+      const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t =${session}`;
+      const made = ["-P", "-F", "#{pane_id} #{pane_tty}", attach];
+      const [pane, tty] = (
         outer === undefined
           ? tmux((outer = uniqueSocket("mobx-host")), [
               "new-session",
@@ -189,19 +188,21 @@ describe.skipIf(!RUN_INTEGRATION)(
               "100",
               "-y",
               "30",
-              "-P",
-              "-F",
-              "#{pane_id}",
-              attach,
+              ...made,
             ])
-          : tmux(outer, ["new-window", "-d", "-P", "-F", "#{pane_id}", attach]);
-      const names = await readUntil(
-        clientNames,
-        (now) => now.length > before.length,
-        `a client attached to ${session}`,
+          : tmux(outer, ["new-window", "-d", ...made])
+      ).split(" ");
+      const onTty = () =>
+        run("list-clients", "-F", "#{client_tty} #{client_name}")
+          .split("\n")
+          .find((line) => line.startsWith(`${tty} `))
+          ?.slice(tty.length + 1);
+      const name = await readUntil(
+        onTty,
+        (found) => found !== undefined,
+        `a client attached to ${session} on ${tty}`,
       );
-      const name = names.find((n) => !before.includes(n));
-      if (name === undefined) throw new Error("no new client");
+      if (name === undefined) throw new Error(`no client on ${tty}`);
       return { pane, name };
     };
 
@@ -356,7 +357,8 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     it("moves the focus between clients as their terminals gain and lose it", async () => {
       const [a, b] = [uniqueName("a"), uniqueName("b")];
-      start(a);
+      // `cat` echoes what the first's terminal types.
+      start(a, "cat");
       start(b);
       run("set-option", "-g", "focus-events", "on");
       const model = watch(a);
@@ -378,6 +380,16 @@ describe.skipIf(!RUN_INTEGRATION)(
         equalTo({ client: two.name, pane: clientPane(two.name) }),
         "focus on the second",
       );
+      // Input on the first, which has no focus, makes its session tmux's
+      // most recently active, which a pane named from the command line
+      // follows: the focused pane is still the second's own.
+      host("send-keys", "-t", one.pane, "-l", "q9z");
+      await readUntil(
+        () => run("capture-pane", "-p", "-t", a),
+        (screen) => screen.includes("q9z"),
+        "the first's input in its pane",
+      );
+      expect(read()).toEqual({ client: two.name, pane: clientPane(two.name) });
       focusOut(two.pane);
       focusIn(one.pane);
       await until(
@@ -418,8 +430,11 @@ describe.skipIf(!RUN_INTEGRATION)(
     it("places what a client shows through splits, zoom, resizes and status lines", async () => {
       const a = uniqueName("a");
       start(a);
+      // The model's own client attaches while the terminal starts, a second
+      // later: the terminal is still the one placed.
+      const terminal = attachTerminal(a, 1);
       const model = watch(a);
-      const client = await attachTerminal(a);
+      const client = await terminal;
       const shown = () => {
         const terminal = model.clients?.find((c) => c.name === client.name);
         const focus = model.focus;
