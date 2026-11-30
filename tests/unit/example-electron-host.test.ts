@@ -18,7 +18,6 @@ import {
   DemoHost,
   invokeHandlers,
   parseSocketName,
-  type AskingPage,
   type InvokeHandlers,
 } from "../../examples/web-multiplexer/electron/demo-host.js";
 import {
@@ -27,6 +26,7 @@ import {
   type TmuxResult,
 } from "../../examples/web-multiplexer/electron/tmux-sockets.js";
 import type { HostConnection } from "../../examples/web-multiplexer/shared/demo-ipc-channels.js";
+import { createIpcHub, type FakeRenderer } from "./_helpers/ipc-hub.js";
 
 interface Attach {
   readonly socket: string;
@@ -35,51 +35,30 @@ interface Attach {
   readonly client: TmuxClient;
 }
 
-/** The page shown, as main hands it to the host; the test ends it. */
-interface Page extends AskingPage {
-  end(): void;
-  /** How many watches of the page's end are still on. */
-  watches(): number;
-}
-
-function shownPage(): Page {
-  const watching = new Set<() => void>();
-  return {
-    watchEnd(onEnd) {
-      watching.add(onEnd);
-      return () => watching.delete(onEnd);
-    },
-    end() {
-      const ends = [...watching];
-      watching.clear();
-      ends.forEach((onEnd) => onEnd());
-    },
-    watches: () => watching.size,
-  };
-}
-
-/** The host's invoke handlers, as `page` calls them. */
+/** The host's invoke handlers, as the document `page` shows now calls them. */
 type Asked = {
   readonly [K in keyof InvokeHandlers]: (
     ...args: unknown[]
   ) => ReturnType<InvokeHandlers[K]>;
 };
 
-function askedBy(handlers: InvokeHandlers, page: AskingPage): Asked {
+function askedBy(handlers: InvokeHandlers, page: FakeRenderer): Asked {
   return {
-    listSockets: (...args) => handlers.listSockets(page, ...args),
-    hostConnection: (...args) => handlers.hostConnection(page, ...args),
-    switchSocket: (...args) => handlers.switchSocket(page, ...args),
-    startFirehose: (...args) => handlers.startFirehose(page, ...args),
-    stopFirehose: (...args) => handlers.stopFirehose(page, ...args),
-    copilotSuggest: (...args) => handlers.copilotSuggest(page, ...args),
+    listSockets: (...args) => handlers.listSockets(page.event, ...args),
+    hostConnection: (...args) => handlers.hostConnection(page.event, ...args),
+    switchSocket: (...args) => handlers.switchSocket(page.event, ...args),
+    startFirehose: (...args) => handlers.startFirehose(page.event, ...args),
+    stopFirehose: (...args) => handlers.stopFirehose(page.event, ...args),
+    copilotSuggest: (...args) => handlers.copilotSuggest(page.event, ...args),
   };
 }
 
 interface HostRig {
   readonly host: DemoHost;
-  /** The page shown, which asks through `handlers`. */
-  readonly page: Page;
+  /** The window's page, which asks through `handlers`; the test ends it. */
+  readonly page: FakeRenderer;
+  /** The host's own handlers, which take the IPC event. */
+  readonly invoke: InvokeHandlers;
   readonly handlers: Asked;
   /** What the host did to bridges, firehoses and the page, in order. */
   readonly log: string[];
@@ -157,11 +136,13 @@ function hostRig(
     "a",
     "main",
   );
-  const page = shownPage();
+  const page = createIpcHub().createRenderer();
+  const invoke = invokeHandlers(host);
   return {
     host,
     page,
-    handlers: askedBy(invokeHandlers(host), page),
+    invoke,
+    handlers: askedBy(invoke, page),
     log,
     pushed,
     attaches,
@@ -411,7 +392,7 @@ describe("DemoHost: the taps and the page that asked", () => {
     const r = await connectedRig();
     await r.handlers.startFirehose();
 
-    r.page.end();
+    await r.page.navigate();
 
     expect(r.log.slice(1)).toEqual(["firehose start", "firehose stop"]);
     expect(r.host.view()).toEqual({ kind: "connected", socket: "a" });
@@ -425,9 +406,9 @@ describe("DemoHost: the taps and the page that asked", () => {
     await r.handlers.startFirehose();
 
     await r.handlers.stopFirehose();
-    r.page.end();
+    await r.page.navigate();
 
-    expect(r.page.watches()).toBe(0);
+    expect(r.page.pageListenerCount()).toBe(0);
     expect(r.log.slice(1)).toEqual(["firehose start", "firehose stop"]);
   });
 
@@ -437,7 +418,18 @@ describe("DemoHost: the taps and the page that asked", () => {
 
     exit(attach(r, 0).server, "server exited");
 
-    expect(r.page.watches()).toBe(0);
+    expect(r.page.pageListenerCount()).toBe(0);
+  });
+
+  it("refuses a request from a page that has ended, and taps nothing for it", async () => {
+    const r = await connectedRig();
+    const ended = r.page.event;
+    await r.page.navigate({ swapFrame: true });
+
+    expect(() => r.invoke.startFirehose(ended)).toThrow(
+      "demo:firehose-start: the page that sent it has ended",
+    );
+    expect(r.sinks).toHaveLength(0);
   });
 });
 

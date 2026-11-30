@@ -28,8 +28,6 @@ import {
 } from "@promptctl/tmux-control-mode-js";
 import {
   createMainBridge,
-  sentByLivePage,
-  watchPageEnd,
   type MainBridgeOptions,
 } from "@promptctl/tmux-control-mode-js/electron/main";
 import { PaneFirehose } from "../server/pane-firehose.js";
@@ -134,20 +132,9 @@ async function start(): Promise<void> {
 
   const handlers = invokeHandlers(host);
   for (const method of DEMO_INVOKE_METHODS) {
-    ipcMain.handle(DEMO_INVOKE[method], (event, ...args: unknown[]) => {
-      // [LAW:single-enforcer] A message the page sent before it ended (a
-      //   reload's in-flight IPC) is refused here, as the library's bridge
-      //   refuses one, so the host acts only for the page shown.
-      if (!sentByLivePage(event)) {
-        throw new Error(
-          `${DEMO_INVOKE[method]}: the page that sent it has ended`,
-        );
-      }
-      return handlers[method](
-        { watchEnd: (onEnd) => watchPageEnd(event, onEnd) },
-        ...args,
-      );
-    });
+    ipcMain.handle(DEMO_INVOKE[method], (event, ...args: unknown[]) =>
+      handlers[method](event, ...args),
+    );
   }
 
   // By the time `window-all-closed` fires, every window's WebContents is

@@ -12,6 +12,11 @@
 //   `main.ts` is the composition root that binds the real ones.
 
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import {
+  livePage,
+  type IpcMainEventLike,
+  type LivePage,
+} from "@promptctl/tmux-control-mode-js/electron/main";
 import { whenReady } from "../server/control-client.js";
 import type { Firehose, StartFirehose } from "../server/firehose-endpoint.js";
 import { suggest, type CompleteChat } from "../server/copilot.js";
@@ -22,9 +27,10 @@ import {
   type CopilotSuggestResponse,
 } from "../shared/copilot-frame.js";
 import { describeError } from "../shared/describe-error.js";
-import type {
-  DemoInvoke,
-  HostConnection,
+import {
+  DEMO_INVOKE,
+  type DemoInvoke,
+  type HostConnection,
 } from "../shared/demo-ipc-channels.js";
 import type { DemoIpc } from "../web/demo-ipc.js";
 import type { TmuxSockets } from "./tmux-sockets.js";
@@ -32,16 +38,6 @@ import type { TmuxSockets } from "./tmux-sockets.js";
 /** The library's main bridge as the host holds it: installed, then disposed. */
 export interface InstalledBridge {
   dispose(): void;
-}
-
-/**
- * The page that asked, shown when it asked. `watchEnd` runs `onEnd` once
- * that page ends, never during the call, and returns a function that stops
- * watching it. [LAW:parse-dont-validate] Main makes one only for a message
- * from the page shown now, so the host never acts for a page that has ended.
- */
-export interface AskingPage {
-  watchEnd(onEnd: () => void): () => void;
 }
 
 /** What main pushes to the page. */
@@ -80,7 +76,8 @@ interface Tapping {
 /**
  * The host's connection. [LAW:types-are-the-program] The firehose exists only
  * on a connected link, so it cannot outlive the client whose panes it taps,
- * and only while the page that asked for it is shown.
+ * and only while the page that asked for it is shown. Main shows one page,
+ * in the one window it pushes to, so a page asking while tapped is that page.
  */
 type Connection =
   | {
@@ -182,7 +179,7 @@ export class DemoHost {
    * Tap every pane of the connected client, pushing its bytes to the page,
    * until `page` asks to stop or ends.
    */
-  async startFirehose(page: AskingPage): Promise<void> {
+  async startFirehose(page: LivePage): Promise<void> {
     const c = this.connection;
     if (c.kind !== "connected") {
       throw new Error(`no tmux connection: ${reasonOf(c)}`);
@@ -236,7 +233,7 @@ export class DemoHost {
    *   for them, as a firehose socket's do, so a reload leaves none running
    *   for a page nobody shows.
    */
-  private tap(client: TmuxClient, page: AskingPage): Tapping {
+  private tap(client: TmuxClient, page: LivePage): Tapping {
     const firehose = this.deps.startFirehose(
       (command) => client.execute(command),
       (paneId, data) => this.deps.page.firehoseBytes(paneId, data),
@@ -407,18 +404,42 @@ export function parseSocketName(value: unknown): string {
   return value;
 }
 
+/** What the page's `DemoIpc` method `K` resolves with, or that promise.
+ *  [LAW:one-source-of-truth] Read off `DemoIpc` itself. */
+type Reply<K extends DemoInvoke> =
+  | ReturnType<DemoIpc[K]>
+  | Awaited<ReturnType<DemoIpc[K]>>;
+
+/** The host's answer to the page's `DemoIpc` method `K`: the IPC event it
+ *  came on, then what the page sent. */
+type Handler<K extends DemoInvoke> = (
+  event: IpcMainEventLike,
+  ...args: unknown[]
+) => Reply<K>;
+
+/** Each invoke the page makes, answered by the host, by `DemoIpc` method. */
+export type InvokeHandlers = { readonly [K in DemoInvoke]: Handler<K> };
+
 /**
- * Each invoke the page makes, answered by the host, by `DemoIpc` method: the
- * page that asked, then what it sent.
- * [LAW:one-source-of-truth] A handler answers with what the page's method
- * resolves with, read off `DemoIpc` itself.
+ * `answer`, for a message from the page shown now. A message the page sent
+ * before it ended (a reload's IPC still in flight) is refused, as the
+ * library's bridge refuses one. [LAW:single-enforcer] Every `demo:*` invoke
+ * passes here, so the host acts only for the page shown.
  */
-export type InvokeHandlers = {
-  readonly [K in DemoInvoke]: (
-    page: AskingPage,
-    ...args: unknown[]
-  ) => ReturnType<DemoIpc[K]> | Awaited<ReturnType<DemoIpc[K]>>;
-};
+function fromLivePage<K extends DemoInvoke>(
+  method: K,
+  answer: (page: LivePage, ...args: unknown[]) => Reply<K>,
+): Handler<K> {
+  return (event, ...args) => {
+    const page = livePage(event);
+    if (page === undefined) {
+      throw new Error(
+        `${DEMO_INVOKE[method]}: the page that sent it has ended`,
+      );
+    }
+    return answer(page, ...args);
+  };
+}
 
 /**
  * The host's answer to each `demo:*` invoke. [LAW:one-source-of-truth] Keyed
@@ -426,11 +447,17 @@ export type InvokeHandlers = {
  */
 export function invokeHandlers(host: DemoHost): InvokeHandlers {
   return {
-    listSockets: () => host.listSockets(),
-    hostConnection: () => host.view(),
-    switchSocket: (_page, name) => host.switchTo(parseSocketName(name)),
-    startFirehose: (page) => host.startFirehose(page),
-    stopFirehose: () => host.stopFirehose(),
-    copilotSuggest: (_page, payload) => host.copilotSuggest(payload),
+    listSockets: fromLivePage("listSockets", () => host.listSockets()),
+    hostConnection: fromLivePage("hostConnection", () => host.view()),
+    switchSocket: fromLivePage("switchSocket", (_page, name) =>
+      host.switchTo(parseSocketName(name)),
+    ),
+    startFirehose: fromLivePage("startFirehose", (page) =>
+      host.startFirehose(page),
+    ),
+    stopFirehose: fromLivePage("stopFirehose", () => host.stopFirehose()),
+    copilotSuggest: fromLivePage("copilotSuggest", (_page, payload) =>
+      host.copilotSuggest(payload),
+    ),
   };
 }
