@@ -12,6 +12,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,6 +57,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     let outer: string | undefined;
     let server: TmuxServer | undefined;
     let sent: string[];
+    let heard: string;
     const holds: (() => void)[] = [];
 
     beforeEach(() => {
@@ -63,6 +65,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       outer = undefined;
       server = undefined;
       sent = [];
+      heard = "";
     });
 
     afterEach(() => {
@@ -93,14 +96,55 @@ describe.skipIf(!RUN_INTEGRATION)(
     const paneIdOf = (target: string) =>
       paneNumber(run("display-message", "-p", "-t", target, "#{pane_id}"));
 
-    /** The model, attached to `session`, with every command it sends recorded. */
+    /**
+     * The model, attached to `session`, with every command it sends and
+     * everything tmux sends it recorded.
+     */
     const watch = (session: string): TmuxServer => {
       const transport = recordingTransport(
         spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
         sent,
       );
-      server = new ServerModel(new TmuxClient(transport, watchServerOptions));
+      const hearing = {
+        ...transport,
+        onData: (cb: (chunk: string) => void) =>
+          transport.onData((chunk) => {
+            heard += chunk;
+            cb(chunk);
+          }),
+      };
+      server = new ServerModel(new TmuxClient(hearing, watchServerOptions));
       return server;
+    };
+
+    /** Each command the model sent: its line, less the sentinel that follows. */
+    const commands = () => sent.map((line) => line.split("\n")[0]);
+
+    /** How many times tmux has sent the model output of `paneId`. */
+    const outputsOf = (paneId: number) =>
+      heard
+        .split("\n")
+        .filter((line) => /^%(extended-)?output %\d+ /.test(line))
+        .filter((line) => line.split(" ")[1] === `%${paneId}`).length;
+
+    /**
+     * Write `text` to a pane's terminal as its program would, and wait until
+     * tmux has it on the pane's screen.
+     */
+    const draw = async (paneId: number, text: string, shows: string) => {
+      const tty = run(
+        "display-message",
+        "-p",
+        "-t",
+        `%${paneId}`,
+        "#{pane_tty}",
+      );
+      writeFileSync(tty, text);
+      await readUntil(
+        () => run("capture-pane", "-p", "-t", `%${paneId}`),
+        (screen) => screen.includes(shows),
+        `tmux drawing ${JSON.stringify(shows)}`,
+      );
     };
 
     /** Keep `read` observed until the test ends. */
@@ -262,7 +306,7 @@ describe.skipIf(!RUN_INTEGRATION)(
 
       const switches: [string, () => void, number][] = [
         ["a pane switch", () => run("select-pane", "-t", `${a}.0`), AT_ONCE],
-        ["a switch to a new window", () => run("new-window", "-t", a), SECOND],
+        ["a switch to a new window", () => run("new-window", "-t", a), AT_ONCE],
         [
           "a window switch",
           () => run("select-window", "-t", `${a}:0`),
@@ -280,7 +324,7 @@ describe.skipIf(!RUN_INTEGRATION)(
             start(c);
             run("switch-client", "-c", client.name, "-t", c);
           },
-          SECOND,
+          AT_ONCE,
         ],
       ];
       for (const [what, change, ms] of switches) {
@@ -357,7 +401,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       const client = await attachTerminal(a);
       const shown = () => {
         const terminal = model.clients?.find((c) => c.name === client.name);
-        return terminal?.kind === "terminal"
+        const focus = model.focus;
+        return terminal?.kind === "terminal" && focus?.kind === "client"
           ? {
               size: [terminal.width, terminal.height],
               panes: terminal.visiblePanes?.map(({ pane, cell }) => [
@@ -365,6 +410,16 @@ describe.skipIf(!RUN_INTEGRATION)(
                 cell.row,
                 cell.column,
               ]),
+              focused: [
+                focus.paneId,
+                focus.cell?.row,
+                focus.cell?.column,
+                focus.pane?.geometry?.width,
+                focus.pane?.geometry?.height,
+              ],
+              onScreen: model.panesOnScreen
+                ?.map(({ id }) => id)
+                .sort((x, y) => x - y),
             }
           : undefined;
       };
@@ -391,13 +446,20 @@ describe.skipIf(!RUN_INTEGRATION)(
           "-t",
           a,
           "-F",
-          "#{s/%//:pane_id}\t#{pane_top}\t#{pane_left}\t#{pane_active}",
+          "#{s/%//:pane_id}\t#{pane_top}\t#{pane_left}\t#{pane_active}\t#{pane_width}\t#{pane_height}",
         )
           .split("\n")
           .map((line) => line.split("\t").map(Number))
-          .filter(([, , , active]) => zoomed === "0" || active === 1)
-          .map(([id, y, x]) => [id, y + above, x]);
-        return { size: [Number(width), Number(height)], panes };
+          .filter(([, , , active]) => zoomed === "0" || active === 1);
+        const active = panes.find(([, , , isActive]) => isActive === 1);
+        if (active === undefined) throw new Error("no active pane");
+        const [id, y, x, , w, h] = active;
+        return {
+          size: [Number(width), Number(height)],
+          panes: panes.map(([pane, top, left]) => [pane, top + above, left]),
+          focused: [id, y + above, x, w, h],
+          onScreen: panes.map(([pane]) => pane).sort((p, q) => p - q),
+        };
       };
       hold(shown);
       await until(shown, equalTo(listed()), "the first placement", STARTUP);
@@ -638,8 +700,8 @@ describe.skipIf(!RUN_INTEGRATION)(
 
       run("kill-server");
       await until(
-        () => model.connection.status,
-        (status) => status === "closed",
+        () => model.connection,
+        equalTo({ status: "closed", reason: "exit" }),
         "the connection closed",
       );
     });
@@ -686,6 +748,148 @@ describe.skipIf(!RUN_INTEGRATION)(
         equalTo({ subscriptions: [], panes: [] }),
         "the screen released",
       );
+    });
+
+    it("holds a pane's new size and takes its screen again as tmux's layout notice arrives", async () => {
+      const a = uniqueName("a");
+      start(a, "exec sleep 600");
+      const id = paneIdOf(a);
+      const windowId = Number(
+        run("display-message", "-p", "-t", a, "#{s/@//:window_id}"),
+      );
+      const model = watch(a);
+      const captures = () =>
+        sent.filter((command) => command.startsWith("capture-pane"));
+      const width = () => model.pane(id)?.geometry?.width;
+      const rows = () => model.pane(id)?.content?.screen.rows;
+      hold(width);
+      hold(rows);
+      await until(
+        () => [width(), rows()?.[0]?.length],
+        equalTo([100, 100]),
+        "the pane and its screen",
+        STARTUP,
+      );
+      expect(captures()).toHaveLength(1);
+
+      // Read by a listener after the model's: what the model holds as the
+      // notice reaches it, before tmux's next report of anything.
+      const atNotice: unknown[] = [];
+      model.client.on("layout-change", (ev) => {
+        if (ev.windowId === windowId) {
+          atNotice.push([width(), captures().length]);
+        }
+      });
+      run("split-window", "-h", "-t", a, "exec sleep 600");
+      const split = Number(
+        run("display-message", "-p", "-t", `%${id}`, "#{pane_width}"),
+      );
+      await readUntil(
+        () => atNotice.length,
+        (count) => count > 0,
+        "the layout notice",
+      );
+      expect(atNotice[0]).toEqual([split, 2]);
+      await until(
+        () => rows()?.[0]?.length,
+        equalTo(split),
+        "the screen at its new width",
+      );
+    });
+
+    it("draws a pane's output as tmux sends it, piece by piece, and is sent none once released", async () => {
+      const a = uniqueName("a");
+      start(a, "exec sleep 600");
+      const id = paneIdOf(a);
+      const model = watch(a);
+      const captures = () =>
+        sent.filter((command) => command.startsWith("capture-pane"));
+      const find = (text: string) => () =>
+        model.pane(id)?.content?.screen.find(text);
+      const stop = autorun(() => void find("PIECE-7")());
+      await until(find("PIECE-7"), equalTo([]), "the screen drawn", STARTUP);
+
+      // The second write is drawn after the first on its line: only the
+      // drawing of both holds the whole text.
+      await draw(id, "\x1b[5;10HPIE", "PIE");
+      await draw(id, "\x1b[5;13HCE-7", "PIECE-7");
+      await until(
+        find("PIECE-7"),
+        equalTo([{ row: 4, column: 9 }]),
+        "text drawn in two writes",
+      );
+      expect(captures()).toHaveLength(1);
+
+      stop();
+      await until(
+        () => model.held,
+        equalTo({ subscriptions: [], panes: [] }),
+        "the screen released",
+      );
+      await readUntil(
+        commands,
+        (now) => now.includes(`refresh-client -A '%${id}:pause'`),
+        "the pane paused",
+      );
+      // tmux runs one client's commands in order: the pause has run.
+      await model.client.execute("display-message -p paused");
+      const before = outputsOf(id);
+      await draw(id, "\x1b[8;1HAFTER-1", "AFTER-1");
+      // tmux queues a reply to this client behind any output it holds for it.
+      await model.client.execute("display-message -p drawn");
+      expect(outputsOf(id)).toBe(before);
+    });
+
+    it("follows panes split, resized and zoomed in a session it is not attached to", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a);
+      start(b);
+      const model = watch(a);
+      const read = () =>
+        model.sessions
+          ?.find((session) => session.name === b)
+          ?.windows?.flatMap(({ window }) => window.panes ?? [])
+          .map(({ id, geometry }) => [
+            id,
+            geometry?.x,
+            geometry?.y,
+            geometry?.width,
+            geometry?.height,
+          ])
+          .sort(([x], [y]) => Number(x) - Number(y));
+      const listed = () =>
+        run(
+          "list-panes",
+          "-s",
+          "-t",
+          b,
+          "-F",
+          "#{s/%//:pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}",
+        )
+          .split("\n")
+          .map((line) => line.split("\t").map(Number))
+          .sort(([x], [y]) => x - y);
+      hold(read);
+      await until(
+        read,
+        equalTo(listed()),
+        "the other session's panes",
+        STARTUP,
+      );
+
+      const changes: [string, () => void][] = [
+        ["a split", () => run("split-window", "-h", "-t", b)],
+        [
+          "a resized pane",
+          () => run("resize-pane", "-t", `${b}.0`, "-x", "30"),
+        ],
+        ["a zoom", () => run("resize-pane", "-Z", "-t", `${b}.0`)],
+        ["an unzoom", () => run("resize-pane", "-Z", "-t", `${b}.0`)],
+      ];
+      for (const [what, change] of changes) {
+        change();
+        await until(read, equalTo(listed()), what);
+      }
     });
 
     it("hands a sink a pane's output until it is released", async () => {
@@ -744,10 +948,15 @@ describe.skipIf(!RUN_INTEGRATION)(
       const settings = () =>
         [
           "show-hooks -g",
+          `show-hooks -t ${a}`,
+          `show-hooks -w -t ${a}`,
+          `show-hooks -p -t ${a}`,
           "show-options -g",
           "show-options -s",
           "show-options -gw",
           `show-options -t ${a}`,
+          `show-options -w -t ${a}`,
+          `show-options -p -t ${a}`,
         ]
           .map((command) => run(...command.split(" ")))
           .join("\n");
@@ -774,27 +983,35 @@ describe.skipIf(!RUN_INTEGRATION)(
         (kind) => kind === "client",
         "the focus",
       );
+      // The screen's pane is the one whose output tmux sends.
+      expect(commands()).toContain(`refresh-client -A '%${id}:continue'`);
 
       // Idle: tmux reports nothing, so the model sends nothing.
       const busy = sent.length;
       await new Promise((resolve) => setTimeout(resolve, 3000));
       expect(sent.slice(busy)).toEqual([]);
+      expect(settings()).toBe(before);
 
       const opened = model.held.subscriptions.map(
         (subscription) => subscription.name,
       );
       expect(opened.length).toBeGreaterThan(0);
+      const observed = sent.length;
       stop();
       await until(
         () => model.held,
         equalTo({ subscriptions: [], panes: [] }),
         "everything released",
       );
-      for (const name of opened) {
-        expect(sent).toContainEqual(
-          expect.stringContaining(`refresh-client -B '${name}'`),
-        );
-      }
+      const closing = [
+        ...opened.map((name) => `refresh-client -B '${name}'`),
+        `refresh-client -A '%${id}:pause'`,
+      ];
+      await readUntil(
+        () => commands().slice(observed),
+        (now) => closing.every((command) => now.includes(command)),
+        "each subscription closed and the pane paused",
+      );
       expect(settings()).toBe(before);
     });
 

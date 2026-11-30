@@ -6,12 +6,15 @@ import { autorun } from "mobx";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxClient } from "../../../src/client.js";
 import { MockTmuxServer, type CommandReply } from "../../../src/mock/server.js";
+import { LISTING as LISTING_FEED } from "../../../src/mobx/feeds.js";
 import { ServerModel } from "../../../src/mobx/server.js";
 import {
+  displayMessageFormat,
   displayMessageOwnClient,
   displayMessageServerPid,
   displayMessageVersion,
 } from "../../../src/protocol/encoder.js";
+import { windowLayoutFields } from "../../../src/protocol/layout.js";
 import type { TmuxMessage } from "../../../src/protocol/types.js";
 import type {
   SendResult,
@@ -502,6 +505,101 @@ describe("the model's values", () => {
       name: "other",
     });
     expect(server.clients?.[0]?.session?.name).toBe("other");
+    stop();
+  });
+
+  it("reads the listing at once when a switch names a window it has not reported, and focuses its pane", async () => {
+    const read = displayMessageFormat(LISTING_FEED.format([0]));
+    // tmux's listing once window @1, holding %2, is made and current.
+    const made = fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1);
+    const { server, tmux, report } = await model({
+      respond: (command) =>
+        command === read ? { kind: "ok", output: [made] } : undefined,
+    });
+    const focused: (number | undefined)[] = [];
+    const stop = autorun(() => {
+      const focus = server.focus;
+      focused.push(focus?.kind === "client" ? focus.paneId : undefined);
+    });
+    await settle();
+    report("mobx-clients.1", CLIENTS);
+    report("mobx-listing.1", LISTING);
+    expect(focused.at(-1)).toBe(0);
+
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    await settle();
+    expect(
+      tmux.sentCommands.filter((command) => command === read),
+    ).toHaveLength(1);
+    expect(focused.at(-1)).toBe(2);
+    stop();
+  });
+
+  it("lists a read of the listing its live connection could not send, until tmux next reports the listing", async () => {
+    const { server, tmux, gate, report } = await model();
+    gate.refuses = (command) => command.startsWith("display-message -p '#{S:");
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    await settle();
+    expect(server.failures.get("listing read")?.message).toContain(
+      "write failed",
+    );
+
+    report("mobx-listing.1", LISTING);
+    expect(server.failures.has("listing read")).toBe(false);
+    stop();
+  });
+
+  it("takes each pane's cell from tmux's layout notice before any report, a zoomed pane's from what is visible", async () => {
+    // Window @0 split into %0 and %1, as tmux 3.7 writes it; then %1 zoomed.
+    const split = "8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1}";
+    const zoomed = "b25e,80x24,0,0,1";
+    const { server, tmux, report } = await model();
+    const geometry = () => [0, 1].map((id) => server.pane(id)?.geometry);
+    const stop = autorun(() => void geometry());
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+
+    const layout = (visible: string): TmuxMessage => ({
+      type: "layout-change",
+      windowId: 0,
+      ...windowLayoutFields(split, visible, "*"),
+    });
+    tmux.emit(layout(split));
+    expect(geometry()).toEqual([
+      { paneId: 0, x: 0, y: 0, width: 40, height: 24 },
+      { paneId: 1, x: 41, y: 0, width: 39, height: 24 },
+    ]);
+    tmux.emit(layout(zoomed));
+    expect(geometry()).toEqual([
+      { paneId: 0, x: 0, y: 0, width: 40, height: 24 },
+      { paneId: 1, x: 0, y: 0, width: 80, height: 24 },
+    ]);
+    stop();
+  });
+
+  it("lists a window's layout it cannot read until tmux sends one it can", async () => {
+    const { server, tmux } = await model();
+    const stop = autorun(() => void server.failures);
+    await settle();
+    tmux.emit({
+      type: "layout-change",
+      windowId: 3,
+      ...windowLayoutFields("80x24", "80x24", "*"),
+    });
+    expect(server.failures.get("layout @3")?.message).toContain("@3");
+
+    const whole = "b25e,80x24,0,0,1";
+    tmux.emit({
+      type: "layout-change",
+      windowId: 3,
+      ...windowLayoutFields(whole, whole, "*"),
+    });
+    expect(server.failures.has("layout @3")).toBe(false);
     stop();
   });
 

@@ -441,6 +441,12 @@ export function displayMessagePaneCwd(paneId: number): string {
   return `display-message -p -t ${tmuxEscape(`%${paneId}`)} ${tmuxEscape(recordFormat(PANE_CWD_REPLY_FIELDS))}`;
 }
 
+// [LAW:one-source-of-truth] A one-off read of a format lives here only: the
+// value a subscription with that format reports, read once.
+export function displayMessageFormat(format: string): string {
+  return `display-message -p ${tmuxEscape(format)}`;
+}
+
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
 // its line grammar lives in commands/index.ts (parseOwnClientLine). Name goes
 // last because it is the only field that is not a single space-free token: a

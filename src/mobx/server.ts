@@ -123,6 +123,8 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
       listing: this.reconciler.listing,
       clients: this.reconciler.clients,
       windowNames: this.reconciler.fields.windowName,
+      layout: (windowId, cells) => this.reconciler.layout(windowId, cells),
+      unlisted: () => this.reconciler.reread(this.reconciler.listing),
     });
     void this.start();
   }

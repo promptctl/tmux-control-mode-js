@@ -2,7 +2,7 @@
 // A pane's screen as text: tmux's picture of it, drawn into a headless
 // terminal that counts cells as tmux does, read only while observed.
 
-import headless from "@xterm/headless";
+import headless, { type IBufferLine } from "@xterm/headless";
 import {
   compareStructural,
   computed,
@@ -36,10 +36,16 @@ export interface ScreenHost {
   schedule(): void;
 }
 
-/** The screen's rows, and for each row the cell of each UTF-16 code unit. */
-interface Text {
+/** The screen's rows, as the drawing that holds them reads them. */
+interface Picture {
   readonly rows: readonly string[];
-  readonly columns: readonly (readonly number[])[];
+  readonly drawing: Drawing;
+}
+
+// One drawing's rows read again are the same picture when their text is:
+// a row's text places its cells.
+function samePicture(a: Picture | undefined, b: Picture | undefined): boolean {
+  return a?.drawing === b?.drawing && compareStructural(a?.rows, b?.rows);
 }
 
 /**
@@ -71,7 +77,7 @@ export class PaneScreen implements Screen {
   private readonly failureBox = observable.box<Error | undefined>(undefined, {
     deep: false,
   });
-  private readonly text: IComputedValue<Text | undefined>;
+  private readonly picture: IComputedValue<Picture | undefined>;
   private readonly found = new Map<
     string,
     IComputedValue<readonly Cell[] | undefined>
@@ -92,7 +98,7 @@ export class PaneScreen implements Screen {
         host.schedule();
       },
     );
-    this.text = computed(
+    this.picture = computed(
       () => {
         if (!host.shows(paneId)) return undefined;
         this.atom.reportObserved();
@@ -100,12 +106,12 @@ export class PaneScreen implements Screen {
           ? this.drawn.drawing.read()
           : undefined;
       },
-      { equals: compareStructural },
+      { equals: samePicture },
     );
   }
 
   get rows(): readonly string[] | undefined {
-    return this.text.get()?.rows;
+    return this.picture.get()?.rows;
   }
 
   /** What drawing the pane failed at, while it has not recovered. */
@@ -124,8 +130,8 @@ export class PaneScreen implements Screen {
     const found = observedEntry(this.found, text, () => {
       const answer = computed(
         () => {
-          const screen = this.text.get();
-          return screen && positions(screen, text);
+          const picture = this.picture.get();
+          return picture && positions(picture, text);
         },
         { equals: compareStructural },
       );
@@ -135,8 +141,8 @@ export class PaneScreen implements Screen {
     // A read outside a derivation keeps nothing: only an observed answer
     // has anything to update.
     if (found !== undefined) return found.get();
-    const screen = this.text.get();
-    return screen && positions(screen, text);
+    const picture = this.picture.get();
+    return picture && positions(picture, text);
   }
 
   /**
@@ -146,6 +152,14 @@ export class PaneScreen implements Screen {
   reconcile(connection: TerminalConnection): void {
     if (this.observed && this.drawn.kind === "idle") this.start(connection);
     else if (!this.observed && this.drawn.kind !== "idle") this.stop();
+  }
+
+  /**
+   * The pane's cell in its window's layout changed: take its picture again,
+   * at the size tmux now draws it. Called by the model, in an action.
+   */
+  resized(): void {
+    if (this.drawn.kind === "drawing") this.drawn.drawing.resized();
   }
 
   /** Stop drawing. Called by the reconcile, and as the model closes. */
@@ -179,11 +193,15 @@ export class PaneScreen implements Screen {
   }
 }
 
-function positions(screen: Text, text: string): Cell[] {
+// Only a row the text is in has its cells read: every output re-reads the
+// rows, and most rows hold no answer.
+function positions(picture: Picture, text: string): Cell[] {
   const cells: Cell[] = [];
-  for (const [row, line] of screen.rows.entries()) {
+  for (const [row, line] of picture.rows.entries()) {
+    let columns: readonly number[] | undefined;
     for (let i = line.indexOf(text); i !== -1; i = line.indexOf(text, i + 1)) {
-      cells.push({ row, column: screen.columns[row][i] });
+      columns ??= picture.drawing.columns(row);
+      cells.push({ row, column: columns[i] });
     }
   }
   return cells;
@@ -255,9 +273,34 @@ class Drawing {
     }
   }
 
-  /** The screen as text, or undefined while it is not drawn. */
-  read(): Text | undefined {
-    return this.drawn ? readText(this.terminal) : undefined;
+  /** The screen's rows, or undefined while it is not drawn. */
+  read(): Picture | undefined {
+    return this.drawn
+      ? { rows: readRows(this.terminal), drawing: this }
+      : undefined;
+  }
+
+  /**
+   * The cell of each UTF-16 code unit of `row`, as `indexOf` counts them.
+   * Read in the derivation that read the rows: the terminal parses output
+   * only between tasks, and each parse marks the rows changed.
+   */
+  columns(row: number): number[] {
+    const line = screenLine(this.terminal, row);
+    const cell = this.terminal.buffer.active.getNullCell();
+    const at: number[] = [];
+    for (let x = 0; x < line.length; x++) {
+      line.getCell(x, cell);
+      // The second cell of a wide character holds nothing of its own.
+      if (cell.getWidth() === 0) continue;
+      const units = (cell.getChars() || " ").length;
+      for (let unit = 0; unit < units; unit++) at.push(x);
+    }
+    return at;
+  }
+
+  resized(): void {
+    this.stream.resized();
   }
 
   dispose(): void {
@@ -266,29 +309,19 @@ class Drawing {
   }
 }
 
-function readText(terminal: HeadlessTerminal): Text {
+// Each row's text as xterm reads it: a cell's characters, a space for an
+// empty cell, and nothing for the second cell of a wide character.
+function readRows(terminal: HeadlessTerminal): string[] {
+  return Array.from({ length: terminal.rows }, (_, row) =>
+    screenLine(terminal, row).translateToString(false),
+  );
+}
+
+function screenLine(terminal: HeadlessTerminal, row: number): IBufferLine {
   const buffer = terminal.buffer.active;
-  const cell = buffer.getNullCell();
-  const rows: string[] = [];
-  const columns: number[][] = [];
-  for (let y = 0; y < terminal.rows; y++) {
-    const line = buffer.getLine(buffer.baseY + y);
-    if (line === undefined) {
-      throw new Error(`screen row ${y} is missing from the terminal buffer`);
-    }
-    let row = "";
-    const at: number[] = [];
-    for (let x = 0; x < line.length; x++) {
-      line.getCell(x, cell);
-      // The second cell of a wide character holds nothing of its own.
-      if (cell.getWidth() === 0) continue;
-      const chars = cell.getChars() || " ";
-      row += chars;
-      // A column per UTF-16 code unit, as `indexOf` counts them.
-      at.push(...new Array<number>(chars.length).fill(x));
-    }
-    rows.push(row);
-    columns.push(at);
+  const line = buffer.getLine(buffer.baseY + row);
+  if (line === undefined) {
+    throw new Error(`screen row ${row} is missing from the terminal buffer`);
   }
-  return { rows, columns };
+  return line;
 }

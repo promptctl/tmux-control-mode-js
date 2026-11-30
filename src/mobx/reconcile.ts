@@ -7,11 +7,13 @@ import {
   compareStructural,
   computed,
   createAtom,
+  observable,
   runInAction,
   type IComputedValue,
 } from "mobx";
 import type { TmuxConnection } from "../client.js";
 import { asError } from "../errors.js";
+import type { PaneGeometry } from "../protocol/types.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
 import {
   CLIENTS,
@@ -73,6 +75,11 @@ export class Reconciler implements FeedHub {
   private readonly members = createAtom("members");
   private readonly heldValue: IComputedValue<Held>;
   private readonly failuresValue: IComputedValue<ReadonlyMap<string, Error>>;
+  // Each window whose last layout tmux sent could not be read.
+  private readonly unreadLayouts = observable.map<number, Error>(
+    {},
+    { deep: false },
+  );
   private scheduled = false;
 
   constructor(
@@ -154,9 +161,40 @@ export class Reconciler implements FeedHub {
     });
   }
 
+  /**
+   * A window's layout changed: its panes' cells, or why tmux's layout could
+   * not be read. Called in an action.
+   */
+  // [LAW:one-source-of-truth] A cell is the pane's geometry as tmux has just
+  //   sized it, written as the geometry report of it would be; a screen of
+  //   the window is taken again at its new size.
+  layout(
+    windowId: number,
+    cells: ReadonlyMap<number, PaneGeometry> | Error,
+  ): void {
+    if (cells instanceof Error) {
+      this.unreadLayouts.set(windowId, cells);
+      return;
+    }
+    this.unreadLayouts.delete(windowId);
+    for (const [paneId, cell] of cells) this.fields.geometry.set(paneId, cell);
+    for (const screen of this.registry.screens()) {
+      if (cells.has(screen.paneId)) screen.resized();
+    }
+  }
+
+  /**
+   * Read a feed's held generation once, for a notification naming an id its
+   * last report did not have. Called in an action.
+   */
+  reread<V, Id extends number>(feed: Feed<V, Id>): void {
+    const step = feed.reread();
+    if (step !== undefined) this.send(step);
+  }
+
   private send(step: Step): void {
     this.client.execute(step.command).then(
-      () => runInAction(() => step.settle(undefined)),
+      (reply) => runInAction(() => step.settle(reply.output)),
       (error: unknown) => {
         // [LAW:no-silent-failure] A line the model's close cut off has no
         //   verdict: the close is the model's, which its connection reports.
@@ -201,6 +239,9 @@ export class Reconciler implements FeedHub {
       if (failure !== undefined) {
         failures.set(`screen %${screen.paneId}`, failure);
       }
+    }
+    for (const [windowId, failure] of this.unreadLayouts) {
+      failures.set(`layout @${windowId}`, failure);
     }
     return failures;
   }

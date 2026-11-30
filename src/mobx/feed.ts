@@ -11,6 +11,7 @@ import {
 } from "mobx";
 import { TmuxReplyFormatError } from "../errors.js";
 import {
+  displayMessageFormat,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../protocol/encoder.js";
@@ -46,8 +47,8 @@ export interface Generation<Id extends number = number> {
 /** The command a reconcile sends for one feed, and what to do with its reply. */
 export interface Step {
   readonly command: string;
-  /** tmux ran the line, or refused it with `refusal`. */
-  settle(refusal: Error | undefined): void;
+  /** tmux ran the line and wrote `reply`, or refused it. */
+  settle(reply: readonly string[] | Error): void;
 }
 
 /** What a feed needs from the model that owns it. */
@@ -74,6 +75,8 @@ interface Subscription<Id extends number> {
   readonly refusal: Refusal<Id> | undefined;
   /** Why the last report of `held` was unreadable. */
   readonly misread: Error | undefined;
+  /** Why the last one-off read of `held` failed, until a report of it. */
+  readonly unread: Error | undefined;
 }
 
 // Every subscription the model opens is named with this, so none is taken
@@ -105,6 +108,7 @@ export class Feed<V, Id extends number = number> {
       requested: undefined,
       refusal: undefined,
       misread: undefined,
+      unread: undefined,
     },
     { deep: false },
   );
@@ -127,7 +131,7 @@ export class Feed<V, Id extends number = number> {
 
   /** The feed's failures, each by its key. */
   get failures(): readonly (readonly [string, Error])[] {
-    const { refusal, misread } = this.subscription.get();
+    const { refusal, misread, unread } = this.subscription.get();
     return [
       ...(refusal === undefined
         ? []
@@ -135,6 +139,9 @@ export class Feed<V, Id extends number = number> {
       ...(misread === undefined
         ? []
         : [[`${this.spec.stem} report`, misread] as const]),
+      ...(unread === undefined
+        ? []
+        : [[`${this.spec.stem} read`, unread] as const]),
     ];
   }
 
@@ -210,7 +217,35 @@ export class Feed<V, Id extends number = number> {
     const next =
       subscribe === undefined ? undefined : { name, ids, command: subscribe };
     this.subscription.set({ ...subscription, requested: { next } });
-    return { command, settle: (error) => this.settle(ids, next, error) };
+    return {
+      command,
+      settle: (reply) =>
+        this.settle(ids, next, reply instanceof Error ? reply : undefined),
+    };
+  }
+
+  /**
+   * A one-off read of the generation tmux holds, written as a report of it,
+   * for a notification that names an id its last report did not have. tmux
+   * runs it after that notification and after every report before it, so
+   * it is the newest word on each id. Undefined while tmux holds none.
+   */
+  reread(): Step | undefined {
+    const held = this.held;
+    if (held === undefined) return undefined;
+    return {
+      command: displayMessageFormat(this.spec.format(held.ids)),
+      settle: (reply) => {
+        if (!(reply instanceof Error)) {
+          this.report(held.name, reply.join("\n"));
+          return;
+        }
+        const subscription = this.subscription.get();
+        if (subscription.held === held) {
+          this.subscription.set({ ...subscription, unread: reply });
+        }
+      },
+    };
   }
 
   /**
@@ -239,7 +274,12 @@ export class Feed<V, Id extends number = number> {
       values === undefined
         ? new TmuxReplyFormatError(held.command, [value])
         : undefined;
-    this.subscription.set({ ...subscription, held, misread });
+    this.subscription.set({
+      ...subscription,
+      held,
+      misread,
+      unread: undefined,
+    });
     this.written(this);
     return true;
   }
@@ -264,6 +304,8 @@ export class Feed<V, Id extends number = number> {
             refusal: undefined,
             misread:
               subscription.held === next ? subscription.misread : undefined,
+            unread:
+              subscription.held === next ? subscription.unread : undefined,
           }
         : { ...subscription, requested: undefined, refusal: { ids, error } };
     this.clearUnread(subscription.held, settled.held);
