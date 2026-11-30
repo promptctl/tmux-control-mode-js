@@ -249,4 +249,5 @@ export type {
   WebFrameLike,
 } from "./types.js";
 export { BridgeError } from "./types.js";
-export { sentByLivePage, watchPageEnd } from "./page-life.js";
+export { livePage } from "./page-life.js";
+export type { LivePage } from "./page-life.js";

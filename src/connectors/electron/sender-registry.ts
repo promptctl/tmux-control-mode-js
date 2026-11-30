@@ -23,7 +23,7 @@ import type { TmuxClient } from "../../client.js";
 import type { EmitterMessage } from "../../emitter.js";
 import { serverScope } from "../../pane-output.js";
 import type { BridgeConnection, Peer } from "../bridge-connection.js";
-import { sentByLivePage, watchPageEnd } from "./page-life.js";
+import { livePage, type LivePage } from "./page-life.js";
 import {
   IPC,
   parseAckMessage,
@@ -93,7 +93,7 @@ export class SenderRegistry {
    * The ProxyPeer the page that sent `event` registered as `proxy`.
    *
    * [LAW:types-are-the-program] [LAW:no-silent-failure] Returns `undefined`
-   * when the sending page has ended (see sentByLivePage) — its peers were
+   * when the sending page has ended (see `livePage`) — its peers were
    * released with it — or never registered `proxy`. A proxy registers in its
    * constructor, and Electron delivers a frame's `send` and `invoke` in the
    * order it made them, so a live proxy's invoke always finds its peer.
@@ -101,15 +101,14 @@ export class SenderRegistry {
    * register that opens it, never by whatever a renderer names.
    */
   registered(event: IpcMainEventLike, proxy: ProxyId): ProxyPeer | undefined {
-    if (!sentByLivePage(event)) return undefined;
+    if (livePage(event) === undefined) return undefined;
     return this.pages.get(event.sender)?.proxies.get(proxy);
   }
 
-  /** Open the page that sent `event`, which is the page shown now. */
-  private openPage(event: IpcMainEventLike): PageState {
-    const wc = event.sender;
+  private openPage(live: LivePage): PageState {
+    const wc = live.sender;
     const page: PageState = {
-      stopWatching: watchPageEnd(event, () => this.teardown(wc)),
+      stopWatching: live.watchEnd(() => this.teardown(wc)),
       proxies: new Map(),
     };
     this.pages.set(wc, page);
@@ -128,9 +127,10 @@ export class SenderRegistry {
     // one to answer, and neither has one not sent by the page shown (it has
     // ended, or a subframe sent it) — `wc.send` reaches only the main frame's
     // document.
-    if (proxy === null || !sentByLivePage(event)) return;
-    const wc = event.sender;
-    const page = this.pages.get(wc) ?? this.openPage(event);
+    const live = livePage(event);
+    if (proxy === null || live === undefined) return;
+    const wc = live.sender;
+    const page = this.pages.get(wc) ?? this.openPage(live);
     if (!page.proxies.has(proxy)) {
       page.proxies.set(proxy, this.openPeer(wc, proxy));
     }
@@ -215,7 +215,7 @@ export class SenderRegistry {
    * shown now.
    */
   unregister(event: IpcMainEventLike, rawProxy: unknown): void {
-    if (!sentByLivePage(event)) return;
+    if (livePage(event) === undefined) return;
     const proxy = parseProxyId(rawProxy);
     if (proxy === null) return;
     const page = this.pages.get(event.sender);

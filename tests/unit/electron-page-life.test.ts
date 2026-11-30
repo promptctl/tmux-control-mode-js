@@ -1,49 +1,82 @@
 // tests/unit/electron-page-life.test.ts
 //
-// The page life Electron main exports for a host's own IPC: whether a message
-// came from the page shown now, and hearing that page end, over the fake
-// WebContents of the IPC hub.
+// The page life Electron main exports for a host's own IPC: the live page a
+// message came from, and hearing that page end, over the fake WebContents of
+// the IPC hub.
 
 import { describe, expect, it } from "vitest";
-import {
-  sentByLivePage,
-  watchPageEnd,
-} from "../../src/connectors/electron/main.js";
+import { livePage } from "../../src/connectors/electron/main.js";
 import { createIpcHub, type FakeRenderer } from "./_helpers/ipc-hub.js";
 
-/** A page whose ends `watchPageEnd` counts. */
+/** A page shown now, and the ends its watch has told. */
 function watched(): {
   r: FakeRenderer;
   ends: () => number;
   stop: () => void;
 } {
   const r = createIpcHub().createRenderer();
+  const page = livePage(r.event);
+  if (page === undefined) throw new Error("the page shown is not live");
   let ends = 0;
-  const stop = watchPageEnd(r.event, () => (ends += 1));
+  const stop = page.watchEnd(() => (ends += 1));
   return { r, ends: () => ends, stop };
 }
 
-describe("watchPageEnd", () => {
+const ENDS: [string, (r: FakeRenderer) => unknown][] = [
+  ["its WebContents is destroyed", (r) => r.destroy()],
+  ["it reloads in the same frame host", (r) => r.navigate()],
+  ["it navigates to a new frame host", (r) => r.navigate({ swapFrame: true })],
+  ["its renderer dies", (r) => r.crash()],
+  [
+    "a failed load commits an error page",
+    (r) => r.failLoad({ commitErrorPage: true }),
+  ],
+];
+
+describe("livePage", () => {
+  it("names the page shown now", () => {
+    const r = createIpcHub().createRenderer();
+
+    expect(livePage(r.event)?.sender).toBe(r.sender);
+  });
+
   it.each([
-    ["its WebContents is destroyed", (r: FakeRenderer) => r.destroy()],
-    ["it reloads in the same frame host", (r: FakeRenderer) => r.navigate()],
     [
-      "it navigates to a new frame host",
+      "navigated to a new frame host",
       (r: FakeRenderer) => r.navigate({ swapFrame: true }),
     ],
-    ["its renderer dies", (r: FakeRenderer) => r.crash()],
-    [
-      "a failed load commits an error page",
-      (r: FakeRenderer) => r.failLoad({ commitErrorPage: true }),
-    ],
-  ])("tells once when %s, and leaves no listener", async (_name, end) => {
-    const { r, ends } = watched();
+    ["lost its renderer", (r: FakeRenderer) => r.crash()],
+    ["was destroyed", (r: FakeRenderer) => r.destroy()],
+  ])("is undefined for a page that %s", async (_name, end) => {
+    const r = createIpcHub().createRenderer();
+    const sent = r.event;
 
     await end(r);
 
-    expect(ends()).toBe(1);
-    expect(r.pageListenerCount()).toBe(0);
+    expect(livePage(sent)).toBeUndefined();
   });
+
+  it("is undefined for a subframe's message", () => {
+    const r = createIpcHub().createRenderer();
+
+    expect(livePage({ ...r.event, frameId: r.event.frameId + 1 })).toBe(
+      undefined,
+    );
+  });
+});
+
+describe("LivePage.watchEnd", () => {
+  it.each(ENDS)(
+    "tells once when %s, and leaves no listener",
+    async (_name, end) => {
+      const { r, ends } = watched();
+
+      await end(r);
+
+      expect(ends()).toBe(1);
+      expect(r.pageListenerCount()).toBe(0);
+    },
+  );
 
   it("does not tell when a failed load commits nothing", () => {
     const { r, ends } = watched();
@@ -70,49 +103,5 @@ describe("watchPageEnd", () => {
 
     expect(ends()).toBe(0);
     expect(r.pageListenerCount()).toBe(0);
-  });
-
-  it("tells at once of a page that had already ended", async () => {
-    const r = createIpcHub().createRenderer();
-    const ended = r.event;
-    await r.navigate({ swapFrame: true });
-    let ends = 0;
-
-    watchPageEnd(ended, () => (ends += 1));
-
-    expect(ends).toBe(1);
-    expect(r.pageListenerCount()).toBe(0);
-  });
-});
-
-describe("sentByLivePage", () => {
-  it("is true of the page shown now", () => {
-    const r = createIpcHub().createRenderer();
-
-    expect(sentByLivePage(r.event)).toBe(true);
-  });
-
-  it.each([
-    [
-      "navigated to a new frame host",
-      (r: FakeRenderer) => r.navigate({ swapFrame: true }),
-    ],
-    ["lost its renderer", (r: FakeRenderer) => r.crash()],
-    ["was destroyed", (r: FakeRenderer) => r.destroy()],
-  ])("is false of a page that %s", async (_name, end) => {
-    const r = createIpcHub().createRenderer();
-    const sent = r.event;
-
-    await end(r);
-
-    expect(sentByLivePage(sent)).toBe(false);
-  });
-
-  it("is false of a subframe's message", () => {
-    const r = createIpcHub().createRenderer();
-
-    expect(sentByLivePage({ ...r.event, frameId: r.event.frameId + 1 })).toBe(
-      false,
-    );
   });
 });

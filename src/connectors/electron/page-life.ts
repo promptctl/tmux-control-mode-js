@@ -30,13 +30,62 @@ function showsFrame(wc: WebContentsLike, frame: WebFrameLike): boolean {
   );
 }
 
-/** The frame host that sent `event`. */
-function senderFrame(event: IpcMainEventLike): WebFrameLike {
-  return { processId: event.processId, routingId: event.frameId };
+/**
+ * A page its WebContents showed when a message from it was delivered.
+ * [LAW:parse-dont-validate] Only `livePage` makes one: its private field
+ * makes the type nominal, so no other value passes for it.
+ */
+export class LivePage {
+  constructor(
+    /** The WebContents showing the page. */
+    readonly sender: WebContentsLike,
+    private readonly frame: WebFrameLike,
+  ) {}
+
+  /**
+   * Hear the page end: its WebContents is destroyed, its main frame commits
+   * a new document, its renderer dies, or a failed load commits an error
+   * page. `onEnd` runs once, when it does, and never during this call.
+   * Returns a function that stops listening, after which `onEnd` never runs.
+   *
+   * [LAW:no-ambient-temporal-coupling] Watch the page while handling the
+   *   message that named it. Electron names a page only by its frame host,
+   *   and a reload can reuse the host: a page that ended before the watch
+   *   began is not told apart from the page after it.
+   */
+  watchEnd(onEnd: () => void): () => void {
+    const wc = this.sender;
+    let listening = true;
+    // A listener removed while its event is emitted still runs (Node emits
+    // over a copy of the list), so `listening` is what silences one.
+    const end = (): void => {
+      if (!listening) return;
+      stop();
+      onEnd();
+    };
+    // A failed main-frame load that commits an error page moves the main
+    // frame to another host (Chromium isolates main-frame error pages); a
+    // subframe's failure leaves the page shown. Comparing hosts asks the
+    // question directly instead of reading `did-fail-load`'s arguments.
+    const onLoadFailed = (): void => {
+      if (!showsFrame(wc, this.frame)) end();
+    };
+    // Every listener comes off when the page ends or the caller stops, so
+    // none fires later against the next page.
+    function stop(): void {
+      listening = false;
+      for (const e of PAGE_END_EVENTS) wc.removeListener(e, end);
+      wc.removeListener("did-fail-load", onLoadFailed);
+    }
+    for (const e of PAGE_END_EVENTS) wc.once(e, end);
+    wc.on("did-fail-load", onLoadFailed);
+    return stop;
+  }
 }
 
 /**
- * Whether `event` was sent by the page its WebContents shows now.
+ * The page that sent `event`, or undefined when that page is not the one its
+ * WebContents shows now.
  *
  * A page that has ended can still have messages in flight: an invoke the old
  * page queued may land after `did-navigate` ended it. When the navigation
@@ -45,52 +94,12 @@ function senderFrame(event: IpcMainEventLike): WebFrameLike {
  * swapped hosts, the old host's ids no longer match `mainFrame`. The new
  * document's first IPC arrives after `did-navigate`. (`WebFrameMain` object
  * identity is no test: before Electron 34 one object follows the frame across
- * host swaps.) Messages from subframes fail too — `wc.send` reaches only the
- * main frame's document.
+ * host swaps.) Messages from subframes are refused too — `wc.send` reaches
+ * only the main frame's document.
  */
-export function sentByLivePage(event: IpcMainEventLike): boolean {
-  return showsFrame(event.sender, senderFrame(event));
-}
-
-/**
- * Follow the page that sent `event` until it ends: its WebContents is
- * destroyed, its main frame commits a new document, its renderer dies, or a
- * failed load commits an error page. `onEnd` runs once, when it does; if the
- * page has ended already, before this returns. Returns a function that stops
- * following the page, after which `onEnd` never runs.
- */
-export function watchPageEnd(
-  event: IpcMainEventLike,
-  onEnd: () => void,
-): () => void {
-  const wc = event.sender;
-  const frame = senderFrame(event);
-  let following = true;
-  const end = (): void => {
-    if (!following) return;
-    stop();
-    onEnd();
-  };
-  // A failed main-frame load that commits an error page moves the main frame
-  // to another host (Chromium isolates main-frame error pages); a subframe's
-  // failure leaves the page shown. Comparing hosts asks the question directly
-  // instead of reading `did-fail-load`'s arguments.
-  const onLoadFailed = (): void => {
-    if (!showsFrame(wc, frame)) end();
-  };
-  // [LAW:no-ambient-temporal-coupling] Every listener comes off when the page
-  //   ends or the caller stops, so none fires later against the next page.
-  function stop(): void {
-    following = false;
-    for (const e of PAGE_END_EVENTS) wc.removeListener(e, end);
-    wc.removeListener("did-fail-load", onLoadFailed);
-  }
-  if (!showsFrame(wc, frame)) {
-    following = false;
-    onEnd();
-    return stop;
-  }
-  for (const e of PAGE_END_EVENTS) wc.once(e, end);
-  wc.on("did-fail-load", onLoadFailed);
-  return stop;
+export function livePage(event: IpcMainEventLike): LivePage | undefined {
+  const frame = { processId: event.processId, routingId: event.frameId };
+  return showsFrame(event.sender, frame)
+    ? new LivePage(event.sender, frame)
+    : undefined;
 }
