@@ -39,9 +39,12 @@ export interface Seed {
 
 /**
  * Where tmux holds the cursor: on a cell, or with a wrap pending — the
- * program printed into the last column, and its next character starts the
- * next row (tmux reports `cursor_x` == `pane_width`).
+ * program printed into the last column and nothing since moved the cursor's
+ * column, so its next character starts the next row (tmux reports `cursor_x`
+ * == `pane_width`).
  */
+// [LAW:types-are-the-program] A pending wrap has no column to hold, so a
+//   cursor is a cell or a wrap, and no column past the last is representable.
 export type SeedCursor =
   | { readonly kind: "cell"; readonly row: number; readonly col: number }
   | { readonly kind: "wrap-pending"; readonly row: number };
@@ -139,11 +142,11 @@ export function buildSeed(
   // [LAW:no-ambient-temporal-coupling] The seed's order, owned here: the
   // screen buffer, the clear and autowrap, which lay the content out; the
   // rows above the cursor's, which scroll the history in; the cursor's row
-  // and the rows below it, between the save `cursor.start` makes and the
-  // restore `cursor.place` may make, so nothing there saves (the rows join
-  // with bare CR LF, and DECSTBM and DECOM home the cursor without saving);
-  // the cursor's placement after those homes; and tmux's other modes after
-  // it, so a reprint draws with the clear's IRM off.
+  // and the rows below it, joined by bare CR LF so nothing between the save
+  // `cursor.start` makes and the restore after them saves again; the scroll
+  // region and origin mode, whose DECSTBM homes the cursor; the cursor's
+  // placement after that home; and tmux's other modes after it, so a reprint
+  // draws with the clear's IRM off.
   //
   // The capture text arrives as Latin-1 (one code unit per raw byte — see the
   // transport). Convert back to the exact byte sequence so the sink receives
@@ -158,6 +161,7 @@ export function buildSeed(
         .join("") +
       cursor.start +
       lines.slice(cursor.index).join("\r\n") +
+      `${ESC}[u` + // SCORC: the pen and shift `cursor.start` saved
       region(state) +
       cursor.place +
       modes(state),
@@ -224,7 +228,10 @@ interface CursorRow {
    * start, so every row from here down lands on a line already in the screen.
    */
   readonly start: string;
-  /** Puts the cursor where tmux has it. */
+  /**
+   * Puts the cursor where tmux has it; the seed draws it under the pen and
+   * shift `start` saved.
+   */
   readonly place: string;
 }
 
@@ -234,25 +241,31 @@ interface CursorRow {
 // the seed takes the nearest row it can hold. The viewport sits on the bottom
 // of the buffer, so `start`'s CUP addresses the row however many lines a full
 // scrollback trimmed; `place`'s is relative to the frame's top.
-//   With a wrap pending, `place` restores the pen and shift `start` saved and
-//   reprints the row: only printing into the last column pends a wrap, and a
-//   CUP or SCORC clamps to it.
+//   With a wrap pending, `place` reprints the row from its start: only
+//   printing into the last column pends a wrap, and a CUP or SCORC clamps to
+//   it. The reprint pends it on a row that reaches the last column, as the
+//   program's printing left it. tmux keeps the wrap pending after the row is
+//   erased or a bare line feed leaves it, and reports nothing of the row's
+//   width, so over a row that stops short the cursor ends after its last
+//   cell. xterm.js's SCORC restores the pen's colours and attributes but not
+//   its underline style or colour, so cells that take those from the row
+//   above reprint with the ones the rows below it left.
 // [LAW:dataflow-not-control-flow] Every seed draws the same way; the cursor's
-//   kind selects only `place`'s bytes.
+//   kind selects only the CUP's column and the row printed from it.
 function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
   const frame = s.originMode
     ? s.scrollRegion
     : { top: 0, bottom: s.size.rows - 1 };
   const row = Math.min(Math.max(s.cursor.row, frame.top), frame.bottom);
   const index = lines.length - s.size.rows + row;
-  const cup = (col: number): string => `${ESC}[${row - frame.top + 1};${col}H`;
+  const { col, reprint } =
+    s.cursor.kind === "wrap-pending"
+      ? { col: 1, reprint: lines[index] }
+      : { col: s.cursor.col + 1, reprint: "" };
   return {
     index,
     start: `${feed(s.size.rows - 1 - row)}${ESC}[${row + 1};1H`,
-    place:
-      s.cursor.kind === "wrap-pending"
-        ? `${ESC}[u${cup(1)}${lines[index]}` // SCORC, CUP, the row again
-        : cup(s.cursor.col + 1),
+    place: `${ESC}[${row - frame.top + 1};${col}H${reprint}`,
   };
 }
 
@@ -396,6 +409,7 @@ export function parseSeedState(line: string): SeedState | null {
   ) {
     return null;
   }
+  // [LAW:types-are-the-program] The width is the one column that is a wrap.
   const cursor: SeedCursor =
     f.cursor_x === size.cols
       ? { kind: "wrap-pending", row: f.cursor_y }

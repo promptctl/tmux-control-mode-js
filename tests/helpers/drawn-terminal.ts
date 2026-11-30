@@ -24,11 +24,12 @@ export function rowsOf(term: Terminal): string[] {
 }
 
 /**
- * What a terminal of `size` shows after drawing `seed`: every buffer line,
- * scrollback first, and the cursor on the screen.
+ * What a terminal of `size` shows after drawing `seed`, raw bytes as a sink
+ * gets them: every buffer line, scrollback first, and the cursor on the
+ * screen.
  */
 export async function drawnSeed(
-  seed: string | Uint8Array,
+  seed: Uint8Array,
   size: Grid,
 ): Promise<{ rows: string[]; cursor: { col: number; row: number } }> {
   const term = new Terminal({ ...size, allowProposedApi: true });

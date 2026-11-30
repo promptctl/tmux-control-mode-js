@@ -134,6 +134,16 @@ describe("buildSeed: byte fidelity", () => {
       Buffer.from(captured).includes(Buffer.from([0x80, 0xff, 0x00])),
     ).toBe(true);
   });
+
+  it("draws the capture's UTF-8 bytes as the characters they encode", async () => {
+    // "─" is E2 94 80, one Latin-1 code unit per byte in the capture.
+    const state = paneState({ pane_width: 10, pane_height: 1 });
+    const { captured } = buildSeed(["\xe2\x94\x80x"], state, 0);
+    expect(await drawnSeed(captured, state.size)).toEqual({
+      rows: ["─x"],
+      cursor: { col: 0, row: 0 },
+    });
+  });
 });
 
 describe("buildSeed: trailing-artifact strip", () => {
@@ -371,6 +381,25 @@ describe("buildSeed: drawn into xterm.js", () => {
     expect(term.buffer.active.cursorY).toBe(2);
   });
 
+  it("joins the rows from the cursor's down without painting their tails", async () => {
+    const term = newTerm();
+    // x's row ends on a red that continues into the rows below the cursor's.
+    // Their lines are on the screen before they are drawn, so no line feed
+    // between them scrolls in a line filled with the red.
+    const seed = buildSeed(
+      ["h0", "h1", `x${ESC}[41m`, "y", "z", ""],
+      paneState({ ...PANE, cursor_y: 0, history_size: 2 }),
+      2000,
+    );
+    await draw(term, seed.captured);
+    const buf = term.buffer.active;
+    expect(rowsOf(term)).toEqual(["h0", "h1", "x", "y", "z"]);
+    for (const y of [3, 4]) {
+      expect(buf.getLine(y)?.getCell(0)?.isBgDefault()).toBe(false);
+      expect(buf.getLine(y)?.getCell(1)?.isBgDefault()).toBe(true);
+    }
+  });
+
   it("carries the pen into a row whose first cell continues it", async () => {
     const term = newTerm();
     // h2's red continues into h3's first cell with no SGR between them.
@@ -495,18 +524,13 @@ describe("buildSeed: drawn into xterm.js", () => {
     });
 
     it("reprints with insert mode off, whatever the live stream left", async () => {
-      // tmux holds the cursor above the region under DECOM, so the seed
-      // reprints the region's top row, which is not full.
+      // A bare line feed keeps tmux's wrap pending onto a row that is not
+      // full, which insert mode would push along under its own reprint.
       const term = wrapTerm();
       await draw(term, `${ESC}[4h`);
       const seed = buildSeed(
         ["0123456789", "ab", "c", ""],
-        pending({
-          cursor_y: 0,
-          history_size: 0,
-          origin_flag: 1,
-          scroll_region_upper: 1,
-        }),
+        pending({ history_size: 0 }),
         0,
       );
       await draw(term, seed.captured);

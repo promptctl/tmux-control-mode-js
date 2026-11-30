@@ -47,13 +47,15 @@ const isSubscribe = (cmd: string): boolean =>
 class RecordingSink implements TerminalSink {
   readonly events: string[] = [];
   readonly writes: Uint8Array[] = [];
-  readonly seedTexts: string[] = [];
+  readonly seeds: Uint8Array[] = [];
   private visible = true;
+  // seed carries raw bytes (same kind as write); decode Latin-1 (lossless
+  // for the ASCII fixtures these tests use) for human-readable assertions.
+  get seedTexts(): string[] {
+    return this.seeds.map((b) => new TextDecoder("latin1").decode(b));
+  }
   seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
-    // seed carries raw bytes (same kind as write); decode Latin-1 (lossless
-    // for the ASCII fixtures these tests use) for human-readable assertions.
-    const text = new TextDecoder("latin1").decode(captured);
-    this.seedTexts.push(text);
+    this.seeds.push(captured);
     this.events.push(`seed(${captured.byteLength} bytes)`);
     // Trailing live bytes are applied after the snapshot, in order — record
     // them as the same behavioral write events a renderer would emit.
@@ -403,7 +405,7 @@ describe("PaneStream — state machine", () => {
     await flushTicks();
     expect(stream.state).toBe("live");
     expect(sink.seedTexts).toHaveLength(1);
-    const drawn = await drawnSeed(sink.seedTexts[0] ?? "", {
+    const drawn = await drawnSeed(sink.seeds[0] ?? new Uint8Array(), {
       cols: 80,
       rows: 2,
     });
@@ -431,7 +433,7 @@ describe("PaneStream — state machine", () => {
     // The seed must carry exactly 8 rows — AA, BB, then 6 padded blank rows
     // (rows 2–7). The row COUNT is the invariant the cursor alignment needs:
     // drawn into an 8-row terminal, nothing scrolls into the scrollback.
-    const drawn = await drawnSeed(sink.seedTexts[0] ?? "", {
+    const drawn = await drawnSeed(sink.seeds[0] ?? new Uint8Array(), {
       cols: 80,
       rows: 8,
     });

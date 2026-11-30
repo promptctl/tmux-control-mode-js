@@ -55,12 +55,12 @@ async function paneSize(
 }
 
 class CollectorSink implements TerminalSink {
-  // Latin-1: one char per raw byte, so no byte is lost to a decode.
-  seedCalls: string[] = [];
+  // Each seed's picture as raw bytes: the snapshot, then the bytes behind it.
+  seedCalls: Uint8Array[] = [];
   resizeCalls: { cols: number; rows: number }[] = [];
   writeCount = 0;
-  seed(captured: Uint8Array): void {
-    this.seedCalls.push(Buffer.from(captured).toString("latin1"));
+  seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
+    this.seedCalls.push(Buffer.concat([captured, ...trailing]));
   }
   write(_bytes: Uint8Array): void {
     this.writeCount += 1;
@@ -140,7 +140,9 @@ describe.skipIf(!RUN_INTEGRATION)(
         "PaneStream never went live",
       );
       expect(sink.seedCalls).toHaveLength(1);
-      expect(sink.seedCalls[0]).toContain("HELLO_SEED_MARKER");
+      expect(Buffer.from(sink.seedCalls[0]).toString("latin1")).toContain(
+        "HELLO_SEED_MARKER",
+      );
       // Drawn at the pane's size, the seed leaves the cursor where tmux has it.
       const r = await client.execute(
         `display-message -p -t %${paneId} '#{cursor_x};#{cursor_y};#{pane_width};#{pane_height}'`,
