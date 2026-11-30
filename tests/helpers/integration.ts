@@ -106,6 +106,41 @@ export interface StateSource {
   ): void;
 }
 
+/** What one look at a client finds: settled with a value or an error, or
+ *  not yet. */
+type Look<T> = { readonly value: T } | { readonly error: Error } | undefined;
+
+/**
+ * [LAW:one-source-of-truth] The one waiter on a client: `look` runs now and
+ * whenever `watch` reports a change, until it settles or `ms` passes, which
+ * rejects with `timedOut()`. Every path clears the timer and the watch.
+ */
+function waitUntil<T>(
+  watch: (changed: () => void) => () => void,
+  look: () => Look<T>,
+  ms: number,
+  timedOut: () => string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const settle = (outcome: NonNullable<Look<T>>): void => {
+      clearTimeout(timer);
+      unwatch();
+      if ("error" in outcome) reject(outcome.error);
+      else resolve(outcome.value);
+    };
+    const changed = (): void => {
+      const outcome = look();
+      if (outcome !== undefined) settle(outcome);
+    };
+    const timer = setTimeout(
+      () => settle({ error: new Error(timedOut()) }),
+      ms,
+    );
+    const unwatch = watch(changed);
+    changed();
+  });
+}
+
 /**
  * `client`'s state once `accept` takes it — at once if it already does.
  * Rejects after `ms`, naming the state it was left in.
@@ -115,79 +150,61 @@ export function waitForState(
   accept: (state: TmuxConnection["connectionState"]) => boolean,
   ms = 12000,
 ): Promise<TmuxConnection["connectionState"]> {
-  return new Promise((resolve, reject) => {
-    const done = (settle: () => void): void => {
-      clearTimeout(timer);
-      client.off("connection-state", onState);
-      settle();
-    };
-    const onState = ({ state }: TmuxEventMap["connection-state"]): void => {
-      if (accept(state)) done(() => resolve(state));
-    };
-    const timer = setTimeout(
-      () =>
-        done(() =>
-          reject(
-            new Error(
-              `no accepted connection state within ${ms}ms (left in ${inspect(client.connectionState)})`,
-            ),
-          ),
-        ),
-      ms,
-    );
-    client.on("connection-state", onState);
-    if (accept(client.connectionState)) {
-      done(() => resolve(client.connectionState));
-    }
-  });
+  return waitUntil(
+    (changed) => {
+      client.on("connection-state", changed);
+      return () => client.off("connection-state", changed);
+    },
+    () => {
+      const state = client.connectionState;
+      return accept(state) ? { value: state } : undefined;
+    },
+    ms,
+    () =>
+      `no accepted connection state within ${ms}ms (left in ${inspect(client.connectionState)})`,
+  );
 }
 
 /**
  * Resolve once `client` is "ready" — and, with `startup`, once tmux's startup
  * `%session-changed` has also arrived. Reject at once on terminal "closed"
  * (before or after ready), naming the reason, rather than waiting out `ms`.
- * Every path clears the timer and both listeners.
- * [LAW:one-source-of-truth] The one ready/closed/timeout waiter; waitReady and
- * attachClient are its two uses.
+ * waitReady and attachClient are its two uses.
  */
 function waitConnected(
   client: TmuxClient,
   ms: number,
   startup: "await-startup" | "ready-only",
 ): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let sawStartup = startup === "ready-only";
-    const done = (err?: Error): void => {
-      clearTimeout(timer);
-      client.off("connection-state", onState);
-      client.off("session-changed", onStartup);
-      if (err) reject(err);
-      else resolve();
-    };
-    const check = (): void => {
+  let sawStartup = startup === "ready-only";
+  return waitUntil<undefined>(
+    (changed) => {
+      const onStartup = (): void => {
+        sawStartup = true;
+        changed();
+      };
+      client.on("connection-state", changed);
+      client.on("session-changed", onStartup);
+      return () => {
+        client.off("connection-state", changed);
+        client.off("session-changed", onStartup);
+      };
+    },
+    () => {
       const s = client.connectionState;
-      if (s.status === "closed")
-        done(new Error(`client closed before attach (reason: ${s.reason})`));
-      else if (s.status === "ready" && sawStartup) done();
-    };
-    const onState = (): void => check();
-    const onStartup = (): void => {
-      sawStartup = true;
-      check();
-    };
-    const timer = setTimeout(
-      () =>
-        done(
-          new Error(
-            `client not attached within ${ms}ms (status: ${client.connectionState.status}, startup session-changed: ${sawStartup})`,
-          ),
-        ),
-      ms,
-    );
-    client.on("connection-state", onState);
-    client.on("session-changed", onStartup);
-    check();
-  });
+      if (s.status === "closed") {
+        return {
+          error: new Error(`client closed before attach (reason: ${s.reason})`),
+        };
+      }
+      return s.status === "ready" && sawStartup
+        ? { value: undefined }
+        : undefined;
+    },
+    ms,
+    () =>
+      `client not attached within ${ms}ms (status: ${client.connectionState.status}, startup session-changed: ${sawStartup})`,
+  );
 }
 
 /**

@@ -6,6 +6,18 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
+  reason needs to fit its close frame, for a host that closes its own sockets
+  beside the bridge's.
+- `./electron/renderer`: `IPC`, the bridge's channel names, so a preload can
+  let its page use exactly those channels.
+- `./chaos`: `ManualClock` also reads its time (`now()`) and schedules a
+  callback it can take back (`after(ms, fn)`), so a deadline kept on a
+  `now`/`after` clock runs on it, in the same order as its `schedule`d
+  callbacks.
+
 ## [0.5.1] - 2026-11-30
 
 ### Fixed
