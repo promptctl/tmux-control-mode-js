@@ -95,13 +95,15 @@ export type WireHandler = (entry: WireEntry) => void;
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
 
 /**
- * Where the firehose stands. `closed`: nothing subscribes to it. `open`: a tap
- * is open. `reopening`: the tap ended for `reason`, and the next opens after
+ * Where the firehose stands. `closed`: nothing subscribes to it. `opening`: a
+ * tap is asked for and its transport has not opened. `open`: the tap's
+ * transport is open, and it delivers. `reopening`: the tap ended for `reason`, and the next opens after
  * `waitMs`; `attempt` counts the ends since a byte last arrived. `failed`: a
  * tap broke the firehose protocol, and none opens again while it is wanted.
  */
 export type FirehoseStatus =
   | { readonly kind: "closed" }
+  | { readonly kind: "opening" }
   | { readonly kind: "open" }
   | {
       readonly kind: "reopening";

@@ -6,13 +6,11 @@
 //                  bridge when state === "closed").
 //
 //   electron:      Mantine Menu trigger. The badge shows main's tmux
-//                  connection; clicking opens a dropdown of live tmux
-//                  sockets read from window.demoIpc, and selecting one swaps
-//                  the demo's TmuxClient onto that socket.
+//                  connection as main pushes it; clicking opens a dropdown
+//                  of live tmux sockets main lists, and selecting one swaps
+//                  main's TmuxClient onto that socket.
 //
-// Mode is detected at render time via getDemoIpc() — the WebSocket
-// preload doesn't expose demoIpc, so the picker simply isn't reachable
-// there.
+// The mode is who owns the connection, as the page's root says.
 
 import { useEffect, useState } from "react";
 import { observer } from "mobx-react-lite";
@@ -21,21 +19,25 @@ import { Badge, Group, Menu, Tooltip, Text } from "@mantine/core";
 import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
 import type { FirehoseStatus } from "../bridge.ts";
 import type { DemoStore } from "../store.ts";
-import { getDemoIpc, type DemoIpc, type HostConnection } from "../demo-ipc.ts";
+import type { HostConnection } from "../demo-ipc.ts";
+import type { HostConnectionStore } from "../host-connection-store.ts";
+import type { ConnectionOwner } from "../page-root.ts";
 import { describeError } from "../../shared/describe-error.ts";
 
 interface Props {
   readonly demoStore: DemoStore;
 }
 
-export const SocketBadge = observer(function SocketBadge({ demoStore }: Props) {
-  const ipc = getDemoIpc();
+export const SocketBadge = observer(function SocketBadge({
+  demoStore,
+  owner,
+}: Props & { readonly owner: ConnectionOwner<HostConnectionStore> }) {
   return (
     <Group gap={6} wrap="nowrap">
-      {ipc === null ? (
+      {owner.kind === "page" ? (
         <ReconnectBadge demoStore={demoStore} />
       ) : (
-        <PickerBadge demoStore={demoStore} ipc={ipc} />
+        <PickerBadge demoStore={demoStore} host={owner.main} />
       )}
       <FirehoseBadge demoStore={demoStore} />
     </Group>
@@ -116,37 +118,13 @@ const ReconnectBadge = observer(function ReconnectBadge({ demoStore }: Props) {
 
 const PickerBadge = observer(function PickerBadge({
   demoStore,
-  ipc,
-}: Props & { readonly ipc: DemoIpc }) {
-  const status = demoStore.connectionState.status;
+  host,
+}: Props & { readonly host: HostConnectionStore }) {
+  const ipc = host.ipc;
   const [opened, setOpened] = useState(false);
   const [sockets, setSockets] = useState<readonly string[] | null>(null);
-  // Main's tmux connection as it last answered; null until it first does.
-  const [host, setHost] = useState<HostConnection | null>(null);
-  // Bumped after each switch, so main is asked again whatever it answered.
-  const [switches, setSwitches] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Ask main where its tmux connection stands on mount, on every change of
-  // the page's connection state (catching main-side changes the renderer
-  // didn't initiate), and after every switch.
-  useEffect(() => {
-    let cancelled = false;
-    ipc
-      .hostConnection()
-      .then((connection) => {
-        if (!cancelled) setHost(connection);
-      })
-      // [LAW:no-silent-failure] The badge falls back to "bridge: <state>",
-      //   and the error log says why.
-      .catch((err: unknown) =>
-        demoStore.reportError(`main's connection: ${describeError(err)}`),
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, [status, switches, ipc, demoStore]);
 
   // Refresh the LIST whenever the menu opens. Cheap (one IPC + one
   // readdir on the main side); doing it lazily keeps the badge cost
@@ -191,13 +169,11 @@ const PickerBadge = observer(function PickerBadge({
       // the page reconnects so a later switch finds it listening.
       demoStore.connect();
     } finally {
-      // [LAW:one-source-of-truth] Main says where it ended up.
-      setSwitches((n) => n + 1);
       setBusy(false);
     }
   }
 
-  const view = hostView(host, status);
+  const view = hostView(host.connection, demoStore.connectionState.status);
 
   return (
     <Menu
@@ -305,6 +281,12 @@ function firehoseView(status: FirehoseStatus): FirehoseView {
         label: "firehose: off",
         color: "gray",
         tooltip: "No view is reading the firehose",
+      };
+    case "opening":
+      return {
+        label: "firehose: opening",
+        color: "blue",
+        tooltip: "Waiting for the firehose's transport to open",
       };
     case "open":
       return {

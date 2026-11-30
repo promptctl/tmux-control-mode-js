@@ -78,6 +78,7 @@ export function firehoseSocket(
     // `close` follows an `error` and says what ended; a socket with no
     // `error` listener may throw in its host instead.
     socket.addEventListener("error", () => undefined);
+    socket.addEventListener("open", () => events.opened());
     socket.addEventListener("message", (ev) => {
       let output: ReturnType<typeof decodePaneOutput>;
       try {

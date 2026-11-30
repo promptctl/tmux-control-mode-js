@@ -5,11 +5,11 @@
 //   LLM deadline and the page's firehose backoff each read time through this
 //   port, so a test moves time itself instead of waiting for it.
 
-export interface Clock {
-  now(): number;
-  /** Run `fn` once `ms` have passed; the returned function cancels it. */
-  after(ms: number, fn: () => void): () => void;
-}
+import type { Clock } from "@promptctl/tmux-control-mode-js/chaos";
+
+// [LAW:one-source-of-truth] The library declares the shape; its `ManualClock`
+//   is the one a test passes.
+export type { Clock };
 
 export const SYSTEM_CLOCK: Clock = {
   now: () => Date.now(),

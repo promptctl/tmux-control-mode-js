@@ -51,6 +51,7 @@ if (demoIpc === null) {
 const root = pageRoot(
   electronBridge(window.tmuxIpc, demoIpc),
   new IpcLlmClient(demoIpc),
+  { kind: "main", main: demoIpc },
 );
 
 mountRoot(

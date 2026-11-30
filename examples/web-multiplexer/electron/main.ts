@@ -120,6 +120,8 @@ async function start(): Promise<void> {
           window?.webContents.send(DEMO_PUSH.firehoseBytes, paneId, data),
         firehoseEnded: (reason) =>
           window?.webContents.send(DEMO_PUSH.firehoseEnded, reason),
+        hostConnection: (connection) =>
+          window?.webContents.send(DEMO_PUSH.hostConnection, connection),
       },
       complete: (messages, signal) =>
         chatCompletion(messages, llmConfig, signal),

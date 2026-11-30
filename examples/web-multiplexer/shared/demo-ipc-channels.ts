@@ -34,6 +34,8 @@ export const DEMO_PUSH = {
   firehoseBytes: "demo:firehose-bytes",
   /** `(reason: string)`: main ended the taps the page did not ask to end. */
   firehoseEnded: "demo:firehose-ended",
+  /** `(connection: HostConnection)`: main's tmux connection moved. */
+  hostConnection: "demo:host-connection-changed",
 } as const;
 
 /**
@@ -62,7 +64,7 @@ export function parseSocketNames(value: unknown): readonly string[] {
   throw new Error("demo:list-sockets: main replied with no socket names");
 }
 
-/** Main's connection as it reported it. Throws on any other value. */
+/** Main's connection as it replied or pushed it. Throws on any other value. */
 export function parseHostConnection(value: unknown): HostConnection {
   if (typeof value === "object" && value !== null) {
     const rec = value as Record<string, unknown>;
@@ -76,7 +78,7 @@ export function parseHostConnection(value: unknown): HostConnection {
       }
     }
   }
-  throw new Error("demo:host-connection: main replied with no connection");
+  throw new Error("demo:host-connection: main sent no connection");
 }
 
 /** A chunk main pushed on `firehoseBytes`. Throws on any other value. */

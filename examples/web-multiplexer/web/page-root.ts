@@ -15,9 +15,11 @@ import { CollabStore } from "./collab-store.ts";
 import { ConformanceStore } from "./conformance-store.ts";
 import { ConsoleStore } from "./console-store.ts";
 import { CopilotStore } from "./copilot-store.ts";
+import type { DemoIpc } from "./demo-ipc.ts";
 import { DataSnifferStore } from "./data-sniff-store.ts";
 import { EscapePlaygroundStore } from "./escape-playground-store.ts";
 import { HeatmapStore } from "./heatmap-store.ts";
+import { HostConnectionStore } from "./host-connection-store.ts";
 import { HyperlinkStore } from "./hyperlink-store.ts";
 import { ImageExtractorStore } from "./image-extractor-store.ts";
 import { InspectorStore } from "./inspector-store.ts";
@@ -36,9 +38,19 @@ import { TutorialStore } from "./tutorial-store.ts";
 import { UiStore } from "./ui-store.ts";
 import { WebGLStressStore } from "./webgl-stress-store.ts";
 
+/**
+ * Who owns the page's tmux connection: the page, over its own socket, which
+ * it redials; or Electron main, which tells the page where it stands and
+ * switches sockets when the page asks.
+ */
+export type ConnectionOwner<Main> =
+  | { readonly kind: "page" }
+  | { readonly kind: "main"; readonly main: Main };
+
 export interface PageRoot {
   readonly uiStore: UiStore;
   readonly demoStore: DemoStore;
+  readonly owner: ConnectionOwner<HostConnectionStore>;
   readonly inspectorStore: InspectorStore;
   readonly heatmapStore: HeatmapStore;
   readonly searchStore: SearchStore;
@@ -67,9 +79,14 @@ export interface PageRoot {
 
 /**
  * The page's stores over `bridge`. `llm` is where the co-pilot's chat
- * completions go: the bridge, or Electron main.
+ * completions go: the bridge, or Electron main. `owner` is who owns the
+ * connection, and for Electron main, its demo IPC.
  */
-export function pageRoot(bridge: TmuxBridge, llm: LlmClient): PageRoot {
+export function pageRoot(
+  bridge: TmuxBridge,
+  llm: LlmClient,
+  owner: ConnectionOwner<DemoIpc>,
+): PageRoot {
   const uiStore = new UiStore();
   // The library's keymap emits `choose-session` for C-b s; the demo pops the
   // sidebar open rather than run tmux's `choose-tree`, which renders inside a
@@ -84,6 +101,15 @@ export function pageRoot(bridge: TmuxBridge, llm: LlmClient): PageRoot {
   return {
     uiStore,
     demoStore,
+    owner:
+      owner.kind === "page"
+        ? owner
+        : {
+            kind: "main",
+            main: new HostConnectionStore(owner.main, (message) =>
+              demoStore.reportError(message),
+            ),
+          },
     // The sole event ring in the app: DebugPanel reads events from it too,
     // and event-type visibility stays with uiStore.
     inspectorStore: new InspectorStore(client, uiStore),

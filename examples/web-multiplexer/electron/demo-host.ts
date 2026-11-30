@@ -38,6 +38,7 @@ export interface InstalledBridge {
 export interface PagePort {
   firehoseBytes(paneId: number, data: Uint8Array): void;
   firehoseEnded(reason: string): void;
+  hostConnection(connection: HostConnection): void;
 }
 
 export interface DemoHostDeps {
@@ -127,7 +128,7 @@ export class DemoHost {
     });
     // The old client is let go once it is no longer the connection, so the
     // `exit` its close announces finds it already replaced.
-    this.connection = next;
+    this.move(next);
     // [LAW:single-enforcer] One bridge installed at a time: the library's
     //   main bridge claims ipcMain until disposed, so the old one goes before
     //   `settle` installs the next.
@@ -156,19 +157,7 @@ export class DemoHost {
 
   /** The connection as the page reads it. */
   view(): HostConnection {
-    const c = this.connection;
-    switch (c.kind) {
-      case "connecting":
-        return { kind: "connecting", socket: c.socket };
-      case "connected":
-        return { kind: "connected", socket: c.link.socket };
-      default:
-        return {
-          kind: "disconnected",
-          socket: socketOf(c),
-          reason: reasonOf(c),
-        };
-    }
+    return viewOf(this.connection);
   }
 
   /** Tap every pane of the connected client, pushing its bytes to the page. */
@@ -212,8 +201,18 @@ export class DemoHost {
   /** Let go of the connection for good: the app is quitting. */
   shutdown(): void {
     const from = this.connection;
-    this.connection = { kind: "shut-down", socket: socketOf(from) };
+    this.move({ kind: "shut-down", socket: socketOf(from) });
     this.release(from);
+  }
+
+  /**
+   * Move the connection to `next`. [LAW:single-enforcer] Every move the page
+   * can see goes through here, so it hears each one as it is made. Tapping
+   * changes only the firehose, which the page follows on its own channel.
+   */
+  private move(next: Connection): void {
+    this.connection = next;
+    this.deps.page.hostConnection(viewOf(next));
   }
 
   /**
@@ -242,7 +241,7 @@ export class DemoHost {
     try {
       await whenReady(client, this.clock);
     } catch (err) {
-      if (this.connection === attempt) this.connection = failed(socket, err);
+      if (this.connection === attempt) this.move(failed(socket, err));
       return;
     }
     if (this.connection !== attempt) return;
@@ -250,15 +249,15 @@ export class DemoHost {
     try {
       bridge = this.deps.installBridge(client);
     } catch (err) {
-      this.connection = failed(socket, err);
+      this.move(failed(socket, err));
       client.close();
       return;
     }
-    this.connection = {
+    this.move({
       kind: "connected",
       link: { socket, client, bridge },
       firehose: null,
-    };
+    });
     client.on("exit", ({ reason }) => this.lost(client, reason));
   }
 
@@ -271,7 +270,7 @@ export class DemoHost {
     const c = this.connection;
     if (c.kind !== "connected" || c.link.client !== client) return;
     const why = `tmux connection ended: ${reason ?? "no reason given"}`;
-    this.connection = { kind: "ended", link: c.link, reason: why };
+    this.move({ kind: "ended", link: c.link, reason: why });
     console.warn(`[electron] ${why}`);
     if (c.firehose !== null) {
       c.firehose.stop();
@@ -304,6 +303,17 @@ function failed(socket: string, err: unknown): Connection {
   const error = describeError(err);
   console.error(`[electron] socket "${socket}": ${error}`);
   return { kind: "failed", socket, error };
+}
+
+function viewOf(c: Connection): HostConnection {
+  switch (c.kind) {
+    case "connecting":
+      return { kind: "connecting", socket: c.socket };
+    case "connected":
+      return { kind: "connected", socket: c.link.socket };
+    default:
+      return { kind: "disconnected", socket: socketOf(c), reason: reasonOf(c) };
+  }
 }
 
 function socketOf(c: Connection): string {

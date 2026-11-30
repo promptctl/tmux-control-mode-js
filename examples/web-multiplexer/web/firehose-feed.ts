@@ -37,6 +37,8 @@ export type TapEnd =
 
 /** What a tap tells its owner, from the moment `OpenFirehose` is called. */
 export interface FirehoseTapEvents {
+  /** The tap's transport is open: the tap delivers from now on. */
+  readonly opened: () => void;
   /** One chunk of a pane's bytes. */
   readonly bytes: FirehoseHandler;
   /** The tap ended without being asked. */
@@ -55,17 +57,17 @@ export const MAX_REOPEN_MS = 30_000;
 
 // [LAW:types-are-the-program] `id` names the tap whose events count: a tap
 //   the feed has let go of may still speak. `ends` counts the ends since a
-//   tap last delivered a byte, which sets the next wait. A tap is `opening`
-//   while `OpenFirehose` runs, so an end it reports from inside the call
-//   lands like any other.
+//   tap last delivered a byte, which sets the next wait. `tap` is null while
+//   `OpenFirehose` runs, so whatever a tap reports from inside the call lands
+//   like any other event. `delivering` is whether its transport has opened.
 type Slot =
   | { readonly kind: "unwanted" }
-  | { readonly kind: "opening"; readonly id: number; readonly ends: number }
   | {
-      readonly kind: "open";
+      readonly kind: "tapped";
       readonly id: number;
       readonly ends: number;
-      readonly tap: FirehoseTap;
+      readonly tap: FirehoseTap | null;
+      readonly delivering: boolean;
     }
   | {
       readonly kind: "waiting";
@@ -77,6 +79,7 @@ type Slot =
   | { readonly kind: "failed"; readonly reason: string };
 
 const UNWANTED: Slot = { kind: "unwanted" };
+const OPENING: FirehoseStatus = { kind: "opening" };
 const OPEN: FirehoseStatus = { kind: "open" };
 const CLOSED: FirehoseStatus = { kind: "closed" };
 
@@ -120,10 +123,19 @@ export class FirehoseFeed {
 
   private openTap(ends: number): void {
     const id = ++this.lastId;
-    this.slot = { kind: "opening", id, ends };
+    const opening: Slot = {
+      kind: "tapped",
+      id,
+      ends,
+      tap: null,
+      delivering: false,
+    };
+    this.slot = opening;
+    this.announce(opening);
     let tap: FirehoseTap;
     try {
       tap = this.open({
+        opened: () => this.opened(id),
         bytes: (paneId, data) => this.bytes(id, paneId, data),
         ended: (end) => this.ended(id, end),
         failed: (message) => this.report(`firehose: ${message}`),
@@ -139,11 +151,17 @@ export class FirehoseFeed {
     }
     const slot = this.slot;
     // The tap ended or was let go while it opened: it is no longer this feed's.
-    if (slot.kind !== "opening" || slot.id !== id) {
+    if (!holdsTap(slot, id)) {
       tap.close();
       return;
     }
-    const open: Slot = { kind: "open", id, ends: slot.ends, tap };
+    this.slot = { ...slot, tap };
+  }
+
+  private opened(id: number): void {
+    const slot = this.slot;
+    if (!holdsTap(slot, id) || slot.delivering) return;
+    const open: Slot = { ...slot, delivering: true };
     this.slot = open;
     this.announce(open);
   }
@@ -151,8 +169,13 @@ export class FirehoseFeed {
   private bytes(id: number, paneId: number, data: Uint8Array): void {
     const slot = this.slot;
     if (!holdsTap(slot, id)) return;
-    // A byte shows the tap works, so the next end waits the shortest time.
-    if (slot.ends !== 0) this.slot = { ...slot, ends: 0 };
+    // A byte shows the tap works: its transport is open, and the next end
+    // waits the shortest time.
+    if (slot.ends !== 0 || !slot.delivering) {
+      const open: Slot = { ...slot, ends: 0, delivering: true };
+      this.slot = open;
+      if (!slot.delivering) this.announce(open);
+    }
     notifyEach(this.handlers, this.onHandlerThrow, paneId, data);
   }
 
@@ -162,7 +185,8 @@ export class FirehoseFeed {
     // The slot moves before the tap closes: a close may report this end again.
     const next = this.afterEnd(slot.ends, end);
     this.slot = next;
-    if (slot.kind === "open") slot.tap.close();
+    // A tap still inside `OpenFirehose` is closed once the call hands it over.
+    slot.tap?.close();
     // [LAW:no-silent-failure] Each end is reported once, with what follows it.
     this.report(
       next.kind === "waiting"
@@ -201,13 +225,12 @@ export class FirehoseFeed {
     switch (slot.kind) {
       case "unwanted":
         return;
-      case "open":
-        slot.tap.close();
+      case "tapped":
+        slot.tap?.close();
         break;
       case "waiting":
         slot.cancel();
         break;
-      case "opening":
       case "failed":
         break;
     }
@@ -225,17 +248,16 @@ export class FirehoseFeed {
 function holdsTap(
   slot: Slot,
   id: number,
-): slot is Extract<Slot, { kind: "opening" | "open" }> {
-  return (slot.kind === "opening" || slot.kind === "open") && slot.id === id;
+): slot is Extract<Slot, { kind: "tapped" }> {
+  return slot.kind === "tapped" && slot.id === id;
 }
 
 function statusOf(slot: Slot): FirehoseStatus {
   switch (slot.kind) {
     case "unwanted":
       return CLOSED;
-    case "opening":
-    case "open":
-      return OPEN;
+    case "tapped":
+      return slot.delivering ? OPEN : OPENING;
     case "waiting":
       return {
         kind: "reopening",

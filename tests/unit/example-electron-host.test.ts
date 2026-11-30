@@ -25,6 +25,7 @@ import {
   type SocketHost,
   type TmuxResult,
 } from "../../examples/web-multiplexer/electron/tmux-sockets.js";
+import type { HostConnection } from "../../examples/web-multiplexer/shared/demo-ipc-channels.js";
 
 interface Attach {
   readonly socket: string;
@@ -38,6 +39,8 @@ interface HostRig {
   readonly handlers: InvokeHandlers;
   /** What the host did to bridges, firehoses and the page, in order. */
   readonly log: string[];
+  /** Each connection the host pushed to the page, in order. */
+  readonly pushed: HostConnection[];
   readonly attaches: Attach[];
   readonly sinks: FirehoseSink[];
   readonly clock: ManualClock;
@@ -65,6 +68,7 @@ function hostRig(
   opts: { sockets?: SocketHost; complete?: CompleteChat } = {},
 ): HostRig {
   const log: string[] = [];
+  const pushed: HostConnection[] = [];
   const attaches: Attach[] = [];
   const sinks: FirehoseSink[] = [];
   const clock = new ManualClock();
@@ -101,6 +105,7 @@ function hostRig(
         firehoseBytes: (paneId, data) =>
           log.push(`bytes %${paneId} ${new TextDecoder().decode(data)}`),
         firehoseEnded: (reason) => log.push(`ended: ${reason}`),
+        hostConnection: (connection) => pushed.push(connection),
       },
       complete: opts.complete ?? noLlm,
       clock,
@@ -108,7 +113,15 @@ function hostRig(
     "a",
     "main",
   );
-  return { host, handlers: invokeHandlers(host), log, attaches, sinks, clock };
+  return {
+    host,
+    handlers: invokeHandlers(host),
+    log,
+    pushed,
+    attaches,
+    sinks,
+    clock,
+  };
 }
 
 function attach(r: HostRig, n: number): Attach {
@@ -183,6 +196,21 @@ describe("DemoHost: the first attach", () => {
     await switched;
     expect(r.host.view()).toEqual({ kind: "connected", socket: "b" });
     expect(r.log).toEqual(["install b"]);
+  });
+
+  it("fails, rather than serve a dead client, when tmux ends it as it attaches", async () => {
+    const r = hostRig();
+    const { server } = attach(r, 0);
+    server.start();
+    exit(server, "can't find session: main");
+    await r.host.started;
+
+    expect(r.host.view()).toEqual({
+      kind: "disconnected",
+      socket: "a",
+      reason: "tmux did not attach: can't find session: main",
+    });
+    expect(r.log).toEqual([]);
   });
 
   it("fails with tmux's own refusal when its session cannot be made", async () => {
@@ -377,6 +405,45 @@ describe("DemoHost.shutdown", () => {
     await r.host.started;
     expect(r.log).toEqual([]);
     expect(r.host.view()).toMatchObject({ reason: "the app is quitting" });
+  });
+});
+
+describe("DemoHost: the page's view of the connection", () => {
+  it("pushes each move the page can see, as the host makes it", async () => {
+    const r = await connectedRig();
+    await r.handlers.startFirehose();
+
+    const switched = r.host.switchTo("b");
+    attach(r, 1).server.start();
+    await switched;
+    exit(attach(r, 1).server, "server exited");
+    r.host.shutdown();
+
+    expect(r.pushed).toEqual([
+      { kind: "connected", socket: "a" },
+      { kind: "connecting", socket: "b" },
+      { kind: "connected", socket: "b" },
+      {
+        kind: "disconnected",
+        socket: "b",
+        reason: "tmux connection ended: server exited",
+      },
+      { kind: "disconnected", socket: "b", reason: "the app is quitting" },
+    ]);
+  });
+
+  it("pushes a failed attach with why", async () => {
+    const r = hostRig();
+    exit(attach(r, 0).server, "can't find session: main");
+    await r.host.started;
+
+    expect(r.pushed).toEqual([
+      {
+        kind: "disconnected",
+        socket: "a",
+        reason: "tmux did not attach: can't find session: main",
+      },
+    ]);
   });
 });
 

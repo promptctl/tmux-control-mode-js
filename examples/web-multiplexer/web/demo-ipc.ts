@@ -2,9 +2,8 @@
 // Renderer-side typed accessor for the demo's Electron-only IPC surface.
 //
 // The Electron preload exposes `window.demoIpc` with a fixed allowlist of
-// methods; the WebSocket entry has no equivalent. Any UI that wants to
-// call demoIpc must first guard on availability via `getDemoIpc()` —
-// nullish on the web target.
+// methods; the WebSocket entry has no equivalent. The Electron entry reads it
+// once (`getDemoIpc()`) and hands it to the page's root (./page-root.ts).
 
 import type {
   ChatMessage,
@@ -27,6 +26,12 @@ export interface DemoIpc {
    * client is attached there now or why not.
    */
   hostConnection(): Promise<HostConnection>;
+
+  /**
+   * Subscribe to each move of the main process's tmux connection, as main
+   * makes it. Returns a disposer.
+   */
+  onHostConnection(handler: (connection: HostConnection) => void): () => void;
 
   /**
    * Detach from the current socket and re-attach the demo's TmuxClient

@@ -20,6 +20,7 @@ const theme = createTheme({
 const root = pageRoot(
   webSocketBridge(location, (url, protocols) => new WebSocket(url, protocols)),
   new HttpLlmClient(),
+  { kind: "page" },
 );
 
 mountRoot(

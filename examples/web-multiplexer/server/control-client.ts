@@ -175,9 +175,11 @@ type Startup =
   | { readonly kind: "ended"; readonly reason: string };
 
 /**
- * `client` once it is ready for commands. Rejects with "tmux did not attach"
- * and why if its connection ends first, or if tmux has not answered its
- * startup within `STARTUP_DEADLINE_MS`.
+ * `client` once it is ready for commands and has not ended. Rejects with "tmux
+ * did not attach" and why if its connection ends first, in the same delivery
+ * as its attach included, or if tmux has not answered its startup within
+ * `STARTUP_DEADLINE_MS`. The caller follows the client's end from when it
+ * resumes.
  * [LAW:single-enforcer] The one definition of "settled" for every client the
  * demo spawns (see THE COLD-START RACE), and the one place a client whose
  * startup failed is closed, so no caller can leave it running.
@@ -194,35 +196,52 @@ export async function whenReady(
   return client;
 }
 
-/** How `client`'s startup comes out. Never rejects. */
-function startup(client: TmuxClient, clock: Clock): Promise<Startup> {
-  return new Promise<Startup>((resolve) => {
-    const ended = (reason: string): void => settle({ kind: "ended", reason });
-    const onState = ({ state }: { state: ConnectionState }): void => {
-      if (state.status === "ready") settle({ kind: "ready" });
-    };
-    const onExit = ({ reason }: { reason?: string }): void =>
-      ended(reason ?? "tmux ended the connection with no reason given");
-    const cancelDeadline = clock.after(STARTUP_DEADLINE_MS, () =>
-      ended(
-        `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
-      ),
-    );
-    function settle(outcome: Startup): void {
-      cancelDeadline();
-      client.off("connection-state", onState);
-      client.off("exit", onExit);
-      resolve(outcome);
-    }
-    client.on("connection-state", onState);
-    client.on("exit", onExit);
-    // [LAW:no-ambient-temporal-coupling] Read, then follow: a client already
-    //   settled when handed over is answered now. TmuxClient's closed state
-    //   keeps no cause, so an ending heard only that way can name none.
-    const state = client.connectionState;
-    if (state.status === "ready") settle({ kind: "ready" });
-    else if (state.status === "closed") {
-      ended("the connection had already closed, with no cause kept");
-    }
+/**
+ * How `client`'s startup comes out. Never rejects.
+ * [LAW:no-ambient-temporal-coupling] The outcome is read once the delivery
+ *   that settled it has finished, so an end tmux sends in the same delivery
+ *   as its attach is heard: a client that comes out ready has not ended by
+ *   the time its caller resumes, and the caller follows its end from there.
+ */
+async function startup(client: TmuxClient, clock: Clock): Promise<Startup> {
+  let ended: string | null = null;
+  let over: () => void = () => undefined;
+  const settled = new Promise<void>((resolve) => {
+    over = resolve;
   });
+  const end = (reason: string): void => {
+    ended ??= reason;
+    over();
+  };
+  const onState = ({ state }: { state: ConnectionState }): void => {
+    if (state.status === "ready") over();
+  };
+  const onExit = ({ reason }: { reason?: string }): void =>
+    end(reason ?? "tmux ended the connection with no reason given");
+  const cancelDeadline = clock.after(STARTUP_DEADLINE_MS, () =>
+    end(
+      `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
+    ),
+  );
+  client.on("connection-state", onState);
+  client.on("exit", onExit);
+  // Read, then follow: a client already settled when handed over is read now.
+  if (client.connectionState.status !== "connecting") over();
+  try {
+    await settled;
+    if (ended !== null) return { kind: "ended", reason: ended };
+    // TmuxClient's closed state keeps no cause, so an end heard only that way
+    // can name none.
+    if (client.connectionState.status === "closed") {
+      return {
+        kind: "ended",
+        reason: "the connection had already closed, with no cause kept",
+      };
+    }
+    return { kind: "ready" };
+  } finally {
+    cancelDeadline();
+    client.off("connection-state", onState);
+    client.off("exit", onExit);
+  }
 }

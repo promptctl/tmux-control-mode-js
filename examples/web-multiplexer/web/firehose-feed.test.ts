@@ -214,7 +214,7 @@ describe("FirehoseFeed", () => {
       "firehose ended: opening failed: no socket for you; reopening in 1s",
     ]);
     expect(taps).toHaveLength(3);
-    expect(feed.status).toEqual({ kind: "open" });
+    expect(feed.status).toEqual({ kind: "opening" });
   });
 
   it("takes an end the tap reports while it opens, and closes that tap once it is handed over", () => {
@@ -231,6 +231,52 @@ describe("FirehoseFeed", () => {
     clock.advance(FIRST_REOPEN_MS);
     expect(taps).toHaveLength(2);
     expect(taps[1].closes).toBe(0);
+  });
+
+  it("says opening until the tap's transport opens, then open, once", () => {
+    const { feed, taps } = rig();
+    const heard = statuses(feed);
+    feed.subscribe(() => undefined);
+
+    expect(feed.status).toEqual({ kind: "opening" });
+
+    taps[0].events.opened();
+    taps[0].events.opened();
+
+    expect(heard).toEqual([
+      { kind: "closed" },
+      { kind: "opening" },
+      { kind: "open" },
+    ]);
+  });
+
+  it("takes a tap's first byte as its transport open", () => {
+    const { feed, taps } = rig();
+    feed.subscribe(() => undefined);
+
+    taps[0].events.bytes(1, BYTE);
+
+    expect(feed.status).toEqual({ kind: "open" });
+  });
+
+  it("takes an open the tap reports while it opens, and still closes that tap on its end", () => {
+    const { feed, taps } = rig((events) => events.opened());
+    feed.subscribe(() => undefined);
+
+    expect(feed.status).toEqual({ kind: "open" });
+
+    taps[0].events.ended(lost("down"));
+
+    expect(taps[0].closes).toBe(1);
+  });
+
+  it("ignores an open from a tap it has let go of", () => {
+    const { feed, taps } = rig();
+    feed.subscribe(() => undefined)();
+
+    taps[0].events.opened();
+
+    expect(feed.status).toEqual({ kind: "closed" });
   });
 
   it("delivers bytes the tap sends while it opens", () => {
@@ -260,7 +306,7 @@ describe("FirehoseFeed", () => {
     expect(clock.pending).toBe(0);
     expect(heard).toEqual([
       { kind: "closed" },
-      { kind: "open" },
+      { kind: "opening" },
       { kind: "failed", reason: "frame unreadable" },
     ]);
 
@@ -281,9 +327,9 @@ describe("FirehoseFeed", () => {
 
     expect(heard).toEqual([
       { kind: "closed" },
-      { kind: "open" },
+      { kind: "opening" },
       { kind: "reopening", attempt: 1, reason: "down", waitMs: 500 },
-      { kind: "open" },
+      { kind: "opening" },
       { kind: "reopening", attempt: 2, reason: "down again", waitMs: 1000 },
       { kind: "closed" },
     ]);
@@ -309,7 +355,11 @@ describe("FirehoseFeed", () => {
 
     taps[0].events.ended(lost("down"));
 
-    expect(heard.map((s) => s.kind)).toEqual(["open", "reopening", "closed"]);
+    expect(heard.map((s) => s.kind)).toEqual([
+      "opening",
+      "reopening",
+      "closed",
+    ]);
   });
 
   it("reports a status handler's throw, and still tells the rest", () => {
@@ -322,7 +372,11 @@ describe("FirehoseFeed", () => {
     feed.subscribe(() => undefined);
     taps[0].events.ended(lost("down"));
 
-    expect(heard.map((s) => s.kind)).toEqual(["closed", "open", "reopening"]);
+    expect(heard.map((s) => s.kind)).toEqual([
+      "closed",
+      "opening",
+      "reopening",
+    ]);
     expect(thrown).toHaveLength(3);
   });
 });

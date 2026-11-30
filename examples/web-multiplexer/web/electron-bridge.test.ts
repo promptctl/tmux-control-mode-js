@@ -70,6 +70,7 @@ const demoIpc: DemoIpc = {
   stopFirehose: unused,
   onFirehose: () => () => undefined,
   onFirehoseEnded: () => () => undefined,
+  onHostConnection: () => () => undefined,
   copilotSuggest: unused,
 };
 
@@ -518,6 +519,20 @@ describe("the Electron bridge's firehose", () => {
     expect(main.starts).toHaveLength(2);
     // The ended taps' listeners went with them.
     expect(main.listeners()).toBe(2);
+  });
+
+  it("says the firehose is opening until main has started its taps", async () => {
+    const { bridge, main } = firehoseBridge();
+    const statuses: string[] = [];
+    bridge.onFirehoseStatus((status) => statuses.push(status.kind));
+    bridge.onFirehose(() => undefined);
+
+    expect(statuses).toEqual(["closed", "opening"]);
+
+    main.starts[0].resolve();
+    await tick();
+
+    expect(statuses).toEqual(["closed", "opening", "open"]);
   });
 
   it("takes a start main refused as an end", async () => {

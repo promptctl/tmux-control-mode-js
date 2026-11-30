@@ -14,9 +14,10 @@
 //   supplies what differs: its label, whether it seeds, and the review state
 //   it opens on a frozen capture.
 // [LAW:no-ambient-temporal-coupling] The seed capture COMPLETES before the
-//   forward buffer opens, so no forward byte is both seeded and streamed. The
-//   cost is a sub-frame gap between the seed instant and the first buffered
-//   byte.
+//   forward buffer opens, so no forward byte is both seeded and streamed.
+// [LAW:no-silent-failure] exception: What a pane prints between its own seed
+//   and the start of recording, which waits on every pane's seed, is in
+//   neither, and the capture does not report it (tmux-audit-a2h.zlw).
 // [LAW:effects-at-boundaries] The IO is the bridge the capture is built on and
 //   the clock it stamps chunks with; the recording it freezes is built by the
 //   pure `session-recording-engine`.
@@ -300,6 +301,8 @@ function feedDown(status: FirehoseStatus): string | null {
       return null;
     case "closed":
       return "the firehose closed";
+    case "opening":
+      return "it has not opened yet";
     case "reopening":
       return status.reason;
     case "failed":
@@ -389,14 +392,18 @@ export class RecordingCapture<R> {
   /**
    * Seed (if this capture seeds), then record. A Record while seeding or
    * recording, or outside the mode, does nothing; a Record while the firehose
-   * is down fails at once, since the recording would start inside a gap.
+   * is not delivering fails at once, since the recording would start inside
+   * a gap.
    */
   startRecording(): void {
     const kind = this.phase.kind;
     if (!this.feed.active || kind === "seeding" || kind === "recording") return;
     const down = feedDown(this.feedStatus);
     if (down !== null) {
-      this.move({ kind: "failed", reason: `the firehose is down: ${down}` });
+      this.move({
+        kind: "failed",
+        reason: `the firehose is not delivering: ${down}`,
+      });
       return;
     }
     switch (this.config.seeds) {

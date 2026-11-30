@@ -132,6 +132,15 @@ const demoIpc = {
       ipcRenderer.removeListener(DEMO_PUSH.firehoseBytes, wrapped);
     };
   },
+  onHostConnection(handler: (connection: HostConnection) => void): () => void {
+    const wrapped = (_event: IpcRendererEvent, connection: unknown): void => {
+      handler(parseHostConnection(connection));
+    };
+    ipcRenderer.on(DEMO_PUSH.hostConnection, wrapped);
+    return () => {
+      ipcRenderer.removeListener(DEMO_PUSH.hostConnection, wrapped);
+    };
+  },
   onFirehoseEnded(handler: (reason: string) => void): () => void {
     const wrapped = (_event: IpcRendererEvent, reason: unknown): void => {
       handler(parseEndedReason(reason));

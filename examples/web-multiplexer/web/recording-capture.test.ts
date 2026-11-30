@@ -36,7 +36,14 @@ interface Tmux {
   answer(prefix: string, response: CommandResponse | Error): void;
 }
 
-function rig(seeds: CaptureConfig<unknown>["seeds"] = "scrollback") {
+/** Whether the test's firehose transport opens as soon as it is asked, or
+ *  when the test says. */
+type Opens = "at-once" | "when-told";
+
+function rig(
+  seeds: CaptureConfig<unknown>["seeds"] = "scrollback",
+  opens: Opens = "at-once",
+) {
   const clock = new ManualClock();
   const taps: FirehoseTapEvents[] = [];
   const closes: number[] = [];
@@ -44,6 +51,7 @@ function rig(seeds: CaptureConfig<unknown>["seeds"] = "scrollback") {
     (events) => {
       const index = taps.push(events) - 1;
       closes[index] = 0;
+      if (opens === "at-once") events.opened();
       return { close: () => (closes[index] += 1) };
     },
     clock,
@@ -227,8 +235,23 @@ describe("RecordingCapture", () => {
 
     expect(capture.phase).toEqual({
       kind: "failed",
-      reason: "the firehose is down: down",
+      reason: "the firehose is not delivering: down",
     });
+  });
+
+  it("fails a Record made before the firehose opens, and records once it has", () => {
+    const { capture, taps } = rig("none", "when-told");
+    capture.start();
+
+    capture.startRecording();
+    expect(capture.phase).toEqual({
+      kind: "failed",
+      reason: "the firehose is not delivering: it has not opened yet",
+    });
+
+    taps[0].opened();
+    capture.startRecording();
+    expect(capture.phase.kind).toBe("recording");
   });
 
   it("abandons seeds still in flight when the mode is left", async () => {

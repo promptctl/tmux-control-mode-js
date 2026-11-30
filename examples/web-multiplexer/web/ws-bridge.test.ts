@@ -188,7 +188,7 @@ describe("webSocketBridge firehose", () => {
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatch(/^firehose stopped: /);
       expect(errors[0]).toContain(reason);
-      expect(statuses).toEqual(["closed", "open", "failed"]);
+      expect(statuses).toEqual(["closed", "opening", "failed"]);
 
       // A server that sent one unreadable frame would send another.
       clock.advance(FIRST_REOPEN_MS);
@@ -208,6 +208,19 @@ describe("webSocketBridge firehose", () => {
       "firehose ended: socket closed (1011: tmux connection lost); reopening in 0.5s",
     ]);
     expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
-    expect(statuses).toEqual(["closed", "open", "reopening", "open"]);
+    expect(statuses).toEqual(["closed", "opening", "reopening", "opening"]);
+  });
+
+  it("says the firehose is opening until its socket opens", () => {
+    const statuses: string[] = [];
+    bridge.onFirehoseStatus((status) => statuses.push(status.kind));
+    bridge.onFirehose(() => undefined);
+    const [socket] = socketsTo(FIREHOSE_URL);
+
+    expect(statuses).toEqual(["closed", "opening"]);
+
+    hub.open(hub.sockets.indexOf(socket));
+
+    expect(statuses).toEqual(["closed", "opening", "open"]);
   });
 });

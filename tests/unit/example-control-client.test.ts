@@ -72,6 +72,16 @@ describe("whenReady", () => {
     client.close();
   });
 
+  it("refuses a client tmux ends as it attaches, before the caller resumes, with tmux's reason", async () => {
+    const { client, server } = rig();
+    const attached = whenReady(client, new ManualClock());
+    server.start();
+    exit(server, "can't find session: main");
+    await expect(attached).rejects.toThrow(
+      /^tmux did not attach: can't find session: main$/,
+    );
+  });
+
   it("refuses a client tmux ends first, with tmux's reason", async () => {
     await expect(
       whenReady(refusedClient("can't find session: main"), new ManualClock()),

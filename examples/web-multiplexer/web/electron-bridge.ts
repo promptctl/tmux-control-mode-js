@@ -41,13 +41,14 @@ export function ipcFirehose(demoIpc: DemoIpc): OpenFirehose {
     const offEnded = demoIpc.onFirehoseEnded((reason) =>
       events.ended({ kind: "lost", reason }),
     );
-    // A start main refuses opened nothing: the tap has ended, and a later
-    // start may find a tmux client this one did not.
-    demoIpc
-      .startFirehose()
-      .catch((err: unknown) =>
+    // Main answers a start once its taps run. A start it refuses opened
+    // nothing: the tap has ended, and a later start may find a tmux client
+    // this one did not.
+    demoIpc.startFirehose().then(
+      () => events.opened(),
+      (err: unknown) =>
         events.ended({ kind: "lost", reason: describeError(err) }),
-      );
+    );
     return {
       close: () => {
         offBytes();

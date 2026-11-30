@@ -86,6 +86,7 @@ export const App = observer(function App({ root }: AppProps) {
     consoleStore,
     tutorialStore,
     conformanceStore,
+    owner,
   } = root;
 
   // The stores live as long as the page; App holds only the connection, which
@@ -405,7 +406,7 @@ export const App = observer(function App({ root }: AppProps) {
                 also the entry point to the socket picker (click → menu of
                 live tmux sockets). On the web target it falls back to a
                 plain reconnect button. See components/SocketBadge.tsx. */}
-            <SocketBadge demoStore={demoStore} />
+            <SocketBadge demoStore={demoStore} owner={owner} />
             <Tooltip
               label={
                 uiStore.asideCollapsed ? "Show debug panel" : "Hide debug panel"
