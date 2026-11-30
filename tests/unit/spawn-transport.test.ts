@@ -1,8 +1,9 @@
 // tests/unit/spawn-transport.test.ts
 // Behavior-level tests for the spawn transport's lifecycle seam — the
 // regression gate for tmux-lifecycle-zng.1. No tmux required: spawnTmux takes
-// `tmuxPath`, so these tests spawn `sh` (the `-C` control flag it prepends is
-// sh's harmless noclobber option) to script child death deterministically.
+// `tmuxPath`, so these tests spawn `sh` (the `-C -u` it prepends are sh's
+// noclobber and nounset options, harmless to these scripts) to script child
+// death deterministically.
 //
 // The three contract clauses under test:
 //   (a) send on a dead transport is loud — a typed refusal, not a silent void

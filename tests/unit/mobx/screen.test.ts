@@ -98,6 +98,27 @@ it("finds text at the cell it is drawn in, after a blank inserted into a wide ch
   stop();
 });
 
+it("knows its pane's cell from a layout heard before it drew, and takes nothing again for one that leaves the size alone", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "hello",
+  );
+  const screen = screenOver(client);
+  const cell = { x: 0, y: 0, cols: 80, rows: 24 };
+  runInAction(() => screen.laidOut(cell));
+  const stop = autorun(() => void screen.rows);
+  await ticks();
+  const captures = () =>
+    client.commands().filter((command) => command.startsWith("capture-pane"))
+      .length;
+  expect(captures()).toBe(1);
+
+  runInAction(() => screen.laidOut({ ...cell, x: 41 }));
+  await ticks();
+  expect(captures()).toBe(1);
+  stop();
+});
+
 it("takes its picture again when its cell changes size, and not when a layout leaves the size alone", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>

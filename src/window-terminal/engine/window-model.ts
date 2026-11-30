@@ -170,8 +170,9 @@ export type LaidOut =
  * window is zoomed (`Z` in its flags) `#{window_visible_layout}` holds only
  * the zoomed pane, at the whole window's size.
  */
-// [LAW:one-source-of-truth] The one zoom rule: the window engine's facts
-//   and the reactive model's screens both take a pane's cell from here.
+// [LAW:one-source-of-truth] A pane's cell in a zoomed window is decided here
+//   only: the window engine's facts and the reactive model's screens both
+//   take a pane's cell from here.
 export function layoutPanes(layout: WindowLayoutFields): LaidOut {
   if (layout.layout.kind === "malformed") {
     return { kind: "malformed", reason: layout.layout.reason };
@@ -267,10 +268,17 @@ export function paneDiff(
 }
 
 /**
- * The panes in both `prev` and `next` whose cell changed size. A cell is not
+ * Whether a pane whose cell was `was` changed size in `now`. A cell is not
  * the pane's size (border status and scrollbars shrink a pane inside it), but
  * a cell that changes size changes the pane's.
  */
+// [LAW:one-source-of-truth] The window engine and the reactive model's
+//   screens take a pane again on this rule alone.
+export function cellResized(was: PaneRect, now: PaneRect): boolean {
+  return was.cols !== now.cols || was.rows !== now.rows;
+}
+
+/** The panes in both `prev` and `next` whose cell changed size. */
 export function resizedPanes(
   prev: WindowFacts,
   next: WindowFacts,
@@ -279,9 +287,7 @@ export function resizedPanes(
   return next.panes
     .filter(({ id, rect }) => {
       const was = before.get(id);
-      return (
-        was !== undefined && (was.cols !== rect.cols || was.rows !== rect.rows)
-      );
+      return was !== undefined && cellResized(was, rect);
     })
     .map((p) => p.id);
 }

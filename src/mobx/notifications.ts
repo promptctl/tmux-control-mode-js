@@ -43,9 +43,9 @@ function editEntry<K, V>(
  * function is called.
  */
 // [LAW:one-source-of-truth] A notification writes its fact into the one
-//   value whose reports hold it, at the one entry it names. A value that
-//   lacks what it names is read again whole: a half-edited value is one no
-//   report of tmux's could be.
+//   value whose reports hold it, at the one entry it names. A value it
+//   cannot so edit, one that lacks what it names or holds more it moves, is
+//   read again whole: a half-edited value is one no report of tmux's could be.
 export function listen(client: TmuxClient, writes: Writes): () => void {
   const offs: (() => void)[] = [];
   const on = <K extends keyof TmuxEventMap>(
@@ -57,17 +57,19 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
     client.on(event, inAction);
     offs.push(() => client.off(event, inAction));
   };
-  // The listing as a notification leaves it, or, when it lacks what the
-  // notification names, read again. An edit that changes nothing writes
-  // nothing.
+  // The listing as a notification leaves it, undefined when it lacks what
+  // the notification names.
   const editListing = (
     edit: (listing: Listing) => Listing | undefined,
   ): void => {
     const listing = writes.listing.get(0);
     const edited = listing && edit(listing);
     if (edited === undefined) writes.listing.want([0]);
-    else if (edited !== listing) writes.listing.set(0, edited);
+    else writes.listing.set(0, edited);
   };
+  // What a client shows, its session and its view of that session's current
+  // window, moved by a notification that names no view.
+  const viewsMoved = (): void => writes.clients.want([0]);
 
   on("connection-state", (ev) => writes.connection(ev.state));
   on("session-changed", (ev) => writes.ownSession(ev.sessionId));
@@ -82,7 +84,7 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
       return windows && { ...listing, windows };
     }),
   );
-  on("session-window-changed", ({ sessionId, windowId }) =>
+  on("session-window-changed", ({ sessionId, windowId }) => {
     editListing((listing) => {
       const links = listing.sessions.get(sessionId)?.links;
       if (!links?.some((link) => link.windowId === windowId)) return undefined;
@@ -91,8 +93,15 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
         currentWindowId: windowId,
       }));
       return sessions && { ...listing, sessions };
-    }),
-  );
+    });
+    const clients = writes.clients.get(0);
+    if (
+      clients &&
+      [...clients.values()].some((c) => c.sessionId === sessionId)
+    ) {
+      viewsMoved();
+    }
+  });
   on("session-renamed", ({ sessionId, name }) =>
     editListing((listing) => {
       const sessions = editEntry(listing.sessions, sessionId, (session) => ({
@@ -106,21 +115,11 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
     writes.windowNames.set(windowId, latin1ToText(name));
   on("window-renamed", renamed);
   on("unlinked-window-renamed", renamed);
-  // tmux names the client only by its name, which no two clients share.
-  on("client-session-changed", ({ clientName, sessionId }) => {
-    editListing((listing) =>
-      listing.sessions.has(sessionId) ? listing : undefined,
-    );
-    const clients = writes.clients.get(0);
-    const name = latin1ToText(clientName);
-    const key =
-      clients && [...clients].find(([, client]) => client.name === name)?.[0];
-    const edited =
-      clients && key !== undefined
-        ? editEntry(clients, key, (listed) => ({ ...listed, sessionId }))
-        : undefined;
-    if (edited === undefined) writes.clients.want([0]);
-    else writes.clients.set(0, edited);
+  on("client-session-changed", ({ sessionId }) => {
+    if (!writes.listing.get(0)?.sessions.has(sessionId)) {
+      writes.listing.want([0]);
+    }
+    viewsMoved();
   });
   on("layout-change", (ev) => writes.layout(ev.windowId, layoutPanes(ev)));
   return () => {

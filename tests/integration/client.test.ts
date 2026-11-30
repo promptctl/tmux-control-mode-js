@@ -49,6 +49,7 @@ import {
   paneCwd,
 } from "../../src/commands/index.js";
 import { tmuxEscape } from "../../src/protocol/encoder.js";
+import { latin1ToText } from "../../src/protocol/byte-codec.js";
 import { paneScope, parsePaneListLine } from "../../src/pane-output.js";
 import type { BytesSink } from "../../src/pane-output.js";
 import {
@@ -166,6 +167,34 @@ describe.skipIf(!RUN_INTEGRATION)("Command Correlation", () => {
 
     expect(response.success).toBe(true);
     expect(response.output.length).toBeGreaterThan(0);
+  }, 15000);
+
+  it("execute() replies with text and tabs as tmux holds them, in a locale that is not UTF-8", async () => {
+    sessionName = uniqueName("café");
+    tmux(socketName, ["new-session", "-d", "-s", sessionName]);
+    // tmux takes a client as UTF-8 from TMUX or a UTF-8 locale; this one
+    // has neither, as under launchd or systemd.
+    const env = {
+      ...process.env,
+      TMUX: undefined,
+      LC_ALL: "C",
+      LC_CTYPE: "C",
+      LANG: "C",
+    };
+    const transport = spawnTmux(["attach-session", "-t", sessionName], {
+      socketPath: socketName,
+      env,
+    });
+    client = new TmuxClient(transport);
+
+    // A name, and the tab every record reply ends its fields with.
+    const response = await client.execute(
+      "display-message -p '#{session_name}\t#{session_name}'",
+    );
+
+    expect(response.output.map(latin1ToText)).toEqual([
+      `${sessionName}\t${sessionName}`,
+    ]);
   }, 15000);
 
   it("execute(invalid-command-xyz) resolves with success: false", async () => {

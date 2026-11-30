@@ -174,10 +174,12 @@ export class Reconciler implements FeedHub {
    * again, and each drawn screen of one is told its cell. Called in an
    * action.
    */
-  // [LAW:one-source-of-truth] A pane's geometry is tmux's `pane_*`, read
-  //   after the notice. Its cell is not it: border status and scrollbars
-  //   shrink a pane inside its cell.
+  // [LAW:one-source-of-truth] A pane's geometry, and the window's size and
+  //   zoom, are tmux's `pane_*` and `window_*`, read after the notice. A cell
+  //   is not a pane's geometry: border status and scrollbars shrink a pane
+  //   inside its cell.
   layout(windowId: number, laid: LaidOut): void {
+    this.fields.windowSize.want([windowId]);
     if (laid.kind === "malformed") {
       this.unreadLayouts.set(
         windowId,

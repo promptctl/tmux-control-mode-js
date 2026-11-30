@@ -19,7 +19,10 @@ import {
   PaneStream,
   type TerminalConnection,
 } from "../window-terminal/engine/pane-stream.js";
-import type { PaneRect } from "../window-terminal/engine/window-model.js";
+import {
+  cellResized,
+  type PaneRect,
+} from "../window-terminal/engine/window-model.js";
 import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
 import { observedEntry } from "./observed-entry.js";
 import type { Cell } from "./placement.js";
@@ -72,6 +75,9 @@ export class PaneScreen implements Screen {
   //   reconcile finds it unobserved, as its pane goes, or as the model closes.
   private observed = false;
   private drawn: Drawn = { kind: "idle" };
+  // The pane's cell in the last layout of its window tmux sent, drawn or
+  // not, so a drawing starts knowing it.
+  private cell: PaneRect | undefined;
   private readonly failureBox = observable.box<Error | undefined>(undefined, {
     deep: false,
   });
@@ -157,7 +163,17 @@ export class PaneScreen implements Screen {
    * by the model, in an action.
    */
   laidOut(cell: PaneRect): void {
-    if (this.drawn.kind === "drawing") this.drawn.drawing.laidOut(cell);
+    const was = this.cell;
+    this.cell = cell;
+    // [LAW:one-source-of-truth] The window engine's rule, `cellResized`. A
+    //   screen that has heard no layout of its pane cannot tell whether
+    //   this one moved it, so it takes the pane again.
+    if (
+      this.drawn.kind === "drawing" &&
+      (was === undefined || cellResized(was, cell))
+    ) {
+      this.drawn.drawing.resized();
+    }
   }
 
   /** Stop drawing. Called by the reconcile, and as the model closes. */
@@ -210,8 +226,6 @@ class Drawing {
   private readonly terminal: HeadlessTerminal;
   private readonly stream: PaneStream;
   private drawn = false;
-  // The pane's cell in the last layout tmux sent while it was drawn.
-  private cell: PaneRect | undefined;
 
   constructor(
     paneId: number,
@@ -274,16 +288,9 @@ class Drawing {
     return this.drawn ? readPicture(this.terminal) : undefined;
   }
 
-  // [LAW:one-source-of-truth] The picture is taken again when the pane's
-  //   cell changes size, as the window engine's `resizedPanes` rule has it:
-  //   a cell that changes size changes the pane's. The cell the drawing
-  //   began at is not known, so the first one it hears of takes it again.
-  laidOut(cell: PaneRect): void {
-    const was = this.cell;
-    this.cell = cell;
-    if (was?.cols !== cell.cols || was.rows !== cell.rows) {
-      this.stream.resized();
-    }
+  /** The pane may have changed size: take its picture again. */
+  resized(): void {
+    this.stream.resized();
   }
 
   dispose(): void {

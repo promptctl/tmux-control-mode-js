@@ -258,12 +258,13 @@ export class Feed<V, Id extends number = number> {
     };
   }
 
-  // The read a notification wanted of the generation tmux holds: its format
-  // once, in the line that adds the subscription again. tmux keeps no copy
-  // of the value it last reported for a subscription added again, so it
-  // reports the generation whole at its next check, and a value written
+  // The read a notification wanted of the generation tmux holds: a line that
+  // adds the subscription again, then reads its format once. tmux keeps no
+  // copy of the value it last reported for a subscription added again, so
+  // it reports the generation whole at its next check, and a value written
   // from this read, or from a notification, is never left standing where
-  // tmux would report no change.
+  // tmux would report no change. The add comes first because tmux stops a
+  // line at its first failing command: a read refused still added it.
   // [LAW:one-source-of-truth] The read is written only if nothing wrote the
   //   feed while it was out: a write then may be newer than the read, which
   //   tmux's whole report after it then replaces.
@@ -271,8 +272,9 @@ export class Feed<V, Id extends number = number> {
     if (this.read.kind !== "wanted" || held === undefined) return undefined;
     const sent = { kind: "sent", writes: this.writes, again: false } as const;
     this.read = sent;
+    const command = `${held.command} ; ${displayMessageFormat(this.spec.format(held.ids))}`;
     return {
-      command: `${displayMessageFormat(this.spec.format(held.ids))} ; ${held.command}`,
+      command,
       settle: (reply) => {
         const unanswered = this.read.kind === "sent" && this.read.again;
         this.read = unanswered ? WANTED : NO_READ;
@@ -280,7 +282,7 @@ export class Feed<V, Id extends number = number> {
           // [LAW:no-silent-failure] Listed until tmux next reports the feed.
           this.fault({ seam: "read", error: asError(reply.error) });
         } else if (this.held === held && this.writes === sent.writes) {
-          this.write(held, reply.value.join("\n"));
+          this.write(held, reply.value.join("\n"), { seam: "read", command });
         }
         this.hub.schedule();
       },
@@ -306,7 +308,7 @@ export class Feed<V, Id extends number = number> {
     const next = subscription.requested?.next;
     const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
-    this.write(held, value);
+    this.write(held, value, { seam: "report", command: held.command });
     // tmux wrote the report after every notification before it, so it
     // answers each read they wanted.
     this.read =
@@ -315,8 +317,13 @@ export class Feed<V, Id extends number = number> {
   }
 
   // Write tmux's value of `held`, which it now holds: each id it reads takes
-  // its value.
-  private write(held: Generation<Id>, value: string): void {
+  // its value. A value that cannot be read is the fault of the seam it came
+  // by, naming the line whose reply it is.
+  private write(
+    held: Generation<Id>,
+    value: string,
+    from: { readonly seam: Fault["seam"]; readonly command: string },
+  ): void {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
@@ -328,8 +335,8 @@ export class Feed<V, Id extends number = number> {
       fault:
         values === undefined
           ? {
-              seam: "report",
-              error: new TmuxReplyFormatError(held.command, [value]),
+              seam: from.seam,
+              error: new TmuxReplyFormatError(from.command, [value]),
             }
           : undefined,
     });
