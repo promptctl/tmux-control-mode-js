@@ -52,26 +52,95 @@ export type CopilotSuggestResponse =
   | { readonly ok: true; readonly content: string }
   | { readonly ok: false; readonly error: string };
 
+/** How long the relay gives the LLM before it answers `{ ok: false }`. A local
+ *  model's first token can take seconds; a hung endpoint must not hold the
+ *  request open forever. */
+export const LLM_DEADLINE_MS = 30_000;
+
+/** The largest request the relay takes, in UTF-8 bytes. A copilot request is
+ *  a short chat transcript; anything near this size is not one. */
+export const COPILOT_MAX_REQUEST_BYTES = 64 * 1024;
+
+/** Why the relay answered a request without asking the LLM. */
+export type CopilotRefusal = "too-large" | "malformed";
+
+/** A request body as the relay reads it: chat messages, or its refusal. */
+export type ParsedCopilotRequest =
+  | { readonly kind: "request"; readonly request: CopilotSuggestRequest }
+  | { readonly kind: "refused"; readonly refusal: CopilotRefusal };
+
+// [LAW:one-source-of-truth] Each refusal reads the same on every carrier.
+const REFUSAL_TEXT: Record<CopilotRefusal, string> = {
+  "too-large": "copilot request too large",
+  malformed: "malformed copilot request",
+};
+
+/** The reply to a refused request. */
+export function refusalResponse(
+  refusal: CopilotRefusal,
+): CopilotSuggestResponse {
+  return { ok: false, error: REFUSAL_TEXT[refusal] };
+}
+
 /**
- * Validate an untrusted POST body into a `CopilotSuggestRequest`, or `null` if
- * it is malformed. [LAW:single-enforcer] the bridge's ONE trust boundary for
- * copilot input — a non-conforming body is rejected here, never read past.
+ * Parse an untrusted request body, as text, into chat messages or a refusal.
+ * [LAW:single-enforcer] the relay's ONE trust boundary for copilot input, on
+ * either carrier — a non-conforming body is refused here, never read past.
  */
-export function parseCopilotRequest(
-  body: unknown,
-): CopilotSuggestRequest | null {
-  if (typeof body !== "object" || body === null) return null;
+export function parseCopilotRequest(text: string): ParsedCopilotRequest {
+  if (new TextEncoder().encode(text).length > COPILOT_MAX_REQUEST_BYTES) {
+    return { kind: "refused", refusal: "too-large" };
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return MALFORMED;
+  }
+  if (typeof body !== "object" || body === null) return MALFORMED;
   const messages = (body as { messages?: unknown }).messages;
-  if (!Array.isArray(messages) || messages.length === 0) return null;
+  if (!Array.isArray(messages) || messages.length === 0) return MALFORMED;
   const validated: ChatMessage[] = [];
   for (const m of messages) {
-    if (typeof m !== "object" || m === null) return null;
+    if (typeof m !== "object" || m === null) return MALFORMED;
     const role = (m as { role?: unknown }).role;
     const content = (m as { content?: unknown }).content;
-    if (role !== "system" && role !== "user" && role !== "assistant")
-      return null;
-    if (typeof content !== "string") return null;
+    if (role !== "system" && role !== "user" && role !== "assistant") {
+      return MALFORMED;
+    }
+    if (typeof content !== "string") return MALFORMED;
     validated.push({ role, content });
   }
-  return { messages: validated };
+  return { kind: "request", request: { messages: validated } };
 }
+
+const MALFORMED: ParsedCopilotRequest = {
+  kind: "refused",
+  refusal: "malformed",
+};
+
+/**
+ * Parse the relay's reply, as the page receives it over either carrier.
+ * [LAW:parse-dont-validate] An `ok` reply with no completion is not a
+ * suggestion, so it reads as the failure it is.
+ */
+export function readCopilotResponse(body: unknown): CopilotSuggestResponse {
+  if (typeof body !== "object" || body === null) return MALFORMED_REPLY;
+  const rec = body as Record<string, unknown>;
+  if (
+    rec.ok === true &&
+    typeof rec.content === "string" &&
+    rec.content !== ""
+  ) {
+    return { ok: true, content: rec.content };
+  }
+  if (rec.ok === false && typeof rec.error === "string") {
+    return { ok: false, error: rec.error };
+  }
+  return MALFORMED_REPLY;
+}
+
+const MALFORMED_REPLY: CopilotSuggestResponse = {
+  ok: false,
+  error: "malformed copilot reply",
+};

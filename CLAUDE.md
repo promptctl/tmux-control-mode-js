@@ -54,7 +54,7 @@ Layered architecture, built as TS project references and shipped as subpath expo
 - `src/transport/` — Node-only. `spawnTmux()` forks `tmux -C` via `child_process`; `TmuxTransport` is the interface every consumer writes against (so tests can substitute a fake transport).
 - `src/client.ts` — `TmuxClient` orchestrates transport + parser + `TypedEmitter`. Owns the **sole** command-correlation state: `execute()` numbers each command line and follows it with a sentinel line, and every block up to that sentinel's parse error answers that line's caller, however many commands tmux ran for it (`SPEC.md` §5.6).
 
-Public API is declared only in `src/index.ts`; everything else is internal. The browser-side of the demo imports **types only** from this package — all protocol work stays in Node.
+Public API is declared only in `src/index.ts`; everything else is internal. The demo's page runs on this package's browser connectors (`./websocket/client`, `./electron/renderer`), the same ones a consumer would; only its Node side (the bridge, Electron main) spawns tmux.
 
 ### Non-obvious invariants
 

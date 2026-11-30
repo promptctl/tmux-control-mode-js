@@ -26,6 +26,9 @@
     // explicitly so the DOM surface is intentional, not target-derived.
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
+    // The demo's own sources import each other as `.ts`, and integration
+    // tests over the demo pull them in.
+    "allowImportingTsExtensions": true,
     "types": ["node", "vitest/globals"]
   },
   "include": [

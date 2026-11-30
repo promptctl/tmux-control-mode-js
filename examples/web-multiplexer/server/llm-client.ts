@@ -15,8 +15,6 @@
 //   `choices[0].message.content` THROWS with a specific message. The bridge
 //   turns that into a `{ ok: false, error }` the UI shows; it is never
 //   smoothed into an empty-but-successful completion.
-// [LAW:zero runtime dependency] Node's global `fetch` (Node 18+) — no SDK is
-//   added to reach the LLM, preserving the library's zero-dependency stance.
 
 import type { ChatMessage } from "../shared/copilot-frame.js";
 
@@ -50,20 +48,15 @@ export function llmConfigFromEnv(): LlmConfig {
 /** Low randomness — the co-pilot wants the likely next command, not novelty. */
 const TEMPERATURE = 0.2;
 
-/** How long one completion may take before the relay gives up on it. A local
- *  model's first token can take seconds; a hung endpoint must not hold the
- *  request open forever. */
-export const LLM_TIMEOUT_MS = 30_000;
-
 /**
  * Call the chat-completions endpoint and return the raw completion text.
- * Throws on any failure, the deadline included (the caller represents it as
- * an error to the browser).
+ * Throws on any failure, an abort through `signal` included (the relay
+ * represents it as an error to the browser).
  */
 export async function chatCompletion(
   messages: readonly ChatMessage[],
   config: LlmConfig,
-  signal: AbortSignal = AbortSignal.timeout(LLM_TIMEOUT_MS),
+  signal: AbortSignal,
 ): Promise<string> {
   const res = await fetch(`${config.baseUrl}/chat/completions`, {
     signal,
@@ -90,12 +83,13 @@ export async function chatCompletion(
   const body: unknown = await res.json();
   const content = extractContent(body);
   if (content === null) {
-    throw new Error("LLM response missing choices[0].message.content");
+    throw new Error("LLM response has no choices[0].message.content");
   }
   return content;
 }
 
-/** Pull `choices[0].message.content` out of an OpenAI-compatible response body. */
+/** Pull `choices[0].message.content` out of an OpenAI-compatible response
+ *  body; an empty completion is none. */
 function extractContent(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const choices = (body as { choices?: unknown }).choices;
@@ -105,5 +99,5 @@ function extractContent(body: unknown): string | null {
   const message = (first as { message?: unknown }).message;
   if (typeof message !== "object" || message === null) return null;
   const content = (message as { content?: unknown }).content;
-  return typeof content === "string" ? content : null;
+  return typeof content === "string" && content !== "" ? content : null;
 }

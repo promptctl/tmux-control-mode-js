@@ -12,6 +12,7 @@ import {
 } from "../../examples/web-multiplexer/shared/config.js";
 import { MIRROR_WS_PATH } from "../../examples/web-multiplexer/shared/mirror-frame.js";
 import { COLLAB_WS_PATH } from "../../examples/web-multiplexer/shared/collab-frame.js";
+import { COPILOT_PATH } from "../../examples/web-multiplexer/shared/copilot-frame.js";
 import {
   admitHttp,
   admitUpgrade,
@@ -72,16 +73,38 @@ describe("admitUpgrade", () => {
 });
 
 describe("admitHttp", () => {
+  const post = { method: "POST", url: COPILOT_PATH };
+
   it("admits the demo page and refuses any other origin, as upgrades do", () => {
-    expect(admitHttp({ headers: { origin: PAGE } })).toEqual({
+    expect(admitHttp({ ...post, headers: { origin: PAGE } })).toEqual({
       kind: "admitted",
+      route: "copilot",
     });
     expect(
-      admitHttp({ headers: { origin: `http://evil.com:${WEB_PORT}` } }),
+      admitHttp({
+        ...post,
+        headers: { origin: `http://evil.com:${WEB_PORT}` },
+      }),
     ).toMatchObject({ kind: "refused", status: 403 });
-    expect(admitHttp({ headers: {} })).toMatchObject({
+    expect(admitHttp({ ...post, headers: {} })).toMatchObject({
       kind: "refused",
       status: 403,
+    });
+  });
+
+  it("refuses a path the bridge does not serve, and a method its path does not take", () => {
+    const headers = { origin: PAGE };
+    expect(admitHttp({ method: "GET", url: "/", headers })).toMatchObject({
+      kind: "refused",
+      status: 404,
+    });
+    expect(
+      admitHttp({ method: "GET", url: `${COPILOT_PATH}?x=1`, headers }),
+    ).toEqual({
+      kind: "refused",
+      status: 405,
+      reason: `${COPILOT_PATH} takes POST, not GET`,
+      allow: "POST",
     });
   });
 });

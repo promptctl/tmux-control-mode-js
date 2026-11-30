@@ -32,7 +32,7 @@ export interface DemoIpc {
   /**
    * Open the cross-terminal firehose in the main process: `pipe-pane` taps on
    * every pane in every session, bytes streamed back over `onFirehose`. The
-   * Electron analogue of the WebSocket `startFirehose` control frame.
+   * Electron analogue of opening `/firehose-ws`.
    */
   startFirehose(): Promise<void>;
 
@@ -44,6 +44,13 @@ export interface DemoIpc {
    * disposer that removes the listener.
    */
   onFirehose(handler: (paneId: number, data: Uint8Array) => void): () => void;
+
+  /**
+   * Subscribe to the main process ending the taps without being asked: its
+   * tmux connection ended, or a socket switch replaced it. The Electron
+   * analogue of the server closing `/firehose-ws`. Returns a disposer.
+   */
+  onFirehoseEnded(handler: (reason: string) => void): () => void;
 
   /**
    * Complete the co-pilot's chat messages in the main process, which holds

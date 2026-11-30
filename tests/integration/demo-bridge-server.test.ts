@@ -1,9 +1,10 @@
-// tests/unit/example-bridge-server.test.ts
+// tests/integration/demo-bridge-server.test.ts
 //
-// The demo's bridge server, run whole on a free port over mock tmux clients:
-// only the demo page's origin reaches tmux or the LLM, the server listens on
-// loopback only, a page is handed its tmux client only once tmux has attached
-// it, and no bad frame or broken socket takes the server down.
+// The demo's bridge server, run whole on a free loopback port over mock tmux
+// clients: only the demo page's origin reaches tmux or the LLM, the server
+// listens on loopback only, a page is handed its tmux client only once tmux
+// has attached it, and no bad frame or broken socket takes the server down.
+// Needs the network, not tmux, so it is not gated on TMUX_INTEGRATION.
 
 import { afterEach, describe, expect, it } from "vitest";
 import { connect } from "node:net";
@@ -22,10 +23,6 @@ import {
   startBridge,
   type BridgeHandle,
 } from "../../examples/web-multiplexer/server/bridge.js";
-import {
-  COPILOT_MAX_BODY_BYTES,
-  suggest,
-} from "../../examples/web-multiplexer/server/copilot.js";
 import { chatCompletion } from "../../examples/web-multiplexer/server/llm-client.js";
 import {
   FIREHOSE_WS_PATH,
@@ -34,7 +31,13 @@ import {
 } from "../../examples/web-multiplexer/shared/config.js";
 import { MIRROR_WS_PATH } from "../../examples/web-multiplexer/shared/mirror-frame.js";
 import { COLLAB_WS_PATH } from "../../examples/web-multiplexer/shared/collab-frame.js";
-import { COPILOT_PATH } from "../../examples/web-multiplexer/shared/copilot-frame.js";
+import {
+  COPILOT_MAX_REQUEST_BYTES,
+  COPILOT_PATH,
+  refusalResponse,
+} from "../../examples/web-multiplexer/shared/copilot-frame.js";
+import { waitForState } from "../helpers/integration.js";
+import { PAGE_RECONNECT } from "../../examples/web-multiplexer/web/ws-bridge.ts";
 
 const PAGE = WEB_ORIGINS[0];
 
@@ -60,12 +63,19 @@ interface Rig {
 }
 
 let open: Rig[] = [];
-afterEach(() => {
-  open.forEach((rig) => rig.bridge.close());
+afterEach(async () => {
+  await Promise.all(open.map((rig) => rig.bridge.close()));
   open = [];
 });
 
-/** Each spawned client attaches (`attached`) or exits before its startup reply. */
+/** What tmux says when it ends a client before attaching it. */
+const NOT_ATTACHED = "no sessions";
+
+/**
+ * Each spawned client attaches (`attached`), or tmux ends it before its
+ * startup reply the way `spawnTmux` sees it: after the client is handed over,
+ * `%exit` with tmux's reason, then the transport's close.
+ */
 async function startRig(attached = true): Promise<Rig> {
   let spawned = 0;
   let llmCalls = 0;
@@ -76,7 +86,12 @@ async function startRig(attached = true): Promise<Rig> {
       const server = new MockTmuxServer();
       const client = new TmuxClient(server);
       if (attached) server.start();
-      else server.close();
+      else {
+        queueMicrotask(() => {
+          server.emit({ type: "exit", reason: NOT_ATTACHED });
+          server.close();
+        });
+      }
       return client;
     },
     startFirehose: () => ({
@@ -121,35 +136,51 @@ function upgradeStatus(
   });
 }
 
-/** A page's library client on `/ws`, settled at its first ready or closed. */
+/** A page's library client on `/ws`, retrying as the page does, at its
+ *  first state past connecting, and the errors it reported on the way. */
 async function pageState(port: number): Promise<{
   client: WebSocketTmuxClient;
   state: ConnectionState;
+  errors: string[];
 }> {
+  const errors: string[] = [];
   const client = new WebSocketTmuxClient({
     url: `ws://127.0.0.1:${port}${TMUX_WS_PATH}`,
     createWebSocket: pageSocket,
+    reconnect: PAGE_RECONNECT,
+    onError: (err) => errors.push(err.message),
   });
-  const state = await new Promise<ConnectionState>((resolve) => {
-    client.on("connection-state", ({ state: next }) => {
-      if (next.status === "ready" || next.status === "closed") resolve(next);
-    });
-  });
-  return { client, state };
+  const state = await waitForState(
+    client,
+    (next) => next.status !== "connecting",
+  );
+  return { client, state, errors };
 }
 
-function post(
+interface Reply {
+  readonly status: number;
+  readonly allow: string | undefined;
+  readonly body: string;
+}
+
+interface Send {
+  readonly method?: string;
+  readonly path?: string;
+  readonly body?: Buffer;
+}
+
+function send(
   port: number,
   origin: string,
-  body: Buffer,
-): Promise<{ status: number; body: string }> {
+  { method = "POST", path = COPILOT_PATH, body = Buffer.alloc(0) }: Send = {},
+): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const req = request(
       {
         host: "127.0.0.1",
         port,
-        path: COPILOT_PATH,
-        method: "POST",
+        path,
+        method,
         headers: { Origin: origin, "content-type": "application/json" },
       },
       (res) => {
@@ -158,6 +189,7 @@ function post(
         res.on("end", () =>
           resolve({
             status: res.statusCode ?? 0,
+            allow: res.headers.allow,
             body: Buffer.concat(chunks).toString("utf8"),
           }),
         );
@@ -166,6 +198,10 @@ function post(
     req.on("error", reject);
     req.end(body);
   });
+}
+
+function post(port: number, origin: string, body: Buffer): Promise<Reply> {
+  return send(port, origin, { body });
 }
 
 const MESSAGES = JSON.stringify({
@@ -200,12 +236,17 @@ describe("the demo bridge server", () => {
     }
   });
 
-  it("refuses the page, and sends no welcome, when tmux exits before attaching", async () => {
+  it("sends no welcome when tmux ends the client before attaching it, and the page retries with tmux's reason", async () => {
     const rig = await startRig(false);
     const { client, state } = await pageState(rig.port);
-    await client.close();
-    expect(state).toMatchObject({ status: "closed", reason: "refused" });
+    // A fault the page retries; a refusal would end it for good.
+    expect(state.status).toBe("reconnecting");
+    expect(
+      state.status === "reconnecting" ? state.lastError?.message : undefined,
+    ).toContain(NOT_ATTACHED);
+    // The retry waits out its backoff: no second client yet.
     expect(rig.spawned()).toBe(1);
+    await client.close();
   });
 
   it("closes a socket that sends a frame outside the protocol, and still serves the next page", async () => {
@@ -221,7 +262,8 @@ describe("the demo bridge server", () => {
       ws.on("close", (closeCode) => resolve(closeCode));
       ws.on("error", reject);
     });
-    expect(code).not.toBe(1000);
+    // The library bridge's protocol-error close.
+    expect(code).toBe(1011);
 
     const { client, state } = await pageState(rig.port);
     await client.close();
@@ -266,15 +308,39 @@ describe("the demo bridge server", () => {
     expect(rig.llmCalls()).toBe(0);
   });
 
-  it("answers a copilot body one byte over the cap with 413, and calls no LLM", async () => {
+  it("answers a copilot body one byte over the cap with 413 and the typed refusal, and calls no LLM", async () => {
     const rig = await startRig();
     const reply = await post(
       rig.port,
       PAGE,
-      Buffer.alloc(COPILOT_MAX_BODY_BYTES + 1, 0x20),
+      Buffer.alloc(COPILOT_MAX_REQUEST_BYTES + 1, 0x20),
     );
-    expect(reply.status).toBe(413);
+    expect([reply.status, JSON.parse(reply.body)]).toEqual([
+      413,
+      refusalResponse("too-large"),
+    ]);
     expect(rig.llmCalls()).toBe(0);
+  });
+
+  it("answers a malformed copilot body with 400 and the typed refusal, and calls no LLM", async () => {
+    const rig = await startRig();
+    const reply = await post(rig.port, PAGE, Buffer.from("{not json"));
+    expect([reply.status, JSON.parse(reply.body)]).toEqual([
+      400,
+      refusalResponse("malformed"),
+    ]);
+    expect(rig.llmCalls()).toBe(0);
+  });
+
+  it("answers a path it does not serve with 404, and the copilot's path by another method with 405", async () => {
+    const rig = await startRig();
+    expect(
+      await send(rig.port, PAGE, { method: "GET", path: "/" }),
+    ).toMatchObject({ status: 404 });
+    expect(await send(rig.port, PAGE, { method: "GET" })).toMatchObject({
+      status: 405,
+      allow: "POST",
+    });
   });
 
   it("relays the demo page's copilot request to the LLM", async () => {
@@ -296,27 +362,24 @@ describe("the copilot's LLM call", () => {
     stalled = undefined;
   });
 
-  it("ends at its deadline as a represented failure, not a hang", async () => {
+  it("stops waiting on an endpoint that never answers once its signal aborts", async () => {
     // An endpoint that accepts the request and never answers.
     stalled = createServer(() => undefined);
-    await new Promise<void>((resolve) =>
-      stalled!.listen(0, "127.0.0.1", resolve),
+    const listening = new Promise<AddressInfo>((resolve) =>
+      stalled!.listen(0, "127.0.0.1", () =>
+        resolve(stalled!.address() as AddressInfo),
+      ),
     );
-    const { port } = stalled.address() as AddressInfo;
+    const { port } = await listening;
     const deadline = new AbortController();
 
-    const reply = suggest(JSON.parse(MESSAGES), (messages) =>
-      chatCompletion(
-        messages,
-        { baseUrl: `http://127.0.0.1:${port}/v1`, model: "m", apiKey: "k" },
-        deadline.signal,
-      ),
+    const reply = chatCompletion(
+      [{ role: "user", content: "hi" }],
+      { baseUrl: `http://127.0.0.1:${port}/v1`, model: "m", apiKey: "k" },
+      deadline.signal,
     );
     deadline.abort(new Error("the LLM took too long"));
 
-    await expect(reply).resolves.toEqual({
-      status: 200,
-      response: { ok: false, error: "the LLM took too long" },
-    });
+    await expect(reply).rejects.toThrow("the LLM took too long");
   });
 });

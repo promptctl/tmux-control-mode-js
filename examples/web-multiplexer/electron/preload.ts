@@ -19,9 +19,10 @@ import type {
   IpcRendererOnListener,
 } from "@promptctl/tmux-control-mode-js/electron/renderer";
 import { createWrapperTracker } from "./wrapper-tracker.ts";
-import type {
-  ChatMessage,
-  CopilotSuggestResponse,
+import {
+  readCopilotResponse,
+  type ChatMessage,
+  type CopilotSuggestResponse,
 } from "../shared/copilot-frame.ts";
 
 const TMUX_CHANNELS = new Set([
@@ -95,12 +96,17 @@ contextBridge.exposeInMainWorld("demoIpc", {
   stopFirehose(): Promise<void> {
     return ipcRenderer.invoke("demo:firehose-stop") as Promise<void>;
   },
-  copilotSuggest(
+  // The request crosses as the same text the page POSTs, and the reply is
+  // parsed as the page parses the bridge's. [LAW:single-enforcer]
+  async copilotSuggest(
     messages: readonly ChatMessage[],
   ): Promise<CopilotSuggestResponse> {
-    return ipcRenderer.invoke("demo:copilot-suggest", {
-      messages,
-    }) as Promise<CopilotSuggestResponse>;
+    return readCopilotResponse(
+      await ipcRenderer.invoke(
+        "demo:copilot-suggest",
+        JSON.stringify({ messages }),
+      ),
+    );
   },
   onFirehose(handler: (paneId: number, data: Uint8Array) => void): () => void {
     // Fixed wrapper over one channel — no generic listener surface escapes.
@@ -116,6 +122,15 @@ contextBridge.exposeInMainWorld("demoIpc", {
     ipcRenderer.on("demo:firehose-bytes", wrapped);
     return () => {
       ipcRenderer.removeListener("demo:firehose-bytes", wrapped);
+    };
+  },
+  onFirehoseEnded(handler: (reason: string) => void): () => void {
+    const wrapped = (_event: IpcRendererEvent, reason: string): void => {
+      handler(reason);
+    };
+    ipcRenderer.on("demo:firehose-ended", wrapped);
+    return () => {
+      ipcRenderer.removeListener("demo:firehose-ended", wrapped);
     };
   },
 });

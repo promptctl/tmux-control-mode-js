@@ -25,7 +25,6 @@ import * as path from "node:path";
 
 import {
   TmuxClient,
-  TransportClosedError,
   spawnTmux,
   tmuxSocketDir,
   listTmuxSocketNames,
@@ -37,8 +36,14 @@ import {
   type MainBridgeOptions,
 } from "@promptctl/tmux-control-mode-js/electron/main";
 import { PaneFirehose } from "../server/pane-firehose.js";
+import { whenReady } from "../server/control-client.js";
 import { suggest } from "../server/copilot.js";
 import { chatCompletion, llmConfigFromEnv } from "../server/llm-client.js";
+import {
+  parseCopilotRequest,
+  refusalResponse,
+  type CopilotSuggestResponse,
+} from "../shared/copilot-frame.js";
 
 // [LAW:single-enforcer] One pair of (socket, session) names drives the
 // demo's INITIAL connection. Both default to `web-multiplexer-demo` but
@@ -54,9 +59,9 @@ const INITIAL_SESSION = process.env.TMUX_DEMO_SESSION ?? "web-multiplexer-demo";
 const ourSockets = new Set<string>();
 
 function tmux(socket: string, args: readonly string[]): string {
-  // [LAW:single-enforcer] All Electron main-process tmux subprocess calls
-  // cross the process boundary here via argv arrays. Socket/session names
-  // never pass through shell parsing.
+  // [LAW:single-enforcer] Every one-shot tmux command main runs crosses the
+  // process boundary here, as an argv array: socket and session names never
+  // pass through a shell. (The control client is `spawnTmux`'s, argv too.)
   return execFileSync("tmux", ["-L", socket, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -64,10 +69,8 @@ function tmux(socket: string, args: readonly string[]): string {
 }
 
 function ensureSession(socket: string, session: string): void {
-  // [LAW:dataflow-not-control-flow] Liveness is observed up front, then
-  // the value (`serverWasAlive`) decides ownership — we never branch on
-  // "did we create a server" by structural means. Same operations
-  // execute every call.
+  // Liveness is read before the session is made: whether we started the
+  // server is that observed value, not inferred after the fact.
   const serverWasAlive = isTmuxServerAlive(socket);
   try {
     tmux(socket, ["has-session", "-t", session]);
@@ -131,25 +134,6 @@ function pickSessionOn(socket: string): string {
   return socket;
 }
 
-/**
- * Wait for tmux's initial attach handshake to settle. tmux emits a
- * spurious `%begin`/`%end` pair as part of `attach-session`, plus
- * `%session-changed`. Any command sent before that noise has cleared
- * pops a stray `%end` off the FIFO with an empty response. Rejects if tmux
- * exits first (its server died between the liveness probe and the attach),
- * so a socket switch fails loudly instead of never answering.
- */
-function waitUntilReady(client: TmuxClient): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const handler = (): void => {
-      client.off("session-changed", handler);
-      resolve();
-    };
-    client.on("session-changed", handler);
-    client.on("exit", ({ reason }) => reject(new TransportClosedError(reason)));
-  });
-}
-
 async function createWindow(): Promise<void> {
   const win = new BrowserWindow({
     width: 1280,
@@ -207,8 +191,9 @@ let active: Active | null = null;
 let mainWindow: BrowserWindow | null = null;
 
 // [LAW:single-enforcer] One cross-terminal firehose for the (single) active
-// client. Lazily created on demo:firehose-start, torn down on stop, socket
-// swap, or window close — never outlives the client whose panes it taps.
+// client. Created on demo:firehose-start; torn down on stop, on window close,
+// and when its client goes (a socket switch, or tmux ending it), so it never
+// outlives the client whose panes it taps.
 let firehose: PaneFirehose | null = null;
 
 function stopFirehose(): void {
@@ -216,11 +201,25 @@ function stopFirehose(): void {
   firehose = null;
 }
 
+/** End the taps the renderer did not ask to end, and tell it: the Electron
+ *  analogue of the bridge closing `/firehose-ws`. */
+function endFirehose(reason: string): void {
+  if (firehose === null) return;
+  stopFirehose();
+  mainWindow?.webContents.send("demo:firehose-ended", reason);
+}
+
 async function connectTo(socket: string, session: string): Promise<void> {
   ensureSession(socket, session);
   const transport = spawnTmux(["-L", socket, "attach-session", "-t", session]);
-  const client = new TmuxClient(transport);
-  await waitUntilReady(client);
+  const client = await whenReady(new TmuxClient(transport));
+  // [LAW:single-enforcer] The client's end ends its taps here, once; a
+  // PaneFirehose that stopped itself on the same end is cleared with it.
+  client.on("exit", ({ reason }) => {
+    if (active?.client === client) {
+      endFirehose(`tmux connection ended: ${reason ?? "no reason given"}`);
+    }
+  });
   const bridge = createMainBridge(client, ipcMain, bridgeOptions());
   active = { socket, session, client, bridge };
 }
@@ -241,8 +240,8 @@ async function swapTo(newSocket: string): Promise<void> {
   }
   // The firehose taps the OUTGOING client's panes; tear it down before the
   // client closes so its pipe-pane taps and FIFOs don't outlive their server.
-  // The renderer re-opens it on re-entering regex mode against the new socket.
-  stopFirehose();
+  // The renderer, told, opens it again against the new socket while it wants it.
+  endFirehose(`switched to socket ${newSocket}`);
   // [LAW:single-enforcer] One bridge installed at a time. Dispose first
   // so createMainBridge in connectTo() finds a clean ipcMain to register
   // on.
@@ -291,10 +290,10 @@ app.whenReady().then(async () => {
     },
   );
 
-  // Cross-terminal firehose IPC. The Electron analogue of the WebSocket
-  // startFirehose/stopFirehose frames: PaneFirehose runs in this process (the
-  // only place that can drive tmux) and pushes pane bytes to the renderer over
-  // the demo:firehose-bytes channel. [LAW:single-enforcer] One PaneFirehose,
+  // Cross-terminal firehose IPC. The Electron analogue of opening and closing
+  // `/firehose-ws`: PaneFirehose runs in this process (the only place that can
+  // drive tmux) and pushes pane bytes to the renderer over the
+  // demo:firehose-bytes channel. [LAW:single-enforcer] One PaneFirehose,
   // sourced from the active client's control connection.
   ipcMain.handle("demo:firehose-start", async (): Promise<void> => {
     if (active === null) {
@@ -317,14 +316,20 @@ app.whenReady().then(async () => {
     stopFirehose();
   });
 
-  // The co-pilot's LLM relay: the same `suggest` the bridge's HTTP route
-  // runs, so the renderer never holds the endpoint or key on either target.
-  // [LAW:single-enforcer]
+  // The co-pilot's LLM relay: the same parse and `suggest` the bridge's HTTP
+  // route runs, so the renderer never holds the endpoint or key on either
+  // target. [LAW:single-enforcer]
   const copilotConfig = llmConfigFromEnv();
   ipcMain.handle(
     "demo:copilot-suggest",
-    async (_event, body: unknown) =>
-      (await suggest(body, (m) => chatCompletion(m, copilotConfig))).response,
+    async (_event, text: unknown): Promise<CopilotSuggestResponse> => {
+      const parsed = parseCopilotRequest(typeof text === "string" ? text : "");
+      return parsed.kind === "refused"
+        ? refusalResponse(parsed.refusal)
+        : suggest(parsed.request, (messages, signal) =>
+            chatCompletion(messages, copilotConfig, signal),
+          );
+    },
   );
 
   // By the time `window-all-closed` fires, every BrowserWindow has

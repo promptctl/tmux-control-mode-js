@@ -3,15 +3,22 @@
 // A firehose socket taps every pane for exactly as long as it is open, and
 // carries nothing but the library's pane-output frames.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { decodePaneOutput } from "@promptctl/tmux-control-mode-js/websocket/protocol";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { MockTmuxServer } from "../../src/mock/index.js";
 import { deferred } from "../../examples/web-multiplexer/web/test-utils.js";
-import type { FirehoseSink } from "../../examples/web-multiplexer/server/pane-firehose.js";
+import type {
+  FirehoseExecute,
+  FirehoseSink,
+} from "../../examples/web-multiplexer/server/pane-firehose.js";
 import {
   FirehoseEndpoint,
+  closeReason,
   type Firehose,
   type FirehoseSocket,
 } from "../../examples/web-multiplexer/server/firehose-endpoint.js";
+import { ManualClock } from "../helpers/manual-clock.js";
 
 interface FakeSocket extends FirehoseSocket {
   readonly sent: Uint8Array[];
@@ -48,22 +55,24 @@ function fakeSocket(): FakeSocket {
 }
 
 /** A firehose that records its lifecycle and hands its sink to the test. */
-function fakeFirehoses(start: () => Promise<void> = () => Promise.resolve()): {
+function fakeFirehoses(
+  start: (execute: FirehoseExecute) => Promise<void> = () => Promise.resolve(),
+): {
   started: number;
   stopped: number;
   sinks: FirehoseSink[];
-  startFirehose: (execute: unknown, sink: FirehoseSink) => Firehose;
+  startFirehose: (execute: FirehoseExecute, sink: FirehoseSink) => Firehose;
 } {
   const rig = {
     started: 0,
     stopped: 0,
     sinks: [] as FirehoseSink[],
-    startFirehose: (_execute: unknown, sink: FirehoseSink): Firehose => {
+    startFirehose: (execute: FirehoseExecute, sink: FirehoseSink): Firehose => {
       rig.sinks.push(sink);
       return {
         start: () => {
           rig.started += 1;
-          return start();
+          return start(execute);
         },
         stop: () => {
           rig.stopped += 1;
@@ -74,12 +83,14 @@ function fakeFirehoses(start: () => Promise<void> = () => Promise.resolve()): {
   return rig;
 }
 
-const noExecute = () => Promise.reject(new Error("not used by these cases"));
+const noSpawn = (): TmuxClient => {
+  throw new Error("not used by these cases");
+};
 
 describe("FirehoseEndpoint", () => {
   it("starts the taps when a socket opens and stops them when it closes", () => {
     const rig = fakeFirehoses();
-    const endpoint = new FirehoseEndpoint(noExecute, rig.startFirehose);
+    const endpoint = new FirehoseEndpoint(noSpawn, rig.startFirehose);
     const ws = fakeSocket();
 
     endpoint.accept(ws);
@@ -91,7 +102,7 @@ describe("FirehoseEndpoint", () => {
 
   it("sends a tapped chunk as a pane-output frame that decodes to the same pane and bytes", () => {
     const rig = fakeFirehoses();
-    const endpoint = new FirehoseEndpoint(noExecute, rig.startFirehose);
+    const endpoint = new FirehoseEndpoint(noSpawn, rig.startFirehose);
     const ws = fakeSocket();
     endpoint.accept(ws);
     const bytes = new Uint8Array([0x00, 0x1b, 0x5b, 0xff, 0x0a]);
@@ -106,7 +117,7 @@ describe("FirehoseEndpoint", () => {
 
   it("closes a socket that sends anything with 1003, and stops its taps", () => {
     const rig = fakeFirehoses();
-    const endpoint = new FirehoseEndpoint(noExecute, rig.startFirehose);
+    const endpoint = new FirehoseEndpoint(noSpawn, rig.startFirehose);
     const ws = fakeSocket();
     endpoint.accept(ws);
 
@@ -116,10 +127,10 @@ describe("FirehoseEndpoint", () => {
     expect(rig.stopped).toBe(1);
   });
 
-  it("closes the socket with 1011 and a reason that fits a close frame when the taps fail to start", async () => {
+  it("closes the socket with 1011 and the failure, cut to fit a close frame, when the taps fail to start", async () => {
     const failed = deferred<undefined>();
     const rig = fakeFirehoses(() => failed.promise);
-    const endpoint = new FirehoseEndpoint(noExecute, rig.startFirehose);
+    const endpoint = new FirehoseEndpoint(noSpawn, rig.startFirehose);
     const ws = fakeSocket();
     endpoint.accept(ws);
 
@@ -127,23 +138,62 @@ describe("FirehoseEndpoint", () => {
     await failed.promise.catch(() => undefined);
     await Promise.resolve();
 
-    expect(ws.closes).toHaveLength(1);
-    expect(ws.closes[0].code).toBe(1011);
-    expect(Buffer.byteLength(ws.closes[0].reason)).toBeLessThanOrEqual(123);
+    expect(ws.closes).toEqual([
+      {
+        code: 1011,
+        reason: closeReason(`firehose failed: ${"é".repeat(200)}`),
+      },
+    ]);
   });
 
-  it("closes every open socket when the tmux connection the taps run on is lost", () => {
-    const rig = fakeFirehoses();
-    const endpoint = new FirehoseEndpoint(noExecute, rig.startFirehose);
-    const sockets = [fakeSocket(), fakeSocket()];
-    sockets.forEach((ws) => endpoint.accept(ws));
+  it("closes every open socket when tmux ends the connection the taps run on", async () => {
+    const server = new MockTmuxServer();
+    const listed: Promise<unknown>[] = [];
+    const rig = fakeFirehoses((execute) => {
+      listed.push(execute("list-panes -a -F '#{pane_id}'"));
+      return Promise.resolve();
+    });
+    const endpoint = new FirehoseEndpoint(
+      () => {
+        const client = new TmuxClient(server);
+        server.start();
+        return client;
+      },
+      rig.startFirehose,
+      new ManualClock(),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const sockets = [fakeSocket(), fakeSocket()];
+      sockets.forEach((ws) => endpoint.accept(ws));
+      // Both sockets' taps have listed panes over the one client.
+      await Promise.all(listed);
+      expect(server.sentCommands).toHaveLength(2);
 
-    endpoint.closeAll("tmux connection lost");
+      server.emit({ type: "exit", reason: "server exited" });
+      server.close();
 
-    expect(sockets.map((ws) => ws.closes)).toEqual([
-      [{ code: 1011, reason: "tmux connection lost" }],
-      [{ code: 1011, reason: "tmux connection lost" }],
-    ]);
-    expect(rig.stopped).toBe(2);
+      expect(sockets.map((ws) => ws.closes)).toEqual([
+        [{ code: 1011, reason: "tmux connection lost" }],
+        [{ code: 1011, reason: "tmux connection lost" }],
+      ]);
+      expect(rig.stopped).toBe(2);
+    } finally {
+      warn.mockRestore();
+      endpoint.close("test over");
+    }
+  });
+});
+
+describe("closeReason", () => {
+  it("keeps a reason that fits", () => {
+    expect(closeReason("tmux connection lost")).toBe("tmux connection lost");
+  });
+
+  it("cuts a reason past 123 bytes on a character boundary and marks the cut", () => {
+    // 2 + 3·41 bytes: the cut falls inside a three-byte character.
+    const reason = closeReason(`ab${"€".repeat(41)}`);
+    expect(Buffer.byteLength(reason)).toBeLessThanOrEqual(123);
+    expect(reason).toBe(`ab${"€".repeat(39)}…`);
   });
 });

@@ -9,13 +9,17 @@ const bridge = startBridge();
 
 let shuttingDown = false;
 
+// Exit once every page's tmux client is disposed, so none outlives the bridge.
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  bridge.close();
-  setImmediate(() => {
-    process.exit(0);
-  });
+  bridge.close().then(
+    () => process.exit(0),
+    (err: unknown) => {
+      console.error("[bridge] shutdown failed:", err);
+      process.exit(1);
+    },
+  );
 }
 
 process.once("SIGINT", shutdown);

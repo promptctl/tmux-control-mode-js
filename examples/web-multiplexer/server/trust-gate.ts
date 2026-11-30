@@ -28,54 +28,98 @@ import {
 } from "../shared/config.js";
 import { MIRROR_WS_PATH } from "../shared/mirror-frame.js";
 import { COLLAB_WS_PATH } from "../shared/collab-frame.js";
+import { COPILOT_PATH } from "../shared/copilot-frame.js";
 
+/** A WebSocket route. */
 export type Route = "tmux" | "firehose" | "mirror" | "collab";
 
-// [LAW:one-source-of-truth] The one table from URL path to route.
-const ROUTES: ReadonlyMap<string, Route> = new Map([
+/** A plain HTTP route. */
+export type HttpRoute = "copilot";
+
+// [LAW:one-source-of-truth] The one table from URL path to route, for each
+// kind of request the bridge serves.
+const UPGRADE_ROUTES: ReadonlyMap<string, Route> = new Map([
   [TMUX_WS_PATH, "tmux"],
   [FIREHOSE_WS_PATH, "firehose"],
   [MIRROR_WS_PATH, "mirror"],
   [COLLAB_WS_PATH, "collab"],
 ]);
 
+const HTTP_ROUTES: ReadonlyMap<
+  string,
+  { readonly method: string; readonly route: HttpRoute }
+> = new Map([[COPILOT_PATH, { method: "POST", route: "copilot" }]]);
+
 export interface GateRequest {
+  readonly method?: string;
   readonly url?: string;
   readonly headers: IncomingHttpHeaders;
 }
 
-export interface Refusal {
-  readonly kind: "refused";
-  readonly status: 403 | 404;
-  readonly reason: string;
-}
+export type Refusal =
+  | {
+      readonly kind: "refused";
+      readonly status: 403 | 404;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "refused";
+      readonly status: 405;
+      readonly reason: string;
+      /** The method the path takes, for the `Allow` header. */
+      readonly allow: string;
+    };
 
-export type UpgradeAdmission =
-  | { readonly kind: "admitted"; readonly route: Route }
+export type Admission<R> =
+  | { readonly kind: "admitted"; readonly route: R }
   | Refusal;
 
-export type HttpAdmission = { readonly kind: "admitted" } | Refusal;
-
-export function admitUpgrade(req: GateRequest): UpgradeAdmission {
-  const origin = admitHttp(req);
-  if (origin.kind === "refused") return origin;
-  const path = (req.url ?? "").split("?")[0] ?? "";
-  const route = ROUTES.get(path);
+export function admitUpgrade(req: GateRequest): Admission<Route> {
+  const foreign = foreignOrigin(req);
+  if (foreign !== undefined) return foreign;
+  const path = pathOf(req);
+  const route = UPGRADE_ROUTES.get(path);
   return route === undefined
     ? { kind: "refused", status: 404, reason: `no WebSocket route ${path}` }
     : { kind: "admitted", route };
 }
 
+export function admitHttp(req: GateRequest): Admission<HttpRoute> {
+  const foreign = foreignOrigin(req);
+  if (foreign !== undefined) return foreign;
+  const path = pathOf(req);
+  const entry = HTTP_ROUTES.get(path);
+  if (entry === undefined) {
+    return { kind: "refused", status: 404, reason: `no HTTP route ${path}` };
+  }
+  // [LAW:types-are-the-program] A 405 carries the method its path takes, so
+  //   the reply's `Allow` header cannot be left out.
+  if (req.method !== entry.method) {
+    return {
+      kind: "refused",
+      status: 405,
+      reason: `${path} takes ${entry.method}, not ${req.method ?? "(none)"}`,
+      allow: entry.method,
+    };
+  }
+  return { kind: "admitted", route: entry.route };
+}
+
+// [LAW:single-enforcer] The one origin rule, for upgrades and HTTP alike.
 // A missing Origin is refused too: everything that legitimately reaches the
 // bridge is the demo page, and a browser always sends Origin on an upgrade and
 // on a cross-origin POST.
-export function admitHttp(req: GateRequest): HttpAdmission {
+function foreignOrigin(req: GateRequest): Refusal | undefined {
   const origin = req.headers.origin;
   return origin !== undefined && WEB_ORIGINS.includes(origin)
-    ? { kind: "admitted" }
+    ? undefined
     : {
         kind: "refused",
         status: 403,
         reason: `origin ${origin ?? "(none)"} is not the demo page`,
       };
+}
+
+function pathOf(req: GateRequest): string {
+  return (req.url ?? "").split("?")[0] ?? "";
 }

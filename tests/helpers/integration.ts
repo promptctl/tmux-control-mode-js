@@ -93,6 +93,55 @@ export function waitForEvent<K extends keyof TmuxEventMap>(
   });
 }
 
+/** Whatever reports a connection state: a client from src/ or from dist/. */
+export interface StateSource {
+  readonly connectionState: TmuxConnection["connectionState"];
+  on(
+    event: "connection-state",
+    listener: (e: TmuxEventMap["connection-state"]) => void,
+  ): void;
+  off(
+    event: "connection-state",
+    listener: (e: TmuxEventMap["connection-state"]) => void,
+  ): void;
+}
+
+/**
+ * `client`'s state once `accept` takes it — at once if it already does.
+ * Rejects after `ms`, naming the state it was left in.
+ */
+export function waitForState(
+  client: StateSource,
+  accept: (state: TmuxConnection["connectionState"]) => boolean,
+  ms = 12000,
+): Promise<TmuxConnection["connectionState"]> {
+  return new Promise((resolve, reject) => {
+    const done = (settle: () => void): void => {
+      clearTimeout(timer);
+      client.off("connection-state", onState);
+      settle();
+    };
+    const onState = ({ state }: TmuxEventMap["connection-state"]): void => {
+      if (accept(state)) done(() => resolve(state));
+    };
+    const timer = setTimeout(
+      () =>
+        done(() =>
+          reject(
+            new Error(
+              `no accepted connection state within ${ms}ms (left in ${inspect(client.connectionState)})`,
+            ),
+          ),
+        ),
+      ms,
+    );
+    client.on("connection-state", onState);
+    if (accept(client.connectionState)) {
+      done(() => resolve(client.connectionState));
+    }
+  });
+}
+
 /**
  * Resolve once `client` is "ready" — and, with `startup`, once tmux's startup
  * `%session-changed` has also arrived. Reject at once on terminal "closed"

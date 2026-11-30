@@ -11,6 +11,8 @@
 
 import {
   COPILOT_PATH,
+  LLM_DEADLINE_MS,
+  readCopilotResponse,
   type ChatMessage,
   type CopilotSuggestResponse,
 } from "../shared/copilot-frame.ts";
@@ -21,10 +23,15 @@ export interface LlmClient {
   complete(messages: readonly ChatMessage[]): Promise<CopilotSuggestResponse>;
 }
 
+/** How long the page waits for the bridge: past the relay's own LLM
+ *  deadline, so a reply the relay sends in time is never cut off. */
+const BRIDGE_DEADLINE_MS = LLM_DEADLINE_MS + 5_000;
+
 /**
  * The production transport: POST the messages to the bridge, which holds the
- * endpoint + key and performs the actual LLM call. Any transport-level failure
- * (offline, proxy down, non-JSON body) is mapped to `{ ok: false }`.
+ * endpoint + key and performs the actual LLM call. The bridge's typed reply
+ * is read on any status; a transport failure (offline, proxy down, no reply
+ * in time, a body that is not one) is mapped to `{ ok: false }`.
  */
 export class HttpLlmClient implements LlmClient {
   constructor(private readonly path: string = COPILOT_PATH) {}
@@ -37,12 +44,12 @@ export class HttpLlmClient implements LlmClient {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ messages }),
+        signal: AbortSignal.timeout(BRIDGE_DEADLINE_MS),
       });
-      if (!res.ok) {
-        return { ok: false, error: `bridge returned HTTP ${res.status}` };
-      }
-      const body: unknown = await res.json();
-      return readResponse(body);
+      const body: unknown = await res.json().catch(() => undefined);
+      return body === undefined
+        ? { ok: false, error: `bridge returned HTTP ${res.status}` }
+        : readCopilotResponse(body);
     } catch (err) {
       return {
         ok: false,
@@ -65,19 +72,4 @@ export class IpcLlmClient implements LlmClient {
       error: err instanceof Error ? err.message : "request failed",
     }));
   }
-}
-
-/** Narrow an untrusted response body to the discriminated union. */
-function readResponse(body: unknown): CopilotSuggestResponse {
-  if (typeof body !== "object" || body === null) {
-    return { ok: false, error: "malformed bridge response" };
-  }
-  const rec = body as Record<string, unknown>;
-  if (rec.ok === true && typeof rec.content === "string") {
-    return { ok: true, content: rec.content };
-  }
-  if (rec.ok === false && typeof rec.error === "string") {
-    return { ok: false, error: rec.error };
-  }
-  return { ok: false, error: "malformed bridge response" };
 }
