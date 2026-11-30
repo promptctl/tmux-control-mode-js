@@ -22,6 +22,7 @@ import {
   type MirrorViewer,
 } from "../../examples/web-multiplexer/server/mirror-registry.js";
 import type { MirrorControlFrame } from "../../examples/web-multiplexer/shared/mirror-frame.js";
+import { ManualClock } from "../../src/chaos/index.js";
 
 /** A transport tmux never answers commands on; it ends when closed or when tmux "exits". */
 class SilentTransport implements TmuxTransport {
@@ -123,11 +124,10 @@ describe("CollabInput.sendKeyBytes never rejects", () => {
 
   it("warns once when tmux goes away, and sends the next keystroke over a fresh client", async () => {
     const { transports, spawn } = silentTmux();
-    const input = new CollabInput(spawn);
+    const clock = new ManualClock();
+    const input = new CollabInput(spawn, clock);
     const sent = input.sendKeyBytes(3, new Uint8Array([0x61]));
     const transport = await inFlight(transports);
-    // The test owns the clock from the moment the connection ends.
-    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
     transport.end("server exited");
     await sent;
     expect(vi.mocked(console.warn).mock.calls).toEqual([
@@ -135,11 +135,11 @@ describe("CollabInput.sendKeyBytes never rejects", () => {
     ]);
 
     // Within the respawn delay a keystroke is dropped, not a new tmux fork.
-    clock.mockReturnValue(999);
+    clock.advance(999);
     await input.sendKeyBytes(3, new Uint8Array([0x62]));
     expect(transports).toHaveLength(1);
 
-    clock.mockReturnValue(1000);
+    clock.advance(1);
     void input.sendKeyBytes(3, new Uint8Array([0x63]));
     await inFlight(transports);
     expect(transports).toHaveLength(2);

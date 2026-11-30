@@ -63,7 +63,7 @@ interface Hub {
 }
 
 /** How often to re-check that every mirrored pane still exists. */
-const LIVENESS_INTERVAL_MS = 1500;
+export const LIVENESS_INTERVAL_MS = 1500;
 
 /** Disposer for a viewer that was refused before joining: nothing to undo. */
 function notJoined(): void {
@@ -76,13 +76,13 @@ export class MirrorRegistry {
   // none races the control-mode cold start. [LAW:no-ambient-temporal-coupling]
   private readonly connection: DedicatedControlClient;
   private dir: string | null = null;
-  private liveness: ReturnType<typeof setInterval> | null = null;
+  private cancelLiveness: (() => void) | null = null;
   private checking = false;
   private closed = false;
 
   constructor(
     spawn: SpawnControlClient = spawnDemoClient,
-    clock: Clock = SYSTEM_CLOCK,
+    private readonly clock: Clock = SYSTEM_CLOCK,
   ) {
     // Every tap died with the connection: end each hub, so its viewers learn
     // the stream is over and the next viewer re-taps over a fresh client.
@@ -293,17 +293,20 @@ export class MirrorRegistry {
   // source of "which panes exist"; any hub whose pane is no longer listed has
   // closed under its viewers. [LAW:one-source-of-truth]
   private startLiveness(): void {
-    if (this.liveness !== null) return;
-    this.liveness = setInterval(
-      () => void this.checkLiveness(),
-      LIVENESS_INTERVAL_MS,
-    );
+    if (this.cancelLiveness !== null) return;
+    this.scheduleLiveness();
+  }
+
+  private scheduleLiveness(): void {
+    this.cancelLiveness = this.clock.after(LIVENESS_INTERVAL_MS, () => {
+      this.scheduleLiveness();
+      void this.checkLiveness();
+    });
   }
 
   private stopLiveness(): void {
-    if (this.liveness === null) return;
-    clearInterval(this.liveness);
-    this.liveness = null;
+    this.cancelLiveness?.();
+    this.cancelLiveness = null;
   }
 
   private async checkLiveness(): Promise<void> {

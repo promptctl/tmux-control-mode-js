@@ -252,12 +252,12 @@ function writeRefusal(res: ServerResponse, refusal: HttpRefusal): void {
 export function startBridge(options: BridgeOptions = {}): BridgeHandle {
   const port = options.port ?? BRIDGE_PORT;
   const spawnClient = options.spawnClient ?? spawnDemoClient;
-  const startFirehose: StartFirehose =
-    options.startFirehose ??
-    ((execute, sink) => new PaneFirehose(execute, sink));
-  const complete: CompleteChat = options.complete ?? completeFromEnv();
   // [LAW:no-ambient-temporal-coupling] One clock for every deadline below.
   const clock = options.clock ?? SYSTEM_CLOCK;
+  const startFirehose: StartFirehose =
+    options.startFirehose ??
+    ((execute, sink) => new PaneFirehose(execute, sink, { clock }));
+  const complete: CompleteChat = options.complete ?? completeFromEnv();
 
   // The AI co-pilot's LLM call is the one plain-HTTP route: a request /
   // response RPC, not a stream. [LAW:decomposition]
