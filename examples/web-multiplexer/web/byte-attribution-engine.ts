@@ -434,12 +434,10 @@ export class AttributionEngine {
 
   private resetScreen(): void {
     this.cells.fill(null);
-    this.row = 0;
-    this.col = 0;
-    this.wrapPending = false;
     this.top = 0;
     this.bottom = this.rows - 1;
     this.originMode = false;
+    this.home();
     this.pen = { ...DEFAULT_PEN };
     this.saved = null;
   }
@@ -468,10 +466,8 @@ export class AttributionEngine {
     };
     // A CUP/VPA row, 1-indexed in the frame DECOM selects.
     const addressRow = (n: number): number => {
-      const [first, last] = this.originMode
-        ? [this.top, this.bottom]
-        : [0, this.rows - 1];
-      return Math.max(first, Math.min(last, first + n - 1));
+      const { top, bottom } = this.frame();
+      return Math.max(top, Math.min(bottom, top + n - 1));
     };
     const clampCol = (c: number): number =>
       Math.max(0, Math.min(this.cols - 1, c));
@@ -651,10 +647,18 @@ export class AttributionEngine {
     this.home();
   }
 
-  // DECSTBM and DECOM home the cursor: the region's top under DECOM, else the
-  // screen's.
+  // [LAW:one-source-of-truth] The rows cursor addressing counts from: the
+  // scroll region under DECOM, else the screen.
+  private frame(): { top: number; bottom: number } {
+    return this.originMode
+      ? { top: this.top, bottom: this.bottom }
+      : { top: 0, bottom: this.rows - 1 };
+  }
+
+  // [LAW:single-enforcer] DECSTBM, DECOM and RIS all home here: to the
+  // frame's top-left.
   private home(): void {
-    this.row = this.originMode ? this.top : 0;
+    this.row = this.frame().top;
     this.col = 0;
     this.wrapPending = false;
   }

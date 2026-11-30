@@ -12,50 +12,41 @@
 
 import { describe, it, expect } from "vitest";
 import { Terminal } from "@xterm/headless";
+import { recordFormat } from "../../../src/protocol/record.js";
 import {
   buildSeed,
   parseSeedState,
   type SeedState,
+  type SeedStateField,
 } from "../../../src/window-terminal/engine/seed-builder.js";
-import { drawnSeed, seedStateLine } from "../../helpers/seed-state.js";
+import { draw, drawnSeed, rowsOf } from "../../helpers/drawn-terminal.js";
+import { seedStateLine } from "../../helpers/seed-state.js";
 
 const ESC = "\x1b";
-// Seed bytes are raw (same kind as live write()); decode Latin-1 losslessly to
-// inspect them as text — mirrors how a TerminalSink treats the payload.
+// Seed bytes are raw (same kind as live write()); decode them to inspect the
+// ASCII escapes in them as text.
 const text = (bytes: Uint8Array): string =>
   new TextDecoder("latin1").decode(bytes);
-// The clear every seed starts with: DECSTBM reset, CUP home, SGR 0, ED 2, ED 3,
-// then G0 ASCII, G1 DEC Special Graphics, SI.
-const CLEAR = `${ESC}[r${ESC}[H${ESC}[0m${ESC}[2J${ESC}[3J${ESC}(B${ESC})0\x0f`;
 
 // A state reply as tmux writes it, from its fields separated by `;` here for
-// reading: every field followed by a tab.
-const reply = (fields: string): string =>
-  fields
-    .split(";")
-    .map((field) => `${field}\t`)
-    .join("");
+// reading.
+const reply = (fields: string): string => recordFormat(fields.split(";"));
 
 const parsed = (line: string): SeedState => {
   const state = parseSeedState(line);
   if (state === null) throw new Error(`state line rejected: ${line}`);
   return state;
 };
-// A one-row main-screen pane: no padding below one row of content.
-const ONE_ROW = parsed(seedStateLine({ cols: 20, rows: 1 }));
-// What ONE_ROW wraps one captured row in: main screen, the clear, autowrap
-// on, the cursor's row saved with nothing to scroll in; then the whole-screen
-// scroll region, origin mode off, the cursor at the origin, cursor visible,
-// insert/app-cursor/keypad off, SI and SGR 0.
-const PREAMBLE = `${ESC}[?1049l${CLEAR}${ESC}[?7h${ESC}[s${ESC}[49m${ESC}[u${ESC}[1;1H`;
-const EPILOGUE = `${ESC}[1;1r${ESC}[?6l${ESC}[1;1H${ESC}[?25h${ESC}[4l${ESC}[?1l${ESC}>\x0f${ESC}[0m`;
+type Fields = Partial<Record<SeedStateField, number>>;
+// The state tmux reports with `fields` (see seedStateLine), as parsed.
+const paneState = (fields: Fields): SeedState => parsed(seedStateLine(fields));
 
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {
     expect(
       parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")),
     ).toEqual({
-      cursor: { col: 3, row: 5 },
+      cursor: { kind: "cell", col: 3, row: 5 },
       size: { cols: 80, rows: 24 },
       pid: 4242,
       historySize: 100,
@@ -68,6 +59,12 @@ describe("parseSeedState", () => {
       originMode: true,
       scrollRegion: { top: 2, bottom: 20 },
     });
+  });
+
+  it("reads a cursor at the pane's width as a wrap pending", () => {
+    expect(
+      paneState({ pane_width: 10, cursor_x: 10, cursor_y: 2 }).cursor,
+    ).toEqual({ kind: "wrap-pending", row: 2 });
   });
 
   it("reads an empty pid as a pane with no process", () => {
@@ -128,18 +125,20 @@ describe("parseSeedState", () => {
 
 describe("buildSeed: byte fidelity", () => {
   it("round-trips raw 8-bit bytes without UTF-8 substitution", () => {
-    const { captured } = buildSeed(["\x80\xff\x00"], ONE_ROW, 2000);
+    const { captured } = buildSeed(
+      ["\x80\xff\x00"],
+      paneState({ pane_width: 20, pane_height: 1 }),
+      2000,
+    );
     expect(
-      Array.from(
-        captured.subarray(PREAMBLE.length, captured.length - EPILOGUE.length),
-      ),
-    ).toEqual([0x80, 0xff, 0x00]);
+      Buffer.from(captured).includes(Buffer.from([0x80, 0xff, 0x00])),
+    ).toBe(true);
   });
 });
 
 describe("buildSeed: trailing-artifact strip", () => {
   it("drops the single trailing empty row (capture-pane's trailing \\n)", async () => {
-    const state = parsed(seedStateLine({ cols: 20, rows: 2 }));
+    const state = paneState({ pane_width: 20, pane_height: 2 });
     const { captured } = buildSeed(["row-0", "row-1", ""], state, 0);
     expect((await drawnSeed(captured, state.size)).rows).toEqual([
       "row-0",
@@ -150,9 +149,7 @@ describe("buildSeed: trailing-artifact strip", () => {
 
 describe("buildSeed: cursor and size", () => {
   it("ends at the cursor, and is the pane size, the capture was taken at", async () => {
-    const state = parsed(
-      seedStateLine({ cols: 80, rows: 24, cursor: { col: 3, row: 5 } }),
-    );
+    const state = paneState({ cursor_x: 3, cursor_y: 5 });
     const { captured, size } = buildSeed([], state, 0);
     expect((await drawnSeed(captured, size)).cursor).toEqual({
       col: 3,
@@ -166,9 +163,7 @@ describe("buildSeed: row-exact normalization", () => {
   it("pads trailing blank rows up to history+height so the grid is exact", async () => {
     // pane_height=8, history_size=0. Two content rows → 6 padded blanks →
     // exactly 8 rows, so a bottom-anchored viewport aligns the cursor.
-    const state = parsed(
-      seedStateLine({ rows: 8, cursor: { col: 0, row: 7 } }),
-    );
+    const state = paneState({ pane_height: 8, cursor_y: 7 });
     const { captured } = buildSeed(["AA", "BB"], state, 2000);
     expect(await drawnSeed(captured, state.size)).toEqual({
       rows: ["AA", "BB", "", "", "", "", "", ""],
@@ -179,7 +174,7 @@ describe("buildSeed: row-exact normalization", () => {
   it("caps padded history rows at min(historyLines, history_size)", async () => {
     // history_size=100 but the caller only asked for 3 scrollback lines, so
     // targetRows = min(3,100) + height(2) = 5.
-    const state = parsed(seedStateLine({ rows: 2, historySize: 100 }));
+    const state = paneState({ pane_height: 2, history_size: 100 });
     const { captured } = buildSeed(["X"], state, 3);
     expect((await drawnSeed(captured, state.size)).rows).toEqual([
       "X",
@@ -191,36 +186,56 @@ describe("buildSeed: row-exact normalization", () => {
   });
 });
 
-describe("buildSeed: terminal-mode escapes", () => {
-  it("emits ?1049l then the clear before content for a main-screen pane", () => {
-    // alternate_on=0 → exit alt screen, then clear the main buffer it returns
-    // to, so a reseed of a pane still in alt screen redraws main from row 0.
-    const { captured } = buildSeed(["hi"], ONE_ROW, 0);
-    expect(text(captured).startsWith(`${ESC}[?1049l${CLEAR}`)).toBe(true);
+describe("buildSeed: terminal modes", () => {
+  const term = (): Terminal =>
+    new Terminal({ cols: 20, rows: 3, allowProposedApi: true });
+
+  it("draws a main-screen pane into the main buffer, from an alternate screen", async () => {
+    const t = term();
+    await draw(t, `${ESC}[?1049hstale`);
+    await draw(t, buildSeed(["hi"], paneState({ pane_height: 3 }), 0).captured);
+    expect(t.buffer.active.type).toBe("normal");
+    expect(rowsOf(t)[0]).toBe("hi");
   });
 
-  it("emits ?1049h then the clear before content for an alt-screen pane", () => {
-    const state = parsed(seedStateLine({ rows: 1, alternate: true }));
-    const { captured } = buildSeed(["hi"], state, 0);
-    expect(text(captured).startsWith(`${ESC}[?1049h${CLEAR}`)).toBe(true);
+  it("draws an alternate-screen pane into the alternate buffer", async () => {
+    const t = term();
+    const state = paneState({ pane_height: 3, alternate_on: 1 });
+    await draw(t, buildSeed(["hi"], state, 0).captured);
+    expect(t.buffer.active.type).toBe("alternate");
+    expect(rowsOf(t)[0]).toBe("hi");
   });
 
-  it("sets each mode the state names after the content (epilogue)", () => {
-    // cursor_flag=0, insert=1, app-cursor=1, keypad=1, wrap=0, origin=1,
-    // region rows 0..0, cursor at the origin → ?7l before; 1;1r, ?6h, the
-    // CUP, ?25l, 4h, ?1h, ESC=, SI, SGR 0 after.
-    const state = parsed(reply("0;0;0;0;1;1;1;0;1;1;0;0;0;20;4242"));
-    expect(text(buildSeed(["x"], state, 0).captured)).toBe(
-      `${ESC}[?1049l${CLEAR}${ESC}[?7l${ESC}[s${ESC}[49m${ESC}[u${ESC}[1;1H` +
-        "x" +
-        `${ESC}[1;1r${ESC}[?6h${ESC}[1;1H${ESC}[?25l${ESC}[4h${ESC}[?1h${ESC}=\x0f${ESC}[0m`,
+  // Each case starts from a terminal the live stream left in the other modes.
+  it.each([
+    ["set", 1, `${ESC}[?7l${ESC}[?25l`],
+    ["reset", 0, `${ESC}[4h${ESC}[?1h${ESC}=${ESC}[?6h${ESC}[?25l`],
+  ])("leaves the modes tmux reports %s", async (_, on, left) => {
+    const t = term();
+    await draw(t, left);
+    const seed = buildSeed(
+      ["x"],
+      paneState({
+        pane_height: 3,
+        insert_flag: on,
+        keypad_cursor_flag: on,
+        keypad_flag: on,
+        origin_flag: on,
+        wrap_flag: 1 - on,
+        cursor_flag: 1 - on,
+      }),
+      0,
     );
-  });
-
-  it("restores tmux's scroll region after the content, 1-indexed", () => {
-    // scroll_region_upper=1, scroll_region_lower=2 (0-indexed).
-    const state = parsed(reply("0;0;0;1;0;0;0;1;0;3;0;1;2;20;4242"));
-    expect(text(buildSeed(["x"], state, 0).captured)).toContain(`${ESC}[2;3r`);
+    await draw(t, seed.captured);
+    expect(t.modes).toMatchObject({
+      insertMode: on === 1,
+      applicationCursorKeysMode: on === 1,
+      applicationKeypadMode: on === 1,
+      originMode: on === 1,
+      wraparoundMode: on === 0,
+    });
+    // xterm.js exposes no cursor visibility to read back.
+    expect(text(seed.captured)).toContain(on ? `${ESC}[?25l` : `${ESC}[?25h`);
   });
 });
 
@@ -235,24 +250,14 @@ describe("buildSeed: drawn into xterm.js", () => {
       scrollback: 100,
       allowProposedApi: true,
     });
-  const draw = (term: Terminal, data: string | Uint8Array): Promise<void> =>
-    new Promise((resolve) => term.write(data, resolve));
-  const rowsOf = (term: Terminal): string[] => {
-    const buf = term.buffer.active;
-    return Array.from(
-      { length: buf.length },
-      (_, y) => buf.getLine(y)?.translateToString(true) ?? "",
-    );
-  };
   // A 20x3 main-screen pane with 5 history rows, cursor on its last row.
-  const state = parsed(
-    seedStateLine({
-      cols: 20,
-      rows: 3,
-      cursor: { col: 0, row: 2 },
-      historySize: 5,
-    }),
-  );
+  const PANE: Fields = {
+    pane_width: 20,
+    pane_height: 3,
+    cursor_y: 2,
+    history_size: 5,
+  };
+  const state = paneState(PANE);
   const history = ["h0", "h1", "h2", "h3", "h4"];
 
   it("holds the pane's history once, however often it is reseeded", async () => {
@@ -283,7 +288,7 @@ describe("buildSeed: drawn into xterm.js", () => {
     const term = newTerm();
     const seed = buildSeed(
       [...history, "s0", "s1", "s2", ""],
-      { ...state, scrollRegion: { top: 1, bottom: 2 } },
+      paneState({ ...PANE, scroll_region_upper: 1 }),
       2000,
     );
     await draw(term, seed.captured);
@@ -297,12 +302,12 @@ describe("buildSeed: drawn into xterm.js", () => {
     const term = newTerm();
     const seed = buildSeed(
       [...history, "s0", "s1", "s2", ""],
-      {
-        ...state,
-        cursor: { col: 0, row: 1 },
-        originMode: true,
-        scrollRegion: { top: 1, bottom: 2 },
-      },
+      paneState({
+        ...PANE,
+        cursor_y: 1,
+        origin_flag: 1,
+        scroll_region_upper: 1,
+      }),
       2000,
     );
     await draw(term, seed.captured);
@@ -319,15 +324,14 @@ describe("buildSeed: drawn into xterm.js", () => {
     // can hold no row outside the region then, so the nearest is its top.
     const seed = buildSeed(
       [...history, "s0", "s1", "s2", ""],
-      {
-        ...state,
-        cursor: { col: 0, row: 0 },
-        originMode: true,
-        scrollRegion: { top: 1, bottom: 2 },
-      },
+      paneState({
+        ...PANE,
+        cursor_y: 0,
+        origin_flag: 1,
+        scroll_region_upper: 1,
+      }),
       2000,
     );
-    expect(text(seed.captured)).toContain(`${ESC}[?6h${ESC}[1;1H`);
     await draw(term, seed.captured);
     expect(term.buffer.active.cursorY).toBe(1);
   });
@@ -414,17 +418,15 @@ describe("buildSeed: drawn into xterm.js", () => {
   // tmux reports cursor_x == pane_width while a wrap is pending: the program
   // printed into the last column, and its next character starts the next row.
   describe("a wrap tmux has pending", () => {
-    const pending = (overrides: Partial<SeedState> = {}): SeedState => ({
-      ...parsed(
-        seedStateLine({
-          cols: 10,
-          rows: 3,
-          cursor: { col: 10, row: 1 },
-          historySize: 2,
-        }),
-      ),
-      ...overrides,
-    });
+    const pending = (fields: Fields = {}): SeedState =>
+      paneState({
+        pane_width: 10,
+        pane_height: 3,
+        cursor_x: 10,
+        cursor_y: 1,
+        history_size: 2,
+        ...fields,
+      });
     const wrapTerm = (scrollback = 100): Terminal =>
       new Terminal({ cols: 10, rows: 3, scrollback, allowProposedApi: true });
     // s1 fills the row under a red the capture carried in from s0; s2 ends it.
@@ -454,7 +456,7 @@ describe("buildSeed: drawn into xterm.js", () => {
       const term = wrapTerm();
       const seed = buildSeed(
         ["ab\x0eqq", "qqqqqqqqqq", "\x0fz", ""],
-        pending({ historySize: 0 }),
+        pending({ history_size: 0 }),
         0,
       );
       await draw(term, seed.captured);
@@ -466,7 +468,7 @@ describe("buildSeed: drawn into xterm.js", () => {
       const term = wrapTerm();
       await draw(
         term,
-        buildSeed(capture, pending({ insertMode: true }), 2000).captured,
+        buildSeed(capture, pending({ insert_flag: 1 }), 2000).captured,
       );
       await draw(term, "X");
       expect(rowsOf(term)).toEqual(["h0", "h1", "s0", "0123456789", "Xs2"]);
@@ -483,13 +485,32 @@ describe("buildSeed: drawn into xterm.js", () => {
       const term = wrapTerm();
       const seed = buildSeed(
         capture,
-        pending({ originMode: true, scrollRegion: { top: 1, bottom: 2 } }),
+        pending({ origin_flag: 1, scroll_region_upper: 1 }),
         2000,
       );
       await draw(term, seed.captured);
       expect(term.modes.originMode).toBe(true);
       await draw(term, "X");
       expect(rowsOf(term)).toEqual(["h0", "h1", "s0", "0123456789", "X2"]);
+    });
+
+    it("reprints with insert mode off, whatever the live stream left", async () => {
+      // tmux holds the cursor above the region under DECOM, so the seed
+      // reprints the region's top row, which is not full.
+      const term = wrapTerm();
+      await draw(term, `${ESC}[4h`);
+      const seed = buildSeed(
+        ["0123456789", "ab", "c", ""],
+        pending({
+          cursor_y: 0,
+          history_size: 0,
+          origin_flag: 1,
+          scroll_region_upper: 1,
+        }),
+        0,
+      );
+      await draw(term, seed.captured);
+      expect(rowsOf(term)).toEqual(["0123456789", "ab", "c"]);
     });
   });
 });

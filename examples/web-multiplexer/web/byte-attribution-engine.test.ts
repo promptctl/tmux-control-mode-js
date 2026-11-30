@@ -92,6 +92,11 @@ describe("AttributionEngine — cursor & erase (CSI)", () => {
     expect(charAt(g, 1, 2)).toBe("X");
   });
 
+  it("DECSTBM homes to the screen's top-left without DECOM", () => {
+    const g = emulate([chunk("\x1b[3;1H\x1b[2;4rX")], { cols: 10, rows: 5 });
+    expect(charAt(g, 0, 0)).toBe("X");
+  });
+
   it("under DECOM, CUP and VPA address rows within the scroll region", () => {
     // DECSTBM rows 2-4, DECOM on (homes to the region's top), then CUP row 1
     // and VPA row 9, which clamps to the region's bottom.

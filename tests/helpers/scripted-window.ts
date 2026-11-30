@@ -49,7 +49,10 @@ export function scriptedTmux(world: World): FakeTmuxClient {
           ? layout.panes.find((p) => p.paneId === Number(pane[1]))
           : undefined;
       if (cell === undefined) throw new Error(`no pane %${pane[1]} in layout`);
-      return seedStateLine({ cols: cell.width, rows: cell.height });
+      return seedStateLine({
+        pane_width: cell.width,
+        pane_height: cell.height,
+      });
     }
     return "";
   });

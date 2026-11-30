@@ -60,11 +60,17 @@ export interface TerminalSink {
    * `captured` is RAW BYTES: the joined `capture-pane` rows as tmux produced
    * them, wrapped by library-synthesized escapes (before the grid: alt-screen,
    * a scroll-region reset, cursor home, SGR reset, an erase of the screen and
-   * of the scrollback, autowrap; after it: tmux's scroll region, which homes
-   * the cursor, then cursor/keypad/insert, then the cursor's position) that
-   * PaneStream derives from
+   * of the scrollback, the charsets, an insert-mode reset, autowrap; between
+   * its rows: line feeds inside a cursor save and restore; after it: tmux's
+   * scroll region and origin mode, the cursor's position, then the
+   * cursor-visibility, insert, cursor-key and keypad modes and a shift and
+   * SGR reset) that PaneStream derives from
    * `display-message` state — those escapes are injected by the library, not
-   * emitted by `capture-pane`. The grid is the pane's history above its
+   * emitted by `capture-pane`. A sink owes them what xterm.js gives them: CSI s
+   * and CSI u save and restore the cursor with its pen and GL shift, which
+   * carry the capture's pen across the line feeds and, when tmux has a wrap
+   * pending, under the cursor's row reprinted to pend it again; and under
+   * origin mode a CUP addresses rows within the scroll region. The grid is the pane's history above its
    * screen, and the erase acts on the screen buffer the seed draws into: a
    * main-screen seed replaces the sink's scrollback with tmux's, so a pane
    * recaptured any number of times holds its history once. (The alternate

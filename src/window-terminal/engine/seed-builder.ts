@@ -9,8 +9,10 @@
 //
 // [LAW:decomposition] This is a tmux-specific grid algorithm — flag→escape
 //   selection, blank-row padding, DEC private-mode synthesis, Latin-1→bytes.
-//   Its change-reason is "tmux's capture/display wire shape," entirely separate
-//   from PaneStream's idle→seeding→live lifecycle state machine. Cutting it out
+//   Its change-reason is the translation from tmux's capture/display wire
+//   shape into the bytes a TerminalSink replays (see `TerminalSink.seed`),
+//   entirely separate from PaneStream's idle→seeding→live lifecycle state
+//   machine. Cutting it out
 //   leaves a part testable with plain strings — no client, no async, no state.
 // [LAW:effects-at-boundaries] Pure: replies in, one value out. Every effect
 //   (the RPCs that produce the inputs, the sink.seed() that consumes the
@@ -36,11 +38,20 @@ export interface Seed {
 }
 
 /**
+ * Where tmux holds the cursor: on a cell, or with a wrap pending — the
+ * program printed into the last column, and its next character starts the
+ * next row (tmux reports `cursor_x` == `pane_width`).
+ */
+export type SeedCursor =
+  | { readonly kind: "cell"; readonly row: number; readonly col: number }
+  | { readonly kind: "wrap-pending"; readonly row: number };
+
+/**
  * The pane state a capture cannot carry, as tmux reported it with the capture
  * (see `parseSeedState`). Coordinates and scroll-region rows are 0-indexed.
  */
 export interface SeedState {
-  readonly cursor: { readonly col: number; readonly row: number };
+  readonly cursor: SeedCursor;
   readonly size: Grid;
   /**
    * The pane's process (`pane_pid`), null for a pane with none. A respawn
@@ -99,7 +110,7 @@ export function buildSeed(
 
   // [LAW:dataflow-not-control-flow] The cursor lands correctly by making the
   // seed the exact shape tmux's grid has — not by adjusting the CUP. The seed
-  // ends with a viewport-relative CUP. xterm anchors its viewport
+  // places the cursor with a viewport-relative CUP. xterm anchors its viewport
   // to the bottom of the buffer, so the viewport's top aligns with tmux's
   // visible-screen top ONLY when the seed ends with exactly `pane_height`
   // rows. capture-pane (no -J) emits one line per screen row plus a trailing
@@ -123,21 +134,16 @@ export function buildSeed(
     stripped.length < targetRows
       ? stripped.concat(new Array(targetRows - stripped.length).fill(""))
       : stripped;
-  // The draw scrolls every line in by the start of the cursor's row, so the
-  // save there outlives the rest of the draw: the rows from the cursor's down
-  // are joined by bare CR LF, which scrolls nothing and saves nothing.
-  const row = cursorRow(state);
-  const at = lines.length - size.rows + row;
-  const screen =
-    lines
-      .slice(0, at)
-      .map((line) => line + NEWLINE)
-      .join("") +
-    scrollIn(size.rows - 1 - row, row) +
-    lines.slice(at).join("\r\n");
+  const cursor = cursorRow(state, lines);
 
-  // Restore terminal modes around the screen content: alt-screen + wrap
-  // before drawing (they affect layout), input/cursor modes after.
+  // [LAW:no-ambient-temporal-coupling] The seed's order, owned here: the
+  // screen buffer, the clear and autowrap, which lay the content out; the
+  // rows above the cursor's, which scroll the history in; the cursor's row
+  // and the rows below it, between the save `cursor.start` makes and the
+  // restore `cursor.place` may make, so nothing there saves (the rows join
+  // with bare CR LF, and DECSTBM and DECOM home the cursor without saving);
+  // the cursor's placement after those homes; and tmux's other modes after
+  // it, so a reprint draws with the clear's IRM off.
   //
   // The capture text arrives as Latin-1 (one code unit per raw byte — see the
   // transport). Convert back to the exact byte sequence so the sink receives
@@ -145,7 +151,16 @@ export function buildSeed(
   // the single decoding authority. We never UTF-8-decode terminal data. The
   // mode escapes are ASCII, so they encode 1:1.
   const captured = latin1ToBytes(
-    preamble(state) + screen + epilogue(state, row, lines[at]),
+    preamble(state) +
+      lines
+        .slice(0, cursor.index)
+        .map((line) => line + NEWLINE)
+        .join("") +
+      cursor.start +
+      lines.slice(cursor.index).join("\r\n") +
+      region(state) +
+      cursor.place +
+      modes(state),
   );
 
   return { captured, size, pid: state.pid };
@@ -177,43 +192,68 @@ const ESC = "\x1b";
 //   - G0 ASCII, G1 DEC Special Graphics, SI: capture-pane writes a
 //     line-drawing cell as SO … SI, so G1 must hold the line-drawing set; and
 //     ?1049l's DECRC restores whatever charset and shift DECSC saved.
+//   - IRM reset: a row printed in insert mode pushes the cells on its line
+//     along it, and a pending wrap's reprint prints the cursor's row over
+//     itself; the live stream can leave insert mode on.
 const SI = "\x0f";
-const CLEAR = `${ESC}[r${ESC}[H${ESC}[0m${ESC}[2J${ESC}[3J${ESC}(B${ESC})0${SI}`;
+const CLEAR = `${ESC}[r${ESC}[H${ESC}[0m${ESC}[2J${ESC}[3J${ESC}(B${ESC})0${SI}${ESC}[4l`;
 
-// Between rows: a line feed that scrolls in a line with the default
-// background, then the next row's start under the pen the last row left.
-// capture-pane carries one pen across its lines, writing only what changes,
-// and xterm fills a line a feed scrolls in with the current background, so a
-// bare CRLF after a row ending on a coloured cell paints the next row's tail.
-// Save and restore cursor keep the pen across the feed with SGR 49 in force,
-// and CUD reaches the new line whether or not the feed scrolled. CSI s/u, not
-// ESC 7/8: every TerminalSink here implements them, the demo's
-// AttributionEngine included.
-//   The save overwrites the cursor a program saved before the reseed, which
-//   tmux does not report; a DECRC after a reseed lands at the start of the
-//   cursor's row (see `scrollIn`).
-const NEWLINE = `${ESC}[s${ESC}[49m\n${ESC}[u\r${ESC}[B`;
-
-// At the start of the cursor's row: save the pen and shift the capture has in
-// force there, feed in every line the screen still lacks with the default
-// background, then take the pen back and return to the row's start. Every row
-// from here down lands on a line already in the screen, so the save survives
-// for the epilogue to reprint the cursor's row with. The viewport sits on the
-// bottom of the buffer, so the CUP addresses the cursor's row however many
-// lines a full scrollback trimmed.
-function scrollIn(feeds: number, row: number): string {
-  return `${ESC}[s${ESC}[49m${"\n".repeat(feeds)}${ESC}[u${ESC}[${row + 1};1H`;
+// Line feeds that scroll in `n` lines with the default background, under the
+// pen in force before them. capture-pane carries one pen across its lines,
+// writing only what changes, and xterm fills a line a feed scrolls in with the
+// current background, so a bare LF after a row ending on a coloured cell
+// paints the next row's tail. CSI s/u keep the pen and the GL shift across the
+// feeds with SGR 49 in force (a TerminalSink owes both; see
+// `TerminalSink.seed`). The save overwrites the cursor a program saved before
+// the reseed, which tmux does not report.
+function feed(n: number): string {
+  return `${ESC}[s${ESC}[49m${"\n".repeat(n)}${ESC}[u`;
 }
 
-// The screen row the seed leaves the cursor on: tmux's. tmux can hold the
-// cursor outside the region with DECOM on (its DECSTBM homes to the screen's
+// Between the rows above the cursor's: a feed, then the next row's start. CUD
+// reaches the new line whether or not the feed scrolled.
+const NEWLINE = `${feed(1)}\r${ESC}[B`;
+
+// The cursor's row: its index in the lines the seed draws, and the two halves
+// the seed draws around the rows below it and the modes that home the cursor.
+interface CursorRow {
+  readonly index: number;
+  /**
+   * Saves the pen and shift the capture has in force at the row's start,
+   * feeds in every line the screen still lacks, and returns to the row's
+   * start, so every row from here down lands on a line already in the screen.
+   */
+  readonly start: string;
+  /** Puts the cursor where tmux has it. */
+  readonly place: string;
+}
+
+// The row is tmux's, in the frame DECOM selects. tmux can hold the cursor
+// outside the region with DECOM on (its DECSTBM homes to the screen's
 // top-left), but xterm.js clamps the cursor into the region under DECOM, so
-// the seed takes the nearest row it can hold.
-function cursorRow(s: SeedState): number {
+// the seed takes the nearest row it can hold. The viewport sits on the bottom
+// of the buffer, so `start`'s CUP addresses the row however many lines a full
+// scrollback trimmed; `place`'s is relative to the frame's top.
+//   With a wrap pending, `place` restores the pen and shift `start` saved and
+//   reprints the row: only printing into the last column pends a wrap, and a
+//   CUP or SCORC clamps to it.
+// [LAW:dataflow-not-control-flow] Every seed draws the same way; the cursor's
+//   kind selects only `place`'s bytes.
+function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
   const frame = s.originMode
     ? s.scrollRegion
     : { top: 0, bottom: s.size.rows - 1 };
-  return Math.min(Math.max(s.cursor.row, frame.top), frame.bottom);
+  const row = Math.min(Math.max(s.cursor.row, frame.top), frame.bottom);
+  const index = lines.length - s.size.rows + row;
+  const cup = (col: number): string => `${ESC}[${row - frame.top + 1};${col}H`;
+  return {
+    index,
+    start: `${feed(s.size.rows - 1 - row)}${ESC}[${row + 1};1H`,
+    place:
+      s.cursor.kind === "wrap-pending"
+        ? `${ESC}[u${cup(1)}${lines[index]}` // SCORC, CUP, the row again
+        : cup(s.cursor.col + 1),
+  };
 }
 
 // Before content: establish the correct screen buffer, clear it, then set
@@ -234,31 +274,23 @@ function preamble(s: SeedState): string {
   );
 }
 
-// After content: the scroll region, the cursor where tmux has it, then the
-// modes the captured grid can't carry. DECSTBM and DECOM both home the
-// cursor, so the cursor comes after them; its CUP is 1-indexed and, under
-// DECOM, relative to the region's top row.
-//   tmux reports cursor_x == pane_width while a wrap is pending: the program
-//   printed into the last column, and its next character starts the next
-//   row. Only printing there pends a wrap — a CUP or SCORC clamps to the last
-//   column — so the seed reprints the cursor's row under the pen and shift
-//   `scrollIn` saved at its start. IRM comes after, so the reprint overwrites.
-//   [LAW:dataflow-not-control-flow] Every seed draws the same way; tmux's
-//   cursor column selects only the bytes that place the cursor.
+// After content: tmux's scroll region and origin mode.
+function region(s: SeedState): string {
+  return (
+    `${ESC}[${s.scrollRegion.top + 1};${s.scrollRegion.bottom + 1}r` +
+    mode(s.originMode, `${ESC}[?6h`, `${ESC}[?6l`) // DECOM
+  );
+}
+
+// After the cursor: the modes the captured grid can't carry, none of which
+// clears a pending wrap.
 //   SI and SGR 0 end the shift and pen the capture's last cell left set:
 //   capture-pane writes no reset after it, and tmux reports neither the
 //   program's shift nor its pen, so the live stream gets tmux's initial ones.
 //   G1 stays the line-drawing set, which a curses program designates once
-//   at startup and then reaches with SO. Neither clears a pending wrap.
-function epilogue(s: SeedState, row: number, cursorLine: string): string {
-  const cup = (col: number): string =>
-    `${ESC}[${row - (s.originMode ? s.scrollRegion.top : 0) + 1};${col}H`;
+//   at startup and then reaches with SO.
+function modes(s: SeedState): string {
   return (
-    `${ESC}[${s.scrollRegion.top + 1};${s.scrollRegion.bottom + 1}r` +
-    mode(s.originMode, `${ESC}[?6h`, `${ESC}[?6l`) + // DECOM
-    (s.cursor.col === s.size.cols
-      ? `${ESC}[u${cup(1)}${cursorLine}` // SCORC, CUP, the row again
-      : cup(s.cursor.col + 1)) +
     mode(s.cursorVisible, `${ESC}[?25h`, `${ESC}[?25l`) + // DECTCEM
     mode(s.insertMode, `${ESC}[4h`, `${ESC}[4l`) + // IRM
     mode(s.applicationCursorKeys, `${ESC}[?1h`, `${ESC}[?1l`) + // DECCKM
@@ -347,7 +379,6 @@ export function parseSeedState(line: string): SeedState | null {
       : undefined;
   if (f === undefined) return null;
   const size = { cols: f.pane_width, rows: f.pane_height };
-  const cursor = { col: f.cursor_x, row: f.cursor_y };
   const scrollRegion = {
     top: f.scroll_region_upper,
     bottom: f.scroll_region_lower,
@@ -357,14 +388,18 @@ export function parseSeedState(line: string): SeedState | null {
   // DECSTBM) or is the whole screen. The epilogue's DECSTBM and DECOM-relative
   // CUP rely on both.
   if (
-    cursor.row >= size.rows ||
-    cursor.col > size.cols ||
+    f.cursor_y >= size.rows ||
+    f.cursor_x > size.cols ||
     scrollRegion.bottom >= size.rows ||
     (scrollRegion.top >= scrollRegion.bottom &&
       !(scrollRegion.top === 0 && scrollRegion.bottom === size.rows - 1))
   ) {
     return null;
   }
+  const cursor: SeedCursor =
+    f.cursor_x === size.cols
+      ? { kind: "wrap-pending", row: f.cursor_y }
+      : { kind: "cell", row: f.cursor_y, col: f.cursor_x };
   return {
     cursor,
     size,

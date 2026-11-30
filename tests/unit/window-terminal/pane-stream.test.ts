@@ -7,8 +7,8 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+import { drawnSeed } from "../../helpers/drawn-terminal.js";
 import {
-  drawnSeed,
   paneReport,
   SEED_PANE_PID,
   seedStateLine,
@@ -396,7 +396,7 @@ describe("PaneStream — state machine", () => {
     // A two-row pane: the trailer kept would make the seed three rows.
     const { stream } = makeStream({
       capture: "row-0\nrow-1\n",
-      state: seedStateLine({ rows: 2 }),
+      state: seedStateLine({ pane_height: 2 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -422,7 +422,7 @@ describe("PaneStream — state machine", () => {
     // the rows: here 8, no scrollback, cursor on visible row 1.
     const { stream } = makeStream({
       capture: "AA\nBB", // two content rows; trailing 6 blanks elided by tmux
-      state: seedStateLine({ rows: 8, cursor: { col: 0, row: 1 } }),
+      state: seedStateLine({ pane_height: 8, cursor_y: 1 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -448,7 +448,7 @@ describe("PaneStream — state machine", () => {
     const { stream } = makeStream({
       capture: "row-0\nrow-1",
       // alternate_on=0, cursor visible, no insert/keypad, autowrap, 3 rows
-      state: seedStateLine({ rows: 3 }),
+      state: seedStateLine({ pane_height: 3 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -461,7 +461,7 @@ describe("PaneStream — state machine", () => {
   it("seed preamble opens with ?1049h for alt-screen pane (alternate_on=1)", async () => {
     const { stream } = makeStream({
       capture: "alt-row-0\nalt-row-1",
-      state: seedStateLine({ rows: 3, alternate: true }),
+      state: seedStateLine({ pane_height: 3, alternate_on: 1 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -479,7 +479,7 @@ describe("PaneStream — state machine", () => {
     const client = new FakeTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine({ rows: 3, alternate: true })
+        ? seedStateLine({ pane_height: 3, alternate_on: 1 })
         : "alt-content",
     );
     const stream = new PaneStream({ client, paneId: PANE_ID });
@@ -495,7 +495,7 @@ describe("PaneStream — state machine", () => {
     // Reconnect: pane is now on main screen.
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine({ rows: 3 })
+        ? seedStateLine({ pane_height: 3 })
         : "main-content",
     );
     client.setConnectionState({ status: "reconnecting", attempt: 1 });
@@ -1130,7 +1130,13 @@ describe("PaneStream — floods (pause/continue)", () => {
     const pane = { cols, rows, pid: SEED_PANE_PID, failCapture: false };
     const client = new FakeTmuxClient();
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine(pane) : "hello",
+      cmd.startsWith("display-message")
+        ? seedStateLine({
+            pane_width: pane.cols,
+            pane_height: pane.rows,
+            pane_pid: pane.pid,
+          })
+        : "hello",
     );
     client.setExecuteFailure((cmd) =>
       pane.failCapture && cmd.startsWith("capture-pane")
@@ -1217,7 +1223,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(new RecordingSink());
     await flushTicks();
     stream.detach();
-    state = seedStateLine({ cols: 100, rows: 30 });
+    state = seedStateLine({ pane_width: 100, pane_height: 30 });
     client.injectOutput(PANE_ID, new TextEncoder().encode("x")); // drops the cache
     const sink = new RecordingSink();
     stream.attach(sink);

@@ -14,7 +14,7 @@
 
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
-import { drawnSeed } from "../helpers/seed-state.js";
+import { drawnSeed } from "../helpers/drawn-terminal.js";
 import {
   uniqueSocket,
   uniqueName,
