@@ -89,6 +89,17 @@ export class TransportSendError extends Error {
 }
 
 /**
+ * A request's line was not sent because the transport's `send` threw, which
+ * its contract (`SendResult`) never does. What it threw is the `cause`.
+ */
+export class TransportThrewError extends Error {
+  constructor(cause: unknown) {
+    super("command not sent: the transport's send threw", { cause });
+    this.name = "TransportThrewError";
+  }
+}
+
+/**
  * Thrown via Promise rejection when a command was accepted by the transport
  * (queued, or with tmux still replying to its line), refused by a
  * transport that was closing (`SendResult.closing`), or issued after the
@@ -231,6 +242,25 @@ export class TmuxProtocolError extends Error {
     this.commandNumber = commandNumber;
     this.line = line;
     this.output = output;
+  }
+}
+
+/**
+ * tmux ended a command line `request()` wrote before replying to each of its
+ * commands: it ran fewer than the line holds, so a command left without a
+ * reply may not have run. Only that line's requests hear it; the sentinel
+ * still ends the line, so every later line is answered as usual.
+ */
+export class TmuxUnansweredError extends Error {
+  constructor(
+    readonly lineNumber: number,
+    readonly replies: number,
+    readonly commands: number,
+  ) {
+    super(
+      `tmux ended command line ${lineNumber} after ${replies} of its ${commands} commands' replies`,
+    );
+    this.name = "TmuxUnansweredError";
   }
 }
 

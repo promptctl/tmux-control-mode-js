@@ -83,11 +83,13 @@ export { UnsupportedTmuxVersionError } from "./errors.js";
 export {
   TmuxCommandError,
   TmuxProtocolError,
+  TmuxUnansweredError,
   TmuxInvalidCommandError,
   TmuxReplyFormatError,
   PaneCwdUnavailableError,
   TransportClosedError,
   TransportSendError,
+  TransportThrewError,
   UnrecognizedTmuxVersionError,
   isConnectionGone,
   isAlreadyUnsubscribed,

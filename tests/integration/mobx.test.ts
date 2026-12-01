@@ -117,8 +117,10 @@ describe.skipIf(!RUN_INTEGRATION)(
       return server;
     };
 
-    /** Each command the model sent: its line, less the sentinel that follows. */
-    const commands = () => sent.map((line) => line.split("\n")[0]);
+    /** Each command the model sent: its line, less the sentinel that
+     *  follows, split where request() joined its commands. */
+    const commands = () =>
+      sent.flatMap((line) => line.split("\n")[0].split(" ; "));
 
     /** How many times tmux has sent the model output of `paneId`. */
     const outputsOf = (paneId: number) =>
