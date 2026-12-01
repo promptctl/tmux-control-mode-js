@@ -3,9 +3,13 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     globals: true,
-    // Give the run a tmux namespace (TMUX_TMPDIR) of its own, and reap the
-    // servers of runs killed before their teardown, never a live run's.
-    globalSetup: ["./tests/helpers/global-socket-reaper.ts"],
+    // Build the library the run tests. Give the run a tmux namespace
+    // (TMUX_TMPDIR) of its own, and reap the servers of runs killed before
+    // their teardown, never a live run's.
+    globalSetup: [
+      "./tests/helpers/build-library.ts",
+      "./tests/helpers/global-socket-reaper.ts",
+    ],
     // [LAW:no-ambient-temporal-coupling] Integration tests each spawn a real
     // tmux daemon. Without a concurrency cap, all 10 integration files start
     // simultaneously, creating OS-level contention (CPU, pipe buffers, fd
@@ -28,8 +32,9 @@ export default defineConfig({
       "tests/integration/**/*.test.ts",
       // Demo logic, run under the same node test env so `test:all` stays the
       // single canonical command. Files that import the package resolve it
-      // through its exports map to the built dist/, as the demo does — build
-      // first; cases that drive real tmux sit behind TMUX_INTEGRATION=1.
+      // through its exports map to the built dist/, as the demo does, which
+      // the run builds first; cases that drive real tmux sit behind
+      // TMUX_INTEGRATION=1.
       "examples/web-multiplexer/web/*.test.ts",
       // tests/bench (*.bench.ts) is not collected here: those are slow
       // real-tmux + --expose-gc perf gates run by `bench:gate`
