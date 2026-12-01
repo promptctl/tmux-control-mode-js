@@ -982,6 +982,59 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(model.held.panes).toEqual([]);
     });
 
+    it("hears a pane's output and tmux's reports while a command on its connection waits", async () => {
+      const a = uniqueName("a");
+      start(a, "cat");
+      const id = paneIdOf(a);
+      const model = watch(a);
+      // Everything is observed before the wait: tmux runs no command of the
+      // connection's after `wait-for` until the channel is signalled.
+      hold(() => [model.pane(id)?.title, model.pane(id)?.content]);
+      await until(
+        () => model.pane(id)?.content,
+        (content) => content !== undefined,
+        "the pane's content",
+        STARTUP,
+      );
+      let text = "";
+      const decoder = new TextDecoder();
+      const release = model.pane(id)?.content?.output({
+        write: (chunk: ChunkPayload) => {
+          text += decoder.decode(chunk.data);
+        },
+        end: () => {},
+      });
+      run("send-keys", "-t", `%${id}`, "before", "Enter");
+      await readUntil(
+        () => text,
+        (t) => t.includes("before"),
+        "output",
+      );
+
+      const channel = uniqueName("done");
+      let waited = false;
+      const waiting = model.client
+        .execute(`wait-for ${channel}`)
+        .then(() => (waited = true));
+      run("select-pane", "-t", `%${id}`, "-T", "during");
+      run("send-keys", "-t", `%${id}`, "during", "Enter");
+      await until(
+        () => model.pane(id)?.title,
+        equalTo("during"),
+        "the title tmux reported while the command waited",
+      );
+      await readUntil(
+        () => text,
+        (t) => t.includes("during"),
+        "the pane's output while the command waited",
+      );
+      expect(waited).toBe(false);
+
+      run("wait-for", "-S", channel);
+      await waiting;
+      release?.();
+    });
+
     it("has no screen or output for a pane outside its session", async () => {
       const [a, b] = [uniqueName("a"), uniqueName("b")];
       start(a);

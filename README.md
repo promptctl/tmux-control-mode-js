@@ -201,6 +201,9 @@ autorun(() => {
   reports as none, such as a running pane's `exit`.
 - **Switches at once.** A pane, window or session switch moves `focus` as tmux
   sends it; a size, a flag, a title or a path changes within about a second.
+- **One moment at a time.** The model applies what tmux sends in the order
+  tmux sent it, and all that one read of tmux's output brings in one action,
+  so a reaction never sees a window's new offset with its pane's old size.
 - **The watcher is a client.** `watchServer` attaches as `watchServerArgs`
   does ([Watching a whole server](#watching-a-whole-server)). `ownSession` is
   the session it is attached to, and `clients` leaves it out.
@@ -218,7 +221,10 @@ autorun(() => {
 - **Failures.** `server.failures` holds each source's latest failure until it
   next succeeds.
 - **The core client.** `server.client` is the watcher's `TmuxClient`: any
-  command can be sent on it.
+  command can be sent on it. A command that waits there, such as `wait-for`,
+  holds up the model's own commands until it is done
+  ([A slow command](#a-slow-command)); tmux's reports and output keep
+  arriving.
 - **Closing.** `server.connection` is `connecting`, `ready`, or `closed` with
   its reason: the core client's, a tmux older than 3.4 (`tmux-version`), or a
   startup read that failed (`startup`). A closed model reads every value as

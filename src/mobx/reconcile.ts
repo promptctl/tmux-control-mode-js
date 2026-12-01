@@ -11,7 +11,7 @@ import {
   runInAction,
   type IComputedValue,
 } from "mobx";
-import type { TmuxConnection } from "../client.js";
+import type { TmuxClient } from "../client.js";
 import { paneNumber } from "../window-terminal/ids.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
@@ -29,6 +29,7 @@ import { observedEntry } from "./observed-entry.js";
 import type { Owner } from "./records.js";
 import type { Registry } from "./registry.js";
 import type { HeldSubscription, Seam } from "./seam.js";
+import type { StreamOrder } from "./stream-order.js";
 import type { VariableName } from "./variable.js";
 
 // The model's core holds no Node or DOM types; the microtask queue is in
@@ -85,7 +86,8 @@ export class Reconciler implements FeedHub {
   private scheduled = false;
 
   constructor(
-    private readonly client: TmuxConnection,
+    private readonly client: TmuxClient,
+    private readonly order: StreamOrder,
     private readonly seam: Seam,
     private readonly registry: Registry,
     private readonly lifecycle: { readonly live: boolean },
@@ -155,10 +157,12 @@ export class Reconciler implements FeedHub {
     this.scheduled = false;
     if (!this.live) return;
     runInAction(() => {
-      for (const feed of this.feeds()) {
-        const step = feed.step();
-        if (step !== undefined) this.send(step);
-      }
+      this.send(
+        this.feeds().flatMap((feed) => {
+          const step = feed.step();
+          return step === undefined ? [] : [step];
+        }),
+      );
       for (const [key, feed] of this.variables) {
         if (feed.idle) this.variables.delete(key);
       }
@@ -198,20 +202,20 @@ export class Reconciler implements FeedHub {
     }
   }
 
-  private send(step: Step): void {
-    this.client.execute(step.command).then(
-      (reply) =>
-        runInAction(() => step.settle({ ok: true, value: reply.output })),
-      (error: unknown) => {
-        // [LAW:no-silent-failure] A line the model's close cut off has no
-        //   verdict: the close is the model's, which its connection reports.
-        //   The model closes as its connection ends, before any line's
-        //   rejection, so a line refused while it is live, even unsent, is
-        //   that line's failure.
-        if (!this.live) return;
-        runInAction(() => step.settle({ ok: false, error }));
-      },
-    );
+  // One reconcile's lines are one group: a reaction sees all their answers
+  // or none, each applied where tmux wrote it.
+  private send(steps: readonly Step[]): void {
+    const answer = this.order.group(steps.length);
+    for (const step of steps) {
+      this.client.request(step.commands, (outcome) =>
+        answer(() => {
+          // [LAW:no-silent-failure] A line the model's close cut off has no
+          //   verdict: the close is the model's, which its connection
+          //   reports.
+          if (outcome.kind !== "cut-off") step.settle(outcome);
+        }),
+      );
+    }
   }
 
   private feeds(): readonly Reconciled[] {

@@ -13,6 +13,7 @@ import {
 } from "../window-terminal/engine/window-model.js";
 import type { Feed } from "./feed.js";
 import type { ListedClients, Listing } from "./feeds.js";
+import type { StreamOrder } from "./stream-order.js";
 
 /** What the model's events write into. */
 export interface Writes {
@@ -39,23 +40,27 @@ function editEntry<K, V>(
 }
 
 /**
- * Write every event the model hears, each in an action, until the returned
- * function is called.
+ * Write every event the model hears, in the order tmux wrote it, until the
+ * returned function is called. All one read of tmux's output delivers is
+ * one action, so a reaction sees a moment whole.
  */
 // [LAW:one-source-of-truth] A notification writes its fact into the one
 //   value whose reports hold it, at the one entry it names. A value it
 //   cannot so edit, one that lacks what it names or holds more it moves, is
 //   read again whole: a half-edited value is one no report of tmux's could be.
-export function listen(client: TmuxClient, writes: Writes): () => void {
-  const offs: (() => void)[] = [];
+export function listen(
+  client: TmuxClient,
+  order: StreamOrder,
+  writes: Writes,
+): () => void {
+  const offs: (() => void)[] = [client.wrapBatches((run) => runInAction(run))];
   const on = <K extends keyof TmuxEventMap>(
     event: K,
     handler: (ev: TmuxEventMap[K]) => void,
   ): void => {
-    const inAction = (ev: TmuxEventMap[K]): void =>
-      runInAction(() => handler(ev));
-    client.on(event, inAction);
-    offs.push(() => client.off(event, inAction));
+    const heard = (ev: TmuxEventMap[K]): void => order.hear(() => handler(ev));
+    client.on(event, heard);
+    offs.push(() => client.off(event, heard));
   };
   // The listing as a notification leaves it, undefined when it lacks what
   // the notification names.

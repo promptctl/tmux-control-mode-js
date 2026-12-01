@@ -59,27 +59,57 @@ function replies({ version = "3.8", respond = () => undefined }: Scenario) {
 }
 
 /**
- * The mock's wire, held while `hold` is on: what tmux writes waits, in order,
- * for `release`, so a test can put a report between a command and its reply.
+ * The mock's wire. While `hold` is on, what tmux writes waits, in order and
+ * in the reads `cut` divides it into, for `release`, so a test can put a
+ * report between a command and its reply. While `stall` is on, tmux reads
+ * nothing written, so a test can put a notification before a line's reply.
  */
 class Gate implements TmuxTransport {
   /** Whether the wire refuses a command, as a transport not closing can. */
   refuses: (command: string) => boolean = () => false;
-  private held: string[] | undefined;
+  /**
+   * A command tmux waits on, as on `wait-for`: it answers it at once, and
+   * reads nothing written after it until `resume`.
+   */
+  waits: (command: string) => boolean = () => false;
+  /** Every command line written, without its sentinel, in order. */
+  readonly lines: string[] = [];
+  // Each read held, as the writes tmux made in it.
+  private held: string[][] | undefined;
+  private unread: string[] | undefined;
   private readonly receivers: ((chunk: string) => void)[] = [];
 
   constructor(private readonly tmux: MockTmuxServer) {
     tmux.onData((chunk) => {
       if (this.held === undefined) this.deliver(chunk);
-      else this.held.push(chunk);
+      else this.held[this.held.length - 1].push(chunk);
     });
   }
 
-  send(command: string): SendResult {
-    if (this.refuses(command)) {
+  send(written: string): SendResult {
+    if (this.refuses(written)) {
       return { ok: false, reason: "write failed", closing: false };
     }
-    return this.tmux.send(command);
+    const end = written.indexOf("\n") + 1;
+    const line = written.slice(0, end - 1);
+    this.lines.push(line);
+    if (this.unread !== undefined) {
+      this.unread.push(written);
+      return { ok: true };
+    }
+    if (!this.waits(line)) return this.tmux.send(written);
+    this.unread = [written.slice(end)];
+    return this.tmux.send(written.slice(0, end));
+  }
+
+  stall(): void {
+    this.unread = [];
+  }
+  /** tmux reads all written while it stalled, or waited. */
+  resume(): void {
+    const unread = this.unread ?? [];
+    this.unread = undefined;
+    for (const written of unread) this.tmux.send(written);
   }
   onData(receiver: (chunk: string) => void): void {
     this.receivers.push(receiver);
@@ -92,12 +122,21 @@ class Gate implements TmuxTransport {
   }
 
   hold(): void {
-    this.held = [];
+    this.held = [[]];
   }
-  release(): void {
+  /** What tmux writes from now on is held as a read of its own. */
+  cut(): void {
+    this.held?.push([]);
+  }
+  /**
+   * Deliver the first `reads` reads held, each as one read, holding on to
+   * the rest; or every read held.
+   */
+  release(reads?: number): void {
     const held = this.held ?? [];
-    this.held = undefined;
-    for (const chunk of held) this.deliver(chunk);
+    const released = held.splice(0, reads ?? held.length);
+    if (held.length === 0) this.held = undefined;
+    for (const read of released) this.deliver(read.join(""));
   }
 
   private deliver(chunk: string): void {
@@ -115,9 +154,7 @@ async function model(scenario: Scenario = {}) {
   tmux.start();
   await settle();
   const subscriptions = () =>
-    tmux.sentCommands.filter((command) =>
-      command.startsWith("refresh-client -B"),
-    );
+    gate.lines.filter((line) => line.startsWith("refresh-client -B"));
   const report = (name: string, value: string) =>
     tmux.emit(subscriptionReport(name, value));
   return { tmux, gate, server, subscriptions, report };
@@ -135,9 +172,15 @@ function subscriptionReport(name: string, value: string): TmuxMessage {
   };
 }
 
-// The line that adds a held generation again and reads it once.
-const readOf = (name: string, format: string): string =>
-  `${refreshClientSubscribe(name, "", format)} ; ${displayMessageFormat(format)}`;
+// A read of a held generation: the line that adds it again and reads it
+// once, and the command of it whose reply is the value.
+const readOf = (name: string, format: string) => {
+  const display = displayMessageFormat(format);
+  return {
+    line: `${refreshClientSubscribe(name, "", format)} ; ${display}`,
+    display,
+  };
+};
 const LISTING_READ = readOf("mobx-listing.1", LISTING_FEED.format([0]));
 const CLIENTS_READ = readOf("mobx-clients.1", CLIENTS_FEED.format([0]));
 
@@ -463,7 +506,7 @@ describe("the model's values", () => {
   it("reads its clients again when a switch moves what one shows, and places no pane until they show the new window", async () => {
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === CLIENTS_READ
+        command === CLIENTS_READ.display
           ? { kind: "ok", output: [fields(...OWN, ...terminal(1))] }
           : undefined,
     });
@@ -494,7 +537,9 @@ describe("the model's values", () => {
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
     gate.hold();
     await settle();
-    expect(tmux.sentCommands.filter((c) => c === CLIENTS_READ)).toHaveLength(1);
+    expect(
+      gate.lines.filter((line) => line === CLIENTS_READ.line),
+    ).toHaveLength(1);
     expect(onScreen()).toBeUndefined();
     expect(server.focus).toMatchObject({ kind: "client", cell: undefined });
     gate.release();
@@ -504,7 +549,7 @@ describe("the model's values", () => {
   });
 
   it("reads no clients for a switch in a session none of them shows", async () => {
-    const { tmux, server, report } = await model();
+    const { tmux, gate, server, report } = await model();
     const stop = autorun(() => void server.clients);
     await settle();
     report(
@@ -515,7 +560,7 @@ describe("the model's values", () => {
 
     tmux.emit({ type: "session-window-changed", sessionId: 1, windowId: 1 });
     await settle();
-    expect(tmux.sentCommands.filter((c) => c === CLIENTS_READ)).toEqual([]);
+    expect(gate.lines.filter((line) => line === CLIENTS_READ.line)).toEqual([]);
     stop();
   });
 
@@ -540,9 +585,9 @@ describe("the model's values", () => {
 
   it("reads its clients again when tmux moves one to another session, and moves it", async () => {
     const moved = [200, "/dev/ttys1", "/dev/ttys1", "attached,focused,UTF-8"];
-    const { server, tmux, report } = await model({
+    const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === CLIENTS_READ
+        command === CLIENTS_READ.display
           ? {
               kind: "ok",
               output: [fields(...OWN, ...moved, 1, 1, 80, 24, "", "")],
@@ -567,14 +612,16 @@ describe("the model's values", () => {
       name: "other",
     });
     await settle();
-    expect(tmux.sentCommands.filter((c) => c === CLIENTS_READ)).toHaveLength(1);
-    expect(tmux.sentCommands).not.toContain(LISTING_READ);
+    expect(
+      gate.lines.filter((line) => line === CLIENTS_READ.line),
+    ).toHaveLength(1);
+    expect(gate.lines).not.toContain(LISTING_READ.line);
     expect(server.clients?.[0]?.session?.name).toBe("other");
     stop();
   });
 
   it("reads the listing too when tmux moves a client to a session it has not reported", async () => {
-    const { server, tmux, report } = await model();
+    const { server, tmux, gate, report } = await model();
     const stop = autorun(
       () => void [server.sessions, server.clients?.[0]?.session],
     );
@@ -589,10 +636,10 @@ describe("the model's values", () => {
       name: "new",
     });
     await settle();
-    const reads = tmux.sentCommands.filter(
-      (c) => c === LISTING_READ || c === CLIENTS_READ,
+    const reads = gate.lines.filter(
+      (line) => line === LISTING_READ.line || line === CLIENTS_READ.line,
     );
-    expect(reads.sort()).toEqual([CLIENTS_READ, LISTING_READ].sort());
+    expect(reads.sort()).toEqual([CLIENTS_READ.line, LISTING_READ.line].sort());
     stop();
   });
 
@@ -600,11 +647,11 @@ describe("the model's values", () => {
     const read = LISTING_READ;
     // tmux's listing once window @1, holding %2, is made and current, and
     // its client, which now shows it.
-    const made = new Map([
-      [read, fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1)],
-      [CLIENTS_READ, fields(...OWN, ...terminal(1))],
+    const made = new Map<string, string>([
+      [read.display, fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1)],
+      [CLIENTS_READ.display, fields(...OWN, ...terminal(1))],
     ]);
-    const { server, tmux, report } = await model({
+    const { server, tmux, gate, report } = await model({
       respond: (command) => {
         const output = made.get(command);
         return output === undefined
@@ -624,21 +671,19 @@ describe("the model's values", () => {
 
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
     await settle();
-    expect(
-      tmux.sentCommands.filter((command) => command === read),
-    ).toHaveLength(1);
+    expect(gate.lines.filter((line) => line === read.line)).toHaveLength(1);
     // Straight from the old pane to the new: the listing never named a
     // window it lacked.
     expect(focused.slice(focused.lastIndexOf(0))).toEqual([0, 2]);
     stop();
   });
 
-  it("writes no read over a report tmux sent after it, which tmux's next report replaces", async () => {
+  it("writes a read where tmux wrote it, so a report tmux sent after it replaces it", async () => {
     const read = LISTING_READ;
     const made = fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1);
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === read ? { kind: "ok", output: [made] } : undefined,
+        command === read.display ? { kind: "ok", output: [made] } : undefined,
     });
     const stop = autorun(() => void server.sessions);
     await settle();
@@ -653,19 +698,16 @@ describe("the model's values", () => {
     gate.release();
     await settle();
 
-    expect(tmux.sentCommands.filter((command) => command === read)).toEqual([
-      read,
-    ]);
+    expect(gate.lines.filter((line) => line === read.line)).toHaveLength(1);
     expect(server.window(1)).toBeUndefined();
     expect(server.session(0)?.currentWindow?.id).toBe(0);
     stop();
   });
 
-  it("reads once for notifications heard together, and again for one heard while the read was out", async () => {
+  it("reads once for notifications heard together, and again for one tmux wrote after the read", async () => {
     const read = LISTING_READ;
     const { server, tmux, gate, report } = await model();
-    const reads = () =>
-      tmux.sentCommands.filter((command) => command === read).length;
+    const reads = () => gate.lines.filter((line) => line === read.line).length;
     const stop = autorun(() => void server.sessions);
     await settle();
     report("mobx-listing.1", LISTING);
@@ -688,7 +730,7 @@ describe("the model's values", () => {
   it("lists a read of the listing its live connection could not send, until tmux next reports the listing", async () => {
     const { server, tmux, gate, report } = await model();
     // The wire line is the command and the sentinel after it.
-    gate.refuses = (command) => command.startsWith(LISTING_READ);
+    gate.refuses = (written) => written.startsWith(LISTING_READ.line);
     const stop = autorun(() => void server.sessions);
     await settle();
     report("mobx-listing.1", LISTING);
@@ -704,10 +746,10 @@ describe("the model's values", () => {
     stop();
   });
 
-  it("lists a read whose reply it cannot read as the read's failure, naming its line", async () => {
+  it("lists a read whose reply it cannot read as the read's failure, naming its command", async () => {
     const { server, tmux, report } = await model({
       respond: (command) =>
-        command === LISTING_READ
+        command === LISTING_READ.display
           ? { kind: "ok", output: ["not a listing"] }
           : undefined,
     });
@@ -719,7 +761,7 @@ describe("the model's values", () => {
     await settle();
     expect(server.failures.has("listing report")).toBe(false);
     expect(server.failures.get("listing read")).toMatchObject({
-      command: LISTING_READ,
+      command: LISTING_READ.display,
     });
     stop();
   });
@@ -732,9 +774,9 @@ describe("the model's values", () => {
     // With pane-border-status top, tmux puts %0 a row below its cell and a
     // row shorter.
     const after = fields(0, 0, 1, 40, 23);
-    const { server, tmux, report } = await model({
+    const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === read ? { kind: "ok", output: [after] } : undefined,
+        command === read.display ? { kind: "ok", output: [after] } : undefined,
     });
     const stop = autorun(() => void server.pane(0)?.geometry);
     await settle();
@@ -744,9 +786,7 @@ describe("the model's values", () => {
 
     tmux.emit(layoutChange(0, TWO_PANES));
     await settle();
-    expect(tmux.sentCommands.filter((command) => command === read)).toEqual([
-      read,
-    ]);
+    expect(gate.lines.filter((line) => line === read.line)).toHaveLength(1);
     expect(server.pane(0)?.geometry).toEqual({
       paneId: 0,
       x: 0,
@@ -759,10 +799,8 @@ describe("the model's values", () => {
     tmux.emit(layoutChange(5, layoutString("80x24,0,0,9")));
     await settle();
     expect(
-      tmux.sentCommands.filter((command) =>
-        / ; display-message -p /.test(command),
-      ),
-    ).toEqual([read]);
+      gate.lines.filter((line) => / ; display-message -p /.test(line)),
+    ).toEqual([read.line]);
     stop();
   });
 
@@ -771,8 +809,8 @@ describe("the model's values", () => {
       "mobx-window-size.1",
       fieldSpec(WINDOW_SIZE).format([0]),
     );
-    const { server, tmux, report } = await model();
-    const reads = () => tmux.sentCommands.filter((c) => c === read).length;
+    const { server, tmux, gate, report } = await model();
+    const reads = () => gate.lines.filter((line) => line === read.line).length;
     const stop = autorun(() => void server.window(0)?.zoomed);
     await settle();
     report("mobx-listing.1", LISTING);
@@ -851,6 +889,195 @@ describe("the model's values", () => {
       tmux.sentCommands.filter((command) => command.includes("mobx-")),
     ).toEqual([]);
     expect(server.held).toEqual({ subscriptions: [], panes: [] });
+  });
+});
+
+describe("what the model hears, in the order tmux wrote it", () => {
+  // tmux's listing once window @1, holding %2, is made and current.
+  const MADE = fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1);
+  const answersRead = (command: string): CommandReply | undefined =>
+    command === LISTING_READ.display
+      ? { kind: "ok", output: [MADE] }
+      : undefined;
+
+  // A model observing the listing, reported. `want` has tmux switch $0 to
+  // @1, which the listing lacks, so the next reconcile reads the listing.
+  async function observing() {
+    const parts = await model({ respond: answersRead });
+    const stop = autorun(() => void parts.server.sessions);
+    await settle();
+    parts.report("mobx-listing.1", LISTING);
+    const want = () =>
+      parts.tmux.emit({
+        type: "session-window-changed",
+        sessionId: 0,
+        windowId: 1,
+      });
+    const reads = () =>
+      parts.gate.lines.filter((line) => line === LISTING_READ.line).length;
+    return { ...parts, stop, want, reads };
+  }
+
+  it("writes a notification tmux sent after a read's reply over the read, and reads no more", async () => {
+    const { server, tmux, gate, stop, want, reads } = await observing();
+    want();
+    gate.hold();
+    await settle();
+    // tmux switches back to @0 after it answered the read.
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 0 });
+    gate.release();
+    await settle();
+
+    expect(server.window(1)).toBeDefined();
+    expect(server.session(0)?.currentWindow?.id).toBe(0);
+    expect(reads()).toBe(1);
+    stop();
+  });
+
+  it("writes a read's reply over a notification tmux sent before it, and reads no more", async () => {
+    const { server, tmux, gate, stop, want, reads } = await observing();
+    want();
+    gate.stall();
+    await settle();
+    // While the read waits for tmux, tmux makes %1 active and switches to
+    // @1 again, each heard before the read's reply.
+    tmux.emit({ type: "window-pane-changed", windowId: 0, paneId: 1 });
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    expect(server.window(0)?.activePane?.id).toBe(1);
+    gate.resume();
+    await settle();
+
+    expect(server.window(0)?.activePane?.id).toBe(0);
+    expect(server.window(1)).toBeDefined();
+    expect(reads()).toBe(1);
+    stop();
+  });
+
+  it("writes a read where tmux answered it, so a report before the line's end replaces it", async () => {
+    const { server, gate, report, stop, want } = await observing();
+    const seen: boolean[] = [];
+    const watch = autorun(() => seen.push(server.window(1) !== undefined));
+    // tmux reads the line's end only once it has reported the listing.
+    gate.waits = (line) => line === LISTING_READ.line;
+    want();
+    await settle();
+    report("mobx-listing.1", LISTING);
+    gate.resume();
+    await settle();
+
+    expect(seen).toEqual([false, true, false]);
+    expect(server.window(1)).toBeUndefined();
+    watch();
+    stop();
+  });
+
+  it("writes the first report of a generation tmux sent before the end of the line that opened it", async () => {
+    const { server, gate, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    gate.waits = (line) => line.startsWith("refresh-client -B 'mobx-title.1'");
+    const title = autorun(() => void server.pane(0)?.title);
+    await settle();
+    report("mobx-title.1", fields(0, "vim"));
+
+    expect(server.pane(0)?.title).toBe("vim");
+    gate.resume();
+    await settle();
+    expect(server.pane(0)?.title).toBe("vim");
+    listing();
+    title();
+  });
+
+  it("runs a reaction once for the reports of one read", async () => {
+    const { server, gate, report } = await model();
+    let runs = 0;
+    const stop = autorun(() => {
+      runs += 1;
+      void [server.sessions, server.clients];
+    });
+    await settle();
+    const before = runs;
+    gate.hold();
+    report("mobx-listing.1", LISTING);
+    report("mobx-clients.1", CLIENTS);
+    gate.release();
+
+    expect(runs).toBe(before + 1);
+    expect(server.clients?.[0]?.session?.name).toBe("main");
+    stop();
+  });
+
+  it("applies the replies to one reconcile's lines together, with a report tmux sent between them in its place", async () => {
+    // tmux's listing with session $1 made, and the client moved to it.
+    const listed = (name: string) =>
+      fields(...LISTING_RECORDS, "S", 1, name, "W", 1, 0, 1, "P", 2, 1);
+    const moved = [200, "/dev/ttys1", "/dev/ttys1", "attached,focused,UTF-8"];
+    const answers = new Map<string, string>([
+      [LISTING_READ.display, listed("new")],
+      [CLIENTS_READ.display, fields(...OWN, ...moved, 1, 1, 80, 24, "", "")],
+    ]);
+    const { server, tmux, gate, report } = await model({
+      respond: (command) => {
+        const output = answers.get(command);
+        return output === undefined
+          ? undefined
+          : { kind: "ok", output: [output] };
+      },
+    });
+    const seen: [string | undefined, number | undefined][] = [];
+    const stop = autorun(() =>
+      seen.push([server.session(1)?.name, server.clients?.[0]?.session?.id]),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    report("mobx-clients.1", CLIENTS);
+    seen.length = 0;
+
+    // tmux moves the client to a session the model has not heard of, so the
+    // reconcile reads the listing and the clients. tmux answers the
+    // listing's read, reports the listing, then answers the clients' read,
+    // each in a read of its own.
+    gate.waits = (line) => line === LISTING_READ.line;
+    tmux.emit({
+      type: "client-session-changed",
+      clientName: "/dev/ttys1",
+      sessionId: 1,
+      name: "new",
+    });
+    gate.hold();
+    await settle();
+    gate.cut();
+    report("mobx-listing.1", listed("renamed"));
+    gate.cut();
+    gate.resume();
+    gate.release(2);
+    expect(seen).toEqual([]);
+    gate.release();
+    await settle();
+
+    expect(seen).toEqual([["renamed", 1]]);
+    stop();
+  });
+
+  it("hears tmux's reports while a command of its connection waits", async () => {
+    const { server, gate, report } = await model();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    // tmux answers `wait-for` at once, and ends its line only once another
+    // client signals the channel.
+    gate.waits = (line) => line === "wait-for done";
+    let done = false;
+    void server.client.execute("wait-for done").then(() => (done = true));
+    await settle();
+
+    report("mobx-listing.1", LISTING);
+    expect(server.sessions?.map((session) => session.name)).toEqual(["main"]);
+    expect(done).toBe(false);
+    gate.resume();
+    await settle();
+    expect(done).toBe(true);
+    stop();
   });
 });
 

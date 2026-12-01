@@ -52,7 +52,7 @@ Layered architecture, built as TS project references and shipped as subpath expo
 
 - `src/protocol/` — **pure**, zero Node.js deps. Parses tmux control-mode lines into a discriminated-union `TmuxMessage`, encodes outbound commands, decodes octal escapes. Usable in browser/Deno/Bun. Declared `"sideEffects": false`.
 - `src/transport/` — Node-only. `spawnTmux()` forks `tmux -C` via `child_process`; `TmuxTransport` is the interface every consumer writes against (so tests can substitute a fake transport).
-- `src/client.ts` — `TmuxClient` orchestrates transport + parser + `TypedEmitter`. Owns the **sole** command-correlation state: `execute()` numbers each command line and follows it with a sentinel line, and every block up to that sentinel's parse error answers that line's caller, however many commands tmux ran for it (`SPEC.md` §5.6).
+- `src/client.ts` — `TmuxClient` orchestrates transport + parser + `TypedEmitter`. Owns the **sole** command-correlation state: each command line is numbered and followed by a sentinel line, and every block up to that sentinel's parse error answers that line's caller, however many commands tmux ran for it (`SPEC.md` §5.6). A `request()` line counts its commands, so its caller hears it at its last command's block, where tmux wrote it, and the sentinel only confirms it.
 
 Public API is declared only in `src/index.ts`; everything else is internal. The demo's page runs on this package's browser connectors (`./websocket/client`, `./electron/renderer`), the same ones a consumer would; only its Node side (the bridge, Electron main) spawns tmux.
 

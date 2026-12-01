@@ -7,9 +7,15 @@ import type { TmuxClient } from "../client.js";
 import type { ConnectionState } from "../connection-state.js";
 import type { EmitterMessage, TmuxEventMap } from "../emitter.js";
 import type { AttachOptions, BytesSink } from "../pane-output.js";
+import {
+  refreshClientSubscribe,
+  refreshClientUnsubscribe,
+  type TmuxCommand,
+} from "../protocol/encoder.js";
 import type { CommandResponse } from "../protocol/types.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
 import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
+import type { StreamOrder } from "./stream-order.js";
 
 /** One subscription held open on the server, and the ids it reads. */
 export interface HeldSubscription {
@@ -33,7 +39,10 @@ export class Seam implements TerminalConnection {
     { deep: false },
   );
 
-  constructor(private readonly client: TmuxClient) {}
+  constructor(
+    private readonly client: TmuxClient,
+    private readonly order: StreamOrder,
+  ) {}
 
   /** The subscriptions tmux holds for the screens. */
   get subscriptions(): readonly HeldSubscription[] {
@@ -94,16 +103,37 @@ export class Seam implements TerminalConnection {
     format: string,
   ): Promise<CommandResponse> {
     const paneId = paneNumber(parsePaneId(what));
-    return this.client.subscribeRaw(name, what, format).then((response) => {
-      runInAction(() => this.held.set(name, [paneId]));
-      return response;
-    });
+    return this.request(
+      () => refreshClientSubscribe(name, what, format),
+      () => this.held.set(name, [paneId]),
+    );
   }
 
   unsubscribe(name: string): Promise<CommandResponse> {
-    return this.client.unsubscribe(name).then((response) => {
-      runInAction(() => this.held.delete(name));
-      return response;
+    return this.request(
+      () => refreshClientUnsubscribe(name),
+      () => this.held.delete(name),
+    );
+  }
+
+  // Send the command `build` makes, and record what tmux then holds where
+  // tmux answered it, in the model's order. A name the encoder refuses
+  // rejects, as the client's own subscribe does.
+  private request(
+    build: () => TmuxCommand,
+    record: () => void,
+  ): Promise<CommandResponse> {
+    return new Promise((resolve, reject) => {
+      this.client.request([build()], (outcome) =>
+        this.order.hear(() => {
+          if (outcome.kind !== "answered") {
+            reject(outcome.error);
+            return;
+          }
+          record();
+          resolve(outcome.response);
+        }),
+      );
     });
   }
 

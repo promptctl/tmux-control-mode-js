@@ -37,6 +37,7 @@ import type { Owner } from "./records.js";
 import { Registry } from "./registry.js";
 import type { ScreenHost } from "./screen.js";
 import { Seam } from "./seam.js";
+import { StreamOrder } from "./stream-order.js";
 import type { VariableName } from "./variable.js";
 
 export type { Focus } from "./focus.js";
@@ -94,9 +95,10 @@ export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
 // [LAW:decomposition] Each part has its own home: the lifecycle
 //   (lifecycle.ts), a feed's subscription (feed.ts), the reconcile and its
 //   ledger (reconcile.ts), the entities (registry.ts), the focus rule
-//   (focus.ts), the events (notifications.ts) and the screens' connection
-//   (seam.ts). This class joins them, and its public face is the TmuxServer
-//   interface alone.
+//   (focus.ts), the events (notifications.ts), the screens' connection
+//   (seam.ts) and the order all they hear is applied in (stream-order.ts).
+//   This class joins them, and its public face is the TmuxServer interface
+//   alone.
 export class ServerModel implements TmuxServer, Model, ScreenHost {
   // [LAW:single-enforcer] The one lifecycle: `enter` alone moves it.
   private readonly lifecycle = observable.box<Lifecycle>(
@@ -110,11 +112,12 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
   private readonly unlisten: () => void;
 
   constructor(readonly client: TmuxClient) {
-    const seam = new Seam(client);
+    const order = new StreamOrder();
+    const seam = new Seam(client, order);
     this.registry = new Registry(this, this, seam);
-    this.reconciler = new Reconciler(client, seam, this.registry, this);
+    this.reconciler = new Reconciler(client, order, seam, this.registry, this);
     this.focusValue = computed(() => this.readFocus(), { equals: sameFocus });
-    this.unlisten = listen(client, {
+    this.unlisten = listen(client, order, {
       connection: (state) => {
         if (state.status === "closed") this.close(state);
       },

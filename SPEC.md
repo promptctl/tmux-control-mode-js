@@ -257,8 +257,9 @@ NULL)`), none with that flag.
 ### 5.6 Where a Line's Reply Ends
 
 Nothing on the wire says which line a block marked 1 answers, and a line's
-block count is tmux's to decide (§5.5). So `execute()` numbers the lines it
-writes, from 1, and follows each with a sentinel line,
+block count is tmux's to decide (§5.5). So the client numbers the lines it
+writes, `execute()`'s and `request()`'s, from 1, and follows each with a
+sentinel line,
 `tmux-control-mode-js-sentinel-<number>`, which names no tmux command (no
 command name starts with it, so tmux's prefix matching finds none). tmux
 answers it with exactly one block (§5.3): runs nothing, fires no hook, logs
@@ -283,11 +284,25 @@ parse error: unknown command: tmux-control-mode-js-sentinel-7
 %error 1363006971 9 1
 ```
 
+tmux can read a sentinel line later than the line before it: in a later
+pass, or once a command that waits (`wait-for`, `run-shell` without `-b`)
+is done, though that command's block came at once. What tmux writes in
+between, notifications, reports and pane output, comes before the
+sentinel's reply. `execute()`'s caller hears its line at the sentinel's
+reply, after all of it. A line `request()` writes is a `CommandSequence`,
+commands the library's encoders built, each of which tmux answers with
+exactly one block. So its caller hears it where tmux finished it: at its
+last command's block, or at the first that failed, since tmux runs nothing
+of the line after that one. Its sentinel's reply then only confirms it. A
+further block before that reply, or that reply before the line is answered,
+means tmux ran a different number of commands than the line holds.
+
 A sentinel's reply that names any line but the one being answered, or a
 block marked 1 with no line awaiting a reply, means a sentinel's reply was
 lost, damaged or forged (a command written to name one, a `command-alias`).
 No later reply can be matched to its caller, so the connection ends with a
-reason naming the lines, and every waiting caller rejects.
+reason naming the lines, as it does for a counted line whose replies do not
+match its commands, and every line still waiting is cut off.
 
 ---
 

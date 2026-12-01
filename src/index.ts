@@ -9,7 +9,10 @@ export type {
   ClientSizeClaim,
   SplitOptions,
   TmuxClientOptions,
+  LineOutcome,
 } from "./client.js";
+export type { BatchWrapper } from "./delivery-queue.js";
+export type { CommandSequence, TmuxCommand } from "./protocol/encoder.js";
 export type { ConnectionState } from "./connection-state.js";
 export {
   TmuxCommandError,

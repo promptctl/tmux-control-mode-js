@@ -2,9 +2,10 @@
 // MockTmuxServer — a protocol-faithful, in-process tmux control-mode endpoint.
 //
 // It is the parser run backwards behind a transport: it speaks the exact wire
-// the real `tmux -C` speaks (via serializeMessage), framing every command the
-// client sends in a `%begin … %end`/`%error` guard block and pushing scripted
-// notifications — with NO tmux process, NO child_process, NO sockets. Drop it
+// the real `tmux -C` speaks (via serializeMessage), framing each command of
+// every line the client sends in its own `%begin … %end`/`%error` guard block
+// and pushing scripted notifications — with NO tmux process, NO
+// child_process, NO sockets. Drop it
 // into `new TmuxClient(server)` and the whole library runs against a scripted
 // scenario; that is both the library's own deterministic integration harness
 // and the tutorial ("learn the protocol without installing tmux").
@@ -52,9 +53,11 @@ export interface MockScenario {
   readonly greeting?: readonly TmuxMessage[];
 
   /**
-   * Reactive reply for one command line (already newline-stripped). Return
-   * `undefined` to accept the default: `{ kind: "ok" }` with no output — which
-   * is exactly how real tmux answers the majority of commands. MUST be pure:
+   * Reactive reply for one command. A line of several (`a ; b`) is answered
+   * one command at a time, as tmux does: each gets its own block, and none
+   * after the first that fails is run. Return `undefined` to accept the
+   * default: `{ kind: "ok" }` with no output — which is exactly how real tmux
+   * answers the majority of commands. MUST be pure:
    * return the reply as data; do not call {@link MockTmuxServer.emit} from here
    * (that would be an effect mid-decision and could interleave a notification
    * into a guard block). [LAW:effects-at-boundaries]
@@ -74,6 +77,32 @@ export interface MockServerOptions {
 }
 
 const DEFAULT_SCENARIO: MockScenario = {};
+
+// The commands of one line, where tmux's lexer splits them (cmd-parse.y): at
+// each `;` outside quotes, braces and backslash escapes. A command of nothing
+// but spaces is none.
+function commandsOf(line: string): string[] {
+  const commands: string[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  let braces = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === "\\") i++;
+    else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "{") braces++;
+    else if (ch === "}") braces--;
+    else if (ch === ";" && braces === 0) {
+      commands.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  commands.push(line.slice(start));
+  return commands.map((command) => command.trim()).filter((c) => c !== "");
+}
 
 // ---------------------------------------------------------------------------
 // MockTmuxServer
@@ -114,7 +143,8 @@ export class MockTmuxServer implements TmuxTransport {
 
   private started = false;
 
-  // The commands the client has sent, newline-stripped, in order — for assertions.
+  // The commands the client has sent, one per command of each line, in order —
+  // for assertions.
   private readonly commandLog: string[] = [];
 
   constructor(
@@ -221,8 +251,9 @@ export class MockTmuxServer implements TmuxTransport {
   }
 
   /**
-   * The commands the client has executed, newline-stripped, in order: every
-   * line but the sentinel lines that end them (SPEC §5.6).
+   * The commands tmux ran for the client, in order: each command of every
+   * line but the sentinel lines that end them (SPEC §5.6), up to the first
+   * that failed in each line.
    */
   get sentCommands(): readonly string[] {
     return this.commandLog;
@@ -241,10 +272,21 @@ export class MockTmuxServer implements TmuxTransport {
     }
 
     // A sentinel line names no command, so it gets tmux's answer to every
-    // such line, its parse error; the scenario answers the commands.
-    const reply: CommandReply = line.startsWith(SENTINEL_PREFIX)
-      ? { kind: "error", output: [unknownCommandReply(line)] }
-      : this.commandReply(line);
+    // such line, its parse error; the scenario answers the commands, each
+    // in its own block, and tmux runs none of a line after one that fails.
+    if (line.startsWith(SENTINEL_PREFIX)) {
+      this.enqueueBlock({ kind: "error", output: [unknownCommandReply(line)] });
+    } else {
+      for (const command of commandsOf(line)) {
+        const reply = this.commandReply(command);
+        this.enqueueBlock(reply);
+        if (reply.kind === "error") break;
+      }
+    }
+    this.flush();
+  }
+
+  private enqueueBlock(reply: CommandReply): void {
     const number = ++this.commandNumber;
     const timestamp = this.now();
 
@@ -265,19 +307,17 @@ export class MockTmuxServer implements TmuxTransport {
       commandNumber: number,
       flags: CONTROL_FLAGS,
     });
-
-    this.flush();
   }
 
-  private commandReply(line: string): CommandReply {
-    this.commandLog.push(line);
+  private commandReply(command: string): CommandReply {
+    this.commandLog.push(command);
     // [LAW:no-defensive-null-guards] exception: MockScenario is a public
     // policy seam consumers implement — a trust boundary, same reasoning as
     // TmuxTransport.send()'s own contract-violation guards. A respond() that
     // throws (violating its documented MUST-be-pure contract) must not make
     // this method throw: send() promises SendResult, never a throw.
     try {
-      return this.scenario.respond?.(line) ?? { kind: "ok" as const };
+      return this.scenario.respond?.(command) ?? { kind: "ok" as const };
     } catch (err) {
       return {
         kind: "error",

@@ -128,6 +128,48 @@ describe("MockTmuxServer drives a real TmuxClient", () => {
     expect(c.output).toEqual(["echo:gamma"]);
   });
 
+  it("answers each command of a line with its own block, and runs none after the first that fails", async () => {
+    const scenario: MockScenario = {
+      respond: (command) =>
+        command === "fail"
+          ? { kind: "error", output: ["no such command"] }
+          : { kind: "ok", output: [`echo:${command}`] },
+    };
+    const server = new MockTmuxServer(scenario);
+    const client = new TmuxClient(server);
+    server.start();
+    const collected = collectEvents(client);
+    const blocks = () =>
+      collected.filter((event) => event.type === "begin").length;
+
+    const both = await client.execute("alpha ; beta");
+    expect(both.output).toEqual(["echo:alpha", "echo:beta"]);
+    expect(blocks()).toBe(2);
+
+    await expect(client.execute("gamma ; fail ; delta")).rejects.toThrow(
+      "no such command",
+    );
+    expect(blocks()).toBe(4);
+    expect(server.sentCommands).toEqual(["alpha", "beta", "gamma", "fail"]);
+  });
+
+  it("splits a line where tmux's lexer does: at no ';' quoted, braced or escaped, and at none between spaces alone", async () => {
+    const server = new MockTmuxServer();
+    const client = new TmuxClient(server);
+    server.start();
+
+    await client.execute(
+      `display -p 'a;b' ; display -p "c\\";d" ; if 1 { display x ; display y } ; send-keys \\; ;  ; list-windows`,
+    );
+    expect(server.sentCommands).toEqual([
+      "display -p 'a;b'",
+      'display -p "c\\";d"',
+      "if 1 { display x ; display y }",
+      "send-keys \\;",
+      "list-windows",
+    ]);
+  });
+
   it("routes an emitted %output to an attached bytes sink", () => {
     const server = new MockTmuxServer();
     const client = new TmuxClient(server);

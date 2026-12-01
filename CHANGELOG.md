@@ -6,8 +6,31 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed — breaking
+
+- `./mock`: `MockTmuxServer` answers each command of a line with its own
+  block, as tmux does, and runs none of the line after the first that fails.
+  It splits a line where tmux does, at each `;` outside quotes, braces and
+  backslash escapes. `respond` receives one command, and `sentCommands` lists
+  the commands it ran, not the lines. A scenario that answered a whole line
+  such as `a ; b` answers `a` and `b` instead.
+
 ### Added
 
+- `TmuxClient.request(commands, settle)` sends commands the library's
+  encoders built as one line, and hears how the line ended, once
+  (`LineOutcome`): answered, failed, never sent, or cut off by the
+  connection's end. It hears it where tmux wrote it, at the last command's
+  reply or the first failure, after all tmux wrote before that reply and
+  before all it wrote after. `execute` still settles at the line's end,
+  which tmux can write later, after other output.
+- Every command encoder returns a `TmuxCommand`, a string tmux answers with
+  one reply; a `CommandSequence` is a non-empty list of them. A
+  `TmuxCommand` is still a string, so `execute` takes one as before.
+- `TmuxClient.wrapBatches(wrap)` runs all that one read of tmux's output
+  delivers inside `wrap` (a `BatchWrapper`), such as a MobX action, until
+  the returned function is called. Each message is still heard before the
+  next is handled.
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
   reason needs to fit its close frame, for a host that closes its own sockets
   beside the bridge's.
@@ -26,6 +49,17 @@ All notable changes to this project are documented here. Format follows
   it can take back (`after(ms, fn)`). `ManualClock` is one, so a deadline or
   a backoff kept on a `Clock` runs on it in a test, in the same order as its
   `schedule`d callbacks.
+
+### Fixed
+
+- `./mobx`: the model applies what tmux sends in the order tmux sent it, and
+  all that one read of tmux's output brings in one action. A reaction over
+  two values could run between their updates and see a mix of two moments,
+  such as a window's new offset with its pane's old geometry. The replies to
+  the reads one reconcile sends are applied together, each in its place.
+- `./mobx`: a value read again after a notification is written. Before, the
+  read's reply was dropped when anything else wrote the value while the
+  read was out, and the value waited up to a second for tmux's next report.
 
 ## [0.5.1] - 2026-11-30
 
