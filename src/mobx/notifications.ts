@@ -68,13 +68,17 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
     else writes.listing.set(0, edited);
   };
   // What a client shows, its session and its view of that session's current
-  // window, moved by a notification that names no view.
+  // window, moved by a notification that names no view: a client's session,
+  // a session's current window, or a window's active pane, after which tmux
+  // moves the view of each client showing that window, offset and all (3.8
+  // `window_set_active_pane`, `tty_update_window_offset`). The read answers
+  // whichever clients it moved.
   const viewsMoved = (): void => writes.clients.want([0]);
 
   on("connection-state", (ev) => writes.connection(ev.state));
   on("session-changed", (ev) => writes.ownSession(ev.sessionId));
   on("subscription-changed", (ev) => writes.report(ev.name, ev.value));
-  on("window-pane-changed", ({ windowId, paneId }) =>
+  on("window-pane-changed", ({ windowId, paneId }) => {
     editListing((listing) => {
       if (listing.panes.get(paneId) !== windowId) return undefined;
       const windows = editEntry(listing.windows, windowId, (window) => ({
@@ -82,8 +86,9 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
         activePaneId: paneId,
       }));
       return windows && { ...listing, windows };
-    }),
-  );
+    });
+    viewsMoved();
+  });
   on("session-window-changed", ({ sessionId, windowId }) => {
     editListing((listing) => {
       const links = listing.sessions.get(sessionId)?.links;
@@ -94,13 +99,7 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
       }));
       return sessions && { ...listing, sessions };
     });
-    const clients = writes.clients.get(0);
-    if (
-      clients &&
-      [...clients.values()].some((c) => c.sessionId === sessionId)
-    ) {
-      viewsMoved();
-    }
+    viewsMoved();
   });
   on("session-renamed", ({ sessionId, name }) =>
     editListing((listing) => {

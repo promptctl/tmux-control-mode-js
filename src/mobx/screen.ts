@@ -2,7 +2,7 @@
 // A pane's screen as text: tmux's picture of it, drawn into a headless
 // terminal that counts cells as tmux does, read only while observed.
 
-import headless from "@xterm/headless";
+import headless, { type IBufferCell, type IBufferLine } from "@xterm/headless";
 import {
   compareStructural,
   computed,
@@ -40,12 +40,13 @@ export interface ScreenHost {
   schedule(): void;
 }
 
-/** The screen's rows, and for each row the cell of each UTF-16 code unit. */
+/** The screen's rows, and every place each text sought appears on them. */
 // [LAW:one-source-of-truth] Read in one pass at one moment: a row's text
-//   and its cells cannot come from two reads of the terminal.
+//   and the cells of what is found on it cannot come from two reads of the
+//   terminal.
 interface Picture {
   readonly rows: readonly string[];
-  readonly columns: readonly (readonly number[])[];
+  readonly found: ReadonlyMap<string, readonly Cell[]>;
 }
 
 /**
@@ -76,20 +77,26 @@ export class PaneScreen implements Screen {
   private observed = false;
   private drawn: Drawn = { kind: "idle" };
   // The pane's cell in the last layout of its window tmux sent, drawn or
-  // not, so a drawing starts knowing it.
+  // not, so a layout heard once a drawing starts tells whether it resized
+  // the pane.
   private cell: PaneRect | undefined;
   private readonly failureBox = observable.box<Error | undefined>(undefined, {
     deep: false,
   });
-  private readonly picture: IComputedValue<Picture | undefined>;
-  private readonly found = new Map<
+  // [LAW:one-source-of-truth] The texts the picture seeks are the keys of
+  //   `answers`, each an observed answer; `sought` reports each change to
+  //   them.
+  private readonly answers = new Map<
     string,
     IComputedValue<readonly Cell[] | undefined>
   >();
+  private readonly sought: IAtom;
+  private readonly picture: IComputedValue<Picture | undefined>;
+  private readonly rowsValue: IComputedValue<readonly string[] | undefined>;
 
   constructor(
     readonly paneId: number,
-    host: ScreenHost,
+    private readonly host: ScreenHost,
   ) {
     this.atom = createAtom(
       `screen %${paneId}`,
@@ -102,20 +109,21 @@ export class PaneScreen implements Screen {
         host.schedule();
       },
     );
-    this.picture = computed(
-      () => {
-        if (!host.shows(paneId)) return undefined;
-        this.atom.reportObserved();
-        return this.drawn.kind === "drawing"
-          ? this.drawn.drawing.read()
-          : undefined;
-      },
-      { equals: compareStructural },
-    );
+    this.sought = createAtom(`screen %${paneId} sought`);
+    // [LAW:decomposition] A picture is one read of the terminal. Each value
+    //   taken from it, the rows and each answer, keeps its own equality, so
+    //   none re-runs for a change only to another.
+    this.picture = computed(() => {
+      this.sought.reportObserved();
+      return this.read(this.answers.keys());
+    });
+    this.rowsValue = computed(() => this.picture.get()?.rows, {
+      equals: compareStructural,
+    });
   }
 
   get rows(): readonly string[] | undefined {
-    return this.picture.get()?.rows;
+    return this.rowsValue.get();
   }
 
   /** What drawing the pane failed at, while it has not recovered. */
@@ -131,22 +139,12 @@ export class PaneScreen implements Screen {
    */
   find(text: string): readonly Cell[] | undefined {
     if (text === "") throw new RangeError("find needs text to find");
-    const found = observedEntry(this.found, text, () => {
-      const answer = computed(
-        () => {
-          const picture = this.picture.get();
-          return picture && positions(picture, text);
-        },
-        { equals: compareStructural },
-      );
-      onBecomeUnobserved(answer, () => this.found.delete(text));
-      return answer;
-    });
-    // A read outside a derivation keeps nothing: only an observed answer
-    // has anything to update.
-    if (found !== undefined) return found.get();
-    const picture = this.picture.get();
-    return picture && positions(picture, text);
+    const answer = observedEntry(this.answers, text, () => this.answer(text));
+    // A read MobX does not observe keeps nothing: it reads the screen once,
+    // for its own text.
+    return answer === undefined
+      ? this.read([text])?.found.get(text)
+      : answer.get();
   }
 
   /**
@@ -184,6 +182,30 @@ export class PaneScreen implements Screen {
     this.atom.reportChanged();
   }
 
+  // Where `text` appears. Making it marks the picture stale, and the picture
+  // computes again only when next read, after `observedEntry` has kept this
+  // answer in `answers`, so that read seeks `text`. Once nothing observes
+  // the answer, it goes, and `text` is sought no more.
+  private answer(text: string): IComputedValue<readonly Cell[] | undefined> {
+    const answer = computed(() => this.picture.get()?.found.get(text), {
+      equals: compareStructural,
+    });
+    onBecomeUnobserved(answer, () => {
+      this.answers.delete(text);
+      this.sought.reportChanged();
+    });
+    this.sought.reportChanged();
+    return answer;
+  }
+
+  private read(sought: Iterable<string>): Picture | undefined {
+    if (!this.host.shows(this.paneId)) return undefined;
+    this.atom.reportObserved();
+    return this.drawn.kind === "drawing"
+      ? this.drawn.drawing.read(sought)
+      : undefined;
+  }
+
   private start(connection: TerminalConnection): void {
     const report = (failure: Error | undefined): void =>
       runInAction(() => this.failureBox.set(failure));
@@ -207,21 +229,15 @@ export class PaneScreen implements Screen {
   }
 }
 
-function positions(picture: Picture, text: string): Cell[] {
-  const cells: Cell[] = [];
-  for (const [row, line] of picture.rows.entries()) {
-    for (let i = line.indexOf(text); i !== -1; i = line.indexOf(text, i + 1)) {
-      cells.push({ row, column: picture.columns[row][i] });
-    }
-  }
-  return cells;
-}
-
 /**
  * One drawing of a pane: a stream of its picture and output into a headless
  * terminal. Its picture counts as drawn from a seed's parse until a capture
  * next fails: only a new seed is known to be whole.
  */
+// [LAW:no-ambient-temporal-coupling] Whether the picture is drawn moves in
+//   the terminal's own write order: a seed's parse draws it, and a failed
+//   capture undraws it once the terminal has parsed what came before, so a
+//   seed parsed after a later capture failed never draws it.
 class Drawing {
   private readonly terminal: HeadlessTerminal;
   private readonly stream: PaneStream;
@@ -234,8 +250,14 @@ class Drawing {
     report: (failure: Error | undefined) => void,
   ) {
     const terminal = new Terminal({ scrollback: 0, allowProposedApi: true });
+    let stream: PaneStream;
     try {
       countCellsAsTmux(terminal.unicode);
+      stream = new PaneStream({
+        client: connection,
+        paneId,
+        historyLines: 0,
+      });
     } catch (error) {
       terminal.dispose();
       throw error;
@@ -243,6 +265,11 @@ class Drawing {
     terminal.onWriteParsed(changed);
     terminal.onResize(changed);
     this.terminal = terminal;
+    this.stream = stream;
+    const drawn = (to: boolean) => () => {
+      this.drawn = to;
+      changed();
+    };
     // [LAW:one-source-of-truth] What failed is the stream's record of the
     //   failures it has not recovered from, read as it reports one and as it
     //   recovers from one.
@@ -252,10 +279,7 @@ class Drawing {
     };
     const sink: TerminalSink = {
       seed: (captured, trailing) => {
-        terminal.write(captured, () => {
-          this.drawn = true;
-          changed();
-        });
+        terminal.write(captured, drawn(true));
         for (const chunk of trailing) terminal.write(chunk);
       },
       write: (data) => terminal.write(data),
@@ -263,29 +287,23 @@ class Drawing {
       isVisible: () => true,
       dispose: () => terminal.dispose(),
     };
-    this.stream = new PaneStream({
-      client: connection,
-      paneId,
-      historyLines: 0,
-    });
-    this.stream.on("error", ({ phase }) => {
-      if (phase === "seed") this.drawn = false;
+    stream.on("error", ({ phase }) => {
+      if (phase === "seed") terminal.write("", drawn(false));
       outstanding();
-      changed();
     });
-    this.stream.on("recovered", outstanding);
+    stream.on("recovered", outstanding);
     try {
-      this.stream.attach(sink);
+      stream.attach(sink);
     } catch (error) {
-      this.stream.dispose();
+      stream.dispose();
       terminal.dispose();
       throw error;
     }
   }
 
-  /** The screen's rows, or undefined while it is not drawn. */
-  read(): Picture | undefined {
-    return this.drawn ? readPicture(this.terminal) : undefined;
+  /** The screen, seeking `sought`, or undefined while it is not drawn. */
+  read(sought: Iterable<string>): Picture | undefined {
+    return this.drawn ? readPicture(this.terminal, sought) : undefined;
   }
 
   /** The pane may have changed size: take its picture again. */
@@ -299,30 +317,52 @@ class Drawing {
   }
 }
 
-// Each row's text, a cell's characters or a space for an empty one, and the
-// cell of each of its UTF-16 code units, as `indexOf` counts them.
-function readPicture(terminal: HeadlessTerminal): Picture {
+// Each row's text as xterm reads it, a cell's characters or a space for an
+// empty one, and every place each text sought appears within a row: its
+// row, and the cell its first code unit is in. Only a row something appears
+// in has its cells worked out, once.
+function readPicture(
+  terminal: HeadlessTerminal,
+  sought: Iterable<string>,
+): Picture {
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
-  const rows: string[] = [];
-  const columns: number[][] = [];
+  const rows: { readonly line: IBufferLine; readonly text: string }[] = [];
   for (let y = 0; y < terminal.rows; y++) {
     const line = buffer.getLine(buffer.baseY + y);
     if (line === undefined) {
       throw new Error(`screen row ${y} is missing from the terminal buffer`);
     }
-    let row = "";
-    const at: number[] = [];
-    for (let x = 0; x < line.length; x++) {
-      line.getCell(x, cell);
-      // The second cell of a wide character holds nothing of its own.
-      if (cell.getWidth() === 0) continue;
-      const chars = cell.getChars() || " ";
-      row += chars;
-      for (let units = chars.length; units > 0; units--) at.push(x);
-    }
-    rows.push(row);
-    columns.push(at);
+    rows.push({ line, text: line.translateToString(false) });
   }
-  return { rows, columns };
+  const found = Array.from(sought, (text) => [text, [] as Cell[]] as const);
+  for (const [row, { line, text: shown }] of rows.entries()) {
+    let columns: readonly number[] | undefined;
+    for (const [text, cells] of found) {
+      for (
+        let i = shown.indexOf(text);
+        i !== -1;
+        i = shown.indexOf(text, i + 1)
+      ) {
+        columns ??= cellsOf(line, cell);
+        cells.push({ row, column: columns[i] });
+      }
+    }
+  }
+  return { rows: rows.map(({ text }) => text), found: new Map(found) };
+}
+
+// The cell of each UTF-16 code unit of the row's text.
+// [LAW:one-source-of-truth] xterm's own reading of the row, the one `rows`
+//   holds, step for step: `translateToString` takes a cell's characters,
+//   a space for an empty one, then moves on by the cell's width or one, so
+//   a wide character's second cell holds nothing of the text.
+function cellsOf(line: IBufferLine, cell: IBufferCell): number[] {
+  const columns: number[] = [];
+  for (let x = 0; x < line.length; x += cell.getWidth() || 1) {
+    line.getCell(x, cell);
+    const units = line.translateToString(false, x, x + 1).length;
+    for (let unit = 0; unit < units; unit++) columns.push(x);
+  }
+  return columns;
 }

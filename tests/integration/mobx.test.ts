@@ -233,6 +233,39 @@ describe.skipIf(!RUN_INTEGRATION)(
       return paneNumber(line.slice(name.length + 1));
     };
 
+    // A session made while nothing else changes is in the listing's next
+    // report; once it arrives, tmux's next check is a second away, so what
+    // follows a change within AT_ONCE came from no report.
+    const reported = (model: TmuxServer) =>
+      new Promise<void>((resolve) => {
+        const heard = (ev: { name: string }) => {
+          if (!ev.name.startsWith("mobx-listing.")) return;
+          model.client.off("subscription-changed", heard);
+          resolve();
+        };
+        model.client.on("subscription-changed", heard);
+        start(uniqueName("tick"));
+      });
+
+    // How many of the model's reports tmux sends while `follow` runs: none
+    // means what the model followed came from notifications and reads.
+    const reportsDuring = async (
+      model: TmuxServer,
+      follow: () => Promise<void>,
+    ): Promise<number> => {
+      let reports = 0;
+      const heard = (ev: { name: string }) => {
+        if (ev.name.startsWith("mobx-")) reports += 1;
+      };
+      model.client.on("subscription-changed", heard);
+      try {
+        await follow();
+      } finally {
+        model.client.off("subscription-changed", heard);
+      }
+      return reports;
+    };
+
     // ---------------------------------------------------------------------------
 
     it("tracks sessions, windows and panes as they are made, renamed and closed", async () => {
@@ -312,18 +345,13 @@ describe.skipIf(!RUN_INTEGRATION)(
       const at = () => ({ client: client.name, pane: clientPane(client.name) });
       await until(read, equalTo(at()), "the first focus", STARTUP);
 
-      const switches: [string, () => void, number][] = [
-        ["a pane switch", () => run("select-pane", "-t", `${a}.0`), AT_ONCE],
-        ["a switch to a new window", () => run("new-window", "-t", a), AT_ONCE],
-        [
-          "a window switch",
-          () => run("select-window", "-t", `${a}:0`),
-          AT_ONCE,
-        ],
+      const switches: [string, () => void][] = [
+        ["a pane switch", () => run("select-pane", "-t", `${a}.0`)],
+        ["a switch to a new window", () => run("new-window", "-t", a)],
+        ["a window switch", () => run("select-window", "-t", `${a}:0`)],
         [
           "a session switch",
           () => run("switch-client", "-c", client.name, "-t", b),
-          AT_ONCE,
         ],
         [
           "a switch to a new session",
@@ -332,26 +360,15 @@ describe.skipIf(!RUN_INTEGRATION)(
             start(c);
             run("switch-client", "-c", client.name, "-t", c);
           },
-          AT_ONCE,
         ],
       ];
-      // A session made while nothing else changes is in the listing's next
-      // report; once it arrives, tmux's next check is a second away, so a
-      // focus that follows a switch within AT_ONCE came from no report.
-      const reported = () =>
-        new Promise<void>((resolve) => {
-          const heard = (ev: { name: string }) => {
-            if (!ev.name.startsWith("mobx-listing.")) return;
-            model.client.off("subscription-changed", heard);
-            resolve();
-          };
-          model.client.on("subscription-changed", heard);
-          start(uniqueName("tick"));
+      for (const [what, change] of switches) {
+        await reported(model);
+        const reports = await reportsDuring(model, async () => {
+          change();
+          await until(read, equalTo(at()), what, AT_ONCE);
         });
-      for (const [what, change, ms] of switches) {
-        await reported();
-        change();
-        await until(read, equalTo(at()), what, ms);
+        expect(reports, what).toBe(0);
       }
     });
 
@@ -427,104 +444,225 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
     });
 
-    it("places what a client shows through splits, zoom, resizes and status lines", async () => {
+    for (const { where, watched } of [
+      { where: "in the session it is attached to", watched: "a" },
+      { where: "in a session it is not attached to", watched: "w" },
+    ] as const) {
+      it(`places what a client shows ${where}, through splits, zoom, resizes and status lines`, async () => {
+        const a = uniqueName("a");
+        start(a);
+        const w = watched === "a" ? a : uniqueName("w");
+        if (w !== a) start(w);
+        // The model's own client attaches while the terminal starts, a second
+        // later: the terminal is still the one placed.
+        const terminal = attachTerminal(a, 1);
+        const model = watch(w);
+        const client = await terminal;
+        const shown = () => {
+          const terminal = model.clients?.find((c) => c.name === client.name);
+          const focus = model.focus;
+          return terminal?.kind === "terminal" && focus?.kind === "client"
+            ? {
+                size: [terminal.width, terminal.height],
+                panes: terminal.visiblePanes?.map(({ pane, cell }) => [
+                  pane.id,
+                  cell.row,
+                  cell.column,
+                ]),
+                focused: [
+                  focus.paneId,
+                  focus.cell?.row,
+                  focus.cell?.column,
+                  focus.pane?.geometry?.width,
+                  focus.pane?.geometry?.height,
+                ],
+                onScreen: model.panesOnScreen
+                  ?.map(({ id }) => id)
+                  .sort((x, y) => x - y),
+                zoomed: focus.pane?.window?.zoomed,
+              }
+            : undefined;
+        };
+        // tmux's own answer: the client's size, and each pane it shows at its place
+        // in the window, below any status lines at the top. The client's
+        // session is named, since a bare `-c` takes tmux's best one.
+        const listed = () => {
+          const [width, height, top, lines, zoomed] = run(
+            "display-message",
+            "-p",
+            "-c",
+            client.name,
+            "-t",
+            a,
+            "#{client_width}\t#{client_height}\t#{status-position}\t#{status}\t#{window_zoomed_flag}",
+          ).split("\t");
+          const above =
+            top === "top"
+              ? lines === "on"
+                ? 1
+                : lines === "off"
+                  ? 0
+                  : Number(lines)
+              : 0;
+          const panes = run(
+            "list-panes",
+            "-t",
+            a,
+            "-F",
+            "#{s/%//:pane_id}\t#{pane_top}\t#{pane_left}\t#{pane_active}\t#{pane_width}\t#{pane_height}",
+          )
+            .split("\n")
+            .map((line) => line.split("\t").map(Number))
+            .filter(([, , , active]) => zoomed === "0" || active === 1);
+          const active = panes.find(([, , , isActive]) => isActive === 1);
+          if (active === undefined) throw new Error("no active pane");
+          const [id, y, x, , w, h] = active;
+          return {
+            size: [Number(width), Number(height)],
+            panes: panes.map(([pane, top, left]) => [pane, top + above, left]),
+            focused: [id, y + above, x, w, h],
+            onScreen: panes.map(([pane]) => pane).sort((p, q) => p - q),
+            zoomed: zoomed === "1",
+          };
+        };
+        hold(shown);
+        await until(shown, equalTo(listed()), "the first placement", STARTUP);
+
+        const changes: [string, () => void][] = [
+          ["a split", () => run("split-window", "-h", "-t", a)],
+          ["a zoom", () => run("resize-pane", "-Z", "-t", a)],
+          ["an unzoom", () => run("resize-pane", "-Z", "-t", a)],
+          [
+            "a resized client",
+            () =>
+              host("resize-window", "-t", client.pane, "-x", "120", "-y", "40"),
+          ],
+          [
+            "a resized pane",
+            () => run("resize-pane", "-t", `${a}.0`, "-x", "30"),
+          ],
+          [
+            "two status lines at the top",
+            () => {
+              run("set-option", "-t", a, "status", "2");
+              run("set-option", "-t", a, "status-position", "top");
+            },
+          ],
+        ];
+        for (const [what, change] of changes) {
+          change();
+          await until(shown, equalTo(listed()), what);
+        }
+      });
+    }
+
+    it("follows its client's view of a window larger than the client as tmux announces each change, with no report between", async () => {
       const a = uniqueName("a");
-      start(a);
-      // The model's own client attaches while the terminal starts, a second
-      // later: the terminal is still the one placed.
-      const terminal = attachTerminal(a, 1);
+      // Each pane's cursor stays at its top left, so tmux's offset follows
+      // the active pane alone.
+      start(a, "exec sleep 600");
+      run("resize-window", "-t", a, "-x", "200", "-y", "60");
       const model = watch(a);
-      const client = await terminal;
+      const client = await attachTerminal(a);
       const shown = () => {
-        const terminal = model.clients?.find((c) => c.name === client.name);
         const focus = model.focus;
-        return terminal?.kind === "terminal" && focus?.kind === "client"
+        return focus?.kind === "client"
           ? {
-              size: [terminal.width, terminal.height],
-              panes: terminal.visiblePanes?.map(({ pane, cell }) => [
-                pane.id,
-                cell.row,
-                cell.column,
-              ]),
-              focused: [
-                focus.paneId,
-                focus.cell?.row,
-                focus.cell?.column,
-                focus.pane?.geometry?.width,
-                focus.pane?.geometry?.height,
-              ],
+              focused: [focus.paneId, focus.cell?.row, focus.cell?.column],
+              panes: focus.pane?.window?.panes
+                ?.map(({ id, geometry }) => [
+                  id,
+                  geometry?.x,
+                  geometry?.y,
+                  geometry?.width,
+                  geometry?.height,
+                ])
+                .sort(([x], [y]) => Number(x) - Number(y)),
               onScreen: model.panesOnScreen
                 ?.map(({ id }) => id)
                 .sort((x, y) => x - y),
             }
           : undefined;
       };
-      // tmux's own answer: the client's size, and each pane it shows at its place
-      // in the window, below any status lines at the top.
+      // tmux's own view: where the client's terminal starts in the window,
+      // which tmux leaves empty while the window fits.
+      const view = () => {
+        const line = run(
+          "list-clients",
+          "-F",
+          "#{client_name}\t#{client_width}\t#{client_height}\t#{window_offset_x}\t#{window_offset_y}",
+        )
+          .split("\n")
+          .find((listed) => listed.startsWith(`${client.name}\t`));
+        if (line === undefined) throw new Error(`no client ${client.name}`);
+        const [width, height, x, y] = line.split("\t").slice(1).map(Number);
+        return { width, height, x, y };
+      };
+      // tmux's answer: the active pane's cell in the view, every pane's place
+      // in the window, and the panes any of which the view shows above the
+      // status line at its bottom.
       const listed = () => {
-        const [width, height, top, lines, zoomed] = run(
-          "display-message",
-          "-p",
-          "-c",
-          client.name,
-          "#{client_width}\t#{client_height}\t#{status-position}\t#{status}\t#{window_zoomed_flag}",
-        ).split("\t");
-        const above =
-          top === "top"
-            ? lines === "on"
-              ? 1
-              : lines === "off"
-                ? 0
-                : Number(lines)
-            : 0;
+        const { width, height, x, y } = view();
         const panes = run(
           "list-panes",
           "-t",
           a,
           "-F",
-          "#{s/%//:pane_id}\t#{pane_top}\t#{pane_left}\t#{pane_active}\t#{pane_width}\t#{pane_height}",
+          "#{s/%//:pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_active}",
         )
           .split("\n")
           .map((line) => line.split("\t").map(Number))
-          .filter(([, , , active]) => zoomed === "0" || active === 1);
-        const active = panes.find(([, , , isActive]) => isActive === 1);
+          .sort(([p], [q]) => p - q);
+        const active = panes.find(([, , , , , isActive]) => isActive === 1);
         if (active === undefined) throw new Error("no active pane");
-        const [id, y, x, , w, h] = active;
         return {
-          size: [Number(width), Number(height)],
-          panes: panes.map(([pane, top, left]) => [pane, top + above, left]),
-          focused: [id, y + above, x, w, h],
-          onScreen: panes.map(([pane]) => pane).sort((p, q) => p - q),
+          focused: [active[0], active[2] - y, active[1] - x],
+          panes: panes.map((pane) => pane.slice(0, 5)),
+          onScreen: panes
+            .filter(
+              ([, left, top, w, h]) =>
+                left - x < width &&
+                left - x + w > 0 &&
+                top - y < height - 1 &&
+                top - y + h > 0,
+            )
+            .map(([pane]) => pane),
         };
       };
       hold(shown);
-      await until(shown, equalTo(listed()), "the first placement", STARTUP);
+      await until(shown, equalTo(listed()), "the first view", STARTUP);
 
       const changes: [string, () => void][] = [
-        ["a split", () => run("split-window", "-h", "-t", a)],
-        ["a zoom", () => run("resize-pane", "-Z", "-t", a)],
-        ["an unzoom", () => run("resize-pane", "-Z", "-t", a)],
         [
-          "a resized client",
+          "a split that makes the new pane active",
+          () => run("split-window", "-h", "-t", a, "exec sleep 600"),
+        ],
+        [
+          "a resized window",
+          () => run("resize-window", "-t", a, "-x", "240", "-y", "60"),
+        ],
+        ["a pane switch", () => run("select-pane", "-t", `${a}.0`)],
+        [
+          "a split that leaves the active pane alone",
           () =>
-            host("resize-window", "-t", client.pane, "-x", "120", "-y", "40"),
-        ],
-        [
-          "a resized pane",
-          () => run("resize-pane", "-t", `${a}.0`, "-x", "30"),
-        ],
-        [
-          "two status lines at the top",
-          () => {
-            run("set-option", "-t", a, "status", "2");
-            run("set-option", "-t", a, "status-position", "top");
-          },
+            run("split-window", "-d", "-h", "-t", `${a}.0`, "exec sleep 600"),
         ],
       ];
+      const offsets: number[] = [];
       for (const [what, change] of changes) {
-        change();
-        await until(shown, equalTo(listed()), what);
+        await reported(model);
+        const reports = await reportsDuring(model, async () => {
+          change();
+          await until(shown, equalTo(listed()), what, AT_ONCE);
+        });
+        expect(reports, what).toBe(0);
+        offsets.push(view().x);
       }
+      // tmux moved the view to the new pane past the client's width, again
+      // as the window grew, and back at the switch.
+      expect(offsets[0]).toBeGreaterThan(0);
+      expect(offsets[1]).not.toBe(offsets[0]);
+      expect(offsets[2]).toBe(0);
     });
 
     it("reports each fact of a pane as it changes", async () => {

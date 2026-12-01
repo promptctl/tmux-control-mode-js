@@ -12,6 +12,7 @@ import {
   type IComputedValue,
 } from "mobx";
 import type { TmuxConnection } from "../client.js";
+import { sameIds } from "../protocol/id-list.js";
 import { paneNumber } from "../window-terminal/ids.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
@@ -51,6 +52,9 @@ interface Reconciled {
 }
 
 const NOTHING_HELD: Held = { subscriptions: [], panes: [] };
+
+const ascending = (ids: Iterable<number>): number[] =>
+  [...ids].sort((a, b) => a - b);
 
 function sameFailures(
   a: ReadonlyMap<string, Error>,
@@ -170,21 +174,28 @@ export class Reconciler implements FeedHub {
   }
 
   /**
-   * tmux laid a window's panes out again: each pane's geometry is read
-   * again, and each drawn screen of one is told its cell. Called in an
-   * action.
+   * tmux laid a window's panes out again: the window's size and zoom, its
+   * panes' geometry and the views of the clients showing it are read again,
+   * and the listing too when the layout names other panes than it places
+   * there. Each drawn screen of one is told its cell. Called in an action.
    */
+  // [LAW:single-enforcer] Every read a layout notice implies is asked here.
   // [LAW:one-source-of-truth] A pane's geometry, and the window's size and
   //   zoom, are tmux's `pane_*` and `window_*`, read after the notice. A cell
   //   is not a pane's geometry: border status and scrollbars shrink a pane
   //   inside its cell.
   layout(windowId: number, laid: LaidOut): void {
     this.fields.windowSize.want([windowId]);
+    // tmux moves the view of each client showing the window, offset and
+    // all, as it lays the window out (3.8 `tty_update_window_offset`).
+    this.clients.want([0]);
     if (laid.kind === "malformed") {
       this.unreadLayouts.set(
         windowId,
         new Error(`window @${windowId}'s layout: ${laid.reason}`),
       );
+      // A layout that cannot be read may name panes the listing lacks.
+      this.listing.want([0]);
       return;
     }
     this.unreadLayouts.delete(windowId);
@@ -192,6 +203,13 @@ export class Reconciler implements FeedHub {
       laid.panes.map(({ id, rect }) => [paneNumber(id), rect]),
     );
     this.fields.geometry.want([...cells.keys()]);
+    // A layout names every pane of its window, so a listing that places
+    // others there, as after a split that left the active pane alone, is
+    // read again whole.
+    const listed = this.listing.get(0)?.windows.get(windowId)?.paneIds ?? [];
+    if (!sameIds(ascending(listed), ascending(cells.keys()))) {
+      this.listing.want([0]);
+    }
     for (const screen of this.registry.screens()) {
       const cell = cells.get(screen.paneId);
       if (cell !== undefined) screen.laidOut(cell);

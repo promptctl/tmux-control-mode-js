@@ -89,8 +89,9 @@ interface DraftWindow {
 
 /**
  * A listing report, or undefined when it is unreadable: a record of an
- * unknown kind, short of fields or out of place, or a session with no current
- * window or a window with no active pane, which tmux never has.
+ * unknown kind, short of fields or out of place, a session with no current
+ * window or more than one, a window with no active pane or more than one, or
+ * a pane in two windows, which tmux never has.
  */
 // [LAW:parse-dont-validate] A Listing is whole: every session names its
 //   current window and every window its active pane.
@@ -133,7 +134,10 @@ export function readListing(value: string): Listing | undefined {
           return undefined;
         }
         session.draft.links.push({ index, windowId: id });
-        if (active) session.draft.currentWindowId = id;
+        if (active) {
+          if (session.draft.currentWindowId !== undefined) return undefined;
+          session.draft.currentWindowId = id;
+        }
         const draft = windows.get(id) ?? { paneIds: [], sessionIds: [] };
         draft.sessionIds.push(session.id);
         windows.set(id, draft);
@@ -144,10 +148,17 @@ export function readListing(value: string): Listing | undefined {
         const active = readFlag(f[1]);
         if (active === undefined || window === undefined) return undefined;
         // A window linked to several sessions lists its panes in each.
-        if (panes.has(id)) break;
+        const listed = panes.get(id);
+        if (listed !== undefined) {
+          if (listed !== window.id) return undefined;
+          break;
+        }
         panes.set(id, window.id);
         window.draft.paneIds.push(id);
-        if (active) window.draft.activePaneId = id;
+        if (active) {
+          if (window.draft.activePaneId !== undefined) return undefined;
+          window.draft.activePaneId = id;
+        }
         break;
       }
     }

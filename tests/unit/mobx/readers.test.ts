@@ -89,6 +89,21 @@ describe("readListing", () => {
       "a window with no active pane",
       report("S", 0, "a", "W", 0, 0, 1, "P", 0, 0),
     ],
+    [
+      "a session with two current windows",
+      report("S", 0, "a", "W", 0, 0, 1, "P", 0, 1, "W", 1, 1, 1, "P", 1, 1),
+    ],
+    [
+      "a window with two active panes",
+      report("S", 0, "a", "W", 0, 0, 1, "P", 0, 1, "P", 1, 1),
+    ],
+    [
+      "a pane in two windows",
+      report(
+        ...["S", 0, "a", "W", 0, 0, 1, "P", 0, 1],
+        ...["W", 1, 1, 0, "P", 2, 1, "P", 0, 0],
+      ),
+    ],
     ["a value not ending in a tab", "S\t0\ta"],
     [
       "a session name with a backslash the escape never writes",

@@ -27,6 +27,30 @@ All notable changes to this project are documented here. Format follows
   a backoff kept on a `Clock` runs on it in a test, in the same order as its
   `schedule`d callbacks.
 
+### Fixed
+
+- `./mobx`: a value observed for the first time is read in the command that
+  starts observing it, so it arrives in one round trip. Before, it waited for
+  tmux's next once-a-second report. A pane a split adds in the watcher's
+  session has its `geometry`, its place in `focus` and in `panesOnScreen` at
+  once.
+- `./mobx`: `focus.cell` and each visible pane's cell follow the client's
+  view as tmux moves it, when it lays out a window the client shows or
+  changes that window's active pane, as in a window larger than its client.
+  Before, they kept the old offset for up to a second.
+- `./mobx`: a split that leaves the active pane alone, or a pane closed while
+  another is active, reaches a window's `panes` and `panesOnScreen` as tmux
+  announces the new layout. Before, it waited for tmux's next report.
+- `./mobx`: an observed screen reads each row's text once per output and
+  works out cells only where a looked-for string appears, about a third of
+  the work before on a large screen.
+- `./mobx`: `find`, and any value read in a computed that no reaction tracks,
+  keeps nothing behind. Before, each such read of a new string kept its
+  answer for the life of the screen.
+- `./mobx`: a screen whose capture fails while it is still drawing the
+  picture before shows no `rows` until a capture draws. Before, that older
+  picture appeared once drawn, beside the failure.
+
 ## [0.5.1] - 2026-11-30
 
 ### Fixed

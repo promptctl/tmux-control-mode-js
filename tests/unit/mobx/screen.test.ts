@@ -2,9 +2,10 @@
 // What a pane's screen shows and lists as failed, from what its stream
 // reports — tmux-reactive-51u.s60.
 
-import { autorun, runInAction } from "mobx";
+import { autorun, computed, runInAction } from "mobx";
 import { expect, it } from "vitest";
 import { TmuxCommandError } from "../../../src/errors.js";
+import type { Cell } from "../../../src/mobx/placement.js";
 import { PaneScreen } from "../../../src/mobx/screen.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import { paneReport, seedStateLine } from "../../helpers/seed-state.js";
@@ -98,6 +99,48 @@ it("finds text at the cell it is drawn in, after a blank inserted into a wide ch
   stop();
 });
 
+it("finds text at the cell it is drawn in, after an astral wide character and after a combining mark", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "",
+  );
+  const screen = screenOver(client);
+  const stop = autorun(() => void [screen.find("b"), screen.find("x")]);
+  await ticks();
+
+  // `😀` is two code units in two cells; `e` and a combining acute are two
+  // code units in one.
+  client.injectOutput(
+    0,
+    new TextEncoder().encode("\x1b[Ha😀b\x1b[2;1He\u0301x"),
+  );
+  await ticks();
+  expect(screen.find("b")).toEqual([{ row: 0, column: 3 }]);
+  expect(screen.find("x")).toEqual([{ row: 1, column: 1 }]);
+  stop();
+});
+
+it("finds text on its first read, by a reaction new to it, outside any reaction, and in a computed no reaction tracks", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "hello world",
+  );
+  const screen = screenOver(client);
+  const rows = autorun(() => void screen.rows);
+  await ticks();
+  const world = [{ row: 0, column: 6 }];
+
+  const seen: (readonly Cell[] | undefined)[] = [];
+  const answer = autorun(() => void seen.push(screen.find("world")));
+  expect(seen).toEqual([world]);
+  expect(screen.find("hello")).toEqual([{ row: 0, column: 0 }]);
+  expect(runInAction(() => computed(() => screen.find("lo w")).get())).toEqual([
+    { row: 0, column: 3 },
+  ]);
+  answer();
+  rows();
+});
+
 it("knows its pane's cell from a layout heard before it drew, and takes nothing again for one that leaves the size alone", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
@@ -144,4 +187,26 @@ it("takes its picture again when its cell changes size, and not when a layout le
   await ticks();
   expect(captures()).toBe(3);
   stop();
+});
+
+it("runs nothing that reads its rows again as a find starts or stops", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "hello",
+  );
+  const screen = screenOver(client);
+  let runs = 0;
+  const rows = autorun(() => {
+    void screen.rows;
+    runs += 1;
+  });
+  await ticks();
+  const drawn = runs;
+
+  const find = autorun(() => void screen.find("hello"));
+  expect(screen.find("hello")).toEqual([{ row: 0, column: 0 }]);
+  find();
+  await ticks();
+  expect(runs).toBe(drawn);
+  rows();
 });
