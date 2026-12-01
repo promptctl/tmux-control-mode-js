@@ -188,3 +188,25 @@ it("takes its picture again when its cell changes size, and not when a layout le
   expect(captures()).toBe(3);
   stop();
 });
+
+it("runs nothing that reads its rows again as a find starts or stops", async () => {
+  const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("display-message") ? seedStateLine() : "hello",
+  );
+  const screen = screenOver(client);
+  let runs = 0;
+  const rows = autorun(() => {
+    void screen.rows;
+    runs += 1;
+  });
+  await ticks();
+  const drawn = runs;
+
+  const find = autorun(() => void screen.find("hello"));
+  expect(screen.find("hello")).toEqual([{ row: 0, column: 0 }]);
+  find();
+  await ticks();
+  expect(runs).toBe(drawn);
+  rows();
+});

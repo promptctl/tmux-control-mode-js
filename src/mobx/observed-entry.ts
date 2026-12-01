@@ -27,6 +27,15 @@ export function observedEntry<K, V>(
   return made;
 }
 
+// [LAW:no-silent-failure] A MobX whose state names no `trackingContext` is
+//   refused as the layer loads: read as absent, every read would make an
+//   entry that nothing lets go of, or none at all.
+if (!("trackingContext" in _getGlobalState())) {
+  throw new Error(
+    "./mobx judges observation by MobX's trackingContext, which this mobx does not have",
+  );
+}
+
 function observes(): boolean {
   return _isComputingDerivation() && _getGlobalState().trackingContext !== null;
 }

@@ -247,6 +247,25 @@ describe.skipIf(!RUN_INTEGRATION)(
         start(uniqueName("tick"));
       });
 
+    // How many of the model's reports tmux sends while `follow` runs: none
+    // means what the model followed came from notifications and reads.
+    const reportsDuring = async (
+      model: TmuxServer,
+      follow: () => Promise<void>,
+    ): Promise<number> => {
+      let reports = 0;
+      const heard = (ev: { name: string }) => {
+        if (ev.name.startsWith("mobx-")) reports += 1;
+      };
+      model.client.on("subscription-changed", heard);
+      try {
+        await follow();
+      } finally {
+        model.client.off("subscription-changed", heard);
+      }
+      return reports;
+    };
+
     // ---------------------------------------------------------------------------
 
     it("tracks sessions, windows and panes as they are made, renamed and closed", async () => {
@@ -326,18 +345,13 @@ describe.skipIf(!RUN_INTEGRATION)(
       const at = () => ({ client: client.name, pane: clientPane(client.name) });
       await until(read, equalTo(at()), "the first focus", STARTUP);
 
-      const switches: [string, () => void, number][] = [
-        ["a pane switch", () => run("select-pane", "-t", `${a}.0`), AT_ONCE],
-        ["a switch to a new window", () => run("new-window", "-t", a), AT_ONCE],
-        [
-          "a window switch",
-          () => run("select-window", "-t", `${a}:0`),
-          AT_ONCE,
-        ],
+      const switches: [string, () => void][] = [
+        ["a pane switch", () => run("select-pane", "-t", `${a}.0`)],
+        ["a switch to a new window", () => run("new-window", "-t", a)],
+        ["a window switch", () => run("select-window", "-t", `${a}:0`)],
         [
           "a session switch",
           () => run("switch-client", "-c", client.name, "-t", b),
-          AT_ONCE,
         ],
         [
           "a switch to a new session",
@@ -346,13 +360,15 @@ describe.skipIf(!RUN_INTEGRATION)(
             start(c);
             run("switch-client", "-c", client.name, "-t", c);
           },
-          AT_ONCE,
         ],
       ];
-      for (const [what, change, ms] of switches) {
+      for (const [what, change] of switches) {
         await reported(model);
-        change();
-        await until(read, equalTo(at()), what, ms);
+        const reports = await reportsDuring(model, async () => {
+          change();
+          await until(read, equalTo(at()), what, AT_ONCE);
+        });
+        expect(reports, what).toBe(0);
       }
     });
 
@@ -635,8 +651,11 @@ describe.skipIf(!RUN_INTEGRATION)(
       const offsets: number[] = [];
       for (const [what, change] of changes) {
         await reported(model);
-        change();
-        await until(shown, equalTo(listed()), what, AT_ONCE);
+        const reports = await reportsDuring(model, async () => {
+          change();
+          await until(shown, equalTo(listed()), what, AT_ONCE);
+        });
+        expect(reports, what).toBe(0);
         offsets.push(view().x);
       }
       // tmux moved the view to the new pane past the client's width, again

@@ -47,6 +47,9 @@ All notable changes to this project are documented here. Format follows
 - `./mobx`: `find`, and any value read in a computed that no reaction tracks,
   keeps nothing behind. Before, each such read of a new string kept its
   answer for the life of the screen.
+- `./mobx`: a screen whose capture fails while it is still drawing the
+  picture before shows no `rows` until a capture draws. Before, that older
+  picture appeared once drawn, beside the failure.
 
 ## [0.5.1] - 2026-11-30
 
