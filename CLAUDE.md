@@ -61,6 +61,7 @@ Public API is declared only in `src/index.ts`; everything else is internal. The 
 - **Zero runtime dependencies.** Enforced by `scripts/check-no-deps.mjs` on `prepublishOnly`. Demo-only deps belong in `examples/web-multiplexer/package.json`, never the root.
 - **tmux 3.2 is the load-bearing floor** (format subscriptions, pane flow control, `%client-detached`). `requestReport` additionally needs 3.4+/3.5+ — see `README.md` compatibility table.
 - **Published package ships `dist/` only** (see `"files"` in `package.json`); never hand-edit `dist/`.
+- **Agents never write `CHANGELOG.md`** — no entries, in a PR or a release commit.
 - Notifications never appear inside a `%begin`/`%end` response block — the parser relies on this (see `SPEC_MANIFEST.md` §4).
 
 ### Specs
