@@ -7,9 +7,11 @@ import type { TmuxClient } from "../client.js";
 import type { ConnectionState } from "../connection-state.js";
 import type { TmuxEventMap } from "../emitter.js";
 import { latin1ToText } from "../protocol/byte-codec.js";
+import { paneNumber } from "../window-terminal/ids.js";
 import {
   layoutPanes,
   type LaidOut,
+  type LayoutPane,
 } from "../window-terminal/engine/window-model.js";
 import type { Feed } from "./feed.js";
 import type { ListedClients, Listing } from "./feeds.js";
@@ -36,6 +38,19 @@ function editEntry<K, V>(
 ): ReadonlyMap<K, V> | undefined {
   const entry = map.get(key);
   return entry === undefined ? undefined : new Map(map).set(key, edit(entry));
+}
+
+// Whether `listing` places exactly `panes` in window `windowId`.
+function places(
+  listing: Listing,
+  windowId: number,
+  panes: readonly LayoutPane[],
+): boolean {
+  const listed = listing.windows.get(windowId)?.paneIds ?? [];
+  return (
+    listed.length === panes.length &&
+    panes.every(({ id }) => listed.includes(paneNumber(id)))
+  );
 }
 
 /**
@@ -70,11 +85,26 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
   // What a client shows, its session and its view of that session's current
   // window, moved by a notification that names no view.
   const viewsMoved = (): void => writes.clients.want([0]);
+  // tmux moves the view of each terminal client showing a window, offset
+  // and all, as it lays the window out or changes its active pane (3.8
+  // `window_set_active_pane`, `tty_update_window_offset`).
+  const windowViewsMoved = (windowId: number): void => {
+    const clients = writes.clients.get(0);
+    if (
+      clients &&
+      [...clients.values()].some(
+        (client) =>
+          client.kind === "terminal" && client.view?.windowId === windowId,
+      )
+    ) {
+      viewsMoved();
+    }
+  };
 
   on("connection-state", (ev) => writes.connection(ev.state));
   on("session-changed", (ev) => writes.ownSession(ev.sessionId));
   on("subscription-changed", (ev) => writes.report(ev.name, ev.value));
-  on("window-pane-changed", ({ windowId, paneId }) =>
+  on("window-pane-changed", ({ windowId, paneId }) => {
     editListing((listing) => {
       if (listing.panes.get(paneId) !== windowId) return undefined;
       const windows = editEntry(listing.windows, windowId, (window) => ({
@@ -82,8 +112,9 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
         activePaneId: paneId,
       }));
       return windows && { ...listing, windows };
-    }),
-  );
+    });
+    windowViewsMoved(windowId);
+  });
   on("session-window-changed", ({ sessionId, windowId }) => {
     editListing((listing) => {
       const links = listing.sessions.get(sessionId)?.links;
@@ -121,7 +152,21 @@ export function listen(client: TmuxClient, writes: Writes): () => void {
     }
     viewsMoved();
   });
-  on("layout-change", (ev) => writes.layout(ev.windowId, layoutPanes(ev)));
+  on("layout-change", (ev) => {
+    const laid = layoutPanes(ev);
+    writes.layout(ev.windowId, laid);
+    windowViewsMoved(ev.windowId);
+    // A layout names every pane of its window, so a listing that places
+    // others there, as after a split that left the active pane alone, is
+    // read again whole.
+    const listing = writes.listing.get(0);
+    if (
+      laid.kind === "laid-out" &&
+      (listing === undefined || !places(listing, ev.windowId, laid.panes))
+    ) {
+      writes.listing.want([0]);
+    }
+  });
   return () => {
     for (const off of offs) off();
   };
