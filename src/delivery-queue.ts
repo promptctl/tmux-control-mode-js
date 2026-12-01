@@ -20,6 +20,8 @@
 // Every batch runs inside the wrappers consumers registered, so all a read
 // delivers is heard inside one call of each.
 
+import { throwAll } from "./errors.js";
+
 /** How an awaited promise ended. */
 export type Outcome<T> =
   | { readonly ok: true; readonly value: T }
@@ -32,30 +34,6 @@ export type BatchWrapper = (run: () => void) => void;
  *  throws is raised to the draining step's caller once the drain has
  *  delivered everything the step committed. */
 export type ReportError = (error: unknown) => void;
-
-// `run` inside `wrappers` from `index` on, the first outermost.
-function enclose(
-  wrappers: readonly BatchWrapper[],
-  index: number,
-  run: () => void,
-): void {
-  const wrapper = wrappers[index];
-  if (wrapper === undefined) {
-    run();
-    return;
-  }
-  let ran = false;
-  wrapper(() => {
-    ran = true;
-    enclose(wrappers, index + 1, run);
-  });
-  if (ran) return;
-  // [LAW:no-silent-failure] The batch runs without the wrapper, so nothing
-  //   it was to deliver is lost, and the wrapper's fault is raised once it
-  //   has.
-  enclose(wrappers, index + 1, run);
-  throw new Error("a batch wrapper returned without running its batch");
-}
 
 // The host's uncaught-error channel, as DOM event dispatch reports a
 // listener's exception: the error surfaces on its own turn (Node's
@@ -79,6 +57,8 @@ export class DeliveryQueue {
   private draining = false;
   // Replaced, never edited, so a batch walks the wrappers it began with.
   private wrappers: readonly BatchWrapper[] = [];
+  // A batch is open: one entered inside it runs in it.
+  private batching = false;
 
   // [LAW:no-silent-failure] A delivery that throws is reported, and costs
   //   the deliveries after it nothing.
@@ -121,18 +101,71 @@ export class DeliveryQueue {
   /** Run every batch inside `wrapper`, until the returned function is called.
    *  A wrapper registered earlier encloses those registered after it. */
   wrap(wrapper: BatchWrapper): () => void {
-    this.wrappers = [...this.wrappers, wrapper];
+    // Its own entry, so removing it leaves any other registration of
+    // `wrapper` where it is.
+    const entry: BatchWrapper = (run) => wrapper(run);
+    this.wrappers = [...this.wrappers, entry];
     return () => {
-      this.wrappers = this.wrappers.filter((w) => w !== wrapper);
+      this.wrappers = this.wrappers.filter((w) => w !== entry);
     };
   }
 
-  /** Run `run`, one batch, inside every wrapper. A batch entered inside
-   *  another is wrapped again, so whatever a wrapper opens is open for it.
-   *  @throws Error when a wrapper returns without running the batch, once
-   *  the batch has run without it. */
+  /** Run `run`, one batch, exactly once, inside every wrapper. A batch
+   *  entered while one is open runs in it. */
   batch(run: () => void): void {
-    enclose(this.wrappers, 0, run);
+    if (this.batching) {
+      run();
+      return;
+    }
+    this.batching = true;
+    try {
+      this.enclose(run);
+    } finally {
+      this.batching = false;
+    }
+  }
+
+  // [LAW:no-silent-failure] A wrapper is consumer code, as a delivery is: a
+  //   wrapper that throws before it runs the batch, returns without running
+  //   it, or runs it again is reported, and the batch runs exactly once,
+  //   without it if need be. What the batch itself throws is its caller's.
+  private enclose(run: () => void): void {
+    let ran = false;
+    const once = (): void => {
+      if (ran) {
+        this.report(
+          new Error("a batch wrapper ran its batch again, or after returning"),
+        );
+        return;
+      }
+      ran = true;
+      run();
+    };
+    // The first registered outermost.
+    const wrapped = this.wrappers.reduceRight<() => void>(
+      (inner, wrapper) => () => wrapper(inner),
+      once,
+    );
+    let thrown: { readonly error: unknown } | undefined;
+    try {
+      wrapped();
+    } catch (error) {
+      if (ran) throw error;
+      thrown = { error };
+    }
+    if (ran) return;
+    once();
+    this.report(
+      thrown === undefined
+        ? new Error("a batch wrapper returned without running its batch")
+        : thrown.error,
+    );
+  }
+
+  /** Report `error`, a fault of outside code met outside any delivery, as a
+   *  throwing delivery's is. */
+  report(error: unknown): void {
+    this.reportError(error);
   }
 
   /** Queue `deliver(arg)`, a call into consumer code, for delivery after the
@@ -158,7 +191,7 @@ export class DeliveryQueue {
     this.draining = true;
     // A reporter that throws is itself a fault, raised once every delivery
     // the step committed has run.
-    let reporterFaults: unknown[] | undefined;
+    const reporterFaults: unknown[] = [];
     while (this.head < this.tail) {
       const deliver = this.queued[this.head] as (arg: unknown) => void;
       const arg = this.queued[this.head + 1];
@@ -172,7 +205,7 @@ export class DeliveryQueue {
         try {
           this.reportError(error);
         } catch (fault) {
-          (reporterFaults ??= []).push(fault);
+          reporterFaults.push(fault);
         }
       }
       // Caught up: rewind, so a drain kept busy by the steps its deliveries
@@ -183,10 +216,6 @@ export class DeliveryQueue {
       }
     }
     this.draining = false;
-    if (reporterFaults !== undefined) {
-      throw reporterFaults.length === 1
-        ? reporterFaults[0]
-        : new AggregateError(reporterFaults, "DeliveryQueue reporter threw");
-    }
+    throwAll(reporterFaults, "DeliveryQueue reporter threw");
   }
 }

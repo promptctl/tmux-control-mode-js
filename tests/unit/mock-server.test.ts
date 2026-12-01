@@ -170,6 +170,20 @@ describe("MockTmuxServer drives a real TmuxClient", () => {
     ]);
   });
 
+  it("answers a line whose braces do not balance with tmux's parse error, and runs none of it", async () => {
+    const server = new MockTmuxServer();
+    const client = new TmuxClient(server);
+    server.start();
+
+    await expect(client.execute("display x ; } ; display y")).rejects.toThrow(
+      "parse error: syntax error",
+    );
+    await expect(client.execute("display { x")).rejects.toThrow(
+      "parse error: syntax error",
+    );
+    expect(server.sentCommands).toEqual([]);
+  });
+
   it("routes an emitted %output to an attached bytes sink", () => {
     const server = new MockTmuxServer();
     const client = new TmuxClient(server);

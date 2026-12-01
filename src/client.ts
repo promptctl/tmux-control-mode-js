@@ -90,7 +90,10 @@ export type LineOutcome =
       readonly kind: "failed";
       readonly error: TmuxCommandError | TmuxProtocolError;
     }
-  /** The line never reached tmux: the transport refused it, or threw. */
+  /**
+   * The line never reached tmux: it cannot be sent as one line
+   * (`TmuxInvalidCommandError`), or the transport refused it, or threw.
+   */
   | { readonly kind: "unsent"; readonly error: unknown }
   /** The connection ended before tmux answered the line. */
   | { readonly kind: "cut-off"; readonly error: TransportClosedError };
@@ -224,12 +227,10 @@ function lineOutcome(
   };
 }
 
-// Whether tmux has run every command of a line its writer counted: tmux runs
-// none after the first that fails.
-function ranAll(line: AnsweringLine): boolean {
-  return (
-    line.failure !== null || line.responses.length === line.caller.commands
-  );
+// Whether tmux has run every command of a line its writer counted as
+// `commands`: tmux runs none after the first that fails.
+function ranAll(line: AnsweringLine, commands: number): boolean {
+  return line.failure !== null || line.responses.length === commands;
 }
 
 function answeringWhat(line: AnsweringLine | null): string {
@@ -399,14 +400,6 @@ export class TmuxClient
    */
   execute(command: string): Promise<CommandResponse> {
     return new Promise((resolve, reject) => {
-      // The command is judged before the connection, as the WebSocket client
-      // and the Electron renderer do, so a bad command gets one error type
-      // on every TmuxConnection, open or closed.
-      const invalid = invalidCommand(command);
-      if (invalid !== null) {
-        reject(invalid);
-        return;
-      }
       this.write(command, null, (outcome) => {
         if (outcome.kind === "answered") resolve(outcome.response);
         else reject(outcome.error);
@@ -433,20 +426,30 @@ export class TmuxClient
    * Run every batch of what this client delivers inside `wrap`, until the
    * returned function is called. A batch is one read of tmux's output, with
    * every message and reply in it, or what one other entry into the client
-   * delivers. Each message is still heard before the next is handled.
+   * delivers. Each message is still heard before the next is handled. A
+   * `wrap` that throws, or does not run its batch exactly once before it
+   * returns, is reported as a throwing listener is, and the batch runs once.
    */
   wrapBatches(wrap: BatchWrapper): () => void {
     return this.delivery.wrap(wrap);
   }
 
   // [LAW:single-enforcer] The one writer of command lines, for execute() and
-  //   request() alike: every line gets a number, a FIFO entry, and exactly
-  //   one outcome.
+  //   request() alike: every line is judged sendable, gets a number and a
+  //   FIFO entry, and hears exactly one outcome.
   private write(
     command: string,
     commands: number | null,
     settle: (outcome: LineOutcome) => void,
   ): void {
+    // The line is judged before the connection, as the WebSocket client and
+    // the Electron renderer judge theirs, so a line that cannot be sent gets
+    // one error type on every TmuxConnection, open or closed.
+    const invalid = invalidCommand(command);
+    if (invalid !== null) {
+      this.outcomeAlone(settle, { kind: "unsent", error: invalid });
+      return;
+    }
     // [LAW:no-silent-failure] 'closed' is terminal (see endConnection)
     // and settlePendingOnClose already ran once, for good, when it happened
     // — it will never run again. TmuxTransport is a public seam third
@@ -474,7 +477,7 @@ export class TmuxClient
       settle,
     };
     this.pending.push(entry);
-    let unsent: unknown;
+    let refusal: unknown;
     try {
       const sent = this.transport.send(commandLine(command, entry.lineNumber));
       // [LAW:no-silent-failure] A refused send leaves the FIFO — the
@@ -488,23 +491,29 @@ export class TmuxClient
       // router has retired, so a dying connection never reads as one
       // refused command.
       if (sent.ok) return;
-      this.dropPending(entry);
       if (sent.closing) {
-        this.awaitingClose.push(entry);
+        if (this.dropPending(entry)) this.awaitingClose.push(entry);
         return;
       }
-      unsent = new TransportSendError(sent.reason);
+      refusal = new TransportSendError(sent.reason);
     } catch (err) {
       // [LAW:no-defensive-null-guards] exception: TmuxTransport is a public
       // seam consumers implement — a trust boundary. A throwing send
       // violates the SendResult contract, but the FIFO's correlation
       // integrity [LAW:one-source-of-truth] must not depend on outside code
-      // keeping promises: roll the entry back and stay loud — the line's
-      // outcome carries the original error.
-      this.dropPending(entry);
-      unsent = err;
+      // keeping promises: roll the entry back and stay loud — the original
+      // error is the line's outcome, or reported.
+      refusal = err;
     }
-    this.outcomeAlone(settle, { kind: "unsent", error: unsent });
+    // A synchronous transport can answer the line inside send() and then
+    // refuse or throw. The line is then tmux's, its outcome its replies', and
+    // the refusal, which contradicts them, is reported as a listener's fault
+    // is: a line hears one outcome.
+    if (this.dropPending(entry)) {
+      this.outcomeAlone(settle, { kind: "unsent", error: refusal });
+    } else {
+      this.delivery.report(refusal);
+    }
   }
 
   // An outcome known as a line is written, delivered in a step of its own
@@ -619,13 +628,16 @@ export class TmuxClient
   // ---------------------------------------------------------------------------
 
   // Rolls an entry back out of the FIFO after a send that could not enqueue
-  // work with tmux; a no-op if a synchronous response already claimed it.
-  // [LAW:decomposition] execute() pushes `entry` and calls this synchronously
+  // work with tmux: whether it was still there, unclaimed by a synchronous
+  // response.
+  // [LAW:decomposition] write() pushes `entry` and calls this synchronously
   // with no intervening push, so `entry` is either still the tail (roll back
   // with pop) or was already shifted off the head by a synchronous %begin
   // (already claimed, nothing to do) — never anywhere else in the array.
-  private dropPending(entry: PendingEntry): void {
-    if (this.pending[this.pending.length - 1] === entry) this.pending.pop();
+  private dropPending(entry: PendingEntry): boolean {
+    const unclaimed = this.pending[this.pending.length - 1] === entry;
+    if (unclaimed) this.pending.pop();
+    return unclaimed;
   }
 
   // [LAW:single-enforcer] The one way a connection ends: the transport's
@@ -834,7 +846,8 @@ export class TmuxClient
     const reply = blockReply(block, terminator);
     if (reply instanceof Error) line.failure ??= reply;
     else line.responses.push(reply);
-    if (line.caller.commands !== null && ranAll(line)) {
+    const { commands } = line.caller;
+    if (commands !== null && ranAll(line, commands)) {
       this.answer(line, block.begin);
     }
   }

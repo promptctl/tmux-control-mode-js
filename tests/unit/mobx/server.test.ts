@@ -881,6 +881,22 @@ describe("the model's values", () => {
     stop();
   });
 
+  it("lists a report of a generation it does not hold as the feed's failure, until tmux next reports the one it holds", async () => {
+    const { server, report } = await model();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    report("mobx-listing.2", LISTING);
+    expect(server.failures.get("listing report")?.message).toBe(
+      "tmux reported mobx-listing.2, which the feed does not hold",
+    );
+    expect(server.sessions).toHaveLength(1);
+
+    report("mobx-listing.1", LISTING);
+    expect(server.failures.has("listing report")).toBe(false);
+    stop();
+  });
+
   it("opens nothing for a value read outside a reaction", async () => {
     const { server, tmux } = await model();
     void [server.sessions, server.clients, server.focus, server.panesOnScreen];

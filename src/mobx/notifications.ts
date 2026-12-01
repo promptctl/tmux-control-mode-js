@@ -49,7 +49,7 @@ function editEntry<K, V>(
 //   cannot so edit, one that lacks what it names or holds more it moves, is
 //   read again whole: a half-edited value is one no report of tmux's could be.
 export function listen(
-  client: TmuxClient,
+  client: Pick<TmuxClient, "on" | "off" | "wrapBatches">,
   order: StreamOrder,
   writes: Writes,
 ): () => void {

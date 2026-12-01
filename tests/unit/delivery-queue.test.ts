@@ -174,17 +174,8 @@ describe("DeliveryQueue batches", () => {
       q.step(() => q.post((s: string) => log.push(s), "first"));
       q.step(() => q.post((s: string) => log.push(s), "second"));
     });
-    // Each step's drain is a batch of its own, inside the one it runs in.
-    expect(log).toEqual([
-      "a (",
-      "a (",
-      "first",
-      ") a",
-      "a (",
-      "second",
-      ") a",
-      ") a",
-    ]);
+    // Each step's drain is a batch entered inside the one open: it runs in it.
+    expect(log).toEqual(["a (", "first", "second", ") a"]);
   });
 
   it("delivers a step entered outside any batch in a batch of its own, and wraps none for a step that posted nothing", () => {
@@ -206,14 +197,70 @@ describe("DeliveryQueue batches", () => {
     expect(log).toEqual(["run"]);
   });
 
-  it("runs a batch without a wrapper that returns without running it, then throws", () => {
+  it("removes one registration of a wrapper registered twice", () => {
     const { q } = collecting();
+    const log: string[] = [];
+    const wrapper = logging(log, "a");
+    q.wrap(wrapper);
+    const unwrapSecond = q.wrap(wrapper);
+    unwrapSecond();
+    unwrapSecond();
+    q.batch(() => log.push("run"));
+    expect(log).toEqual(["a (", "run", ") a"]);
+  });
+
+  it("runs a batch once, without a wrapper that returns without running it, and reports the wrapper", () => {
+    const { q, reported } = collecting();
     const log: string[] = [];
     q.wrap(() => {});
     q.wrap(logging(log, "b"));
-    expect(() => q.batch(() => log.push("run"))).toThrow(
-      /returned without running its batch/,
-    );
-    expect(log).toEqual(["b (", "run", ") b"]);
+    q.batch(() => log.push("run"));
+    expect(log).toEqual(["run"]);
+    expect(reported).toEqual([
+      expect.objectContaining({
+        message: "a batch wrapper returned without running its batch",
+      }),
+    ]);
+  });
+
+  it("runs a batch once, without a wrapper that throws before running it, and reports what it threw", () => {
+    const { q, reported } = collecting();
+    const log: string[] = [];
+    const boom = new Error("boom");
+    q.wrap(() => {
+      throw boom;
+    });
+    q.batch(() => log.push("run"));
+    expect(log).toEqual(["run"]);
+    expect(reported).toEqual([boom]);
+  });
+
+  it("runs a batch once when its wrapper runs it again, or after returning, and reports each extra run", () => {
+    const { q, reported } = collecting();
+    const log: string[] = [];
+    let later: (() => void) | undefined;
+    q.wrap((run) => {
+      run();
+      run();
+      later = run;
+    });
+    q.batch(() => log.push("run"));
+    later?.();
+    expect(log).toEqual(["run"]);
+    expect(reported).toHaveLength(2);
+  });
+
+  it("raises what the batch itself throws to its caller, through its wrappers", () => {
+    const { q, reported } = collecting();
+    const log: string[] = [];
+    const boom = new Error("boom");
+    q.wrap(logging(log, "a"));
+    expect(() =>
+      q.batch(() => {
+        throw boom;
+      }),
+    ).toThrow(boom);
+    expect(log).toEqual(["a ("]);
+    expect(reported).toEqual([]);
   });
 });

@@ -78,15 +78,19 @@ export interface MockServerOptions {
 
 const DEFAULT_SCENARIO: MockScenario = {};
 
+// tmux's answer to a line it cannot parse, of which it runs nothing: a brace
+// closed before it opens, or left open (verified on 3.8a).
+const SYNTAX_ERROR = "parse error: syntax error";
+
 // The commands of one line, where tmux's lexer splits them (cmd-parse.y): at
 // each `;` outside quotes, braces and backslash escapes. A command of nothing
-// but spaces is none.
-function commandsOf(line: string): string[] {
+// but spaces is none. Null for a line whose braces do not balance.
+function commandsOf(line: string): string[] | null {
   const commands: string[] = [];
   let start = 0;
   let quote: string | null = null;
   let braces = 0;
-  for (let i = 0; i < line.length; i++) {
+  for (let i = 0; i < line.length && braces >= 0; i++) {
     const ch = line[i];
     if (quote !== null) {
       if (ch === "\\" && quote === '"') i++;
@@ -100,6 +104,7 @@ function commandsOf(line: string): string[] {
       start = i + 1;
     }
   }
+  if (braces !== 0) return null;
   commands.push(line.slice(start));
   return commands.map((command) => command.trim()).filter((c) => c !== "");
 }
@@ -272,12 +277,17 @@ export class MockTmuxServer implements TmuxTransport {
     }
 
     // A sentinel line names no command, so it gets tmux's answer to every
-    // such line, its parse error; the scenario answers the commands, each
-    // in its own block, and tmux runs none of a line after one that fails.
-    if (line.startsWith(SENTINEL_PREFIX)) {
-      this.enqueueBlock({ kind: "error", output: [unknownCommandReply(line)] });
+    // such line, its parse error, as does a line tmux cannot parse; the
+    // scenario answers the commands, each in its own block, and tmux runs
+    // none of a line after one that fails.
+    // The line's commands, or the parse error tmux answers it with.
+    const parsed = line.startsWith(SENTINEL_PREFIX)
+      ? unknownCommandReply(line)
+      : (commandsOf(line) ?? SYNTAX_ERROR);
+    if (typeof parsed === "string") {
+      this.enqueueBlock({ kind: "error", output: [parsed] });
     } else {
-      for (const command of commandsOf(line)) {
+      for (const command of parsed) {
         const reply = this.commandReply(command);
         this.enqueueBlock(reply);
         if (reply.kind === "error") break;

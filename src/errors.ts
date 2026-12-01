@@ -235,10 +235,10 @@ export class TmuxProtocolError extends Error {
 }
 
 /**
- * `execute()` refused a command it cannot send as one line; the message says
- * why (see `commandLineFault`). A newline makes tmux read two lines, an empty
- * line detaches the client, and a NUL makes tmux run only what precedes it
- * and reply success. Nothing was sent.
+ * `execute()` or `request()` refused a command it cannot send as one line;
+ * the message says why (see `commandLineFault`). A newline makes tmux read
+ * two lines, an empty line detaches the client, and a NUL makes tmux run only
+ * what precedes it and reply success. Nothing was sent.
  */
 export class TmuxInvalidCommandError extends Error {
   readonly command: string;
@@ -341,3 +341,15 @@ export const isAlreadyUnsubscribed = (err: unknown): boolean =>
 /** A rejection or a throw as an Error: itself when it is one. */
 export const asError = (value: unknown): Error =>
   value instanceof Error ? value : new Error(String(value));
+
+/**
+ * Throw what each of several calls threw, once all have run: the one error
+ * itself, or every one of them, in order, as an AggregateError with
+ * `message`. Returns when `errors` is empty.
+ */
+// [LAW:one-source-of-truth] The one way a run of calls that each may throw
+//   raises what they threw.
+export function throwAll(errors: readonly unknown[], message: string): void {
+  if (errors.length === 0) return;
+  throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
+}

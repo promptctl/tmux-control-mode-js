@@ -7,15 +7,18 @@ import { describe, expect, it, vi } from "vitest";
 import { TmuxClient, type LineOutcome } from "../../src/client.js";
 import {
   TmuxCommandError,
+  TmuxInvalidCommandError,
   TransportClosedError,
   TransportSendError,
 } from "../../src/errors.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import {
+  displayMessageFormat,
   displayMessageServerPid,
   displayMessageVersion,
+  type CommandSequence,
 } from "../../src/protocol/encoder.js";
-import type { SendResult, TmuxTransport } from "../../src/transport/types.js";
+import { createFakeTransport } from "../helpers/fake-transport.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { block, lineNumberOf, sentinelBlock } from "./_helpers/wire.js";
 
@@ -27,37 +30,6 @@ const renamed = (name: string) => `%window-renamed @1 ${name}\n`;
 const reported = (name: string) =>
   `%subscription-changed ${name} - - - - : value\n`;
 
-interface FakeTransport extends TmuxTransport {
-  // What the client wrote, one entry per command line.
-  readonly sent: string[];
-  // What the next send returns, or throws.
-  next: (() => SendResult) | undefined;
-  feed(chunk: string): void;
-  triggerClose(reason?: string): void;
-}
-
-function createFakeTransport(): FakeTransport {
-  const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
-  const t: FakeTransport = {
-    sent: [],
-    next: undefined,
-    send(command: string) {
-      const next = t.next;
-      t.next = undefined;
-      if (next !== undefined) return next();
-      t.sent.push(command);
-      return { ok: true } as const;
-    },
-    onData: (cb) => void dataCallbacks.push(cb),
-    onClose: (cb) => void closeCallbacks.push(cb),
-    close: () => {},
-    feed: (chunk) => dataCallbacks.forEach((cb) => cb(chunk)),
-    triggerClose: (reason) => closeCallbacks.forEach((cb) => cb(reason)),
-  };
-  return t;
-}
-
 // A ready client whose listeners log what they hear, in the order heard.
 function ready() {
   const t = createFakeTransport();
@@ -68,14 +40,11 @@ function ready() {
   client.on("subscription-changed", (ev) => heard.push(`report ${ev.name}`));
   const outcomes: LineOutcome[] = [];
   // A request whose outcome is logged where it is heard.
-  const request = (...commands: [string, ...string[]]) =>
-    client.request(
-      commands as unknown as Parameters<TmuxClient["request"]>[0],
-      (outcome) => {
-        outcomes.push(outcome);
-        heard.push(outcome.kind);
-      },
-    );
+  const request = (...commands: CommandSequence) =>
+    client.request(commands, (outcome) => {
+      outcomes.push(outcome);
+      heard.push(outcome.kind);
+    });
   const sentLine = () => {
     const line = t.sent.at(-1);
     if (line === undefined) throw new Error("nothing was sent");
@@ -179,6 +148,52 @@ describe("TmuxClient.request — a line's answer, where tmux wrote it", () => {
     });
   });
 
+  it("settles a line it cannot send as one line as unsent, and sends nothing, as execute() refuses it", async () => {
+    const { t, client, outcomes, request } = ready();
+    const sent = t.sent.length;
+    request(VERSION, displayMessageFormat("a\0b"));
+    expect(outcomes).toEqual([
+      { kind: "unsent", error: expect.any(TmuxInvalidCommandError) },
+    ]);
+    await expect(client.execute("display-message -p a\0b")).rejects.toThrow(
+      TmuxInvalidCommandError,
+    );
+    expect(t.sent).toHaveLength(sent);
+  });
+
+  it("hears a line a synchronous transport answered and then refused, or threw on, once, as answered, and reports the refusal", () => {
+    const { t, outcomes, request } = ready();
+    const reported: (() => void)[] = [];
+    vi.stubGlobal("queueMicrotask", (fn: () => void) => reported.push(fn));
+    try {
+      const boom = new Error("boom");
+      t.next = (written) => {
+        t.feed(
+          block(1, "end", ["3.8"]) + sentinelBlock(2, lineNumberOf(written)),
+        );
+        throw boom;
+      };
+      request(VERSION);
+      t.next = (written) => {
+        t.feed(
+          block(3, "end", ["3.8"]) + sentinelBlock(4, lineNumberOf(written)),
+        );
+        return { ok: false, reason: "write failed", closing: false };
+      };
+      request(VERSION);
+
+      expect(outcomes).toEqual([
+        expect.objectContaining({ kind: "answered" }),
+        expect.objectContaining({ kind: "answered" }),
+      ]);
+      expect(reported).toHaveLength(2);
+      expect(() => reported[0]?.()).toThrow(boom);
+      expect(() => reported[1]?.()).toThrow(TransportSendError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("cuts off each line the connection's end left unanswered, once, and leaves one it answered", () => {
     const { t, outcomes, request } = ready();
     request(VERSION);
@@ -250,18 +265,12 @@ describe("TmuxClient.request — a line's answer, where tmux wrote it", () => {
 });
 
 describe("TmuxClient.wrapBatches", () => {
-  it("hears every message of one read inside one outermost call of each wrapper, and stops once removed", () => {
+  it("hears every message of one read inside one call of each wrapper, and stops once removed", () => {
     const { t, client, heard } = ready();
     let reads = 0;
-    let depth = 0;
     const unwrap = client.wrapBatches((run) => {
-      if (depth === 0) reads += 1;
-      depth += 1;
-      try {
-        run();
-      } finally {
-        depth -= 1;
-      }
+      reads += 1;
+      run();
     });
     const readOf: number[] = [];
     client.on("window-renamed", () => readOf.push(reads));
@@ -269,6 +278,7 @@ describe("TmuxClient.wrapBatches", () => {
     t.feed(renamed("a") + renamed("b"));
     t.feed(renamed("c"));
     expect(readOf).toEqual([1, 1, 2]);
+    expect(reads).toBe(2);
 
     unwrap();
     t.feed(renamed("d"));

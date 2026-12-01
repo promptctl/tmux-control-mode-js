@@ -11,9 +11,10 @@ All notable changes to this project are documented here. Format follows
 - `./mock`: `MockTmuxServer` answers each command of a line with its own
   block, as tmux does, and runs none of the line after the first that fails.
   It splits a line where tmux does, at each `;` outside quotes, braces and
-  backslash escapes. `respond` receives one command, and `sentCommands` lists
-  the commands it ran, not the lines. A scenario that answered a whole line
-  such as `a ; b` answers `a` and `b` instead.
+  backslash escapes, and answers a line whose braces do not balance with
+  tmux's parse error, running none of it. `respond` receives one command, and
+  `sentCommands` lists the commands it ran, not the lines. A scenario that
+  answered a whole line such as `a ; b` answers `a` and `b` instead.
 
 ### Added
 
@@ -23,14 +24,16 @@ All notable changes to this project are documented here. Format follows
   connection's end. It hears it where tmux wrote it, at the last command's
   reply or the first failure, after all tmux wrote before that reply and
   before all it wrote after. `execute` still settles at the line's end,
-  which tmux can write later, after other output.
+  which tmux can write later, after other output. A line `execute` would
+  refuse, such as one holding a NUL, is never sent.
 - Every command encoder returns a `TmuxCommand`, a string tmux answers with
   one reply; a `CommandSequence` is a non-empty list of them. A
   `TmuxCommand` is still a string, so `execute` takes one as before.
 - `TmuxClient.wrapBatches(wrap)` runs all that one read of tmux's output
   delivers inside `wrap` (a `BatchWrapper`), such as a MobX action, until
   the returned function is called. Each message is still heard before the
-  next is handled.
+  next is handled. A wrapper that throws, or does not run its batch exactly
+  once, is reported as a throwing listener is, and the batch runs once.
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
   reason needs to fit its close frame, for a host that closes its own sockets
   beside the bridge's.

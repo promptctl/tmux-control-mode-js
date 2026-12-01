@@ -2,9 +2,8 @@
 // Command string builders for tmux control mode.
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 //
-// [LAW:one-source-of-truth] All command string construction lives here.
 // Every command function returns a TmuxCommand — no trailing newline.
-// The transport layer (TmuxClient.execute) adds the newline.
+// TmuxClient adds the newline, and the sentinel line after it.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
 import { escapeFreeTextField } from "./free-text.js";
@@ -196,7 +195,7 @@ export function capturePane(paneId: number): TmuxCommand {
 // [LAW:one-source-of-truth] tmux reads a command line up to its first newline
 // or NUL. It takes what follows a newline as a second command, and drops what
 // follows a NUL while replying success: `-e 'A=x<NUL>y' -- cmd` opens the
-// window without cmd (verified on 3.7b and 3.8). execute() refuses a line
+// window without cmd (verified on 3.7b and 3.8). TmuxClient refuses a line
 // holding either; `tmuxEscape` carries a newline inside an argument, and no
 // quoting carries a NUL, so the per-field refusal below names only that.
 const COMMAND_LINE_TERMINATOR = /[\n\0]/;
@@ -229,12 +228,26 @@ export function unknownCommandReply(name: string): string {
  */
 export type CommandSequence = readonly [TmuxCommand, ...TmuxCommand[]];
 
+/**
+ * `commands` as a CommandSequence.
+ * @throws RangeError when there are none: an empty line is the detach byte.
+ */
+// [LAW:parse-dont-validate] The one way a list of commands becomes a
+//   CommandSequence.
+export function sequenceOf(commands: readonly TmuxCommand[]): CommandSequence {
+  const [first, ...rest] = commands;
+  if (first === undefined) {
+    throw new RangeError("a command sequence holds at least one command");
+  }
+  return [first, ...rest];
+}
+
 /** The one command line `commands` are written as. */
 export function commandSequence(commands: CommandSequence): string {
   return commands.join(" ; ");
 }
 
-/** What execute() writes for `command`: the line, then its sentinel line. */
+/** What TmuxClient writes for `command`: the line, then its sentinel line. */
 export function commandLine(command: string, lineNumber: number): string {
   return `${command}\n${SENTINEL_PREFIX}${lineNumber}\n`;
 }
@@ -251,7 +264,7 @@ export function sentinelLineNumber(output: readonly string[]): number | null {
 }
 
 /**
- * Why execute() must not send `command`, or `null` when it may. A newline
+ * Why TmuxClient must not send `command`, or `null` when it may. A newline
  * makes tmux read two lines; a NUL ends the line early; an empty line
  * detaches the control client (SPEC §4.1).
  */

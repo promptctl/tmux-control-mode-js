@@ -86,7 +86,7 @@ export class Reconciler implements FeedHub {
   private scheduled = false;
 
   constructor(
-    private readonly client: TmuxClient,
+    private readonly client: Pick<TmuxClient, "request">,
     private readonly order: StreamOrder,
     private readonly seam: Seam,
     private readonly registry: Registry,

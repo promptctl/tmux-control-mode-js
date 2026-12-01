@@ -204,6 +204,9 @@ autorun(() => {
 - **One moment at a time.** The model applies what tmux sends in the order
   tmux sent it, and all that one read of tmux's output brings in one action,
   so a reaction never sees a window's new offset with its pane's old size.
+  The answers to the reads it sends together are applied together, and what
+  tmux wrote between them waits for the last, so a listener on
+  `server.client` can hear an event before the model applies it.
 - **The watcher is a client.** `watchServer` attaches as `watchServerArgs`
   does ([Watching a whole server](#watching-a-whole-server)). `ownSession` is
   the session it is attached to, and `clients` leaves it out.
