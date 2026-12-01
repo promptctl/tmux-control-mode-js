@@ -14,6 +14,11 @@
 //   step entered from inside a delivery commits its own transition and queues
 //   its notifications behind the ones still waiting, so every listener hears
 //   transitions in the order they were committed.
+//
+// Deliveries also run in batches, each inside whatever wrappers a consumer
+// registered: a connector makes one batch of each entry point that can bring
+// many steps (a transport's chunk), and every drain entered outside one is
+// its own.
 
 /** How an awaited promise ended. */
 export type Outcome<T> =
@@ -25,6 +30,13 @@ export type Outcome<T> =
  *  delivered everything the step committed. */
 export type ReportError = (error: unknown) => void;
 
+/**
+ * Runs a batch of deliveries with what a consumer needs around them, a
+ * MobX action say: it calls `run` exactly once, before it returns. `run`
+ * never throws.
+ */
+export type BatchWrapper = (run: () => void) => void;
+
 // The host's uncaught-error channel, as DOM event dispatch reports a
 // listener's exception: the error surfaces on its own turn (Node's
 // 'uncaughtException', a browser's 'error' event) and never reaches the entry
@@ -34,6 +46,62 @@ const reportToHost: ReportError = (error) => {
     throw error;
   });
 };
+
+// [LAW:no-silent-failure] `error`, reported. A reporter that throws is itself
+//   a fault, added to `faults` for `raise` once everything is reported.
+function reported(
+  reportError: ReportError,
+  error: unknown,
+  faults: unknown[] | undefined,
+): unknown[] | undefined {
+  try {
+    reportError(error);
+    return faults;
+  } catch (fault) {
+    return [...(faults ?? []), fault];
+  }
+}
+
+function raise(faults: unknown[] | undefined): void {
+  if (faults === undefined) return;
+  throw faults.length === 1
+    ? faults[0]
+    : new AggregateError(faults, "DeliveryQueue reporter threw");
+}
+
+function captured<A>(run: (arg: A) => void, arg: A): Outcome<void> {
+  try {
+    run(arg);
+    return { ok: true, value: undefined };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+// [LAW:no-defensive-null-guards] exception: a wrapper is consumer code, a
+//   trust boundary. What it throws, and a run it skips or repeats, is
+//   reported as a throwing delivery is, and its batch runs exactly once
+//   whatever it does: a skipped run runs once the wrapper returns.
+function wrapped(
+  wrapper: BatchWrapper,
+  run: () => Outcome<void>,
+  report: (error: unknown) => void,
+): Outcome<void> {
+  let outcome: Outcome<void> | undefined;
+  let threw = false;
+  try {
+    wrapper(() => {
+      if (outcome === undefined) outcome = run();
+      else report(new Error("a batch wrapper ran its batch twice"));
+    });
+  } catch (error) {
+    threw = true;
+    report(error);
+  }
+  if (outcome !== undefined) return outcome;
+  if (!threw) report(new Error("a batch wrapper did not run its batch"));
+  return run();
+}
 
 /** Runs connector transitions as run-to-completion steps and delivers what
  *  they post to consumer code once the outermost step has committed. */
@@ -45,6 +113,9 @@ export class DeliveryQueue {
   private tail = 0;
   private depth = 0;
   private draining = false;
+  // Each registration its own entry, the first registered outermost.
+  private readonly wrappers: { readonly wrapper: BatchWrapper }[] = [];
+  private batching = false;
 
   // [LAW:no-silent-failure] A delivery that throws is reported, and costs
   //   the deliveries after it nothing.
@@ -84,6 +155,50 @@ export class DeliveryQueue {
     return this.step(settler, outcome);
   }
 
+  /**
+   * Run each batch inside `wrapper` until the returned function is called,
+   * which removes this registration alone. Wrappers registered earlier run
+   * outside it.
+   */
+  wrapBatches(wrapper: BatchWrapper): () => void {
+    const registration = { wrapper };
+    this.wrappers.push(registration);
+    return () => {
+      const at = this.wrappers.indexOf(registration);
+      if (at !== -1) this.wrappers.splice(at, 1);
+    };
+  }
+
+  /** Run `run(arg)` as one batch: once, inside every wrapper registered as it
+   *  starts. A batch entered while one runs is part of it. What `run` throws
+   *  propagates once the wrappers have returned. */
+  batch(run: () => void): void;
+  batch<A>(run: (arg: A) => void, arg: A): void;
+  batch<A>(run: (arg?: A) => void, arg?: A): void {
+    if (this.batching) {
+      run(arg);
+      return;
+    }
+    this.batching = true;
+    let faults: unknown[] | undefined;
+    let outcome: Outcome<void>;
+    try {
+      const report = (error: unknown): void => {
+        faults = reported(this.reportError, error, faults);
+      };
+      outcome = this.wrappers.reduceRight<() => Outcome<void>>(
+        (inner, { wrapper }) =>
+          () =>
+            wrapped(wrapper, inner, report),
+        () => captured(run, arg),
+      )();
+    } finally {
+      this.batching = false;
+    }
+    raise(faults);
+    if (!outcome.ok) throw outcome.error;
+  }
+
   /** Queue `deliver(arg)`, a call into consumer code, for delivery after the
    *  current step. */
   post<A>(deliver: (arg: A) => void, arg: A): void {
@@ -98,7 +213,11 @@ export class DeliveryQueue {
   private drainOuter(): void {
     // A nested step leaves its posts to the outermost; a step entered from a
     // delivery leaves them to the drain already running.
-    if (this.depth > 0 || this.draining) return;
+    if (this.depth > 0 || this.draining || this.head === this.tail) return;
+    this.batch(this.drain);
+  }
+
+  private readonly drain = (): void => {
     this.draining = true;
     // A reporter that throws is itself a fault, raised once every delivery
     // the step committed has run.
@@ -113,11 +232,7 @@ export class DeliveryQueue {
       try {
         deliver(arg);
       } catch (error) {
-        try {
-          this.reportError(error);
-        } catch (fault) {
-          (reporterFaults ??= []).push(fault);
-        }
+        reporterFaults = reported(this.reportError, error, reporterFaults);
       }
       // Caught up: rewind, so a drain kept busy by the steps its deliveries
       // enter reuses its slots rather than growing the array.
@@ -127,10 +242,6 @@ export class DeliveryQueue {
       }
     }
     this.draining = false;
-    if (reporterFaults !== undefined) {
-      throw reporterFaults.length === 1
-        ? reporterFaults[0]
-        : new AggregateError(reporterFaults, "DeliveryQueue reporter threw");
-    }
-  }
+    raise(reporterFaults);
+  };
 }

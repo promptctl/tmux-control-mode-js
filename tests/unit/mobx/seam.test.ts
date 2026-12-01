@@ -3,8 +3,9 @@
 // what it refuses — tmux-reactive-51u.s60.
 
 import { describe, expect, it } from "vitest";
-import type { TmuxClient } from "../../../src/client.js";
-import { Seam } from "../../../src/mobx/seam.js";
+import type { LineRequests, TmuxRequest } from "../../../src/command-line.js";
+import { TmuxCommandError } from "../../../src/errors.js";
+import { Seam, type SeamClient } from "../../../src/mobx/seam.js";
 import {
   paneScope,
   windowScope,
@@ -21,17 +22,24 @@ const OK: CommandResponse = {
 
 const SINK: BytesSink = { write: () => {}, end: () => {} };
 
-// The client calls a seam makes, with each core detach counted.
+// The client calls a seam makes, with each core detach counted and each
+// request held until the test answers it.
 function fakeClient() {
   const detached: number[] = [];
+  const sent: TmuxRequest[] = [];
   const client = {
     attachBytesSink:
       (_sink: unknown, options: { scope: { paneId: number } }) => () =>
         void detached.push(options.scope.paneId),
-    subscribeRaw: () => Promise.resolve(OK),
-    unsubscribe: () => Promise.resolve(OK),
+    request: (requests: LineRequests) => void sent.push(...requests),
   };
-  return { client: client as unknown as TmuxClient, detached };
+  // tmux answers every request sent so far, each with its one reply.
+  const answer = () => {
+    for (const request of sent.splice(0)) {
+      request.settle({ kind: "answered", replies: [OK] });
+    }
+  };
+  return { client: client as unknown as SeamClient, detached, sent, answer };
 }
 
 describe("Seam", () => {
@@ -50,15 +58,38 @@ describe("Seam", () => {
     expect(seam.panes).toEqual([]);
   });
 
-  it("records a subscription once tmux answers it, until tmux answers its end", async () => {
-    const { client } = fakeClient();
+  it("records a subscription where tmux answers it, until tmux answers its end", async () => {
+    const { client, answer } = fakeClient();
     const seam = new Seam(client);
     const subscribed = seam.subscribeRaw("wt-%4", "%4", "#{pane_width}");
     expect(seam.subscriptions).toEqual([]);
-    await subscribed;
+    answer();
     expect(seam.subscriptions).toEqual([{ name: "wt-%4", ids: [4] }]);
-    await seam.unsubscribe("wt-%4");
+    await expect(subscribed).resolves.toBe(OK);
+
+    const unsubscribed = seam.unsubscribe("wt-%4");
+    answer();
     expect(seam.subscriptions).toEqual([]);
+    await expect(unsubscribed).resolves.toBe(OK);
+  });
+
+  it("records nothing for a subscription tmux refuses, and rejects with tmux's error", async () => {
+    const { client, sent } = fakeClient();
+    const seam = new Seam(client);
+    const subscribed = seam.subscribeRaw("wt-%4", "%4", "#{pane_width}");
+    const error = new TmuxCommandError({ ...OK, output: ["no"] });
+    sent[0]?.settle({ kind: "failed", error });
+    expect(seam.subscriptions).toEqual([]);
+    await expect(subscribed).rejects.toBe(error);
+  });
+
+  it("rejects, sending nothing, a subscription name tmux would read as another", async () => {
+    const { client, sent } = fakeClient();
+    const seam = new Seam(client);
+    await expect(
+      seam.subscribeRaw("a:b", "%4", "#{pane_width}"),
+    ).rejects.toThrow(RangeError);
+    expect(sent).toEqual([]);
   });
 
   it("refuses, before sending anything, a sink or subscription of anything but one pane", () => {

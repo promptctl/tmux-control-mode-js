@@ -3,13 +3,32 @@
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 //
 // [LAW:one-source-of-truth] All command string construction lives here.
-// Every function returns a PLAIN command string — no trailing newline.
-// The transport layer (TmuxClient.execute) adds the newline.
+// Every command builder returns one `TmuxCommand` — no trailing newline.
+// The transport layer (TmuxClient) adds the newline.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
 import type { PaneAction } from "./types.js";
+
+declare const oneCommand: unique symbol;
+
+/**
+ * One tmux command, which tmux answers with one reply block: what every
+ * command builder here returns. It is a string, so it goes wherever a
+ * command string does.
+ */
+// [LAW:types-are-the-program] `TmuxClient.request` counts a line's blocks by
+//   its commands, so it takes only text that is one command: a string holding
+//   `a ; b`, or a command tmux expands into more, would miscount the line.
+export type TmuxCommand = string & { readonly [oneCommand]: true };
+
+/** Commands tmux runs in order, at least one. */
+export type CommandSequence = readonly [TmuxCommand, ...TmuxCommand[]];
+
+function command(text: string): TmuxCommand {
+  return text as TmuxCommand;
+}
 
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
 export interface SplitOptions {
@@ -75,8 +94,8 @@ export function tmuxFormatLiteral(arg: string): string {
   return tmuxEscape(arg.replaceAll("#", "##"));
 }
 
-export function refreshClientSize(width: number, height: number): string {
-  return `refresh-client -C ${width}x${height}`;
+export function refreshClientSize(width: number, height: number): TmuxCommand {
+  return command(`refresh-client -C ${width}x${height}`);
 }
 
 // [LAW:one-source-of-truth] The per-window forms of `refresh-client -C`
@@ -86,12 +105,12 @@ export function refreshClientWindowSize(
   windowId: number,
   width: number,
   height: number,
-): string {
-  return `refresh-client -C @${windowId}:${width}x${height}`;
+): TmuxCommand {
+  return command(`refresh-client -C @${windowId}:${width}x${height}`);
 }
 
-export function refreshClientClearWindowSize(windowId: number): string {
-  return `refresh-client -C @${windowId}:`;
+export function refreshClientClearWindowSize(windowId: number): TmuxCommand {
+  return command(`refresh-client -C @${windowId}:`);
 }
 
 // [LAW:one-source-of-truth] The fixed `-F` record formats behind the public
@@ -143,29 +162,29 @@ export const SESSION_RECORD_FIELDS: readonly string[] = [
   "#{session_attached}",
 ];
 
-function listCommand(command: string, fields: readonly string[]): string {
-  return `${command} -F ${tmuxEscape(recordFormat(fields))}`;
+function listCommand(name: string, fields: readonly string[]): TmuxCommand {
+  return command(`${name} -F ${tmuxEscape(recordFormat(fields))}`);
 }
 
-export function listWindowsCommand(): string {
+export function listWindowsCommand(): TmuxCommand {
   return listCommand("list-windows -a", WINDOW_RECORD_FIELDS);
 }
 
-export function listPanesCommand(): string {
+export function listPanesCommand(): TmuxCommand {
   return listCommand("list-panes -a", PANE_RECORD_FIELDS);
 }
 
-export function listSessionsCommand(): string {
+export function listSessionsCommand(): TmuxCommand {
   return listCommand("list-sessions", SESSION_RECORD_FIELDS);
 }
 
 export function refreshClientPaneAction(
   paneId: number,
   action: PaneAction,
-): string {
+): TmuxCommand {
   // [LAW:single-enforcer] tmux's command parser splits unquoted arguments on
   // ':' and rejects `%N:action`. Quote the entire pane:action token.
-  return `refresh-client -A ${tmuxEscape(`%${paneId}:${action}`)}`;
+  return command(`refresh-client -A ${tmuxEscape(`%${paneId}:${action}`)}`);
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
@@ -173,8 +192,8 @@ export function refreshClientPaneAction(
 // (colour/attrs), not just plain text. -J: join soft-wrapped lines back into
 // one logical line. -S -: start from the beginning of history, not just the
 // visible screen.
-export function capturePane(paneId: number): string {
-  return `capture-pane -p -e -J -S - -t ${tmuxEscape(`%${paneId}`)}`;
+export function capturePane(paneId: number): TmuxCommand {
+  return command(`capture-pane -p -e -J -S - -t ${tmuxEscape(`%${paneId}`)}`);
 }
 
 // [LAW:one-source-of-truth] tmux reads a command line up to its first newline
@@ -320,20 +339,24 @@ function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
 export function newWindow(
   placement: NewWindowPlacement,
   paneProcess: PaneProcess,
-): string {
-  return newWindowIn(placement) + paneProcessArgs(paneProcess);
+): TmuxCommand {
+  return command(newWindowIn(placement) + paneProcessArgs(paneProcess));
 }
 
 // -E (tmux 3.8) makes the window's pane with no process in it.
-export function newEmptyWindow(placement: NewWindowPlacement): string {
-  return `${newWindowIn(placement)} -E`;
+export function newEmptyWindow(placement: NewWindowPlacement): TmuxCommand {
+  return command(`${newWindowIn(placement)} -E`);
 }
 
 // [LAW:one-source-of-truth] respawn-pane wire format lives here only. No -k:
 // a pane whose process is alive is refused by tmux, not killed.
-export function respawnPane(paneId: number, paneProcess: PaneProcess): string {
-  return (
-    `respawn-pane -t ${tmuxEscape(`%${paneId}`)}` + paneProcessArgs(paneProcess)
+export function respawnPane(
+  paneId: number,
+  paneProcess: PaneProcess,
+): TmuxCommand {
+  return command(
+    `respawn-pane -t ${tmuxEscape(`%${paneId}`)}` +
+      paneProcessArgs(paneProcess),
   );
 }
 
@@ -359,12 +382,14 @@ export function refreshClientSubscribe(
   name: string,
   what: string,
   format: string,
-): string {
-  return `refresh-client -B ${subscriptionName(name)}:${tmuxEscape(what)}:${tmuxEscape(format)}`;
+): TmuxCommand {
+  return command(
+    `refresh-client -B ${subscriptionName(name)}:${tmuxEscape(what)}:${tmuxEscape(format)}`,
+  );
 }
 
-export function refreshClientUnsubscribe(name: string): string {
-  return `refresh-client -B ${subscriptionName(name)}`;
+export function refreshClientUnsubscribe(name: string): TmuxCommand {
+  return command(`refresh-client -B ${subscriptionName(name)}`);
 }
 
 const utf8Encoder = new TextEncoder();
@@ -376,42 +401,48 @@ const utf8Encoder = new TextEncoder();
 // Returns null for empty input — no valid wire form exists for zero keys.
 // [LAW:types-are-the-program] string | null carries the command/no-command
 // variability; callers handle the null case by structure.
-export function sendKeyBytes(target: string, bytes: Uint8Array): string | null {
+export function sendKeyBytes(
+  target: string,
+  bytes: Uint8Array,
+): TmuxCommand | null {
   if (bytes.length === 0) return null;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
-  return `send-keys -H -t ${tmuxEscape(target)} ${hex.join(" ")}`;
+  return command(`send-keys -H -t ${tmuxEscape(target)} ${hex.join(" ")}`);
 }
 
 // Text keys are their UTF-8 bytes.
-export function sendKeys(target: string, keys: string): string | null {
+export function sendKeys(target: string, keys: string): TmuxCommand | null {
   return sendKeyBytes(target, utf8Encoder.encode(keys));
 }
 
 // [LAW:one-source-of-truth] split-window wire format lives here only.
-export function splitWindow(options: SplitOptions = {}): string {
+export function splitWindow(options: SplitOptions = {}): TmuxCommand {
   const dirFlag = options.vertical === true ? "-v" : "-h";
   const targetPart =
     options.target !== undefined ? ` -t ${tmuxEscape(options.target)}` : "";
-  return `split-window ${dirFlag}${targetPart}`;
+  return command(`split-window ${dirFlag}${targetPart}`);
 }
 
 // [LAW:one-source-of-truth] refresh-client -f wire format lives here only.
-export function refreshClientSetFlags(flags: readonly string[]): string {
-  return `refresh-client -f ${tmuxEscape(flags.join(","))}`;
+export function refreshClientSetFlags(flags: readonly string[]): TmuxCommand {
+  return command(`refresh-client -f ${tmuxEscape(flags.join(","))}`);
 }
 
-export function refreshClientClearFlags(flags: readonly string[]): string {
+export function refreshClientClearFlags(flags: readonly string[]): TmuxCommand {
   return refreshClientSetFlags(flags.map((f) => `!${f}`));
 }
 
 // [LAW:one-source-of-truth] refresh-client -r wire format lives here only.
-export function refreshClientReport(paneId: number, report: string): string {
-  return `refresh-client -r ${tmuxEscape(`%${paneId}:${report}`)}`;
+export function refreshClientReport(
+  paneId: number,
+  report: string,
+): TmuxCommand {
+  return command(`refresh-client -r ${tmuxEscape(`%${paneId}:${report}`)}`);
 }
 
 // [LAW:one-source-of-truth] refresh-client -l wire format lives here only.
-export function refreshClientQueryClipboard(): string {
-  return `refresh-client -l`;
+export function refreshClientQueryClipboard(): TmuxCommand {
+  return command(`refresh-client -l`);
 }
 
 // [LAW:one-source-of-truth] The version-probe wire format lives here only.
@@ -419,14 +450,14 @@ export function refreshClientQueryClipboard(): string {
 // tmux 3.2 source, format.c — our load-bearing floor), so this probe resolves
 // across the entire supported range. In control mode the reply is a single
 // %output line carrying the version string (e.g. `3.5a`).
-export function displayMessageVersion(): string {
+export function displayMessageVersion(): TmuxCommand {
   return displayMessageFormat("#{version}");
 }
 
 // [LAW:one-source-of-truth] The server-pid probe wire format lives here only;
 // its reply grammar lives in commands/index.ts (serverPid). `#{pid}` is the
 // server's own pid.
-export function displayMessageServerPid(): string {
+export function displayMessageServerPid(): TmuxCommand {
   return displayMessageFormat("#{pid}");
 }
 
@@ -437,7 +468,7 @@ export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
   escapeFreeTextField("#{pane_current_path}"),
 ];
 
-export function displayMessagePaneCwd(paneId: number): string {
+export function displayMessagePaneCwd(paneId: number): TmuxCommand {
   return displayMessageFormat(
     recordFormat(PANE_CWD_REPLY_FIELDS),
     `%${paneId}`,
@@ -447,16 +478,19 @@ export function displayMessagePaneCwd(paneId: number): string {
 // [LAW:one-source-of-truth] A one-off read of a format, expanded for
 // `target` or the client's own current pane, is built here only: the value
 // a subscription with that format reports, read once.
-export function displayMessageFormat(format: string, target?: string): string {
+export function displayMessageFormat(
+  format: string,
+  target?: string,
+): TmuxCommand {
   const at = target === undefined ? "" : ` -t ${tmuxEscape(target)}`;
-  return `display-message -p${at} ${tmuxEscape(format)}`;
+  return command(`display-message -p${at} ${tmuxEscape(format)}`);
 }
 
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
 // its line grammar lives in commands/index.ts (parseOwnClientLine). Name goes
 // last because it is the only field that is not a single space-free token: a
 // control client is `client-<pid>`, a terminal client is its tty path.
-export function displayMessageOwnClient(): string {
+export function displayMessageOwnClient(): TmuxCommand {
   return displayMessageFormat("#{client_pid} #{client_flags} #{client_name}");
 }
 

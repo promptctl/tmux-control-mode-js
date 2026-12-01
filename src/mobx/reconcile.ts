@@ -11,7 +11,8 @@ import {
   runInAction,
   type IComputedValue,
 } from "mobx";
-import type { TmuxConnection } from "../client.js";
+import type { TmuxClient } from "../client.js";
+import type { TmuxRequest } from "../command-line.js";
 import { paneNumber } from "../window-terminal/ids.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
@@ -52,6 +53,20 @@ interface Reconciled {
 
 const NOTHING_HELD: Held = { subscriptions: [], panes: [] };
 
+// A feed's step as one request of the reconcile's line. Its settle writes in
+// an action of its own, which joins the action of the chunk that brought the
+// answer.
+function request(step: Step): TmuxRequest {
+  return {
+    commands: step.commands,
+    settle: (outcome) => {
+      // [LAW:no-silent-failure] A line the model's close cut off has no
+      //   verdict: the close is the model's, which its connection reports.
+      if (outcome.kind !== "cut-off") runInAction(() => step.settle(outcome));
+    },
+  };
+}
+
 function sameFailures(
   a: ReadonlyMap<string, Error>,
   b: ReadonlyMap<string, Error>,
@@ -85,7 +100,7 @@ export class Reconciler implements FeedHub {
   private scheduled = false;
 
   constructor(
-    private readonly client: TmuxConnection,
+    private readonly client: Pick<TmuxClient, "request">,
     private readonly seam: Seam,
     private readonly registry: Registry,
     private readonly lifecycle: { readonly live: boolean },
@@ -155,9 +170,14 @@ export class Reconciler implements FeedHub {
     this.scheduled = false;
     if (!this.live) return;
     runInAction(() => {
-      for (const feed of this.feeds()) {
-        const step = feed.step();
-        if (step !== undefined) this.send(step);
+      // [LAW:one-source-of-truth] Every step goes in one line: tmux writes
+      //   nothing between one line's replies, so their answers are one
+      //   moment of tmux's, and reach the model together.
+      const [first, ...rest] = this.feeds().flatMap(
+        (feed) => feed.step() ?? [],
+      );
+      if (first !== undefined) {
+        this.client.request([request(first), ...rest.map(request)]);
       }
       for (const [key, feed] of this.variables) {
         if (feed.idle) this.variables.delete(key);
@@ -196,22 +216,6 @@ export class Reconciler implements FeedHub {
       const cell = cells.get(screen.paneId);
       if (cell !== undefined) screen.laidOut(cell);
     }
-  }
-
-  private send(step: Step): void {
-    this.client.execute(step.command).then(
-      (reply) =>
-        runInAction(() => step.settle({ ok: true, value: reply.output })),
-      (error: unknown) => {
-        // [LAW:no-silent-failure] A line the model's close cut off has no
-        //   verdict: the close is the model's, which its connection reports.
-        //   The model closes as its connection ends, before any line's
-        //   rejection, so a line refused while it is live, even unsent, is
-        //   that line's failure.
-        if (!this.live) return;
-        runInAction(() => step.settle({ ok: false, error }));
-      },
-    );
   }
 
   private feeds(): readonly Reconciled[] {

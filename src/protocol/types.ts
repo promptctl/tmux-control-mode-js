@@ -406,10 +406,11 @@ export interface CommandResponse {
 }
 
 /**
- * tmux's reply to a command this client did not write (a block whose guards
- * do not carry {@link CONTROL_FLAGS}), one event per command: the command
- * line tmux was started with, a hook a command set off, an `if-shell -b` or
- * `run-shell -b -C`. `TmuxClient` builds it from the whole block, so like
+ * tmux's reply to a command no caller sent, one event per command: a block
+ * whose guards do not carry {@link CONTROL_FLAGS} (the command line tmux was
+ * started with, a hook a command set off, an `if-shell -b` or
+ * `run-shell -b -C`), or one beyond the commands of the `request()` line it
+ * answers, which a command tmux expanded into more wrote. `TmuxClient` builds it from the whole block, so like
  * {@link ProtocolErrorMessage} it is not a `TmuxMessage`.
  *
  * A failed one (`response.success` false) does not by itself end the

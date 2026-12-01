@@ -10,15 +10,24 @@ export type {
   SplitOptions,
   TmuxClientOptions,
 } from "./client.js";
+export type {
+  LineRequests,
+  Replies,
+  RequestOutcome,
+  TmuxRequest,
+} from "./command-line.js";
+export type { CommandSequence, TmuxCommand } from "./protocol/encoder.js";
 export type { ConnectionState } from "./connection-state.js";
 export {
   TmuxCommandError,
   TmuxProtocolError,
+  TmuxUnansweredError,
   TmuxInvalidCommandError,
   TmuxReplyFormatError,
   PaneCwdUnavailableError,
   TransportClosedError,
   TransportSendError,
+  TransportThrewError,
   UnsupportedTmuxVersionError,
   UnrecognizedTmuxVersionError,
   isConnectionGone,
@@ -103,7 +112,7 @@ export {
 
 export { TopologyRouter } from "./topology-router.js";
 export { DeliveryQueue } from "./delivery-queue.js";
-export type { Outcome, ReportError } from "./delivery-queue.js";
+export type { BatchWrapper, Outcome, ReportError } from "./delivery-queue.js";
 
 export { createTextStreamSink } from "./sinks/text-stream.js";
 

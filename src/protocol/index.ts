@@ -61,6 +61,7 @@ export { decodeOctalEscapes, encodeOctalEscapes } from "./decode.js";
 
 export { bytesToLatin1, latin1ToBytes } from "./byte-codec.js";
 
+export type { TmuxCommand, CommandSequence } from "./encoder.js";
 export {
   tmuxEscape,
   sendKeys,

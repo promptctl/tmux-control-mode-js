@@ -15,6 +15,8 @@ import { TmuxCommandError, TransportClosedError } from "../../src/errors.js";
 import { serverScope } from "../../src/pane-output.js";
 import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
 import type { EmitterMessage } from "../../src/emitter.js";
+import type { TmuxRequest } from "../../src/command-line.js";
+import type { TmuxCommand } from "../../src/protocol/encoder.js";
 
 // Collect every emitted event off the wildcard channel.
 function collectEvents(client: TmuxClient): EmitterMessage[] {
@@ -225,4 +227,64 @@ describe("MockTmuxServer drives a real TmuxClient", () => {
       /transport closed/,
     );
   });
+});
+
+// Each split is tmux 3.8a's, for a line of the same shape.
+describe("MockTmuxServer splits a line into commands where tmux does", () => {
+  // A mock that answers each command with its own text.
+  function echoing(respond?: MockScenario["respond"]) {
+    const server = new MockTmuxServer({
+      respond: (command) =>
+        respond?.(command) ?? { kind: "ok", output: [command] },
+    });
+    const client = new TmuxClient(server);
+    server.start();
+    return { server, client };
+  }
+
+  it.each([
+    ["a #comment ; b", ["a"]],
+    ["a#x ; b", ["a#x", "b"]],
+    ["display-message -p 'a;b' ; c", ["display-message -p 'a;b'", "c"]],
+    ['display-message -p "a\\";b" ; c', ['display-message -p "a\\";b"', "c"]],
+    ["display-message -p a\\;b ; c", ["display-message -p a\\;b", "c"]],
+    ["if-shell true { x ; y } ; z", ["if-shell true { x ; y }", "z"]],
+    ["display-message -p a{b ; c", ["display-message -p a{b", "c"]],
+    ["a ;", ["a"]],
+  ])(
+    "answers %j as %j, each command with its own block",
+    async (line, commands) => {
+      const { server, client } = echoing();
+      const response = await client.execute(line);
+      expect(server.sentCommands).toEqual(commands);
+      expect(response.output).toEqual(commands);
+    },
+  );
+
+  it("runs no command after the first that fails, though it lists them", () => {
+    const { server, client } = echoing((command) =>
+      command === "nosuch" ? { kind: "error", output: ["no"] } : undefined,
+    );
+    const outcomes: string[] = [];
+    const request = (text: string): TmuxRequest => ({
+      commands: [text as TmuxCommand],
+      settle: (outcome) => outcomes.push(`${text} ${outcome.kind}`),
+    });
+    client.request([request("a"), request("nosuch"), request("c")]);
+    expect(outcomes).toEqual(["a answered", "nosuch failed", "c not-run"]);
+    expect(server.sentCommands).toEqual(["a", "nosuch", "c"]);
+    // A reply to `c` would be one more than the line holds.
+    expect(client.connectionState.status).toBe("ready");
+  });
+
+  it.each(["display-message -p a }", "if-shell true { a"])(
+    "refuses %j, whose braces do not balance, whole with tmux's syntax error",
+    async (line) => {
+      const { server, client } = echoing();
+      await expect(client.execute(line)).rejects.toThrow(
+        "parse error: syntax error",
+      );
+      expect(server.sentCommands).toEqual([]);
+    },
+  );
 });
