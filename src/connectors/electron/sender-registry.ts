@@ -23,15 +23,14 @@ import type { TmuxClient } from "../../client.js";
 import type { EmitterMessage } from "../../emitter.js";
 import { serverScope } from "../../pane-output.js";
 import type { BridgeConnection, Peer } from "../bridge-connection.js";
+import { livePage, type LivePage } from "./page-life.js";
 import {
   IPC,
-  PAGE_END_EVENTS,
   parseAckMessage,
   parseProxyId,
   type IpcMainEventLike,
   type ProxyId,
   type WebContentsLike,
-  type WebFrameLike,
 } from "./types.js";
 
 /**
@@ -66,15 +65,9 @@ export interface ProxyPeer {
 
 /** A page a WebContents shows, and the proxies on it. */
 interface PageState {
-  /**
-   * The exact listeners registered on the WebContents: `onPageEnd` with
-   * `once` for every PAGE_END_EVENTS entry, `onLoadFailed` with `on` for
-   * `did-fail-load`. Stored so `teardown` can call `wc.removeListener` for
-   * the ones still attached — otherwise a listener stays on a still-alive
-   * emitter and tears down the NEXT page when it fires.
-   */
-  readonly onPageEnd: () => void;
-  readonly onLoadFailed: () => void;
+  /** Stops following the page's end, so a page whose last proxy left while
+   *  it is still shown is not torn down when it later ends. */
+  readonly stopWatching: () => void;
   readonly proxies: Map<ProxyId, ProxyPeer>;
 }
 
@@ -91,46 +84,6 @@ export interface SenderRegistryDeps {
   readonly client: Pick<TmuxClient, "attachBytesSink" | "connectionState">;
 }
 
-/**
- * Whether `frame` hosts the page `wc` shows now.
- *
- * A destroyed WebContents and a crashed renderer show no page, though their
- * `mainFrame` may still name the last host (before Electron 34, reading a
- * crashed one throws), so both are ruled out before `mainFrame` is read.
- * `isCrashed` turns false once a reload commits a new document.
- */
-function showsFrame(wc: WebContentsLike, frame: WebFrameLike): boolean {
-  return (
-    !wc.isDestroyed() &&
-    !wc.isCrashed() &&
-    wc.mainFrame.processId === frame.processId &&
-    wc.mainFrame.routingId === frame.routingId
-  );
-}
-
-/** The frame host that sent `event`. */
-function senderFrame(event: IpcMainEventLike): WebFrameLike {
-  return { processId: event.processId, routingId: event.frameId };
-}
-
-/**
- * Whether `event` was sent by the page its WebContents shows now.
- *
- * [LAW:single-enforcer] The one test every renderer message passes before it
- * touches a page. A page that has ended can still have messages in flight:
- * an invoke the old page queued may land after `did-navigate` tore its page
- * down. When the navigation reused the frame host, Chromium delivers the old
- * document's IPC before the commit that fires `did-navigate`, so it reached
- * the old page; when it swapped hosts, the old host's ids no longer match
- * `mainFrame`. The new document's first IPC arrives after `did-navigate`, so
- * it opens a fresh page. (`WebFrameMain` object identity is no test: before
- * Electron 34 one object follows the frame across host swaps.) Messages from
- * subframes fail too — `wc.send` reaches only the main frame's document.
- */
-function sentByLivePage(event: IpcMainEventLike): boolean {
-  return showsFrame(event.sender, senderFrame(event));
-}
-
 export class SenderRegistry {
   private readonly pages = new Map<WebContentsLike, PageState>();
 
@@ -140,7 +93,7 @@ export class SenderRegistry {
    * The ProxyPeer the page that sent `event` registered as `proxy`.
    *
    * [LAW:types-are-the-program] [LAW:no-silent-failure] Returns `undefined`
-   * when the sending page has ended (see sentByLivePage) — its peers were
+   * when the sending page has ended (see `livePage`) — its peers were
    * released with it — or never registered `proxy`. A proxy registers in its
    * constructor, and Electron delivers a frame's `send` and `invoke` in the
    * order it made them, so a live proxy's invoke always finds its peer.
@@ -148,27 +101,18 @@ export class SenderRegistry {
    * register that opens it, never by whatever a renderer names.
    */
   registered(event: IpcMainEventLike, proxy: ProxyId): ProxyPeer | undefined {
-    if (!sentByLivePage(event)) return undefined;
-    return this.pages.get(event.sender)?.proxies.get(proxy);
+    const live = livePage(event);
+    if (live === undefined) return undefined;
+    return this.pages.get(live.sender)?.proxies.get(proxy);
   }
 
-  private openPage(event: IpcMainEventLike): PageState {
-    const wc = event.sender;
-    const frame = senderFrame(event);
-    // [LAW:single-enforcer] One set of page listeners per page, stored on it
-    // so `teardown` can detach the ones still attached.
-    const onPageEnd = (): void => this.teardown(wc);
-    // A failed main-frame load that commits an error page moves the main
-    // frame to another host (Chromium isolates main-frame error pages); a
-    // subframe's failure leaves the page shown. Comparing hosts asks the
-    // question directly instead of reading `did-fail-load`'s arguments.
-    const onLoadFailed = (): void => {
-      if (!showsFrame(wc, frame)) this.teardown(wc);
+  private openPage(live: LivePage): PageState {
+    const wc = live.sender;
+    const page: PageState = {
+      stopWatching: live.watchEnd(() => this.teardown(wc)),
+      proxies: new Map(),
     };
-    const page: PageState = { onPageEnd, onLoadFailed, proxies: new Map() };
     this.pages.set(wc, page);
-    for (const e of PAGE_END_EVENTS) wc.once(e, onPageEnd);
-    wc.on("did-fail-load", onLoadFailed);
     return page;
   }
 
@@ -184,9 +128,10 @@ export class SenderRegistry {
     // one to answer, and neither has one not sent by the page shown (it has
     // ended, or a subframe sent it) — `wc.send` reaches only the main frame's
     // document.
-    if (proxy === null || !sentByLivePage(event)) return;
-    const wc = event.sender;
-    const page = this.pages.get(wc) ?? this.openPage(event);
+    const live = livePage(event);
+    if (proxy === null || live === undefined) return;
+    const wc = live.sender;
+    const page = this.pages.get(wc) ?? this.openPage(live);
     if (!page.proxies.has(proxy)) {
       page.proxies.set(proxy, this.openPeer(wc, proxy));
     }
@@ -271,15 +216,16 @@ export class SenderRegistry {
    * shown now.
    */
   unregister(event: IpcMainEventLike, rawProxy: unknown): void {
-    if (!sentByLivePage(event)) return;
+    const live = livePage(event);
     const proxy = parseProxyId(rawProxy);
-    if (proxy === null) return;
-    const page = this.pages.get(event.sender);
+    if (live === undefined || proxy === null) return;
+    const wc = live.sender;
+    const page = this.pages.get(wc);
     const state = page?.proxies.get(proxy);
     if (page === undefined || state === undefined) return;
     page.proxies.delete(proxy);
     this.release(state);
-    if (page.proxies.size === 0) this.teardown(event.sender);
+    if (page.proxies.size === 0) this.teardown(wc);
   }
 
   /**
@@ -291,11 +237,7 @@ export class SenderRegistry {
     const page = this.pages.get(wc);
     if (page === undefined) return;
     this.pages.delete(wc);
-    // A page-end listener that fired has already been removed by `once`; the
-    // rest would otherwise fire later against the next page — see
-    // PageState.onPageEnd.
-    for (const e of PAGE_END_EVENTS) wc.removeListener(e, page.onPageEnd);
-    wc.removeListener("did-fail-load", page.onLoadFailed);
+    page.stopWatching();
     for (const state of page.proxies.values()) this.release(state);
   }
 

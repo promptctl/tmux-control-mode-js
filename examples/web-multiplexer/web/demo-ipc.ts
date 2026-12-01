@@ -2,9 +2,16 @@
 // Renderer-side typed accessor for the demo's Electron-only IPC surface.
 //
 // The Electron preload exposes `window.demoIpc` with a fixed allowlist of
-// methods; the WebSocket entry has no equivalent. Any UI that wants to
-// call demoIpc must first guard on availability via `getDemoIpc()` —
-// nullish on the web target.
+// methods; the WebSocket entry has no equivalent. The Electron entry reads it
+// once (`getDemoIpc()`) and hands it to the page's root (./page-root.ts).
+
+import type {
+  ChatMessage,
+  CopilotSuggestResponse,
+} from "../shared/copilot-frame.ts";
+import type { HostConnection } from "../shared/demo-ipc-channels.ts";
+
+export type { HostConnection } from "../shared/demo-ipc-channels.ts";
 
 export interface DemoIpc {
   /**
@@ -14,20 +21,31 @@ export interface DemoIpc {
    */
   listSockets(): Promise<readonly string[]>;
 
-  /** The socket the main process currently has its TmuxClient bound to. */
-  currentSocket(): Promise<string | null>;
+  /**
+   * The main process's tmux connection: the socket it is on, and whether a
+   * client is attached there now or why not.
+   */
+  hostConnection(): Promise<HostConnection>;
+
+  /**
+   * Subscribe to each move of the main process's tmux connection, as main
+   * makes it. Returns a disposer.
+   */
+  onHostConnection(handler: (connection: HostConnection) => void): () => void;
 
   /**
    * Detach from the current socket and re-attach the demo's TmuxClient
-   * to the named one. Resolves once the new bridge is installed. Throws
-   * if the name is empty.
+   * to the named one. Resolves once the new bridge is installed. Rejects,
+   * leaving main disconnected, when the attach fails; rejects with nothing
+   * torn down when the name is not a socket file name, its server is not
+   * alive, or another attach is in flight.
    */
   switchSocket(name: string): Promise<void>;
 
   /**
    * Open the cross-terminal firehose in the main process: `pipe-pane` taps on
    * every pane in every session, bytes streamed back over `onFirehose`. The
-   * Electron analogue of the WebSocket `startFirehose` control frame.
+   * Electron analogue of opening `/firehose-ws`.
    */
   startFirehose(): Promise<void>;
 
@@ -39,6 +57,23 @@ export interface DemoIpc {
    * disposer that removes the listener.
    */
   onFirehose(handler: (paneId: number, data: Uint8Array) => void): () => void;
+
+  /**
+   * Subscribe to the main process ending the taps without being asked: its
+   * tmux connection ended, or a socket switch settled (attached to the new
+   * socket, or failed to). The Electron analogue of the server closing
+   * `/firehose-ws`. Returns a disposer.
+   */
+  onFirehoseEnded(handler: (reason: string) => void): () => void;
+
+  /**
+   * Complete the co-pilot's chat messages in the main process, which holds
+   * the LLM endpoint and key: the Electron analogue of the bridge's
+   * `POST /copilot/suggest`, which a `file://` page has no server to reach.
+   */
+  copilotSuggest(
+    messages: readonly ChatMessage[],
+  ): Promise<CopilotSuggestResponse>;
 }
 
 declare global {

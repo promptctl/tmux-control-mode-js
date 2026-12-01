@@ -48,6 +48,12 @@ import {
 import { activityHistogram } from "../session-recording-engine.ts";
 import type { Timeline } from "../scrollback-engine.ts";
 import {
+  CaptureControls,
+  CaptureStage,
+  Centered,
+  formatTime,
+} from "./CaptureControls.tsx";
+import {
   cursorFrac,
   groupDuration,
   linkablePanes,
@@ -102,7 +108,7 @@ export const SyncScrollView = observer(function SyncScrollView({
   store,
   uiStore,
 }: Props) {
-  const ready = demoStore.connState === "ready";
+  const ready = demoStore.ready;
   const fontSize = Math.min(uiStore.terminalFontSize, GRID_FONT_CEILING);
 
   return (
@@ -116,22 +122,11 @@ export const SyncScrollView = observer(function SyncScrollView({
             one cursor, N linked panes — every pane reconstructed at the same
             recorded instant
           </Text>
-          <PhaseBadge store={store} ready={ready} />
-          <RecordControls store={store} ready={ready} />
-          {store.limitHit && (
-            <Text size="xs" c="orange">
-              recording hit the size cap and auto-stopped
-            </Text>
-          )}
-          {store.seedTruncated && (
-            <Text size="xs" c="orange">
-              only the first panes were seeded (too many open)
-            </Text>
-          )}
+          <CaptureControls capture={store.capture} ready={ready} />
         </Group>
       </Paper>
 
-      {store.phase === "review" && (
+      {store.capture.phase.kind === "review" && (
         <LinkSelector demoStore={demoStore} store={store} />
       )}
 
@@ -154,89 +149,9 @@ export const SyncScrollView = observer(function SyncScrollView({
         />
       </Paper>
 
-      {store.phase === "review" && groupDuration(store.group) > 0 && (
-        <SharedTransportBar store={store} />
-      )}
+      {store.capture.phase.kind === "review" &&
+        groupDuration(store.group) > 0 && <SharedTransportBar store={store} />}
     </Stack>
-  );
-});
-
-// ---------------------------------------------------------------------------
-// Phase badge + record controls (same shape as the .9 time machine)
-// ---------------------------------------------------------------------------
-
-const PhaseBadge = observer(function PhaseBadge({
-  store,
-  ready,
-}: {
-  store: SyncScrollStore;
-  ready: boolean;
-}) {
-  if (!ready)
-    return (
-      <Badge variant="light" color="yellow">
-        bridge connecting
-      </Badge>
-    );
-  if (store.seeding)
-    return (
-      <Badge variant="light" color="grape">
-        capturing scrollback…
-      </Badge>
-    );
-  const map: Record<
-    SyncScrollStore["phase"],
-    { color: string; label: string }
-  > = {
-    idle: { color: "gray", label: "ready to record" },
-    recording: { color: "red", label: "● recording" },
-    review: { color: "green", label: "review" },
-  };
-  const s = map[store.phase];
-  return (
-    <Badge
-      variant={store.phase === "recording" ? "filled" : "light"}
-      color={s.color}
-    >
-      {s.label}
-    </Badge>
-  );
-});
-
-const RecordControls = observer(function RecordControls({
-  store,
-  ready,
-}: {
-  store: SyncScrollStore;
-  ready: boolean;
-}) {
-  if (store.phase === "recording")
-    return (
-      <Group gap="xs">
-        <Button size="xs" color="red" onClick={() => store.stopRecording()}>
-          Stop ⏹
-        </Button>
-        <Badge variant="light" color="gray">
-          {formatTime(store.liveDurationMs)}
-        </Badge>
-      </Group>
-    );
-  return (
-    <Group gap="xs">
-      <Button
-        size="xs"
-        color="red"
-        disabled={!ready || store.seeding}
-        onClick={() => store.startRecording()}
-      >
-        Record ●
-      </Button>
-      {store.phase === "review" && (
-        <Button size="xs" variant="default" onClick={() => store.reset()}>
-          New recording
-        </Button>
-      )}
-    </Group>
   );
 });
 
@@ -316,74 +231,53 @@ const ReviewBody = observer(function ReviewBody({
   ready: boolean;
   fontSize: number;
 }) {
-  if (!ready) return <Centered>Connecting to bridge…</Centered>;
-  if (store.seeding)
-    return <Centered>Capturing every pane's scrollback…</Centered>;
-  if (store.phase === "idle")
-    return (
-      <Centered>
-        Hit <b>&nbsp;Record&nbsp;</b> — every pane is seeded with its
-        scrollback, then the live stream is recorded. In review, one cursor
-        scrubs every linked pane to the same instant.
-      </Centered>
-    );
-  if (store.phase === "recording")
-    return (
-      <Centered>
-        ● Recording {formatTime(store.liveDurationMs)} — produce output in any
-        panes, then hit Stop to scrub them together.
-      </Centered>
-    );
-
-  const timelines = linkedTimelines(store.group);
-  if (timelines.length === 0)
-    return (
-      <Centered>No panes linked — pick some above to synchronize.</Centered>
-    );
-
   return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fill, minmax(420px, 1fr))",
-        gap: 8,
-        alignContent: "start",
+    <CaptureStage
+      capture={store.capture}
+      ready={ready}
+      idle={
+        <>
+          Hit <b>&nbsp;Record&nbsp;</b> — every pane is seeded with its
+          scrollback, then the live stream is recorded. In review, one cursor
+          scrubs every linked pane to the same instant.
+        </>
+      }
+      recording="produce output in any panes, then hit Stop to scrub them together."
+      review={() => {
+        const timelines = linkedTimelines(store.group);
+        if (timelines.length === 0)
+          return (
+            <Centered>
+              No panes linked — pick some above to synchronize.
+            </Centered>
+          );
+
+        return (
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(420px, 1fr))",
+              gap: 8,
+              alignContent: "start",
+            }}
+          >
+            {timelines.map((tl) => (
+              <LinkedPaneCell
+                key={`${tl.paneId}:${tl.snapshot.lines.length}:${tl.durationMs}`}
+                demoStore={demoStore}
+                store={store}
+                timeline={tl}
+                fontSize={fontSize}
+              />
+            ))}
+          </div>
+        );
       }}
-    >
-      {timelines.map((tl) => (
-        <LinkedPaneCell
-          key={`${tl.paneId}:${tl.snapshot.lines.length}:${tl.durationMs}`}
-          demoStore={demoStore}
-          store={store}
-          timeline={tl}
-          fontSize={fontSize}
-        />
-      ))}
-    </div>
+    />
   );
 });
-
-function Centered({ children }: { children: React.ReactNode }) {
-  return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        textAlign: "center",
-        padding: "0 var(--mantine-spacing-md)",
-      }}
-    >
-      <Text c="dimmed" size="sm">
-        {children}
-      </Text>
-    </div>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // One linked pane: header + reconstructed terminal + click-to-seek activity bar
@@ -681,12 +575,3 @@ function ActivityStrip({ histogram }: { histogram: readonly number[] }) {
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
-
-/** `m:ss.t` — minutes:seconds.tenths. */
-function formatTime(ms: number): string {
-  const totalSec = ms / 1000;
-  const min = Math.floor(totalSec / 60);
-  const sec = Math.floor(totalSec % 60);
-  const tenths = Math.floor((ms % 1000) / 100);
-  return `${min}:${sec.toString().padStart(2, "0")}.${tenths}`;
-}

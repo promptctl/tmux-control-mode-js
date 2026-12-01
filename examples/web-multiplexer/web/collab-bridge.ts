@@ -18,7 +18,7 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import { collabSocketUrl } from "../shared/collab-frame.ts";
-import type { MirrorControlFrame } from "../shared/mirror-frame.ts";
+import { parseMirrorControlFrame } from "../shared/mirror-frame.ts";
 
 /**
  * Lifecycle of a collaborative connection. Identical to the mirror viewer's —
@@ -142,20 +142,7 @@ export class CollabBridge {
   }
 
   private handleControl(raw: string): void {
-    let frame: MirrorControlFrame;
-    try {
-      frame = JSON.parse(raw) as MirrorControlFrame;
-    } catch (err) {
-      // [LAW:no-silent-failure] The server only ever sends JSON.stringify'd
-      // frames, so a parse failure is a real protocol break — surface it in the
-      // status (the bridge has no separate error channel) and log the offender.
-      console.warn("[collab] malformed control frame:", raw, err);
-      runInAction(() => {
-        this.status = "error";
-        this.errorMessage = "malformed control frame from bridge";
-      });
-      return;
-    }
+    const frame = parseMirrorControlFrame(raw);
     runInAction(() => {
       if (frame.kind === "size") {
         this.cols = frame.cols;
@@ -167,6 +154,7 @@ export class CollabBridge {
       } else if (frame.kind === "gone") {
         this.status = "gone";
       } else {
+        // The server's `error`, or a frame it sent outside the vocabulary.
         this.status = "error";
         this.errorMessage = frame.message;
       }

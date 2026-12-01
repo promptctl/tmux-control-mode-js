@@ -1,73 +1,116 @@
 // examples/web-multiplexer/web/components/SocketBadge.tsx
-// The header status badge for the connection. Two modes:
+// The header status badges for the connection and the firehose. The
+// connection badge has two modes:
 //
-//   web target:    plain reconnect button (legacy behavior — clicking
-//                  re-dials the WebSocket bridge when state === "closed").
+//   web target:    plain reconnect button (clicking re-dials the WebSocket
+//                  bridge when state === "closed").
 //
-//   electron:      Mantine Menu trigger. Clicking opens a dropdown of
-//                  live tmux sockets read from window.demoIpc; selecting
-//                  one swaps the demo's TmuxClient onto that socket.
+//   electron:      Mantine Menu trigger. The badge shows main's tmux
+//                  connection as main pushes it; clicking opens a dropdown
+//                  of live tmux sockets main lists, and selecting one swaps
+//                  main's TmuxClient onto that socket.
 //
-// Mode is detected at render time via getDemoIpc() — the WebSocket
-// preload doesn't expose demoIpc, so the picker simply isn't reachable
-// there.
+// The mode is who owns the connection, as the page's root says.
 
 import { useEffect, useState } from "react";
 import { observer } from "mobx-react-lite";
-import { Badge, Menu, Tooltip, Text } from "@mantine/core";
+import { Badge, Group, Menu, Tooltip, Text } from "@mantine/core";
 
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { FirehoseStatus } from "../bridge.ts";
 import type { DemoStore } from "../store.ts";
-import { getDemoIpc, type DemoIpc } from "../demo-ipc.ts";
+import type { HostConnection } from "../demo-ipc.ts";
+import type { HostConnectionStore } from "../host-connection-store.ts";
+import type { ConnectionOwner } from "../page-root.ts";
+import { describeError } from "../../shared/describe-error.ts";
 
 interface Props {
   readonly demoStore: DemoStore;
-  readonly connectUrl: string;
 }
 
 export const SocketBadge = observer(function SocketBadge({
   demoStore,
-  connectUrl,
-}: Props) {
-  const ipc = getDemoIpc();
-  // Web target — fall back to the legacy reconnect badge.
-  if (ipc === null) {
-    return <ReconnectBadge demoStore={demoStore} connectUrl={connectUrl} />;
-  }
+  owner,
+}: Props & { readonly owner: ConnectionOwner<HostConnectionStore> }) {
   return (
-    <PickerBadge demoStore={demoStore} connectUrl={connectUrl} ipc={ipc} />
+    <Group gap={6} wrap="nowrap">
+      {owner.kind === "page" ? (
+        <ReconnectBadge demoStore={demoStore} />
+      ) : (
+        <PickerBadge demoStore={demoStore} host={owner.main} />
+      )}
+      <FirehoseBadge demoStore={demoStore} />
+    </Group>
   );
 });
 
-const ReconnectBadge = observer(function ReconnectBadge({
-  demoStore,
-  connectUrl,
-}: Props) {
-  const connState = demoStore.connState;
-  const label =
-    connState === "closed" ? "Click to reconnect" : `Bridge is ${connState}`;
+interface ReconnectView {
+  readonly label: string;
+  readonly tooltip: string;
+  readonly ariaLabel: string;
+  readonly canReconnect: boolean;
+}
+
+/** What the badge says and offers in `state`. [LAW:one-source-of-truth] The
+ *  badge's one reading of the state. */
+function reconnectView(state: ConnectionState): ReconnectView {
+  switch (state.status) {
+    case "connecting":
+    case "ready":
+      return {
+        label: `bridge: ${state.status}`,
+        tooltip: `Bridge is ${state.status}`,
+        ariaLabel: `Bridge status: ${state.status}`,
+        canReconnect: false,
+      };
+    case "reconnecting": {
+      // [LAW:nothing-unseen] Which retry this is, and what ended the last.
+      const why =
+        state.lastError === undefined ? "" : `: ${state.lastError.message}`;
+      return {
+        label: `bridge: reconnecting (attempt ${state.attempt})`,
+        tooltip: `Reconnecting, attempt ${state.attempt}${why}`,
+        ariaLabel: `Bridge status: reconnecting, attempt ${state.attempt}${why}`,
+        canReconnect: false,
+      };
+    }
+    case "closed": {
+      const why =
+        state.reason === "refused"
+          ? `Refused: ${state.error.message}`
+          : `Closed (${state.reason})`;
+      return {
+        label: `bridge: ${state.status}`,
+        tooltip: `${why}. Click to reconnect`,
+        ariaLabel: "Reconnect to the tmux bridge",
+        canReconnect: true,
+      };
+    }
+  }
+}
+
+const ReconnectBadge = observer(function ReconnectBadge({ demoStore }: Props) {
+  const state = demoStore.connectionState;
+  const view = reconnectView(state);
   return (
-    <Tooltip label={label}>
+    <Tooltip label={view.tooltip}>
       <Badge
         component="button"
         type="button"
         color={demoStore.statusColor}
         variant="light"
-        disabled={connState !== "closed"}
-        aria-label={
-          connState === "closed"
-            ? "Reconnect to the tmux bridge"
-            : `Bridge status: ${connState}`
-        }
+        disabled={!view.canReconnect}
+        aria-label={view.ariaLabel}
         style={{
-          cursor: connState === "closed" ? "pointer" : "default",
+          cursor: view.canReconnect ? "pointer" : "default",
           userSelect: "none",
           border: "none",
         }}
-        onClick={() => {
-          if (connState === "closed") demoStore.connect(connectUrl);
-        }}
+        // [LAW:single-enforcer] The bridge's connect() is the gate: it does
+        //   nothing while a connection is live.
+        onClick={() => demoStore.connect()}
       >
-        bridge: {connState}
+        {view.label}
       </Badge>
     </Tooltip>
   );
@@ -75,36 +118,13 @@ const ReconnectBadge = observer(function ReconnectBadge({
 
 const PickerBadge = observer(function PickerBadge({
   demoStore,
-  connectUrl,
-  ipc,
-}: Props & { readonly ipc: DemoIpc }) {
-  const connState = demoStore.connState;
+  host,
+}: Props & { readonly host: HostConnectionStore }) {
+  const ipc = host.ipc;
   const [opened, setOpened] = useState(false);
   const [sockets, setSockets] = useState<readonly string[] | null>(null);
-  const [current, setCurrent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Mount: fetch the current socket once so the badge label is correct
-  // before the user opens the menu. Re-fetched after every swap and
-  // whenever the bridge transitions to "ready" (catches main-side
-  // changes the renderer didn't initiate).
-  useEffect(() => {
-    if (connState !== "ready") return;
-    let cancelled = false;
-    ipc
-      .currentSocket()
-      .then((cur) => {
-        if (!cancelled) setCurrent(cur);
-      })
-      .catch(() => {
-        // Best-effort. The badge falls back to "bridge: <state>" when
-        // current is null.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [connState, ipc]);
 
   // Refresh the LIST whenever the menu opens. Cheap (one IPC + one
   // readdir on the main side); doing it lazily keeps the badge cost
@@ -120,7 +140,7 @@ const PickerBadge = observer(function PickerBadge({
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setError(describeError(err));
       });
     return () => {
       cancelled = true;
@@ -141,25 +161,19 @@ const PickerBadge = observer(function PickerBadge({
       // which fires for transient reconnects too.
       demoStore.clearTopology();
       await ipc.switchSocket(name);
-      demoStore.connect(connectUrl);
-      // Mirror the main-side change locally so the badge re-renders
-      // with the new label before the bridge's "ready" state lands.
-      setCurrent(name);
+      demoStore.connect();
       setOpened(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      // Best-effort recovery: try to reconnect to whatever the main
-      // process is currently bound to (it may already have completed
-      // the swap before throwing).
-      demoStore.connect(connectUrl);
+      setError(describeError(err));
+      // A failed switch leaves main disconnected, and the badge says why;
+      // the page reconnects so a later switch finds it listening.
+      demoStore.connect();
     } finally {
       setBusy(false);
     }
   }
 
-  // The badge itself shows the current socket name — much more
-  // informative than "bridge: ready" once switching is possible.
-  const badgeLabel = current === null ? `bridge: ${connState}` : current;
+  const view = hostView(host.connection, demoStore.connectionState.status);
 
   return (
     <Menu
@@ -171,22 +185,29 @@ const PickerBadge = observer(function PickerBadge({
       closeOnItemClick={false}
     >
       <Menu.Target>
-        <Tooltip label="Switch tmux socket">
+        <Tooltip label={view.detail ?? "Switch tmux socket"}>
           <Badge
             component="button"
             type="button"
-            color={demoStore.statusColor}
+            color={view.detail === null ? demoStore.statusColor : "red"}
             variant="light"
-            aria-label={`Current socket: ${badgeLabel}. Click to switch.`}
+            aria-label={`Current socket: ${view.label}. Click to switch.`}
             style={{ cursor: "pointer", userSelect: "none", border: "none" }}
           >
-            {badgeLabel}
+            {view.label}
           </Badge>
         </Tooltip>
       </Menu.Target>
       <Menu.Dropdown>
         <Menu.Label>Current</Menu.Label>
-        <Menu.Item disabled>{current ?? "(disconnected)"}</Menu.Item>
+        <Menu.Item disabled>{view.label}</Menu.Item>
+        {view.detail !== null && (
+          <Menu.Item disabled>
+            <Text size="xs" c="red">
+              {view.detail}
+            </Text>
+          </Menu.Item>
+        )}
         <Menu.Divider />
         <Menu.Label>Live sockets</Menu.Label>
         {sockets === null && !error && <Menu.Item disabled>Loading…</Menu.Item>}
@@ -220,3 +241,87 @@ const PickerBadge = observer(function PickerBadge({
     </Menu>
   );
 });
+
+interface HostView {
+  readonly label: string;
+  /** Why main has no tmux client attached, or null while it has one. */
+  readonly detail: string | null;
+}
+
+/** What the picker badge says of main's connection. Before main first
+ *  answers, the page's own state is all there is to show. */
+function hostView(
+  host: HostConnection | null,
+  status: ConnectionState["status"],
+): HostView {
+  if (host === null) return { label: `bridge: ${status}`, detail: null };
+  switch (host.kind) {
+    case "connected":
+      return { label: host.socket, detail: null };
+    case "connecting":
+      return { label: `${host.socket} (connecting)`, detail: null };
+    case "disconnected":
+      // [LAW:nothing-unseen] A failed attach or switch shows on the page,
+      //   with main's reason, not only in main's log.
+      return { label: `${host.socket}: disconnected`, detail: host.reason };
+  }
+}
+
+interface FirehoseView {
+  readonly label: string;
+  readonly color: string;
+  readonly tooltip: string;
+}
+
+/** What the firehose badge says of `status`. */
+function firehoseView(status: FirehoseStatus): FirehoseView {
+  switch (status.kind) {
+    case "closed":
+      return {
+        label: "firehose: off",
+        color: "gray",
+        tooltip: "No view is reading the firehose",
+      };
+    case "opening":
+      return {
+        label: "firehose: opening",
+        color: "blue",
+        tooltip: "Waiting for the firehose's transport to open",
+      };
+    case "open":
+      return {
+        label: "firehose: open",
+        color: "green",
+        tooltip: "Tapping every pane in every session",
+      };
+    case "reopening":
+      return {
+        label: `firehose: reopening (attempt ${status.attempt})`,
+        color: "yellow",
+        tooltip: `Ended: ${status.reason}. Reopening in ${status.waitMs / 1000}s`,
+      };
+    case "failed":
+      return {
+        label: "firehose: failed",
+        color: "red",
+        tooltip: `Stopped: ${status.reason}`,
+      };
+  }
+}
+
+/** The firehose's state, as the bridge announces it.
+ *  [LAW:nothing-unseen] A firehose that is reopening or has stopped says so
+ *  here, beside the connection it rides on. */
+function FirehoseBadge({ demoStore }: Props) {
+  const client = demoStore.client;
+  const [status, setStatus] = useState<FirehoseStatus>({ kind: "closed" });
+  useEffect(() => client.onFirehoseStatus(setStatus), [client]);
+  const view = firehoseView(status);
+  return (
+    <Tooltip label={view.tooltip}>
+      <Badge color={view.color} variant="light">
+        {view.label}
+      </Badge>
+    </Tooltip>
+  );
+}

@@ -9,7 +9,7 @@
 // the same shape for every entry; per-direction variation lives here as
 // data (the Presentation record), not as branches in the view.
 
-import type { WireEntry } from "./bridge.ts";
+import type { BridgeRequest, WireEntry } from "./bridge.ts";
 import { prettyBytes, escapeByte } from "./format-bytes.ts";
 import { notificationType, summarizeNotification } from "./event-summary.ts";
 
@@ -57,25 +57,35 @@ export function presentFor(
   };
 }
 
+/**
+ * A call's arguments as one line. [LAW:one-source-of-truth] The timeline row
+ * and the inspector's search read the same text.
+ */
+export function summarizeCall(call: BridgeRequest): string {
+  switch (call.kind) {
+    case "execute":
+      return call.command;
+    case "sendKeys":
+      return `${call.target}  ${escapeForDisplay(call.keys)}`;
+    case "setSize":
+      return `${call.width}x${call.height}`;
+    case "setWindowSize":
+      return `@${call.windowId} ${call.width}x${call.height}`;
+    case "clearWindowSize":
+      return `@${call.windowId}`;
+  }
+}
+
 function describe(
   w: WireEntry,
   paneLabels: Map<number, string>,
 ): Pick<Presentation, "type" | "summary"> {
   if (w.dir === "out") {
-    const msg = w.msg;
+    const call = w.call;
     // [LAW:dataflow-not-control-flow] Every outbound kind labels the same
     // way — `<kind> #<id>` — so the type is derived from the value, not a
-    // per-branch literal. Only the summary carries payload-specific detail;
-    // the payload-less kinds (detach, startFirehose, stopFirehose) have none.
-    // Deriving the label keeps it truthful for any kind added to
-    // ClientToServer later, with no branch to forget.
-    const summary =
-      msg.kind === "execute"
-        ? msg.command
-        : msg.kind === "sendKeys"
-          ? `${msg.target}  ${escapeForDisplay(msg.keys)}`
-          : "";
-    return { type: `${msg.kind} #${msg.id}`, summary };
+    // per-branch literal. Only the summary carries payload-specific detail.
+    return { type: `${call.kind} #${call.id}`, summary: summarizeCall(call) };
   }
   if (w.dir === "in-event" || w.dir === "in-output") {
     return {
@@ -88,7 +98,7 @@ function describe(
     const more =
       w.response.output.length > 1 ? ` …+${w.response.output.length - 1}` : "";
     return {
-      type: `response #${w.id}${w.response.success ? "" : " !err"}`,
+      type: `response #${w.call.id}${w.response.success ? "" : " !err"}`,
       summary: `${head}${more}`,
     };
   }
@@ -103,7 +113,7 @@ export function badgeColor(dir: WireEntry["dir"]): string {
 }
 
 export function renderPayload(w: WireEntry): string {
-  if (w.dir === "out") return JSON.stringify(w.msg, null, 2);
+  if (w.dir === "out") return JSON.stringify(w.call, null, 2);
   if (w.dir === "in-event") return JSON.stringify(w.event, null, 2);
   if (w.dir === "in-output") {
     // Render the bytes as escaped ASCII so the inspector can serve as a
@@ -112,10 +122,7 @@ export function renderPayload(w: WireEntry): string {
     return `paneId=%${paneId}\nbytes=${prettyBytes(data, 96)}\n\n(${data.byteLength} bytes)`;
   }
   if (w.dir === "in-response") {
-    const req =
-      w.request !== null
-        ? JSON.stringify(w.request, null, 2)
-        : "(request evicted from ring)";
+    const req = JSON.stringify(w.call, null, 2);
     return `latency: ${formatMs(w.latencyMs)}\nsuccess: ${w.response.success}\n\n--- request ---\n${req}\n\n--- response ---\n${JSON.stringify(w.response, null, 2)}`;
   }
   return JSON.stringify({ id: w.id, message: w.message }, null, 2);

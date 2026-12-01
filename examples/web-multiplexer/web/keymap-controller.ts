@@ -126,7 +126,11 @@ export class KeymapController {
    * here is what pulls the post-action truth from tmux.
    */
   private dispatchAndRefresh(action: Action): void {
+    // The bridge is the keymap's commander: its `detach` is what this
+    // transport can do (./library-bridge.ts `Detach`).
     dispatchAction(this.client, action);
+    // A detach leaves no session to refresh.
+    if (action.type === "detach") return;
     const sid = this.model.activeSessionId;
     if (sid !== null) void this.refresh.refreshSession(sid);
   }

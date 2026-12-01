@@ -26,6 +26,9 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
+import { now, queryPaneGeometry } from "./recording-capture.ts";
+import { Subscription } from "./subscription.ts";
+import { describeError } from "../shared/describe-error.ts";
 import {
   emulate,
   type AttributionGrid,
@@ -63,23 +66,15 @@ interface PaneBuf {
   trimmed: boolean;
 }
 
-function now(): number {
-  return performance.now();
-}
-
-function parseGeometry(line: string | undefined): GridSize | null {
-  if (line === undefined) return null;
-  const m = /^(\d+);(\d+)/.exec(line.trim());
-  if (m === null) return null;
-  const cols = Number(m[1]);
-  const rows = Number(m[2]);
-  if (cols <= 0 || rows <= 0) return null;
-  return { cols, rows };
-}
-
 export class ByteAttributionStore {
-  /** True while the firehose taps are open (attribution mode is active). */
-  active = false;
+  /** The firehose subscription, held while attribution mode is active. Its
+   *  opening starts the capture clock. */
+  private readonly tap = new Subscription(() => {
+    this.captureStartedAt = now();
+    return this.bridge.onFirehose((paneId, data) =>
+      this.onFirehoseBytes(paneId, data),
+    );
+  });
   /** Which pane the attribution grid reconstructs. */
   selectedPaneId: number | null = null;
   /** When frozen, the grid holds still so cells can be hovered steadily. */
@@ -98,8 +93,6 @@ export class ByteAttributionStore {
   private nextChunkId = 1;
   private dirty = false;
   private readonly ticker: ReturnType<typeof setInterval>;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
     makeAutoObservable<
@@ -113,9 +106,9 @@ export class ByteAttributionStore {
       | "nextChunkId"
       | "dirty"
       | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
+      | "tap"
     >(this, {
+      tap: false,
       bridge: false,
       perPane: false,
       chunkById: false,
@@ -125,45 +118,33 @@ export class ByteAttributionStore {
       nextChunkId: false,
       dirty: false,
       ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
     });
 
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-    // A reconnect drops the previous server's taps; re-open if still active.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state === "ready" && this.active) this.bridge.startFirehose();
-    });
-    this.captureStartedAt = now();
     this.ticker = setInterval(() => this.tick(), REBUILD_INTERVAL_MS);
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+  }
+
+  /** True while attribution mode is active. */
+  get active(): boolean {
+    return this.tap.active;
   }
 
   // -------------------------------------------------------------------------
   // Firehose lifecycle (mode active)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps and start the capture clock. Idempotent. */
+  /** Subscribe to the firehose and start the capture clock. Idempotent. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.captureStartedAt = now();
-    this.bridge.startFirehose();
+    this.tap.open();
   }
 
-  /** Close the firehose taps — idle panes shouldn't pay the pipe-pane cost. */
+  /** Unsubscribe — idle panes shouldn't pay the pipe-pane cost. */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    this.tap.close();
   }
 
   // -------------------------------------------------------------------------
@@ -171,7 +152,6 @@ export class ByteAttributionStore {
   // -------------------------------------------------------------------------
 
   private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (!this.active) return;
     // Own the bytes immutably — the transport may reuse its backing buffer.
     const bytes = data.slice();
     let buf = this.perPane.get(paneId);
@@ -211,25 +191,22 @@ export class ByteAttributionStore {
   /**
    * Query a pane's geometry once so the grid is sized faithfully. Best-effort: a
    * pane that vanishes before the reply keeps the default size.
-   * [LAW:no-silent-failure] a failed query is logged, not silently mis-sized.
+   * [LAW:no-silent-failure] a failed query, or a reply that is not a size, is
+   * logged, not silently mis-sized.
    */
   private requestGeometry(paneId: number): void {
     if (this.geometryRequested.has(paneId)) return;
     this.geometryRequested.add(paneId);
-    void this.bridge
-      .execute(
-        `display-message -p -t %${paneId} '#{pane_width};#{pane_height}'`,
-      )
-      .then((r) => {
-        const geo = parseGeometry(r.output[0]);
-        if (geo !== null) {
-          this.geometry.set(paneId, geo);
-          if (paneId === this.selectedPaneId) this.dirty = true;
-        }
-      })
-      .catch((err: unknown) =>
-        console.warn(`attribution: geometry query for %${paneId} failed`, err),
-      );
+    void queryPaneGeometry(this.bridge, paneId).then(
+      (geo) => {
+        this.geometry.set(paneId, geo);
+        if (paneId === this.selectedPaneId) this.dirty = true;
+      },
+      (err: unknown) =>
+        console.warn(
+          `attribution: the size of %${paneId} is unknown: ${describeError(err)}`,
+        ),
+    );
   }
 
   private refreshPaneList(): void {

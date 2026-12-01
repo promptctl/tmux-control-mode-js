@@ -22,6 +22,7 @@ import {
   attachSession,
   readUntil,
   waitForEvent,
+  waitForState,
   withSecondClient,
   tmux,
 } from "../helpers/integration.js";
@@ -206,17 +207,12 @@ function textOf(received: Map<number, Uint8Array[]>, paneId: number): string {
     .map((d) => Buffer.from(d).toString())
     .join("");
 }
-function waitForState(
+function waitForStatus(
   client: WebSocketTmuxClient,
   target: ConnectionState["status"],
   timeoutMs = 5_000,
-): Promise<ConnectionState["status"]> {
-  return readUntil(
-    () => client.connectionState.status,
-    (status) => status === target,
-    `connection never reached "${target}"`,
-    timeoutMs,
-  );
+): Promise<ConnectionState> {
+  return waitForState(client, (state) => state.status === target, timeoutMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -235,14 +231,14 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
 
   it("handshake: client reaches 'ready' after welcome", async () => {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
     expect(client.connectionState.status).toBe("ready");
     await client.close();
   }, 10_000);
 
   it("execute(list-windows) round-trips through the bridge", async () => {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
 
     const response = await client.execute("list-windows");
     expect(response.success).toBe(true);
@@ -253,7 +249,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
 
   it("%output rides a binary frame and arrives decoded as Uint8Array", async () => {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
 
     // Bytes flow through `attachBytesSink` (server scope = all panes) —
     // the WS client's emitter no longer carries `OutputMessage`.
@@ -286,7 +282,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
 
   it("events (non-pane-output) round-trip through JSON frames", async () => {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
 
     const windowAdds: TmuxMessage[] = [];
     client.on("window-add", (m) => windowAdds.push(m));
@@ -312,7 +308,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
       "display-message -p hook-ran",
     ]);
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
     const unsolicited: CommandResponse[] = [];
     client.on("unsolicited-response", (ev) => unsolicited.push(ev.response));
 
@@ -340,7 +336,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — policy hooks", () => {
       const { client, errors } = createWsBackedClient(fx.url, {
         "x-auth-token": "wrong",
       });
-      await waitForState(client, "closed", 3_000);
+      await waitForStatus(client, "closed", 3_000);
       // The errors list should carry at least one BRIDGE_AUTH_DENIED
       // OR the connection should have been closed without producing
       // any successful call; both are valid observable outcomes.
@@ -393,7 +389,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — policy hooks", () => {
       const { client } = createWsBackedClient(fx.url, {
         "x-auth-token": "secret",
       });
-      await waitForState(client, "ready");
+      await waitForStatus(client, "ready");
       expect(client.connectionState.status).toBe("ready");
       await client.close();
     } finally {
@@ -407,7 +403,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — policy hooks", () => {
     });
     try {
       const { client } = createWsBackedClient(fx.url);
-      await waitForState(client, "ready");
+      await waitForStatus(client, "ready");
       await expect(client.execute("list-windows")).rejects.toMatchObject({
         code: "BRIDGE_COMMAND_DENIED",
       });
@@ -421,7 +417,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — policy hooks", () => {
     const fx = await startFixture("obs");
     try {
       const { client } = createWsBackedClient(fx.url);
-      await waitForState(client, "ready");
+      await waitForStatus(client, "ready");
       await client.execute("list-windows");
 
       const call = fx.observabilityEvents.find((e) => e.kind === "call");
@@ -467,7 +463,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — timeouts + drain", () =>
             .catch((e: unknown) => e);
         },
       });
-      await waitForState(client, "ready");
+      await waitForStatus(client, "ready");
 
       // Begin the drain but don't await it yet — the drain window (the
       // server announced its deadline, the socket is still open) is the
@@ -493,7 +489,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — timeouts + drain", () =>
 
       // Once the server actually closes the socket, the client reaches
       // "closed" and calls reject with the closed reason.
-      await waitForState(client, "closed", 2_000);
+      await waitForStatus(client, "closed", 2_000);
       expect(drainingDeadline).not.toBeNull();
     } finally {
       // fx.shutdown already called
@@ -562,7 +558,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       });
 
       try {
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
         // Baseline: confirm normal call/result round-trips before we
         // break the socket.
         const before = await client.execute("list-windows");
@@ -605,7 +601,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     it("close() settles in-flight call before resolving (M3 over real ws)", async () => {
       const { client } = createWsBackedClient(fx.url);
       try {
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
 
         // Fire a call but immediately close — the only observable answer
         // for the caller must be BRIDGE_CLOSED, not "pending forever".
@@ -644,7 +640,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         heartbeatIntervalMs: 0,
       });
       try {
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
         const first = sockets[0];
         const firstClosed = new Promise<void>((r) => first.once("close", r));
 
@@ -652,7 +648,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         void client.connect();
         await firstClosed;
         expect(client.connectionState.status).not.toBe("closed");
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
 
         expect(sockets.length).toBe(2);
         const response = await client.execute("list-windows");
@@ -684,7 +680,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         await client.close();
         void client.connect();
         await firstClosed;
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
 
         const response = await client.execute("list-windows");
         expect(response.success).toBe(true);
@@ -710,8 +706,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       const a = createWsBackedClient(fx.url);
       const b = createWsBackedClient(fx.url);
       await Promise.all([
-        waitForState(a.client, "ready"),
-        waitForState(b.client, "ready"),
+        waitForStatus(a.client, "ready"),
+        waitForStatus(b.client, "ready"),
       ]);
 
       // A subscribes "qz5-focus".
@@ -759,7 +755,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — bytes sink scope", () =>
 
   it("INT-20: serverScope delivers bytes from two panes over WS bridge", async () => {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
 
     // Open a second window so we have two panes on the server.
     await client.execute("new-window");
@@ -840,7 +836,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — bytes sink scope", () =>
     expect(paneB).toBeDefined();
 
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
 
     const received = new Map<number, Uint8Array[]>();
     const dispose = client.attachBytesSink(
@@ -922,7 +918,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(Number.isInteger(serverPid) && serverPid > 1).toBe(true);
       try {
         const { client, states, errors } = createWsBackedClient(fx.url);
-        await waitForState(client, "ready");
+        await waitForStatus(client, "ready");
 
         // Frozen, tmux never reads the command: it is in flight at the bridge
         // and stays so until the kill. The bridge's `call` event and its
@@ -942,7 +938,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           code: "BRIDGE_CLOSED",
           message: expect.stringContaining("upstream") as string,
         });
-        await waitForState(client, "closed");
+        await waitForStatus(client, "closed");
         expect(states.filter((s) => s.status === "closed")).toEqual([
           { status: "closed", reason: "transport-error" },
         ]);
@@ -1023,7 +1019,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — client size", () => {
 
   async function page(): Promise<WebSocketTmuxClient> {
     const { client } = createWsBackedClient(fx.url);
-    await waitForState(client, "ready");
+    await waitForStatus(client, "ready");
     return client;
   }
 
@@ -1131,7 +1127,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         { cols: 80, rows: 24 },
       ];
       const { client: page } = createWsBackedClient(fx.url);
-      await waitForState(page, "ready");
+      await waitForStatus(page, "ready");
 
       const errors: unknown[] = [];
       const declarers = grids.map(

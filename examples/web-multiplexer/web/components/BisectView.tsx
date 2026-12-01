@@ -28,6 +28,12 @@ import type { AttributionGrid } from "../byte-attribution-engine.ts";
 import type { EscapeEvent } from "../escape-parse-engine.ts";
 import { historyDepth } from "../scrollback-engine.ts";
 import { prettyBytes } from "../format-bytes.ts";
+import {
+  CaptureControls,
+  CaptureStage,
+  Centered,
+  formatTime,
+} from "./CaptureControls.tsx";
 
 const FONT_FAMILY =
   '"JetBrainsMono Nerd Font Mono", "JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace';
@@ -46,7 +52,7 @@ export const BisectView = observer(function BisectView({
   demoStore,
   store,
 }: Props) {
-  const ready = demoStore.connState === "ready";
+  const ready = demoStore.ready;
 
   return (
     <Stack gap="sm" style={{ flex: 1, minHeight: 0 }}>
@@ -60,22 +66,11 @@ export const BisectView = observer(function BisectView({
             judge each reconstructed screen and the offending escape sequence is
             pinned
           </Text>
-          <PhaseBadge store={store} ready={ready} />
-          <RecordControls store={store} ready={ready} />
-          {store.limitHit && (
-            <Text size="xs" c="orange">
-              recording hit the size cap and auto-stopped
-            </Text>
-          )}
-          {store.seedTruncated && (
-            <Text size="xs" c="orange">
-              only the first panes were seeded (too many open)
-            </Text>
-          )}
+          <CaptureControls capture={store.capture} ready={ready} />
         </Group>
       </Paper>
 
-      {store.phase === "review" && <PaneSelector store={store} />}
+      {store.capture.phase.kind === "review" && <PaneSelector store={store} />}
 
       <Group
         align="stretch"
@@ -97,87 +92,11 @@ export const BisectView = observer(function BisectView({
           <ScreenArea store={store} ready={ready} />
         </Paper>
 
-        {store.phase === "review" && store.bisect !== null && (
+        {store.capture.phase.kind === "review" && store.bisect !== null && (
           <SearchPanel store={store} />
         )}
       </Group>
     </Stack>
-  );
-});
-
-// ---------------------------------------------------------------------------
-// Phase badge + record controls (mirrors .9 / .10)
-// ---------------------------------------------------------------------------
-
-const PhaseBadge = observer(function PhaseBadge({
-  store,
-  ready,
-}: {
-  store: BisectStore;
-  ready: boolean;
-}) {
-  if (!ready)
-    return (
-      <Badge variant="light" color="yellow">
-        bridge connecting
-      </Badge>
-    );
-  if (store.seeding)
-    return (
-      <Badge variant="light" color="grape">
-        capturing scrollback…
-      </Badge>
-    );
-  const map: Record<BisectStore["phase"], { color: string; label: string }> = {
-    idle: { color: "gray", label: "ready to record" },
-    recording: { color: "red", label: "● recording" },
-    review: { color: "green", label: "review" },
-  };
-  const s = map[store.phase];
-  return (
-    <Badge
-      variant={store.phase === "recording" ? "filled" : "light"}
-      color={s.color}
-    >
-      {s.label}
-    </Badge>
-  );
-});
-
-const RecordControls = observer(function RecordControls({
-  store,
-  ready,
-}: {
-  store: BisectStore;
-  ready: boolean;
-}) {
-  if (store.phase === "recording")
-    return (
-      <Group gap="xs">
-        <Button size="xs" color="red" onClick={() => store.stopRecording()}>
-          Stop ⏹
-        </Button>
-        <Badge variant="light" color="gray">
-          {formatTime(store.liveDurationMs)}
-        </Badge>
-      </Group>
-    );
-  return (
-    <Group gap="xs">
-      <Button
-        size="xs"
-        color="red"
-        disabled={!ready || store.seeding}
-        onClick={() => store.startRecording()}
-      >
-        Record ●
-      </Button>
-      {store.phase === "review" && (
-        <Button size="xs" variant="default" onClick={() => store.reset()}>
-          New recording
-        </Button>
-      )}
-    </Group>
   );
 });
 
@@ -231,65 +150,42 @@ const ScreenArea = observer(function ScreenArea({
   store: BisectStore;
   ready: boolean;
 }) {
-  if (!ready) return <Centered>Connecting to bridge…</Centered>;
-  if (store.seeding)
-    return <Centered>Capturing every pane&apos;s scrollback…</Centered>;
-  if (store.phase === "idle")
-    return (
-      <Centered>
-        Hit <b>&nbsp;Record&nbsp;</b>, reproduce the bug in a pane, then Stop.
-        The screen was fine at the start and broken at the end — bisect finds
-        the byte in between that broke it.
-      </Centered>
-    );
-  if (store.phase === "recording")
-    return (
-      <Centered>
-        ● Recording {formatTime(store.liveDurationMs)} — reproduce the glitch in
-        any pane, then hit Stop to bisect it.
-      </Centered>
-    );
-
-  const grid = store.displayGrid;
-  if (grid === null || store.bisect === null)
-    return (
-      <Centered>
-        This pane recorded no forward bytes — nothing to bisect. Pick another
-        pane or record some output.
-      </Centered>
-    );
-
   return (
-    <Stack gap="sm" style={{ flex: 1, minHeight: 0 }}>
-      <ScreenGrid grid={grid} />
-      {store.converged ? (
-        <CulpritPanel store={store} />
-      ) : (
-        <VerdictBar store={store} />
-      )}
-    </Stack>
+    <CaptureStage
+      capture={store.capture}
+      ready={ready}
+      idle={
+        <>
+          Hit <b>&nbsp;Record&nbsp;</b>, reproduce the bug in a pane, then Stop.
+          The screen was fine at the start and broken at the end — bisect finds
+          the byte in between that broke it.
+        </>
+      }
+      recording="reproduce the glitch in any pane, then hit Stop to bisect it."
+      review={() => {
+        const grid = store.displayGrid;
+        if (grid === null || store.bisect === null)
+          return (
+            <Centered>
+              This pane recorded no forward bytes — nothing to bisect. Pick
+              another pane or record some output.
+            </Centered>
+          );
+
+        return (
+          <Stack gap="sm" style={{ flex: 1, minHeight: 0 }}>
+            <ScreenGrid grid={grid} />
+            {store.converged ? (
+              <CulpritPanel store={store} />
+            ) : (
+              <VerdictBar store={store} />
+            )}
+          </Stack>
+        );
+      }}
+    />
   );
 });
-
-function Centered({ children }: { children: React.ReactNode }) {
-  return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        textAlign: "center",
-        padding: "0 var(--mantine-spacing-md)",
-      }}
-    >
-      <Text c="dimmed" size="sm">
-        {children}
-      </Text>
-    </div>
-  );
-}
 
 /** The owned reconstructed screen at the probe offset — faithful fg/bg/bold. */
 function ScreenGrid({ grid }: { grid: AttributionGrid }) {
@@ -613,13 +509,4 @@ function describeEvent(event: EscapeEvent): string {
     case "incomplete":
       return `incomplete — ${event.desc}`;
   }
-}
-
-/** `m:ss.t` — minutes:seconds.tenths. */
-function formatTime(ms: number): string {
-  const totalSec = ms / 1000;
-  const min = Math.floor(totalSec / 60);
-  const sec = Math.floor(totalSec % 60);
-  const tenths = Math.floor((ms % 1000) / 100);
-  return `${min}:${sec.toString().padStart(2, "0")}.${tenths}`;
 }

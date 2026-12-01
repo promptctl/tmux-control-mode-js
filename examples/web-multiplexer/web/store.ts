@@ -36,16 +36,14 @@
 //   - KeymapController     — keymap engine + destructive-action confirmation
 
 import { makeAutoObservable, runInAction } from "mobx";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
 import type { TmuxBridge } from "./bridge.ts";
 import type { KeyEvent } from "@promptctl/tmux-control-mode-js/keymap";
 import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
 import type { PaneInfo, SessionInfo, WindowInfo } from "./snapshot-codec.ts";
 import { TmuxModel } from "./tmux-model.ts";
 import { LogStore } from "./log-store.ts";
-import {
-  ConnectionController,
-  type ConnState,
-} from "./connection-controller.ts";
+import { ConnectionController } from "./connection-controller.ts";
 import { RefreshPolicy } from "./refresh-policy.ts";
 import { SelectionController } from "./selection-controller.ts";
 import {
@@ -100,11 +98,11 @@ export class DemoStore {
       keymap: false,
     });
 
-    // [LAW:single-enforcer] Wire TmuxBridge subscribers EXACTLY ONCE in the
-    // constructor (which only runs once via React's useMemo). Wiring them in
-    // connect() would register a fresh handler each time React StrictMode
-    // invokes the connect-effect, causing every event to fire every duplicate
-    // handler — ie every event would be processed N times.
+    // [LAW:single-enforcer] Wire TmuxBridge subscribers EXACTLY ONCE, here:
+    // the store is built once per page load at module scope
+    // (./page-root.ts), never in a render. Wiring them in connect() would
+    // register a fresh handler each time a remount runs the connect-effect,
+    // so every event would be processed N times.
     this.client.onState((s) =>
       runInAction(() => this.connection.onStateChange(s)),
     );
@@ -123,20 +121,26 @@ export class DemoStore {
   // Connection lifecycle (→ ConnectionController)
   // -------------------------------------------------------------------------
 
-  connect(url: string): void {
-    this.connection.connect(url);
+  connect(): void {
+    this.connection.connect();
   }
 
   disconnect(): void {
     this.connection.disconnect();
   }
 
-  get connState(): ConnState {
-    return this.connection.connState;
+  get connectionState(): ConnectionState {
+    return this.connection.connectionState;
   }
 
   get statusColor(): string {
     return this.connection.statusColor;
+  }
+
+  /** Whether tmux answers commands now. [LAW:one-source-of-truth] The one
+   *  reading of the connection state every view gates its commands on. */
+  get ready(): boolean {
+    return this.connection.connectionState.status === "ready";
   }
 
   // -------------------------------------------------------------------------
@@ -193,6 +197,11 @@ export class DemoStore {
 
   clearErrors(): void {
     this.log.clearErrors();
+  }
+
+  /** Log a failure the page met outside the bridge, such as an IPC call. */
+  reportError(message: string): void {
+    this.log.pushError(message);
   }
 
   // -------------------------------------------------------------------------

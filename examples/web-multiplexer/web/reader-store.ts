@@ -8,8 +8,8 @@
 // is NO write path — reader mode only observes (a `pipe-pane` tap injects
 // nothing), so unlike the command palette / co-pilot it never calls `sendKeys`.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker) lives here; the ReaderEngine is pure.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker) lives
+//   here; the ReaderEngine is pure.
 // [LAW:one-source-of-truth] The engine's per-pane lines are canonical;
 //   `version` is a change-signal for the non-observable engine, not a second
 //   copy. The reflowed `segments` are derived from (lines, width) on demand.
@@ -23,6 +23,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
+import { Subscription } from "./subscription.ts";
 import { ReaderEngine, reflow, type ReaderSegment } from "./reader-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -37,8 +38,21 @@ export const MAX_WIDTH = 160;
 export type { ReaderSegment } from "./reader-engine.ts";
 
 export class ReaderStore {
-  /** True while the firehose taps are open (reader mode is active). */
-  active = false;
+  /** The firehose subscription, held while reader mode is active. */
+  private readonly tap = new Subscription(() =>
+    this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(bytesToLatin1(data));
+    }),
+  );
+  /** True while reader mode is active. */
+  get active(): boolean {
+    return this.tap.active;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick so the `segments` computed recomputes without
@@ -53,28 +67,17 @@ export class ReaderStore {
   private readonly engine = new ReaderEngine(PER_PANE_LINE_CAP);
   private readonly accum = new Map<number, string[]>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
-    makeAutoObservable<this, "engine" | "accum" | "bridge" | "timerHandle">(
+    makeAutoObservable<
       this,
-      { engine: false, accum: false, bridge: false, timerHandle: false },
-    );
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // reader mode is still active so the feed survives a socket swap.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state === "ready" && this.active) this.bridge.startFirehose();
+      "engine" | "accum" | "bridge" | "timerHandle" | "tap"
+    >(this, {
+      tap: false,
+      engine: false,
+      accum: false,
+      bridge: false,
+      timerHandle: false,
     });
 
     this.timerHandle = setInterval(
@@ -84,37 +87,31 @@ export class ReaderStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering reader mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering reader mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    this.tap.open();
   }
 
   /**
-   * Close the firehose taps and free the accumulated text. Called on leaving the
+   * Unsubscribe from the firehose and free the accumulated text. Called on leaving the
    * mode — idle panes shouldn't keep paying the pipe-pane cost. Text repopulates
    * live on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    this.tap.close();
     this.accum.clear();
     this.engine.clear();
     this.selectedPaneId = null;
@@ -171,25 +168,22 @@ export class ReaderStore {
   }
 
   /**
-   * The pane actually being read: the explicit selection if it is still tapped,
-   * otherwise the first tapped pane. [LAW:no-defensive-null-guards] absence (no
-   * panes yet, or a selection that aged out) is a represented `null`, handled by
-   * the empty-segment case — not a guard that silently skips work.
+   * The pane being read: the selection, or else the first pane tapped. A
+   * tapped pane stays until the text is cleared, which clears the selection
+   * with it, so the pane being read never changes under the reader. Null until
+   * a pane has produced bytes.
    */
   get activePaneId(): number | null {
     void this.version;
-    const ids = this.engine.tappedPaneIds;
-    if (this.selectedPaneId !== null && ids.includes(this.selectedPaneId)) {
-      return this.selectedPaneId;
-    }
-    return ids.length > 0 ? ids[0] : null;
+    return this.selectedPaneId ?? this.engine.tappedPaneIds[0] ?? null;
   }
 
-  /** Stripped logical-line count for the pane being read. */
-  get activeLineCount(): number {
+  /** Stripped logical-line count for the pane being read; null while no pane
+   *  is being read. */
+  get activeLineCount(): number | null {
     void this.version;
     const id = this.activePaneId;
-    return id === null ? 0 : this.engine.lineCountFor(id);
+    return id === null ? null : this.engine.lineCountFor(id);
   }
 
   /** The reflowed prose for the pane being read, at the current page width. */

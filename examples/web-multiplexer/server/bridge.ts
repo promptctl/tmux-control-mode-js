@@ -1,31 +1,45 @@
 // examples/web-multiplexer/server/bridge.ts
-// Bridge server: wraps a TmuxClient and exposes it to browsers over WebSocket.
+// Bridge server: exposes tmux to the demo page over WebSocket.
 //
 // Architecture:
-//   browser <-- WebSocket (JSON) --> bridge <-- spawn + control protocol --> tmux
+//   page (library WebSocket client) <-- /ws --> bridge <-- tmux -C --> tmux
+//   page <-- pane-output frames (/firehose-ws) -- bridge <-- pipe-pane taps
+//   page -- POST /copilot/suggest --> bridge --> the LLM
 //
-// The browser never imports the tmux-control-mode-js runtime — only types.
-// All wire-protocol parsing and encoding happens here on the Node side.
+// [LAW:one-source-of-truth] /ws is the library's own bridge and wire
+// (`createWebSocketBridge` here, `WebSocketTmuxClient` on the page); the demo
+// adds no protocol of its own on it.
 
 import {
   createServer,
+  STATUS_CODES,
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
-import { TmuxClient } from "@promptctl/tmux-control-mode-js";
-import { spawnTmux } from "@promptctl/tmux-control-mode-js";
-import { isTmuxMessage } from "@promptctl/tmux-control-mode-js";
-import { serverScope } from "@promptctl/tmux-control-mode-js";
-import { sendKeys } from "@promptctl/tmux-control-mode-js";
-import { isConnectionGone } from "@promptctl/tmux-control-mode-js";
-import type { EmitterMessage } from "@promptctl/tmux-control-mode-js";
-import { attachWebSocketSink } from "@promptctl/tmux-control-mode-js/websocket";
-import { asCommandResponse } from "../shared/command-response.js";
-import type { ClientToServer, ServerToClient } from "../shared/protocol.js";
-import { BRIDGE_PORT, WEB_PORT } from "../shared/config.js";
+import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { createWebSocketBridge } from "@promptctl/tmux-control-mode-js/websocket";
 import { PaneFirehose } from "./pane-firehose.js";
-import { encodeFirehoseFrame } from "../shared/firehose-frame.js";
+import { FirehoseEndpoint, type StartFirehose } from "./firehose-endpoint.js";
+import {
+  spawnDemoClient,
+  whenReady,
+  type SpawnControlClient,
+} from "./control-client.js";
+import {
+  BRIDGE_HOST,
+  BRIDGE_PORT,
+  TMUX_WS_PATH,
+  WEB_PORT,
+} from "../shared/config.js";
+import {
+  admitHttp,
+  admitUpgrade,
+  type HttpRoute,
+  type HttpRefusal,
+  type Route,
+} from "./trust-gate.js";
 import { MirrorRegistry, type MirrorViewer } from "./mirror-registry.js";
 import { CollabInput } from "./collab-input.js";
 import {
@@ -35,277 +49,37 @@ import {
 } from "../shared/mirror-frame.js";
 import { COLLAB_WS_PATH } from "../shared/collab-frame.js";
 import {
+  COPILOT_MAX_REQUEST_BYTES,
   COPILOT_PATH,
   parseCopilotRequest,
-  type CopilotSuggestResponse,
+  refusalResponse,
+  type CopilotRefusal,
 } from "../shared/copilot-frame.js";
+import { readBoundedBody, suggest, type CompleteChat } from "./copilot.js";
 import { chatCompletion, llmConfigFromEnv } from "./llm-client.js";
-import { demoAttachArgs } from "./tmux-target.js";
-
-// The bridge's request handler unwraps a failed command's rejection into the
-// wire `response` frame through the shared `asCommandResponse` enforcer, so the
-// frame always honors its declared `CommandResponse` type and a non-command
-// rejection still reaches the `error`-frame path. [LAW:single-enforcer]
+import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
+import { describeError } from "../shared/describe-error.js";
 
 // ---------------------------------------------------------------------------
-// Outbound forwarding: TmuxClient → WebSocket
+// Pane viewers: /mirror-ws (read-only) and /collab-ws (read-write)
 // ---------------------------------------------------------------------------
 
-/**
- * Minimum WebSocket surface this bridge sends on: binary pane-output frames
- * (via the library's WebSocketSink) and JSON text frames (state events,
- * responses). The `ws` package's WebSocket and a test double both satisfy it.
- */
-export interface BridgeSocket {
-  readonly readyState: number;
-  readonly OPEN: number;
-  send(data: string | ArrayBufferLike | ArrayBufferView): void;
-}
+/** What a viewer socket's inbound frame does, for the pane it views. */
+type ViewerInbound = (paneId: number, raw: Buffer, isBinary: boolean) => void;
 
 /**
- * Wire a `TmuxClient`'s outbound traffic onto a WebSocket and return a
- * disposer. Two channels, one boundary:
- *
- *   - pane bytes → binary pane-output frames, encoded by the library's
- *     `WebSocketSink` (`attachWebSocketSink`). The bridge never touches the
- *     bytes; the browser decodes with the matching `decodePaneOutput`.
- *   - every non-byte event → a JSON `event` frame.
- *
- * [LAW:single-enforcer] The one place that forwards client traffic to a
- *   socket — the live server and its tests share this wiring, so neither can
- *   drift from the other.
- * [LAW:effects-at-boundaries] Pure wiring: no `listen`, no process state. The
- *   caller owns the socket and the server lifecycle.
+ * Wire a WebSocket to the registry as a viewer of the pane named in its query
+ * string (`?pane=%3`): binary frames carry pane bytes (seed then live), JSON
+ * text frames carry lifecycle (size / viewers / gone / error).
+ * [LAW:one-source-of-truth] The one viewer lifecycle; a mirror and a
+ * collaborator differ only in `inbound`.
  */
-export function forwardClientToSocket(
-  client: TmuxClient,
-  ws: BridgeSocket,
-): () => void {
-  const detachBytes = attachWebSocketSink(client, ws, { scope: serverScope });
-
-  // [LAW:dataflow-not-control-flow] `client.on("*")` carries
-  // `EmitterTmuxMessage` only — pane bytes are structurally excluded from the
-  // emitter (they ride the binary sink above), so this channel is JSON state
-  // events end to end. ConnectionStateMessage / ReconnectedMessage are local
-  // lifecycle signals; they are not forwarded over the wire.
-  const onEvent = (msg: EmitterMessage): void => {
-    if (!isTmuxMessage(msg)) return;
-    if (ws.readyState === ws.OPEN) {
-      const frame: ServerToClient = { kind: "event", event: msg };
-      ws.send(JSON.stringify(frame));
-    }
-  };
-  client.on("*", onEvent);
-
-  return () => {
-    detachBytes();
-    client.off("*", onEvent);
-  };
-}
-
-/**
- * Send `ready` once tmux has attached the client's session — the handshake the
- * browser waits for before it trusts the connection.
- */
-export function announceReadyOnAttach(
-  client: TmuxClient,
-  send: (frame: ServerToClient) => void,
-): void {
-  const onSessionChanged = (): void => {
-    client.off("session-changed", onSessionChanged);
-    send({ kind: "ready" });
-  };
-  client.on("session-changed", onSessionChanged);
-}
-
-/**
- * The frame that answers one browser command. A tmux %error travels as a
- * `success: false` response, because an Error does not survive JSON; the
- * browser's bridge turns it back into a rejection. Any other failure is an
- * error frame carrying the command's id.
- *
- * [LAW:single-enforcer] The live server and its tests share this reply, as
- *   they share `forwardClientToSocket`.
- */
-export function replyToCommand(
-  client: TmuxClient,
-  msg: Extract<ClientToServer, { kind: "execute" | "sendKeys" }>,
-): Promise<ServerToClient> {
-  // [LAW:decomposition] sendKeys is a free command function over the
-  //   TmuxConnection surface, not a TmuxClient method — one shared
-  //   implementation for every connector.
-  const reply =
-    msg.kind === "execute"
-      ? client.execute(msg.command)
-      : sendKeys(client, msg.target, msg.keys);
-  return reply.catch(asCommandResponse).then(
-    (response): ServerToClient => ({ kind: "response", id: msg.id, response }),
-    // [LAW:single-enforcer] The library's isConnectionGone decides what a
-    //   lost connection is, so the page retires it as the library would.
-    (err: unknown): ServerToClient => ({
-      kind: "error",
-      id: msg.id,
-      code: isConnectionGone(err) ? "BRIDGE_CLOSED" : "BRIDGE_INTERNAL",
-      message: err instanceof Error ? err.message : String(err),
-    }),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Per-connection state
-// ---------------------------------------------------------------------------
-
-/**
- * Each WebSocket connection gets its own TmuxClient. This keeps one browser
- * session independent from another (no shared state, no cross-talk).
- *
- * `detachBytes` tears down the per-connection pane-byte sink (the binary
- * pane-output channel) when the connection closes.
- */
-interface ConnectionState {
-  readonly ws: WebSocket;
-  readonly client: TmuxClient;
-  readonly detachBytes: () => void;
-  /**
-   * The cross-terminal firehose for this connection, lazily created on the
-   * first `startFirehose` and torn down on `stopFirehose` or close. Null while
-   * the browser isn't in regex-matcher mode, so idle connections pay no
-   * pipe-pane cost.
-   */
-  firehose: PaneFirehose | null;
-}
-
-const connections = new Set<ConnectionState>();
-
-function removeConnection(connection: ConnectionState): void {
-  connections.delete(connection);
-}
-
-function closeConnection(connection: ConnectionState): void {
-  removeConnection(connection);
-  connection.firehose?.stop();
-  connection.firehose = null;
-  connection.detachBytes();
-  connection.client.close();
-  if (
-    connection.ws.readyState === connection.ws.OPEN ||
-    connection.ws.readyState === connection.ws.CONNECTING
-  ) {
-    connection.ws.terminate();
-  }
-}
-
-function handleConnection(ws: WebSocket): void {
-  const send = (frame: ServerToClient): void => {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify(frame));
-    }
-  };
-
-  // Spawn tmux in -C mode against the demo's target server (default server, or
-  // a `TMUX_DEMO_SOCKET`-pinned `-L` socket). [LAW:single-enforcer] the target
-  // is computed in one place, shared with the mirror registry's client.
-  const transport = spawnTmux(demoAttachArgs());
-  const client = new TmuxClient(transport);
-
-  // Pane bytes (binary frames) + non-byte events (JSON) are forwarded by the
-  // shared wiring; `detachBytes` tears both down on close.
-  const detachBytes = forwardClientToSocket(client, ws);
-
-  const connection: ConnectionState = {
-    ws,
-    client,
-    detachBytes,
-    firehose: null,
-  };
-  connections.add(connection);
-
-  announceReadyOnAttach(client, send);
-
-  // [LAW:single-enforcer] When the underlying tmux client exits (user ran
-  // detach-client, tmux server died, etc.), tear down the WebSocket so the
-  // browser's connState transitions to "closed". Without this the browser
-  // would keep thinking the bridge is alive and the clickable reconnect
-  // Badge would never appear.
-  client.on("exit", () => {
-    closeConnection(connection);
-  });
-
-  // Forward browser commands to the TmuxClient and correlate responses.
-  ws.on("message", async (raw: Buffer) => {
-    let msg: ClientToServer;
-    try {
-      msg = JSON.parse(raw.toString("utf8")) as ClientToServer;
-    } catch {
-      send({ kind: "error", message: "invalid JSON frame from browser" });
-      return;
-    }
-
-    try {
-      if (msg.kind === "execute" || msg.kind === "sendKeys") {
-        send(await replyToCommand(client, msg));
-        return;
-      }
-      if (msg.kind === "detach") {
-        client.detach();
-        return;
-      }
-      if (msg.kind === "startFirehose") {
-        // [LAW:single-enforcer] One firehose per connection. A repeat start
-        // (e.g. re-entering regex mode) reuses the live one; PaneFirehose.start
-        // is itself idempotent.
-        if (connection.firehose === null) {
-          connection.firehose = new PaneFirehose(
-            (command) => client.execute(command),
-            (paneId, data) => {
-              if (ws.readyState === ws.OPEN) {
-                ws.send(encodeFirehoseFrame(paneId, data));
-              }
-            },
-          );
-        }
-        await connection.firehose.start();
-        return;
-      }
-      if (msg.kind === "stopFirehose") {
-        connection.firehose?.stop();
-        connection.firehose = null;
-        return;
-      }
-    } catch (err) {
-      send({
-        kind: "error",
-        id: msg.id,
-        code: "BRIDGE_INTERNAL",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
-
-  ws.on("close", () => {
-    closeConnection(connection);
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Read-only pane mirror: /mirror endpoint
-// ---------------------------------------------------------------------------
-
-/**
- * Wire a `/mirror` WebSocket to the registry as a read-only viewer of the pane
- * named in its query string (`/mirror?pane=%3`). The viewer is MUTE by
- * construction: this handler registers no `message` listener that forwards to
- * tmux — an inbound frame is a protocol violation and closes the socket. The
- * only path from browser to pane does not exist. [LAW:types-are-the-program]
- *
- * Binary frames carry pane bytes (seed then live); JSON text frames carry
- * lifecycle (size / viewers / gone / error) — the same two-channel split the
- * main bridge uses, so the browser distinguishes them by frame type.
- */
-function handleMirrorConnection(
+function attachViewer(
   ws: WebSocket,
   registry: MirrorRegistry,
   requestUrl: string,
+  route: "mirror" | "collab",
+  inbound: ViewerInbound,
 ): void {
   const q = requestUrl.indexOf("?");
   const paneId = parseMirrorPane(q === -1 ? "" : requestUrl.slice(q));
@@ -314,7 +88,7 @@ function handleMirrorConnection(
   };
 
   if (paneId === null) {
-    send({ kind: "error", message: "mirror requires a ?pane=%N query" });
+    send({ kind: "error", message: `${route} requires a ?pane=%N query` });
     ws.close();
     return;
   }
@@ -331,42 +105,42 @@ function handleMirrorConnection(
     },
   };
 
-  // [LAW:single-enforcer] One read-only contract, enforced server-side too: any
-  //   inbound frame on a mirror socket is misuse — close it loudly rather than
-  //   silently ignore. A legitimate viewer never sends. [LAW:no-silent-failure]
-  ws.on("message", () => ws.close(1003, "mirror is read-only"));
-
-  let dispose: (() => void) | null = null;
-  let closed = false;
+  ws.on("message", (raw: Buffer, isBinary: boolean) =>
+    inbound(paneId, raw, isBinary),
+  );
+  // [LAW:no-ambient-temporal-coupling] The registration is held as its
+  //   promise, so a socket that closes during the seed disposes once the seed
+  //   is done, with no flag recording which came first.
+  const registered = registry.addViewer(paneId, viewer);
   ws.on("close", () => {
-    closed = true;
-    dispose?.();
-  });
-
-  void registry.addViewer(paneId, viewer).then((d) => {
-    // The socket may have closed during the async seed; dispose immediately.
-    if (closed) d();
-    else dispose = d;
+    void registered.then((dispose) => dispose());
   });
 }
 
-// ---------------------------------------------------------------------------
-// Collaborative pane: /collab-ws endpoint
-// ---------------------------------------------------------------------------
+/**
+ * Wire a `/mirror-ws` socket as a read-only viewer. MUTE by construction: no
+ * inbound frame reaches tmux. [LAW:single-enforcer] [LAW:no-silent-failure]
+ * One read-only contract, enforced server-side too: any inbound frame is
+ * misuse and closes the socket loudly. A legitimate viewer never sends.
+ */
+function handleMirrorConnection(
+  ws: WebSocket,
+  registry: MirrorRegistry,
+  requestUrl: string,
+): void {
+  attachViewer(ws, registry, requestUrl, "mirror", () =>
+    ws.close(1003, "mirror is read-only"),
+  );
+}
 
 /**
- * Wire a `/collab-ws` WebSocket as a READ-WRITE collaborator on the pane named
- * in its query string (`/collab-ws?pane=%3`). Output is the read-only mirror,
- * unchanged: the socket registers as a `MirrorViewer` and receives the same
- * seed → live bytes + lifecycle frames every viewer gets. [LAW:composability]
- * the output fan-out is reused whole, not re-implemented.
- *
- * What this endpoint ADDS over the mirror is exactly one capability: an inbound
- * binary frame's bytes are forwarded to the pane via `sendKeyBytes`. Many
- * browsers can hold this socket on the same pane at once; tmux serialises their
- * input into one authoritative pane and the result fans back through the shared
- * tap — so "two browsers, one pane" needs no CRDT. [LAW:no-silent-failure] a
- * text frame closes the socket loudly (1003) rather than being ignored.
+ * Wire a `/collab-ws` socket as a READ-WRITE collaborator: the mirror's
+ * output, plus one capability — an inbound binary frame's bytes go to the
+ * pane via `sendKeyBytes`. Many browsers can collaborate on one pane; tmux
+ * serialises their input and the result fans back through the shared tap, so
+ * "two browsers, one pane" needs no CRDT. [LAW:composability]
+ * [LAW:no-silent-failure] A text frame is misuse, not data: it closes the
+ * socket (1003).
  */
 export function handleCollabConnection(
   ws: WebSocket,
@@ -374,50 +148,9 @@ export function handleCollabConnection(
   input: CollabInput,
   requestUrl: string,
 ): void {
-  const q = requestUrl.indexOf("?");
-  const paneId = parseMirrorPane(q === -1 ? "" : requestUrl.slice(q));
-  const send = (frame: MirrorControlFrame): void => {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
-  };
-
-  if (paneId === null) {
-    send({ kind: "error", message: "collab requires a ?pane=%N query" });
-    ws.close();
-    return;
-  }
-
-  const viewer: MirrorViewer = {
-    sendControl: send,
-    sendBytes: (data) => {
-      if (ws.readyState === ws.OPEN) ws.send(data);
-    },
-    close: () => {
-      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
-        ws.close();
-      }
-    },
-  };
-
-  // The collaborative channel's ONE inbound capability: input bytes → pane. A
-  // text frame is misuse, not data. [LAW:no-silent-failure]
-  ws.on("message", (raw: Buffer, isBinary: boolean) => {
-    if (!isBinary) {
-      ws.close(1003, "collab expects binary input frames");
-      return;
-    }
-    void input.sendKeyBytes(paneId, raw);
-  });
-
-  let dispose: (() => void) | null = null;
-  let closed = false;
-  ws.on("close", () => {
-    closed = true;
-    dispose?.();
-  });
-
-  void registry.addViewer(paneId, viewer).then((d) => {
-    if (closed) d();
-    else dispose = d;
+  attachViewer(ws, registry, requestUrl, "collab", (paneId, raw, isBinary) => {
+    if (isBinary) void input.sendKeyBytes(paneId, raw);
+    else ws.close(1003, "collab expects binary input frames");
   });
 }
 
@@ -425,19 +158,43 @@ export function handleCollabConnection(
 // HTTP + WebSocket server
 // ---------------------------------------------------------------------------
 
-/** A running bridge server. `close()` tears down every connection + listener. */
+/** A running bridge server. */
 export interface BridgeHandle {
-  close(): void;
+  /** Where the server listens, once it does. [LAW:no-ambient-temporal-coupling]
+   *  A caller waits on this, not on time, before it connects. */
+  readonly listening: Promise<AddressInfo>;
+  /** Tear down every connection and the listener; resolves once each page's
+   *  tmux client is disposed and the listener has closed. A second call
+   *  returns the same teardown. */
+  close(): Promise<void>;
+}
+
+/** What `startBridge` runs on. Every field defaults to the live demo's.
+ *  [LAW:effects-at-boundaries] tmux, the taps, the LLM and time come in here,
+ *  so a test runs the whole server over doubles of each. */
+export interface BridgeOptions {
+  /** 0 lets the OS pick a free port (tests). */
+  readonly port?: number;
+  /** Spawns the `tmux -C` client each `/ws` page and the firehose run on. */
+  readonly spawnClient?: SpawnControlClient;
+  readonly startFirehose?: StartFirehose;
+  /** The co-pilot's LLM call; by default the env-configured endpoint. */
+  readonly complete?: CompleteChat;
+  /** Keeps every deadline and respawn window the server runs. */
+  readonly clock?: Clock;
 }
 
 // ---------------------------------------------------------------------------
 // AI co-pilot — the one outbound LLM effect (HTTP POST /copilot/suggest)
 // ---------------------------------------------------------------------------
 
-// [LAW:one-source-of-truth] The LLM endpoint is resolved once from the env. An
-// env read is not socket IO, so it is safe at import (the comment on startBridge
-// is about not binding ports / spawning on import).
-const copilotConfig = llmConfigFromEnv();
+/** How long a client may take to send a whole request, its body included. */
+const REQUEST_TIMEOUT_MS = 10_000;
+
+const REFUSAL_STATUS: Record<CopilotRefusal, 400 | 413> = {
+  "too-large": 413,
+  malformed: 400,
+};
 
 /** Write a JSON body with the given status. */
 function writeJson(res: ServerResponse, status: number, body: unknown): void {
@@ -447,47 +204,41 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 /**
- * Handle a `/copilot/suggest` POST: read the body, validate it at the trust
- * boundary, call the LLM, and return the raw completion (or a represented
- * error). [LAW:no-silent-failure] an LLM failure is a `{ ok: false }` value the
- * browser renders; a malformed request is a 400. Nothing is swallowed.
+ * Answer a `/copilot/suggest` POST. [LAW:no-silent-failure] An oversized body
+ * is a 413 and a malformed one a 400, each with the typed reply the page
+ * reads; an LLM failure is a 200 `{ ok: false }` the page renders.
  */
-function handleCopilotRequest(req: IncomingMessage, res: ServerResponse): void {
-  const chunks: Buffer[] = [];
-  req.on("data", (c: Buffer) => chunks.push(c));
-  req.on("error", () =>
-    writeJson(res, 400, { ok: false, error: "request stream error" }),
+async function handleCopilotRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  complete: CompleteChat,
+  clock: Clock,
+): Promise<void> {
+  const parsed = parseCopilotRequest(
+    await readBoundedBody(req, COPILOT_MAX_REQUEST_BYTES),
   );
-  req.on("end", () => {
-    void respondToCopilot(Buffer.concat(chunks).toString("utf8"), res);
-  });
+  if (parsed.kind === "refused") {
+    writeJson(res, REFUSAL_STATUS[parsed.refusal], refusalResponse(parsed));
+    return;
+  }
+  writeJson(res, 200, await suggest(parsed.request, complete, clock));
 }
 
-async function respondToCopilot(
-  rawBody: string,
-  res: ServerResponse,
-): Promise<void> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawBody);
-  } catch {
-    writeJson(res, 400, { ok: false, error: "invalid JSON body" });
-    return;
-  }
-  const request = parseCopilotRequest(parsed);
-  if (request === null) {
-    writeJson(res, 400, { ok: false, error: "malformed copilot request" });
-    return;
-  }
-  try {
-    const content = await chatCompletion(request.messages, copilotConfig);
-    writeJson(res, 200, { ok: true, content } satisfies CopilotSuggestResponse);
-  } catch (err) {
-    writeJson(res, 200, {
-      ok: false,
-      error: err instanceof Error ? err.message : "LLM call failed",
-    } satisfies CopilotSuggestResponse);
-  }
+/** The LLM endpoint the environment names, logged once as it is chosen. */
+function completeFromEnv(): CompleteChat {
+  const config = llmConfigFromEnv();
+  console.log(
+    `[bridge] AI co-pilot at POST ${COPILOT_PATH} → LLM ${config.baseUrl} (${config.model})`,
+  );
+  return (messages, signal) => chatCompletion(messages, config, signal);
+}
+
+function writeRefusal(res: ServerResponse, refusal: HttpRefusal): void {
+  res.writeHead(refusal.status, {
+    "content-type": "text/plain",
+    ...(refusal.status === 405 ? { allow: refusal.allow } : {}),
+  });
+  res.end(`${refusal.reason}\n`);
 }
 
 /**
@@ -496,123 +247,191 @@ async function respondToCopilot(
  * through one path. [LAW:single-enforcer]
  *
  * The process entry (`server/main.ts`) owns the signal handlers; importing
- * this module performs no I/O, so tests can exercise `forwardClientToSocket`
- * without binding a port. [LAW:effects-at-boundaries]
+ * this module performs no I/O; `options` lets a test run the whole server
+ * on a free port over its own tmux. [LAW:effects-at-boundaries]
  */
-export function startBridge(port: number = BRIDGE_PORT): BridgeHandle {
-  const httpServer = createServer((req, res) => {
-    // The AI co-pilot's LLM call is the one non-WebSocket route: a request /
-    // response RPC, so it is plain HTTP, not a stream. [LAW:decomposition]
-    if (
-      req.method === "POST" &&
-      (req.url ?? "").split("?")[0] === COPILOT_PATH
-    ) {
-      handleCopilotRequest(req, res);
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/plain" });
-    res.end(
-      "tmux-control-mode-js demo bridge — connect to /ws via WebSocket\n",
-    );
-  });
+export function startBridge(options: BridgeOptions = {}): BridgeHandle {
+  const port = options.port ?? BRIDGE_PORT;
+  const spawnClient = options.spawnClient ?? spawnDemoClient;
+  // [LAW:no-ambient-temporal-coupling] One clock for every deadline below.
+  const clock = options.clock ?? SYSTEM_CLOCK;
+  const startFirehose: StartFirehose =
+    options.startFirehose ??
+    ((execute, sink) => new PaneFirehose(execute, sink, { clock }));
+  const complete: CompleteChat = options.complete ?? completeFromEnv();
 
-  // Two endpoints on one HTTP server: the full `/ws` bridge and the read-only
-  // `/mirror-ws` viewer. [LAW:decomposition] the mirror's viewers never touch
-  // the per-`/ws`-connection clients, so the mirror can't become an input
-  // back-door into a session.
-  //
-  // [LAW:single-enforcer] One `upgrade` router decides which endpoint a socket
-  //   belongs to, by path. Attaching two `WebSocketServer({server})` to the
-  //   same HTTP server does NOT work — each handles every `upgrade` and the
-  //   non-matching one aborts the handshake with 400 — so both are `noServer`
-  //   and this router calls the right `handleUpgrade`.
-  const wss = new WebSocketServer({ noServer: true });
-  wss.on("connection", (ws) => {
-    console.log("[bridge] client connected");
-    try {
-      handleConnection(ws);
-    } catch (err) {
-      console.error("[bridge] connection failed:", err);
-      ws.close();
-    }
-  });
+  // The AI co-pilot's LLM call is the one plain-HTTP route: a request /
+  // response RPC, not a stream. [LAW:decomposition]
+  const httpRoutes: Record<
+    HttpRoute,
+    (req: IncomingMessage, res: ServerResponse) => void
+  > = {
+    copilot: (req, res) => {
+      handleCopilotRequest(req, res, complete, clock).catch((err: unknown) => {
+        // [LAW:no-silent-failure] The request's own stream failed: its client
+        //   is gone, so the failure is logged here and the socket let go.
+        console.warn("[bridge] copilot request failed:", err);
+        res.destroy();
+      });
+    },
+  };
 
-  const mirrorRegistry = new MirrorRegistry();
-  const mirrorWss = new WebSocketServer({ noServer: true });
-  mirrorWss.on("connection", (ws, request) => {
-    console.log("[bridge] mirror viewer connected");
-    try {
-      handleMirrorConnection(ws, mirrorRegistry, request.url ?? "");
-    } catch (err) {
-      console.error("[bridge] mirror connection failed:", err);
-      ws.close();
-    }
-  });
+  const httpServer = createServer(
+    { requestTimeout: REQUEST_TIMEOUT_MS },
+    (req, res) => {
+      // [LAW:single-enforcer] The same gate as every upgrade: a cross-site
+      // POST would otherwise spend the user's LLM credentials.
+      const admission = admitHttp(req);
+      if (admission.kind === "refused") {
+        console.warn(`[bridge] refused HTTP: ${admission.reason}`);
+        writeRefusal(res, admission);
+        return;
+      }
+      httpRoutes[admission.route](req, res);
+    },
+  );
 
+  const mirrorRegistry = new MirrorRegistry(spawnClient, clock);
   // The collaborative endpoint reuses the SAME mirror registry for output
   // (one tap per pane, shared with read-only viewers — a read-only mirror and
   // a writable collaborator of one pane share its byte stream and viewer count)
   // and adds the write side via a dedicated `CollabInput`. [LAW:one-source-of-
   // truth] one pane, one tap, regardless of how each browser connects.
-  const collabInput = new CollabInput();
-  const collabWss = new WebSocketServer({ noServer: true });
-  collabWss.on("connection", (ws, request) => {
-    console.log("[bridge] collaborator connected");
-    try {
+  const collabInput = new CollabInput(spawnClient, clock);
+
+  // [LAW:types-are-the-program] One handler per route, keyed by `Route` like
+  // the gate's path table: a route missing from either does not compile.
+  // Each page gets its own tmux client, so one page's session never reaches
+  // another's. [LAW:no-ambient-temporal-coupling] The library sends its
+  // welcome once `createClient` returns, so the client is handed over only
+  // once tmux has attached it (`whenReady`).
+  // [LAW:types-are-the-program] The demo attaches to whatever session the
+  // server has, so no target can be refused for good: a tmux that ends first,
+  // or never answers, is a failure the page retries, carrying tmux's reason.
+  const tmuxBridge = createWebSocketBridge({
+    createClient: async () => whenReady(spawnClient(), clock),
+    disposeClient: (client: TmuxClient) => client.close(),
+  });
+
+  const firehoseEndpoint = new FirehoseEndpoint(
+    spawnClient,
+    startFirehose,
+    clock,
+  );
+
+  const routes: Record<
+    Route,
+    (ws: WebSocket, request: IncomingMessage) => void
+  > = {
+    tmux: (ws, request) => {
+      tmuxBridge
+        .handleConnection(ws, {
+          url: request.url,
+          headers: request.headers,
+          remoteAddress: request.socket.remoteAddress,
+        })
+        .catch((err: unknown) =>
+          console.error("[bridge] tmux connection failed:", err),
+        );
+    },
+    firehose: (ws) => firehoseEndpoint.accept(ws),
+    mirror: (ws, request) =>
+      handleMirrorConnection(ws, mirrorRegistry, request.url ?? ""),
+    collab: (ws, request) =>
       handleCollabConnection(
         ws,
         mirrorRegistry,
         collabInput,
         request.url ?? "",
-      );
-    } catch (err) {
-      console.error("[bridge] collab connection failed:", err);
-      ws.close();
-    }
-  });
+      ),
+  };
 
+  // [LAW:single-enforcer] One `upgrade` router: every socket passes the trust
+  //   gate before any upgrade, then one `noServer` WebSocketServer upgrades it.
+  //   (Two `WebSocketServer({server})` on one HTTP server each handle every
+  //   upgrade and abort the other's handshake, hence `noServer`.)
+  const wss = new WebSocketServer({ noServer: true });
   httpServer.on("upgrade", (request, socket, head) => {
-    const path = (request.url ?? "").split("?")[0];
-    if (path === "/ws") {
-      wss.handleUpgrade(request, socket, head, (ws) =>
-        wss.emit("connection", ws, request),
+    // [LAW:no-silent-failure] Node takes its own 'error' listener off a socket
+    //   before it emits `upgrade`, and an unheard 'error' is an uncaught
+    //   exception: a peer resetting the socket it was refused on would end
+    //   the process. The socket is heard here until `ws` takes it over.
+    const onSocketError = (err: Error): void =>
+      console.warn(`[bridge] upgrade socket: ${describeError(err)}`);
+    socket.on("error", onSocketError);
+    const admission = admitUpgrade(request);
+    if (admission.kind === "refused") {
+      console.warn(`[bridge] refused upgrade: ${admission.reason}`);
+      socket.end(
+        `HTTP/1.1 ${admission.status} ${STATUS_CODES[admission.status]}\r\nConnection: close\r\n\r\n`,
       );
-    } else if (path === MIRROR_WS_PATH) {
-      mirrorWss.handleUpgrade(request, socket, head, (ws) =>
-        mirrorWss.emit("connection", ws, request),
-      );
-    } else if (path === COLLAB_WS_PATH) {
-      collabWss.handleUpgrade(request, socket, head, (ws) =>
-        collabWss.emit("connection", ws, request),
-      );
-    } else {
-      socket.destroy();
+      return;
     }
-  });
-
-  httpServer.listen(port, () => {
-    console.log(`[bridge] listening on http://localhost:${port} (WS at /ws)`);
-    console.log(`[bridge] read-only pane mirror at ${MIRROR_WS_PATH}?pane=%N`);
-    console.log(`[bridge] collaborative pane at ${COLLAB_WS_PATH}?pane=%N`);
-    console.log(
-      `[bridge] AI co-pilot at POST ${COPILOT_PATH} → LLM ${copilotConfig.baseUrl} (${copilotConfig.model})`,
-    );
-    console.log(
-      `[bridge] open the Vite dev server (default http://localhost:${WEB_PORT})`,
-    );
-  });
-
-  return {
-    close(): void {
-      for (const connection of [...connections]) {
-        closeConnection(connection);
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      socket.off("error", onSocketError);
+      // [LAW:no-silent-failure] `ws` throws an unheard 'error' as an uncaught
+      // exception, so every socket gets its listener here, once, before any
+      // route sees it.
+      ws.on("error", (err) =>
+        console.error(`[bridge] ${admission.route} socket error:`, err),
+      );
+      console.log(`[bridge] ${admission.route} connected`);
+      try {
+        routes[admission.route](ws, request);
+      } catch (err) {
+        console.error(`[bridge] ${admission.route} connection failed:`, err);
+        ws.close();
       }
-      mirrorRegistry.close();
-      collabInput.close();
-      wss.close();
-      mirrorWss.close();
-      collabWss.close();
-      httpServer.close();
+    });
+  });
+
+  const listening = new Promise<AddressInfo>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.once("listening", () => {
+      // [LAW:parse-dont-validate] Read once, here: everything after holds
+      // the TCP address, never the pipe name or null `address()` admits.
+      const address = httpServer.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error(`bridge is listening on ${address}, not a TCP port`));
+        return;
+      }
+      console.log(
+        `[bridge] listening on http://${BRIDGE_HOST}:${address.port} (WS at ${TMUX_WS_PATH})`,
+      );
+      console.log(
+        `[bridge] read-only pane mirror at ${MIRROR_WS_PATH}?pane=%N`,
+      );
+      console.log(`[bridge] collaborative pane at ${COLLAB_WS_PATH}?pane=%N`);
+      console.log(
+        `[bridge] open the Vite dev server (default http://localhost:${WEB_PORT})`,
+      );
+      resolve(address);
+    });
+  });
+  httpServer.listen(port, BRIDGE_HOST);
+
+  async function shutdown(): Promise<void> {
+    firehoseEndpoint.close("bridge shutting down");
+    mirrorRegistry.close();
+    collabInput.close();
+    wss.close();
+    const closed = new Promise<void>((resolve, reject) =>
+      httpServer.close((err) => (err ? reject(err) : resolve())),
+    );
+    // A request still in flight (a copilot call waiting on its LLM) would
+    // hold the listener open until it answered; the server is going, so its
+    // sockets go now.
+    httpServer.closeAllConnections();
+    await Promise.all([tmuxBridge.shutdown(), closed]);
+  }
+
+  // [LAW:single-enforcer] One teardown, however many callers ask for it.
+  let closing: Promise<void> | undefined;
+  return {
+    listening,
+    close(): Promise<void> {
+      closing ??= shutdown();
+      return closing;
     },
   };
 }

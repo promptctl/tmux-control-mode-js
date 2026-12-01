@@ -50,8 +50,6 @@ export type { CommandSuggestion } from "./copilot-engine.ts";
 export type { CommandRecord } from "./prompt-store.ts";
 
 export class CopilotStore {
-  /** True while the firehose taps are open (co-pilot mode is active). */
-  active = false;
   /** The pane whose history drives suggestions (null = none picked yet). */
   selectedPaneId: number | null = null;
   /** The current suggestion request state. */
@@ -88,15 +86,17 @@ export class CopilotStore {
   // Lifecycle — delegated to the composed history store
   // -------------------------------------------------------------------------
 
+  /** True while co-pilot mode is active: the history store is subscribed. */
+  get active(): boolean {
+    return this.history.active;
+  }
+
   start(): void {
-    if (this.active) return;
-    this.active = true;
     this.history.start();
   }
 
   stop(): void {
     if (!this.active) return;
-    this.active = false;
     this.history.stop();
     this.selectedPaneId = null;
     this.clearSuggestion();
@@ -205,10 +205,10 @@ export class CopilotStore {
    * Enter themselves. (Contrast PromptStore.rerun, which DOES append Enter for a
    * command the user already ran once.)
    *
-   * Takes a whole `CommandSuggestion`, not a bare string: its `command` is
-   * control-char-free by construction (the parse boundary in copilot-engine
-   * drops any unsafe entry), so this boundary needs no re-check — an embedded
-   * `\r` that would auto-execute the untrusted line is already unrepresentable.
+   * Takes a whole `CommandSuggestion`, not a bare string: its `command` is a
+   * `SafeCommand`, which only copilot-engine's parse makes, so this boundary
+   * needs no re-check — an embedded `\r` that would auto-execute the untrusted
+   * line is already unrepresentable.
    * [LAW:single-enforcer] the safety invariant lives at the parse boundary; the
    * type carries the proof here.
    */

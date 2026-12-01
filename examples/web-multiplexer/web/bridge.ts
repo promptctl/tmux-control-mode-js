@@ -1,9 +1,10 @@
 // examples/web-multiplexer/web/bridge.ts
 // Renderer-side bridge interface — the transport-agnostic surface every
-// consumer in this app talks to. The concrete entry point picks an
-// implementation:
-//   - WebSocketBridge   (./ws-client.ts)            — over a Node bridge process
-//   - ElectronBridge    (./electron-bridge.ts)      — over @promptctl/.../electron/renderer
+// consumer in this app talks to. One implementation, `LibraryBridge`
+// (./library-bridge.ts), runs over either library connection; the entry point
+// picks the transport:
+//   - webSocketBridge   (./ws-bridge.ts)        — the library WebSocket connector
+//   - electronBridge    (./electron-bridge.ts)  — the library Electron connector
 //
 // [LAW:one-source-of-truth] DemoStore, PaneTerminal, InspectorStore, and
 // HeatmapStore all consume `TmuxBridge`, never a concrete class. The only
@@ -11,7 +12,6 @@
 // it. Adding a method or event type here ripples through every consumer at
 // compile time — there is no second consumption shape to drift from.
 
-import type { ClientToServer } from "../shared/protocol.ts";
 import type {
   ChunkPayload,
   ClientSizeSurface,
@@ -20,46 +20,29 @@ import type {
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
-/**
- * Connection state observed by every consumer that cares about the
- * transport's liveness. The four-state machine is:
- *
- *   connecting → open → ready → closed
- *
- *   - `connecting` — initial; transport is opening
- *   - `open`       — transport is up but tmux handshake hasn't settled
- *   - `ready`      — tmux handshake done; subscriptions can be installed
- *   - `closed`     — transport torn down (graceful or otherwise)
- *
- * Transports that have no separate "open vs handshake-done" distinction
- * (e.g. Electron IPC, which follows main's TmuxClient) MAY skip directly
- * from `connecting` to `ready`. The state values themselves are the contract — consumers must
- * not assume every transition fires.
- */
-export type ConnState = "connecting" | "open" | "ready" | "closed";
+/** One call the page made on its connection: a `TmuxBridge` method and its arguments. */
+export type BridgeRequest =
+  | { readonly kind: "execute"; readonly command: string }
+  | {
+      readonly kind: "sendKeys";
+      readonly target: string;
+      readonly keys: string;
+    }
+  | {
+      readonly kind: "setSize";
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly kind: "setWindowSize";
+      readonly windowId: number;
+      readonly width: number;
+      readonly height: number;
+    }
+  | { readonly kind: "clearWindowSize"; readonly windowId: number };
 
-// [LAW:one-source-of-truth] The two translations between ConnState and the
-//   library's ConnectionState live together, so they cannot drift apart.
-
-/** A library connection's state as the bridge reports it. */
-export function toConnState(state: ConnectionState): ConnState {
-  switch (state.status) {
-    case "ready":
-      return "ready";
-    case "closed":
-      return "closed";
-    case "connecting":
-    case "reconnecting":
-      return "connecting";
-  }
-}
-
-/** The bridge's state as a library connection reports it. */
-export function toConnectionState(s: ConnState): ConnectionState {
-  if (s === "ready") return { status: "ready" };
-  if (s === "closed") return { status: "closed", reason: "transport-error" };
-  return { status: "connecting" };
-}
+/** A request as the wire log shows it, numbered so its reply can name it. */
+export type BridgeCall = BridgeRequest & { readonly id: string };
 
 /**
  * One entry per thing that crossed the bridge in either direction. Powers
@@ -71,7 +54,7 @@ export function toConnectionState(s: ConnState): ConnectionState {
  * pane bytes, `in-event` one notification.
  */
 export type WireEntry =
-  | { readonly dir: "out"; readonly ts: number; readonly msg: ClientToServer }
+  | { readonly dir: "out"; readonly ts: number; readonly call: BridgeCall }
   | {
       readonly dir: "in-event";
       readonly ts: number;
@@ -85,10 +68,10 @@ export type WireEntry =
   | {
       readonly dir: "in-response";
       readonly ts: number;
-      readonly id: string;
+      // [LAW:one-source-of-truth] The call it answers names it: `call.id`.
+      readonly call: BridgeCall;
       readonly response: CommandResponse;
       readonly latencyMs: number;
-      readonly request: ClientToServer | null;
     }
   | {
       readonly dir: "in-error";
@@ -100,16 +83,37 @@ export type WireEntry =
 export type EventHandler = (event: EmitterTmuxMessage) => void;
 export type PaneOutputHandler = (chunk: ChunkPayload) => void;
 export type ErrorHandler = (message: string, id?: string) => void;
-export type StateHandler = (state: ConnState) => void;
+export type StateHandler = (state: ConnectionState) => void;
 export type WireHandler = (entry: WireEntry) => void;
 
 /**
  * One chunk of firehose pane bytes: which pane it came from, and the raw bytes
  * (Latin-1 decodable). The firehose taps EVERY pane in EVERY session — not just
  * the attached one — so its bytes are a separate stream from `onEvent`'s
- * attached `%output`. See `startFirehose`.
+ * attached `%output`. See `onFirehose`.
  */
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
+
+/**
+ * Where the firehose stands. `closed`: nothing subscribes to it. `opening`: a
+ * tap is asked for and its transport has not opened. `open`: the tap's
+ * transport is open, and it delivers. `reopening`: the tap ended for `reason`, and the next opens after
+ * `waitMs`; `attempt` counts the ends since a byte last arrived. `failed`: a
+ * tap broke the firehose protocol, and none opens again while it is wanted.
+ */
+export type FirehoseStatus =
+  | { readonly kind: "closed" }
+  | { readonly kind: "opening" }
+  | { readonly kind: "open" }
+  | {
+      readonly kind: "reopening";
+      readonly attempt: number;
+      readonly reason: string;
+      readonly waitMs: number;
+    }
+  | { readonly kind: "failed"; readonly reason: string };
+
+export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
 
 /**
  * Transport-agnostic bridge surface consumed by every renderer module.
@@ -119,10 +123,12 @@ export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
  * handler; calling it twice is safe.
  *
  * Lifecycle (`connect` / `disconnect`) is included on the interface because
- * DemoStore drives it from a React effect. WebSocket implementations dial
- * the URL on `connect()`; transports that are already attached at
- * construction time (Electron IPC) treat `connect()` as a no-op and ignore
- * the URL argument.
+ * DemoStore drives it from a React effect. `connect()` opens a connection
+ * when there is none or the last one has closed, and does nothing while one
+ * is live; the transport's address is fixed when the bridge is built.
+ * `onState` reports the library's `ConnectionState`, as both connectors do.
+ * `detach()` is the keymap's detach: the page lets go of its tmux client where
+ * the transport allows it, and reports why where it does not.
  *
  * Every command method keeps the library's `TmuxConnection` contract: a tmux
  * `%error` rejects with `TmuxCommandError`, whose `.response` carries tmux's
@@ -132,10 +138,10 @@ export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
 export interface TmuxBridge extends ClientSizeSurface {
   execute(command: string): Promise<CommandResponse>;
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
-  detach(): void;
 
-  connect(url: string): void;
+  connect(): void;
   disconnect(): void;
+  detach(): void;
 
   onEvent(handler: EventHandler): () => void;
   onError(handler: ErrorHandler): () => void;
@@ -156,11 +162,16 @@ export interface TmuxBridge extends ClientSizeSurface {
    * here so the attached session's bytes never double-count.
    * [LAW:one-source-of-truth]
    *
-   * `startFirehose` opens the taps (idempotent); `stopFirehose` closes them.
-   * Bytes are delivered to every handler registered via `onFirehose` until the
-   * returned disposer is called.
+   * A subscription is the want: the taps are open while any handler is
+   * subscribed and close when the last disposer runs, and taps that end
+   * without being asked reopen while still wanted (./firehose-feed.ts).
    */
-  startFirehose(): void;
-  stopFirehose(): void;
   onFirehose(handler: FirehoseHandler): () => void;
+
+  /**
+   * Where the firehose stands now, then each move it makes: every end of a
+   * tap is one, so a consumer that must know its bytes have a gap hears it
+   * here. Subscribing does not open the firehose.
+   */
+  onFirehoseStatus(handler: FirehoseStatusHandler): () => void;
 }

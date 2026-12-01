@@ -20,9 +20,10 @@
 // [LAW:composability] Reuses `CommandRecord` from the prompt engine verbatim —
 //   the co-pilot adds prompt-construction + reply-parsing, re-deriving nothing
 //   about prompt boundaries or command history.
-// [LAW:types-are-the-program] A `CommandSuggestion` always carries a NON-EMPTY
-//   command; an entry the model returns without a usable command string is
-//   unrepresentable (dropped at the parse boundary), so the view never guards.
+// [LAW:types-are-the-program] A `CommandSuggestion`'s command is a
+//   `SafeCommand`, which only this module's parse makes: non-empty and free of
+//   control characters. An entry the model returns without such a command is
+//   dropped at the parse, so the view and the insert never guard.
 // [LAW:no-silent-failure] An unparseable reply yields zero suggestions, not a
 //   fabricated one. The raw reply is surfaced alongside so "the model answered
 //   but I could not extract a command" is visible, never hidden.
@@ -30,16 +31,24 @@
 import type { ChatMessage } from "../shared/copilot-frame.ts";
 import type { CommandRecord } from "./prompt-engine.ts";
 
+declare const safe: unique symbol;
+
 /**
- * One suggested next command. `command` is a single runnable command line,
- * non-empty AND free of control characters by construction — the parse drops any
- * entry lacking a usable command, and any whose command carries a control char
- * (a `\r` reaching `send-keys` would auto-execute the untrusted line, defeating
- * the co-pilot's no-auto-Enter safety invariant). `reason` is a short
- * justification and may be "" when the model omitted one.
+ * A single runnable command line: non-empty, trimmed, and free of control
+ * characters (a `\r` reaching `send-keys` would auto-execute the untrusted
+ * line, defeating the co-pilot's no-auto-Enter safety invariant).
+ * [LAW:types-are-the-program] The brand's symbol is this module's own, so
+ * `safeCommand` is the only maker: a string from anywhere else is not one.
+ */
+export type SafeCommand = string & { readonly [safe]: true };
+
+/**
+ * One suggested next command, as `parseSuggestions` reads it from the model's
+ * reply. `reason` is a short justification and may be "" when the model
+ * omitted one.
  */
 export interface CommandSuggestion {
-  readonly command: string;
+  readonly command: SafeCommand;
   readonly reason: string;
 }
 
@@ -136,19 +145,26 @@ function toSuggestion(item: unknown): CommandSuggestion | null {
   if (typeof item !== "object" || item === null) return null;
   const rec = item as Record<string, unknown>;
   if (typeof rec.command !== "string") return null;
-  // [LAW:single-enforcer] The one boundary where an LLM-sourced command becomes a
-  // CommandSuggestion — so the sole place the control-char safety invariant is
-  // enforced. Test the RAW string before trimming: a trailing `\r` must be
-  // rejected, not silently trimmed away into a command that looks clean but was
-  // altered. An interior control char (`\r`, ESC, ETX, …) would reach send-keys
-  // and auto-execute the untrusted line, so the whole entry is dropped — never
-  // stripped. [LAW:types-are-the-program] downstream (CopilotStore.insert) can
-  // then treat every CommandSuggestion.command as safe to send with no re-check.
-  if (hasControlChar(rec.command)) return null;
-  const command = rec.command.trim();
-  if (command === "") return null;
+  const command = safeCommand(rec.command);
+  if (command === null) return null;
   const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
   return { command, reason };
+}
+
+/**
+ * `raw` as a `SafeCommand`, or `null` if it is not one.
+ * [LAW:single-enforcer] The one place an LLM-sourced string becomes a command
+ * the page may send, so the sole place the control-char safety invariant is
+ * enforced. The RAW string is tested before trimming: a trailing `\r` must be
+ * rejected, not silently trimmed away into a command that looks clean but was
+ * altered. An interior control char (`\r`, ESC, ETX, …) would reach send-keys
+ * and auto-execute the untrusted line, so the whole entry is dropped — never
+ * stripped.
+ */
+function safeCommand(raw: string): SafeCommand | null {
+  if (hasControlChar(raw)) return null;
+  const command = raw.trim();
+  return command === "" ? null : (command as SafeCommand);
 }
 
 /**

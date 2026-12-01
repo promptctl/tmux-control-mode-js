@@ -27,7 +27,6 @@ import {
   Group,
   Paper,
   Text,
-  Badge,
   Button,
   ActionIcon,
   Slider,
@@ -48,6 +47,12 @@ import {
   activityHistogram,
   type Recording,
 } from "../session-recording-engine.ts";
+import {
+  CaptureControls,
+  CaptureStage,
+  Centered,
+  formatTime,
+} from "./CaptureControls.tsx";
 
 // Mirrors PaneView / the playground: the xterm fontFamily for the replay sink.
 const FONT_FAMILY =
@@ -71,7 +76,7 @@ export const SessionRecorderView = observer(function SessionRecorderView({
   store,
   uiStore,
 }: Props) {
-  const ready = demoStore.connState === "ready";
+  const ready = demoStore.ready;
   const recording = store.recording;
   const selectedPane =
     store.selectedPaneId === null
@@ -89,17 +94,11 @@ export const SessionRecorderView = observer(function SessionRecorderView({
           <Text size="xs" c="dimmed">
             capture the firehose with timing → scrub the byte stream like video
           </Text>
-          <PhaseBadge store={store} ready={ready} />
-          <RecordControls store={store} ready={ready} />
-          {store.limitHit && (
-            <Text size="xs" c="orange">
-              recording hit the size cap and auto-stopped
-            </Text>
-          )}
+          <CaptureControls capture={store.capture} ready={ready} />
         </Group>
       </Paper>
 
-      {store.phase === "review" && (
+      {store.capture.phase.kind === "review" && (
         <PaneSelector store={store} recording={recording} />
       )}
 
@@ -126,83 +125,10 @@ export const SessionRecorderView = observer(function SessionRecorderView({
         />
       </Paper>
 
-      {store.phase === "review" && recording.durationMs > 0 && (
+      {store.capture.phase.kind === "review" && recording.durationMs > 0 && (
         <TransportBar store={store} recording={recording} />
       )}
     </Stack>
-  );
-});
-
-// ---------------------------------------------------------------------------
-// Phase badge + record controls
-// ---------------------------------------------------------------------------
-
-const PhaseBadge = observer(function PhaseBadge({
-  store,
-  ready,
-}: {
-  store: SessionRecorderStore;
-  ready: boolean;
-}) {
-  if (!ready)
-    return (
-      <Badge variant="light" color="yellow">
-        bridge connecting
-      </Badge>
-    );
-  const map: Record<
-    SessionRecorderStore["phase"],
-    { color: string; label: string }
-  > = {
-    idle: { color: "gray", label: "ready to record" },
-    recording: { color: "red", label: "● recording" },
-    review: { color: "green", label: "review" },
-  };
-  const s = map[store.phase];
-  return (
-    <Badge
-      variant={store.phase === "recording" ? "filled" : "light"}
-      color={s.color}
-    >
-      {s.label}
-    </Badge>
-  );
-});
-
-const RecordControls = observer(function RecordControls({
-  store,
-  ready,
-}: {
-  store: SessionRecorderStore;
-  ready: boolean;
-}) {
-  if (store.phase === "recording")
-    return (
-      <Group gap="xs">
-        <Button size="xs" color="red" onClick={() => store.stopRecording()}>
-          Stop ⏹
-        </Button>
-        <Badge variant="light" color="gray">
-          {formatTime(store.liveDurationMs)}
-        </Badge>
-      </Group>
-    );
-  return (
-    <Group gap="xs">
-      <Button
-        size="xs"
-        color="red"
-        disabled={!ready}
-        onClick={() => store.startRecording()}
-      >
-        Record ●
-      </Button>
-      {store.phase === "review" && (
-        <Button size="xs" variant="default" onClick={() => store.reset()}>
-          New recording
-        </Button>
-      )}
-    </Group>
   );
 });
 
@@ -267,56 +193,36 @@ const ReplayArea = observer(function ReplayArea({
   ready: boolean;
   fontSize: number;
 }) {
-  if (!ready) return <Centered>Connecting to bridge…</Centered>;
-  if (store.phase === "idle")
-    return (
-      <Centered>
-        Hit <b>&nbsp;Record&nbsp;</b> then make any terminal produce output —
-        the recorder captures every pane in every session.
-      </Centered>
-    );
-  if (store.phase === "recording")
-    return (
-      <Centered>
-        ● Recording {formatTime(store.liveDurationMs)} — produce output in any
-        pane, then hit Stop to scrub it.
-      </Centered>
-    );
-  if (paneId === null || recording.durationMs <= 0)
-    return <Centered>No replayable bytes were captured.</Centered>;
   return (
-    <ReplaySurface
-      // Remount on a pane change so the new pane gets a fresh, cleared sink.
-      key={paneId}
-      recording={recording}
-      paneId={paneId}
-      scrubMs={store.scrubMs}
-      cols={cols}
-      rows={rows}
-      fontSize={fontSize}
+    <CaptureStage
+      capture={store.capture}
+      ready={ready}
+      idle={
+        <>
+          Hit <b>&nbsp;Record&nbsp;</b> then make any terminal produce output —
+          the recorder captures every pane in every session.
+        </>
+      }
+      recording="produce output in any pane, then hit Stop to scrub it."
+      review={() =>
+        paneId === null || recording.durationMs <= 0 ? (
+          <Centered>No replayable bytes were captured.</Centered>
+        ) : (
+          <ReplaySurface
+            // Remount on a pane change so the new pane gets a fresh, cleared sink.
+            key={paneId}
+            recording={recording}
+            paneId={paneId}
+            scrubMs={store.scrubMs}
+            cols={cols}
+            rows={rows}
+            fontSize={fontSize}
+          />
+        )
+      }
     />
   );
 });
-
-function Centered({ children }: { children: React.ReactNode }) {
-  return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        textAlign: "center",
-        padding: "0 var(--mantine-spacing-md)",
-      }}
-    >
-      <Text c="dimmed" size="sm">
-        {children}
-      </Text>
-    </div>
-  );
-}
 
 /**
  * Owns an `XtermSink` and feeds it recorded bytes as the scrub position moves.
@@ -509,15 +415,6 @@ function Sparkline({ histogram }: { histogram: readonly number[] }) {
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
-
-/** `m:ss.t` — minutes:seconds.tenths, the scrub-friendly format. */
-function formatTime(ms: number): string {
-  const totalSec = ms / 1000;
-  const min = Math.floor(totalSec / 60);
-  const sec = Math.floor(totalSec % 60);
-  const tenths = Math.floor((ms % 1000) / 100);
-  return `${min}:${sec.toString().padStart(2, "0")}.${tenths}`;
-}
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;

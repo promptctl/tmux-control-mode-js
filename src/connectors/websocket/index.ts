@@ -17,6 +17,7 @@ export {
   isPaneOutputFrame,
   encodePaneOutput,
   decodePaneOutput,
+  truncateCloseReason,
   encodeClientFrame,
   encodeServerFrame,
   parseClientFrame,

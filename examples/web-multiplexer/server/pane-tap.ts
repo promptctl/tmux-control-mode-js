@@ -8,9 +8,15 @@
 // THE MECHANISM (see tmux-showcase-bhx.2): tmux control mode streams live
 // `%output` only for the ATTACHED session. `pipe-pane -t %N "cat >> fifo"` taps
 // any pane regardless of which session a control client is viewing (verified:
-// reaches panes with zero clients attached). The read end is opened `r+`
-// (O_RDWR) BEFORE `pipe-pane` so the writer `cat` always finds a reader and a
-// pane that pauses output never yields a spurious EOF.
+// reaches panes with zero clients attached). The read end is opened O_RDWR
+// BEFORE `pipe-pane` so the writer `cat` always finds a reader and a pane that
+// pauses output never yields a spurious EOF.
+// [LAW:effects-at-boundaries] It is also opened O_NONBLOCK and read as a pipe,
+//   on the event loop. A file stream would read it on libuv's thread pool,
+//   where a read of an idle pane blocks one of its few threads until bytes
+//   come: enough idle taps leave no thread for the next tap to open its FIFO,
+//   and a disposed tap's read never ends, so its thread and its FIFO are held
+//   for the life of the process.
 //
 // [LAW:single-enforcer] ONE place knows the mkfifo + pipe-pane + read-stream
 //   dance. Two callers wanted it; this is where it lives so neither drifts.
@@ -24,10 +30,12 @@
 //   tear down, then fire `onReadError` on a later microtask. Callers never wrap
 //   the call in try/catch; they react only through `onReadError`.
 
-import { createReadStream, rmSync, type ReadStream } from "node:fs";
+import { constants, openSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { Socket } from "node:net";
 import { join } from "node:path";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import { describeError } from "../shared/describe-error.js";
 
 /** Run a tmux command (over the host's control connection) and resolve its response. */
 export type TapExecute = (command: string) => Promise<CommandResponse>;
@@ -65,7 +73,7 @@ export function tapPaneToFifo(
   options: PaneTapOptions = {},
 ): () => void {
   const fifoPath = join(dir, String(paneId));
-  let stream: ReadStream | null = null;
+  let reader: Socket | null = null;
   let disposed = false;
 
   // Tear-down owned by the caller's disposer. Self-tear-down (error paths)
@@ -73,8 +81,8 @@ export function tapPaneToFifo(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    stream?.destroy();
-    stream = null;
+    reader?.destroy();
+    reader = null;
     // Best-effort: the pane may already be gone, in which case pipe-pane errors
     // harmlessly. Not awaited — teardown shouldn't block on tmux.
     void execute(`pipe-pane -t %${paneId}`).catch(() => {
@@ -98,25 +106,24 @@ export function tapPaneToFifo(
   try {
     rmSync(fifoPath, { force: true });
     execFileSync("mkfifo", [fifoPath]);
+    reader = new Socket({
+      fd: openSync(fifoPath, constants.O_RDWR | constants.O_NONBLOCK),
+      readable: true,
+      writable: false,
+    });
   } catch (err) {
-    fail(`mkfifo: ${err instanceof Error ? err.message : String(err)}`);
+    fail(`fifo: ${describeError(err)}`);
     return dispose;
   }
 
-  // `r+` keeps the read end open across the writer coming and going.
-  stream = createReadStream(fifoPath, { flags: "r+" });
-  stream.on("data", (buf: Buffer | string) => {
-    const bytes = typeof buf === "string" ? Buffer.from(buf) : buf;
-    onBytes(new Uint8Array(bytes));
-  });
-  stream.on("error", (err) => fail(`fifo read: ${err.message}`));
+  reader.on("data", (buf: Buffer) => onBytes(new Uint8Array(buf)));
+  reader.on("error", (err) => fail(`fifo read: ${err.message}`));
 
   void execute(`pipe-pane -t %${paneId} "cat >> '${fifoPath}'"`).then(
     (resp) => {
       if (!resp.success) fail("pipe-pane returned %error");
     },
-    (err: unknown) =>
-      fail(`pipe-pane: ${err instanceof Error ? err.message : String(err)}`),
+    (err: unknown) => fail(`pipe-pane: ${describeError(err)}`),
   );
 
   return dispose;

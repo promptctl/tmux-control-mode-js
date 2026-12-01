@@ -531,6 +531,10 @@ export function createRendererBridge(
   return new TmuxClientProxy(ipcRenderer, options);
 }
 
+// [LAW:one-source-of-truth] The bridge's channel names, as `./types.ts` defines
+// them, so a preload can allow its page exactly these.
+export { IPC } from "./types.js";
+
 // Re-export the types a renderer consumer might need without a second import.
 export type {
   AddressedEvent,

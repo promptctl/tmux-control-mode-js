@@ -29,6 +29,7 @@ import { isConnectionGone } from "@promptctl/tmux-control-mode-js";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { reportDetachedFailure } from "./detached-failure.js";
 import { tapPaneToFifo } from "./pane-tap.js";
+import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 
 /**
  * Run a tmux command over the host's control connection. A `%error` may reject
@@ -42,8 +43,8 @@ export type FirehoseSink = (paneId: number, data: Uint8Array) => void;
 export interface PaneFirehoseOptions {
   /** How often to re-enumerate panes to tap new ones / drop vanished ones. */
   readonly refreshIntervalMs?: number;
-  /** Clock for the retry backoff; injectable so tests control time. */
-  readonly now?: () => number;
+  /** Keeps the refresh cadence and the retry backoff. */
+  readonly clock?: Clock;
 }
 
 /** Default cadence for discovering panes created after the firehose started. */
@@ -71,15 +72,20 @@ export class PaneFirehose {
   private readonly taps = new Map<number, () => void>();
   private readonly retries = new Map<number, RetryState>();
   private dir: string | null = null;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private cancelRefresh: (() => void) | null = null;
   private refreshing = false;
   private stopped = false;
+  private readonly interval: number;
+  private readonly clock: Clock;
 
   constructor(
     private readonly execute: FirehoseExecute,
     private readonly onBytes: FirehoseSink,
-    private readonly options: PaneFirehoseOptions = {},
-  ) {}
+    options: PaneFirehoseOptions = {},
+  ) {
+    this.interval = options.refreshIntervalMs ?? DEFAULT_REFRESH_MS;
+    this.clock = options.clock ?? SYSTEM_CLOCK;
+  }
 
   /**
    * Tap every current pane and begin draining their FIFOs, then keep tapping
@@ -92,14 +98,19 @@ export class PaneFirehose {
     if (this.stopped) throw new Error("firehose has ended; start a new one");
     if (this.dir !== null) return;
     this.dir = mkdtempSync(join(tmpdir(), "tmux-firehose-"));
-    const interval = this.options.refreshIntervalMs ?? DEFAULT_REFRESH_MS;
-    // The timer fires and forgets, so a failed tick is reported here.
-    this.timer = setInterval(() => {
+    this.scheduleRefresh();
+    await this.refresh();
+  }
+
+  /** Refresh every `interval` until stopped. */
+  private scheduleRefresh(): void {
+    this.cancelRefresh = this.clock.after(this.interval, () => {
+      this.scheduleRefresh();
+      // The tick fires and forgets, so a failed refresh is reported here.
       this.refresh().catch((err: unknown) => {
         reportDetachedFailure("[firehose] refresh", err);
       });
-    }, interval);
-    await this.refresh();
+    });
   }
 
   /**
@@ -108,10 +119,8 @@ export class PaneFirehose {
    */
   stop(): void {
     this.stopped = true;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.cancelRefresh?.();
+    this.cancelRefresh = null;
     for (const paneId of [...this.taps.keys()]) {
       this.untap(paneId);
     }
@@ -155,7 +164,7 @@ export class PaneFirehose {
         }),
       );
 
-      const now = this.now();
+      const now = this.clock.now();
       for (const paneId of current) {
         if (this.taps.has(paneId)) continue;
         const retry = this.retries.get(paneId);
@@ -200,13 +209,8 @@ export class PaneFirehose {
     if (this.taps.get(paneId) !== dispose) return;
     this.taps.delete(paneId);
     const failures = (this.retries.get(paneId)?.failures ?? 0) + 1;
-    const interval = this.options.refreshIntervalMs ?? DEFAULT_REFRESH_MS;
-    const wait = Math.min(interval * 2 ** (failures - 1), MAX_RETRY_MS);
-    this.retries.set(paneId, { failures, retryAt: this.now() + wait });
-  }
-
-  private now(): number {
-    return (this.options.now ?? Date.now)();
+    const wait = Math.min(this.interval * 2 ** (failures - 1), MAX_RETRY_MS);
+    this.retries.set(paneId, { failures, retryAt: this.clock.now() + wait });
   }
 
   /** Stop piping a pane, close its stream, and remove its FIFO. */

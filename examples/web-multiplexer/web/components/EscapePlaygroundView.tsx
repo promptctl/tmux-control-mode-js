@@ -34,12 +34,11 @@ import {
   Loader,
 } from "@mantine/core";
 import { isConnectionGone } from "@promptctl/tmux-control-mode-js/browser";
-import type { XtermSink } from "../window-terminal-internals.ts";
+import { PaneStream, type XtermSink } from "../window-terminal-internals.ts";
 import { FittedXtermSink } from "../fitted-xterm-sink.ts";
 import type { DemoStore } from "../store.ts";
 import type { UiStore } from "../ui-store.ts";
 import type { EscapePlaygroundStore } from "../escape-playground-store.ts";
-import { ObservablePaneStream } from "../pane-stream-bridge.ts";
 import {
   analyze,
   type EscapeEvent,
@@ -105,7 +104,7 @@ export const EscapePlaygroundView = observer(function EscapePlaygroundView({
   // the bytes sent — `analyze(input)` is the single derivation.
   const analysis = useMemo(() => analyze(input), [input]);
 
-  const ready = demoStore.connState === "ready";
+  const ready = demoStore.ready;
   const canSend =
     ready && store.status === "ready" && analysis.bytes.length > 0;
 
@@ -471,7 +470,7 @@ const RenderedColumn = observer(function RenderedColumn({
   store,
   uiStore,
 }: Props) {
-  if (demoStore.connState !== "ready")
+  if (!demoStore.ready)
     return (
       <Centered>
         <Text c="dimmed" size="sm">
@@ -525,17 +524,15 @@ function Centered({ children }: { children: React.ReactNode }) {
 const HISTORY = 2000;
 
 /**
- * Owns the scratch pane's `ObservablePaneStream` and mounts an XtermSink on it —
- * a faithful copy of PaneView's `PaneCell`. Creating the stream and the sink in
- * the SAME component (rather than handing in a store-owned stream) keeps them on
- * the same mount tick, so there is no window in which the stream seeds and goes
- * live before any terminal is attached to paint it.
+ * Owns the scratch pane's `PaneStream` and mounts an XtermSink on it. Creating
+ * the stream and the sink in the SAME effect (rather than handing in a
+ * store-owned stream) keeps them on the same mount tick, so there is no window
+ * in which the stream seeds and goes live before any terminal is attached to
+ * paint it.
  *
- * [LAW:one-type-per-behavior] The playground terminal and the multiplexer
- *   terminal are the same behavior — one tmux pane rendered as cells — so they
- *   are built the same way.
  * [LAW:no-ambient-temporal-coupling] The stream + mount lifecycle has one owner
- *   (this component); `key={paneId}` upstream makes a respawn a clean remount.
+ *   (this component's effect); `key={paneId}` upstream makes a respawn a clean
+ *   remount.
  */
 const PlaygroundTerminal = observer(function PlaygroundTerminal({
   paneId,
@@ -550,18 +547,13 @@ const PlaygroundTerminal = observer(function PlaygroundTerminal({
   const sinkRef = useRef<XtermSink | null>(null);
   const initialFontSize = useRef(uiStore.terminalFontSize);
 
-  // [LAW:single-enforcer] One ObservablePaneStream per pane id, stable across
-  // re-renders; disposed when the pane unmounts.
-  const obs = useMemo(
-    () => new ObservablePaneStream({ client, paneId, historyLines: HISTORY }),
-    [client, paneId],
-  );
-  useEffect(() => () => obs.dispose(), [obs]);
-
+  // [LAW:single-enforcer] The effect owns the pane's stream: one per pane id,
+  // built with its sink and disposed with it. A render may run more than once;
+  // an effect's cleanup always follows its setup.
   useEffect(() => {
     const container = containerRef.current;
     if (container === null) return undefined;
-    const { stream } = obs;
+    const stream = new PaneStream({ client, paneId, historyLines: HISTORY });
     const sink = new FittedXtermSink({
       container,
       scrollback: HISTORY,
@@ -582,8 +574,9 @@ const PlaygroundTerminal = observer(function PlaygroundTerminal({
       stream.detach();
       sink.dispose();
       sinkRef.current = null;
+      stream.dispose();
     };
-  }, [obs.stream]);
+  }, [client, paneId]);
 
   useEffect(() => {
     sinkRef.current?.setFont(uiStore.terminalFontSize);

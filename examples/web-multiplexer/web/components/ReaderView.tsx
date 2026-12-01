@@ -67,6 +67,7 @@ export const ReaderView = observer(function ReaderView({
 
   const segments = store.segments;
   const activeId = store.activePaneId;
+  const lineCount = store.activeLineCount;
   const shown =
     segments.length > MAX_RENDER_SEGMENTS
       ? segments.slice(segments.length - MAX_RENDER_SEGMENTS)
@@ -83,7 +84,7 @@ export const ReaderView = observer(function ReaderView({
             {store.tappedPaneCount} panes tapped
           </Badge>
           <Badge variant="light" color="teal">
-            {store.activeLineCount} lines
+            {lineCount === null ? "no pane yet" : `${lineCount} lines`}
           </Badge>
           <Badge variant="light" color={store.active ? "green" : "yellow"}>
             {store.active ? "firehose live" : "firehose off"}

@@ -6,6 +6,27 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
+  reason needs to fit its close frame, for a host that closes its own sockets
+  beside the bridge's.
+- `./electron/renderer`: `IPC`, the bridge's channel names, so a preload can
+  let its page use exactly those channels.
+- `./electron/main`: `livePage(event)`, the page life the bridge's proxies
+  follow. It returns the `LivePage` that sent `event`, or `undefined` when
+  that page has ended, so a host's own IPC can refuse a message from a page
+  that has ended. `LivePage.watchEnd(onEnd)` tells when the page ends, so
+  what the host opened for it closes with it: its WebContents is destroyed,
+  it commits a new document, its renderer dies, or a failed load commits an
+  error page. Watch a page while handling the message that named it: a
+  reload can reuse the page's frame host, and a page that ended that way
+  first looks like the page after it.
+- `./chaos`: `Clock`, a clock that reads its time (`now()`) and sets a timer
+  it can take back (`after(ms, fn)`). `ManualClock` is one, so a deadline or
+  a backoff kept on a `Clock` runs on it in a test, in the same order as its
+  `schedule`d callbacks.
+
 ## [0.5.1] - 2026-11-30
 
 ### Fixed

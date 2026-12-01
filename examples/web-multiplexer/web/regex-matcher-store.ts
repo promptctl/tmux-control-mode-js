@@ -6,9 +6,9 @@
 // RegExp and surfacing a bad one inline, (2) the firehose start/stop lifecycle,
 // (3) draining accumulated bytes into the pure RegexMatchEngine on a ticker.
 //
-// [LAW:effects-at-boundaries] All IO (bridge.startFirehose / onFirehose /
-//   onState, the ticker, RegExp compilation) lives here. The match logic it
-//   drives — RegexMatchEngine — is pure and unit-tested in isolation.
+// [LAW:effects-at-boundaries] All IO (bridge.onFirehose, the ticker, RegExp
+//   compilation) lives here. The match logic it drives — RegexMatchEngine — is
+//   pure and unit-tested in isolation.
 // [LAW:one-source-of-truth] The engine's ring IS the match feed. `version` is a
 //   change-signal (the engine isn't observable), not a second copy of it.
 // [LAW:dataflow-not-control-flow] Every firehose chunk is accumulated; every
@@ -18,6 +18,8 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
+import { Subscription } from "./subscription.ts";
+import { describeError } from "../shared/describe-error.ts";
 import { RegexMatchEngine, type RegexMatch } from "./regex-match-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -42,8 +44,21 @@ export class RegexMatcherStore {
    * feed is honestly empty rather than matching against a stale pattern.
    */
   compileError: string | null = null;
-  /** True while the firehose taps are open (regex mode is active). */
-  active = false;
+  /** The firehose subscription, held while regex mode is active. */
+  private readonly tap = new Subscription(() =>
+    this.bridge.onFirehose((paneId, data) => {
+      let chunks = this.accum.get(paneId);
+      if (chunks === undefined) {
+        chunks = [];
+        this.accum.set(paneId, chunks);
+      }
+      chunks.push(bytesToLatin1(data));
+    }),
+  );
+  /** True while regex mode is active. */
+  get active(): boolean {
+    return this.tap.active;
+  }
   /**
    * [LAW:one-source-of-truth] Change-signal for the non-observable engine.
    * Bumped once per drain tick / compile so the `matches` computed recomputes
@@ -54,33 +69,17 @@ export class RegexMatcherStore {
   private readonly engine = new RegexMatchEngine(MATCH_CAP);
   private readonly accum = new Map<number, string[]>();
   private timerHandle: number | null = null;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
 
   constructor(private readonly bridge: TmuxBridge) {
-    makeAutoObservable<this, "engine" | "accum" | "bridge" | "timerHandle">(
+    makeAutoObservable<
       this,
-      {
-        engine: false,
-        accum: false,
-        bridge: false,
-        timerHandle: false,
-      },
-    );
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    });
-
-    // A reconnect drops the previous server's taps; re-open the firehose if
-    // regex mode is still active so the feed survives a socket swap / reconnect.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state === "ready" && this.active) this.bridge.startFirehose();
+      "engine" | "accum" | "bridge" | "timerHandle" | "tap"
+    >(this, {
+      tap: false,
+      engine: false,
+      accum: false,
+      bridge: false,
+      timerHandle: false,
     });
 
     this.compile();
@@ -91,37 +90,31 @@ export class RegexMatcherStore {
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
+    this.stop();
     if (this.timerHandle !== null) {
       clearInterval(
         this.timerHandle as unknown as ReturnType<typeof setInterval>,
       );
       this.timerHandle = null;
     }
-    if (this.active) this.bridge.stopFirehose();
   }
 
   // -------------------------------------------------------------------------
   // Lifecycle (firehose taps)
   // -------------------------------------------------------------------------
 
-  /** Open the firehose taps. Idempotent. Called on entering regex mode. */
+  /** Subscribe to the firehose. Idempotent. Called on entering regex mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    this.tap.open();
   }
 
   /**
-   * Close the firehose taps and free the feed. Called on leaving regex mode —
+   * Unsubscribe from the firehose and free the feed. Called on leaving regex mode —
    * idle panes shouldn't keep paying the pipe-pane cost. The pattern + UI state
    * persist; matches repopulate live on the next `start`.
    */
   stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.bridge.stopFirehose();
+    this.tap.close();
     this.accum.clear();
     this.engine.clear();
     this.version++;
@@ -165,8 +158,7 @@ export class RegexMatcherStore {
       this.compileError = null;
       this.engine.setPattern(re);
     } catch (err) {
-      this.compileError =
-        err instanceof Error ? err.message : "invalid regular expression";
+      this.compileError = describeError(err);
       this.engine.setPattern(null);
     }
     this.version++;

@@ -9,32 +9,20 @@
 // Each verdict halves the search until it pins the offending byte, which the pure
 // engine names back to its escape sequence.
 //
-// [LAW:no-ambient-temporal-coupling] ORDERING IS OWNED, NOT INCIDENTAL: the seed
-//   capture must COMPLETE before firehose buffering opens, or a forward byte
-//   would be counted twice (baked into a later seed AND in the stream).
-//   `startRecording` awaits every `capture-pane`, THEN flips `phase` to
-//   "recording"; only from that flip does `onFirehoseBytes` buffer. Identical to
-//   the .10 store — the verbatim-identical capture pieces are imported from
-//   `recording-capture`, not re-stated. [LAW:one-source-of-truth]
-// [LAW:effects-at-boundaries] The firehose subscription + buffering + the wall
-//   clock live here; the bisect math (reducer, reconstruction, culprit naming) is
-//   the pure `bisect-engine`. The store holds the bisect STATE and reconstructs
-//   the probe screen; it owns no search logic of its own.
+// [LAW:effects-at-boundaries] The capture — seeds, then the forward firehose —
+//   is `RecordingCapture`; the bisect math (reducer, reconstruction, culprit
+//   naming) is the pure `bisect-engine`. The store holds the bisect STATE and
+//   reconstructs the probe screen; it owns no search logic of its own.
 // [LAW:dataflow-not-control-flow] The oracle's verdict is a value the user
 //   supplies via `markPresent`/`markAbsent`; the reducer is blind to its source,
 //   so this store and the engine's `autoBisect` drive the identical reducer.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import {
-  EMPTY_RECORDING,
-  buildRecording,
-  busiestPane,
   locateOffset,
   paneStreamBytes,
-  type PaneGeometry,
   type Recording,
-  type RecordedChunk,
   type StreamLocation,
 } from "./session-recording-engine.ts";
 import { type ScrollbackSnapshot, type Timeline } from "./scrollback-engine.ts";
@@ -52,237 +40,106 @@ import {
   startBisect,
 } from "./bisect-engine.ts";
 import {
-  MAX_RECORDING_BYTES,
-  captureSeeds,
-  firstKey,
-  now,
+  RecordingCapture,
+  busiestSeededPane,
+  seededTimeline,
 } from "./recording-capture.ts";
 
-/** Cadence of the live elapsed-time counter shown while recording. */
-const TICK_INTERVAL_MS = 100;
+type Verdict = "present" | "absent";
 
-/** Discrete lifecycle. [LAW:no-mode-explosion] three states, no flags. */
-export type BisectPhase = "idle" | "recording" | "review";
+/** What review holds: the pane being searched, the search, and every probe
+ *  the user has judged, oldest first. */
+interface Search {
+  readonly selectedPaneId: number | null;
+  /**
+   * The live binary search over the selected pane's byte stream, or null
+   * when the pane recorded no forward bytes (nothing to bisect). The user's
+   * verdicts narrow it; the engine reads the culprit off it.
+   */
+  readonly bisect: BisectState | null;
+  readonly steps: readonly {
+    readonly offset: number;
+    readonly verdict: Verdict;
+  }[];
+}
+
+/** A fresh search over `paneId`'s whole stream in `rec`. */
+function freshSearch(paneId: number | null, rec: Recording): Search {
+  const len = paneId === null ? 0 : paneStreamBytes(rec, paneId).length;
+  return {
+    selectedPaneId: paneId,
+    bisect: len <= 0 ? null : startBisect(len),
+    steps: [],
+  };
+}
 
 export class BisectStore {
-  phase: BisectPhase = "idle";
-  /** True while the firehose taps are open (the mode is active). */
-  active = false;
+  readonly capture: RecordingCapture<Search>;
 
-  /** The frozen forward artifact, available in `review`. */
-  recording: Recording = EMPTY_RECORDING;
-  /** Per-pane seed snapshots captured at record-start; empty until `review`. */
-  snapshots: ReadonlyMap<number, ScrollbackSnapshot> = new Map();
-
-  liveDurationMs = 0;
-  limitHit = false;
-  seedTruncated = false;
-  seeding = false;
-
-  /** Which recorded pane the bisect searches. */
-  selectedPaneId: number | null = null;
-
-  /**
-   * The live binary search over the selected pane's byte stream, or null before
-   * review / when the pane recorded no forward bytes (nothing to bisect). The
-   * user's verdicts narrow it; the engine reads the culprit off it.
-   */
-  bisect: BisectState | null = null;
-
-  /** Every probe the user has judged, oldest first — the search path. */
-  steps: { readonly offset: number; readonly verdict: "present" | "absent" }[] =
-    [];
-
-  // --- capture buffer (non-observable; frozen into `recording` on stop) ---
-  private buffer: RecordedChunk[] = [];
-  private capturedBytes = 0;
-  private captureStartedAt = 0;
-  private pendingSeeds = new Map<number, ScrollbackSnapshot>();
-  private readonly geometry = new Map<number, PaneGeometry>();
-
-  private readonly ticker: ReturnType<typeof setInterval>;
-  private readonly disposeOnFirehose: () => void;
-  private readonly disposeOnState: () => void;
-
-  constructor(private readonly bridge: TmuxBridge) {
-    makeAutoObservable<
-      this,
-      | "bridge"
-      | "buffer"
-      | "capturedBytes"
-      | "captureStartedAt"
-      | "pendingSeeds"
-      | "geometry"
-      | "ticker"
-      | "disposeOnFirehose"
-      | "disposeOnState"
-    >(this, {
-      bridge: false,
-      buffer: false,
-      capturedBytes: false,
-      captureStartedAt: false,
-      pendingSeeds: false,
-      geometry: false,
-      ticker: false,
-      disposeOnFirehose: false,
-      disposeOnState: false,
+  constructor(bridge: TmuxBridge) {
+    this.capture = new RecordingCapture(bridge, {
+      label: "bisect",
+      seeds: "scrollback",
+      // Review opens on the busiest pane that can actually be searched.
+      openReview: (frozen) =>
+        freshSearch(busiestSeededPane(frozen), frozen.recording),
     });
-
-    this.disposeOnFirehose = bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
-    );
-
-    // A reconnect drops the previous server's taps; re-open if the mode is still
-    // active so a new recording can capture the new server.
-    this.disposeOnState = bridge.onState((state) => {
-      if (state === "ready" && this.active) this.bridge.startFirehose();
-    });
-
-    this.ticker = setInterval(() => this.tick(), TICK_INTERVAL_MS);
+    makeAutoObservable(this, { capture: false });
   }
 
   dispose(): void {
-    this.disposeOnFirehose();
-    this.disposeOnState();
-    clearInterval(this.ticker);
-    if (this.active) this.bridge.stopFirehose();
+    this.stop();
   }
 
-  // -------------------------------------------------------------------------
-  // Firehose lifecycle (mode active)
-  // -------------------------------------------------------------------------
+  /** True while the mode is active. */
+  get active(): boolean {
+    return this.capture.active;
+  }
 
-  /** Open the firehose taps. Idempotent. Called on entering the mode. */
+  /** The frozen forward artifact; empty outside review. */
+  get recording(): Recording {
+    return this.capture.recording;
+  }
+
+  /** Per-pane seed snapshots captured at record-start; empty outside review. */
+  get snapshots(): ReadonlyMap<number, ScrollbackSnapshot> {
+    return this.capture.seeds;
+  }
+
+  /** Which recorded pane the bisect searches. */
+  get selectedPaneId(): number | null {
+    return this.capture.review?.selectedPaneId ?? null;
+  }
+
+  /** The search, or null outside review or over an empty stream. */
+  get bisect(): BisectState | null {
+    return this.capture.review?.bisect ?? null;
+  }
+
+  /** Every probe the user has judged, oldest first — the search path. */
+  get steps(): Search["steps"] {
+    return this.capture.review?.steps ?? [];
+  }
+
+  /** Hold the firehose. Called on entering the mode. */
   start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.bridge.startFirehose();
+    this.capture.start();
   }
 
-  /** Close the firehose taps on leaving the mode; freeze any in-progress capture. */
+  /** Let the firehose go on leaving the mode: a capture in progress is frozen
+   *  for review, and one still seeding is abandoned. */
   stop(): void {
-    if (!this.active) return;
-    if (this.phase === "recording") this.stopRecording();
-    this.active = false;
-    this.bridge.stopFirehose();
-  }
-
-  // -------------------------------------------------------------------------
-  // Recording lifecycle
-  // -------------------------------------------------------------------------
-
-  /**
-   * Arm and begin recording: FIRST capture every pane's scrollback seed, THEN
-   * open forward buffering. The await between the two halves guarantees no
-   * forward byte is both seeded and streamed. A double Record is ignored while
-   * seeding or recording.
-   */
-  startRecording(): void {
-    if (this.phase === "recording" || this.seeding) return;
-    runInAction(() => {
-      this.seeding = true;
-      this.limitHit = false;
-      this.seedTruncated = false;
-      this.recording = EMPTY_RECORDING;
-      this.snapshots = new Map();
-      this.selectedPaneId = null;
-      this.bisect = null;
-      this.steps = [];
-      this.liveDurationMs = 0;
-    });
-    void captureSeeds(this.bridge, "bisect").then(({ seeds, truncated }) => {
-      // The mode may have been left while seeds were in flight — abandon if so.
-      if (!this.active) {
-        runInAction(() => {
-          this.seeding = false;
-        });
-        return;
-      }
-      this.pendingSeeds = seeds;
-      this.geometry.clear();
-      for (const [paneId, snap] of seeds)
-        this.geometry.set(paneId, snap.geometry);
-      this.buffer = [];
-      this.capturedBytes = 0;
-      this.captureStartedAt = now();
-      runInAction(() => {
-        this.seeding = false;
-        this.seedTruncated = truncated;
-        this.phase = "recording";
-      });
-    });
-  }
-
-  /** Freeze the forward buffer + seeds into the review artifacts. */
-  stopRecording(): void {
-    if (this.phase !== "recording") return;
-    const rec = buildRecording(this.buffer, this.geometry);
-    const seeds = this.pendingSeeds;
-    // The bisectable panes are the SEEDED ones; prefer the busiest among them so
-    // review opens on the most interesting pane that can actually be searched.
-    const busiest = busiestPane(rec);
-    const selected =
-      busiest !== null && seeds.has(busiest) ? busiest : firstKey(seeds);
-    runInAction(() => {
-      this.recording = rec;
-      this.snapshots = seeds;
-      this.phase = "review";
-      this.selectedPaneId = selected;
-      this.bisect = this.freshBisect(selected, rec);
-      this.steps = [];
-    });
-  }
-
-  /** Discard the current recording and return to idle (armed). */
-  reset(): void {
-    runInAction(() => {
-      this.phase = "idle";
-      this.recording = EMPTY_RECORDING;
-      this.snapshots = new Map();
-      this.selectedPaneId = null;
-      this.bisect = null;
-      this.steps = [];
-      this.liveDurationMs = 0;
-      this.limitHit = false;
-      this.seedTruncated = false;
-    });
-  }
-
-  private onFirehoseBytes(paneId: number, data: Uint8Array): void {
-    if (this.phase !== "recording") return;
-    // Own the bytes immutably — the transport may reuse its backing buffer.
-    const bytes = data.slice();
-    this.buffer.push({ paneId, tMs: now() - this.captureStartedAt, bytes });
-    this.capturedBytes += bytes.length;
-    if (this.capturedBytes >= MAX_RECORDING_BYTES) {
-      runInAction(() => {
-        this.limitHit = true;
-      });
-      this.stopRecording();
-    }
+    this.capture.stop();
   }
 
   // -------------------------------------------------------------------------
   // Review — the bisect
   // -------------------------------------------------------------------------
 
-  /** Build the per-pane timeline the engine reconstructs from. */
-  timelineFor(paneId: number): Timeline | null {
-    const snapshot = this.snapshots.get(paneId);
-    if (snapshot === undefined) return null;
-    return {
-      snapshot,
-      recording: this.recording,
-      paneId,
-      durationMs: this.recording.durationMs,
-    };
-  }
-
   /** The selected pane's timeline, or null if none is bisectable. */
   get timeline(): Timeline | null {
-    return this.selectedPaneId === null
-      ? null
-      : this.timelineFor(this.selectedPaneId);
+    const paneId = this.selectedPaneId;
+    return paneId === null ? null : seededTimeline(this.capture, paneId);
   }
 
   /**
@@ -293,16 +150,6 @@ export class BisectStore {
   get stream(): Uint8Array {
     if (this.selectedPaneId === null) return new Uint8Array(0);
     return paneStreamBytes(this.recording, this.selectedPaneId);
-  }
-
-  /** A fresh search bracketing the pane's whole stream, or null if it's empty. */
-  private freshBisect(
-    paneId: number | null,
-    rec: Recording,
-  ): BisectState | null {
-    if (paneId === null) return null;
-    const len = paneStreamBytes(rec, paneId).length;
-    return len <= 0 ? null : startBisect(len);
   }
 
   /** True once the search has pinned the offending byte. */
@@ -361,11 +208,7 @@ export class BisectStore {
   }
 
   selectPane(paneId: number): void {
-    runInAction(() => {
-      this.selectedPaneId = paneId;
-      this.bisect = this.freshBisect(paneId, this.recording);
-      this.steps = [];
-    });
+    this.capture.updateReview(() => freshSearch(paneId, this.recording));
   }
 
   /** Mark the probe screen as showing the bug — narrow the bad ceiling down. */
@@ -378,35 +221,22 @@ export class BisectStore {
     this.applyVerdict("absent");
   }
 
-  private applyVerdict(verdict: "present" | "absent"): void {
-    // Capture into a local so the non-null/unconverged narrowing survives into
-    // the action closure — no cast needed across the observable read.
-    const state = this.bisect;
-    if (state === null || isConverged(state)) return;
-    const offset = probeOffset(state);
-    runInAction(() => {
-      this.steps = [...this.steps, { offset, verdict }];
-      this.bisect = recordVerdict(state, verdict);
+  private applyVerdict(verdict: Verdict): void {
+    this.capture.updateReview((search) => {
+      const state = search.bisect;
+      if (state === null || isConverged(state)) return search;
+      return {
+        ...search,
+        bisect: recordVerdict(state, verdict),
+        steps: [...search.steps, { offset: probeOffset(state), verdict }],
+      };
     });
   }
 
   /** Restart the search over the same pane from the full bracket. */
   restartBisect(): void {
-    runInAction(() => {
-      this.bisect = this.freshBisect(this.selectedPaneId, this.recording);
-      this.steps = [];
-    });
-  }
-
-  /**
-   * The single timing authority: while recording, advance the live elapsed
-   * counter. The bisect is static, so the ticker does nothing outside recording.
-   * [LAW:no-ambient-temporal-coupling] one owner for the only clock this store has.
-   */
-  private tick(): void {
-    if (this.phase !== "recording") return;
-    runInAction(() => {
-      this.liveDurationMs = now() - this.captureStartedAt;
-    });
+    this.capture.updateReview((search) =>
+      freshSearch(search.selectedPaneId, this.recording),
+    );
   }
 }

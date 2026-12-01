@@ -4,19 +4,17 @@
 // completion text. This is the only network call in the whole demo that leaves
 // the tmux world.
 //
-// [LAW:effects-at-boundaries] This module IS the effect — a single `fetch`.
-//   Everything around it (building the messages, parsing the reply) is pure and
-//   lives in the browser engine. The bridge holds the endpoint + key so the
-//   browser never does.
+// [LAW:effects-at-boundaries] This module IS the effect — a single `fetch`,
+//   and the read of the completion out of the endpoint's JSON. The messages
+//   are built, and the completion parsed into suggestions, by the page's pure
+//   engine. The bridge holds the endpoint + key so the browser never does.
 // [LAW:no-mode-explosion] One HTTP shape (OpenAI-compatible chat), not a
 //   per-provider matrix. The default is a local Ollama; ANY OpenAI-compatible
 //   server is reachable by setting three env vars — no code change, no variant.
 // [LAW:no-silent-failure] A non-2xx response or a reply missing the expected
 //   `choices[0].message.content` THROWS with a specific message. The bridge
-//   turns that into a `{ ok: false, error }` the UI shows; it is never
-//   smoothed into an empty-but-successful completion.
-// [LAW:zero runtime dependency] Node's global `fetch` (Node 18+) — no SDK is
-//   added to reach the LLM, preserving the library's zero-dependency stance.
+//   turns that into a `{ ok: false, error }` the UI shows, and an empty
+//   completion into one too (`completionReply`).
 
 import type { ChatMessage } from "../shared/copilot-frame.js";
 
@@ -52,13 +50,16 @@ const TEMPERATURE = 0.2;
 
 /**
  * Call the chat-completions endpoint and return the raw completion text.
- * Throws on any failure (the caller represents it as an error to the browser).
+ * Throws on any failure, an abort through `signal` included (the relay
+ * represents it as an error to the browser).
  */
 export async function chatCompletion(
   messages: readonly ChatMessage[],
   config: LlmConfig,
+  signal: AbortSignal,
 ): Promise<string> {
   const res = await fetch(`${config.baseUrl}/chat/completions`, {
+    signal,
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -82,12 +83,13 @@ export async function chatCompletion(
   const body: unknown = await res.json();
   const content = extractContent(body);
   if (content === null) {
-    throw new Error("LLM response missing choices[0].message.content");
+    throw new Error("LLM response has no choices[0].message.content");
   }
   return content;
 }
 
-/** Pull `choices[0].message.content` out of an OpenAI-compatible response body. */
+/** Pull `choices[0].message.content` out of an OpenAI-compatible response
+ *  body. Whether an empty one is a suggestion is `completionReply`'s call. */
 function extractContent(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const choices = (body as { choices?: unknown }).choices;

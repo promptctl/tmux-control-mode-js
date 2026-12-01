@@ -23,17 +23,22 @@ import {
   spawnDemoClient,
   type SpawnControlClient,
 } from "./control-client.js";
+import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 
 export class CollabInput {
   private readonly connection: DedicatedControlClient;
 
-  constructor(spawn: SpawnControlClient = spawnDemoClient) {
+  constructor(
+    spawn: SpawnControlClient = spawnDemoClient,
+    clock: Clock = SYSTEM_CLOCK,
+  ) {
     // Keystrokes leave nothing behind on a lost connection; the next one
     // reaches tmux over a fresh client.
     this.connection = new DedicatedControlClient(
       "[collab]",
       () => undefined,
       spawn,
+      clock,
     );
   }
 

@@ -44,6 +44,19 @@ export interface ChaosClock {
   schedule(fn: () => void, delayMs: number): void;
 }
 
+/**
+ * A clock that reads its time and sets a timer it can take back: the shape a
+ * deadline or a backoff kept outside the library runs on, so a test can run
+ * it on a {@link ManualClock}.
+ */
+export interface Clock {
+  /** This clock's time, in milliseconds. */
+  now(): number;
+  /** Run `fn` once `ms` of this clock's time has elapsed. Returns a function
+   *  that takes the callback back; after that it never runs. */
+  after(ms: number, fn: () => void): () => void;
+}
+
 const realClock: ChaosClock = {
   schedule: (fn, delayMs) => {
     setTimeout(fn, delayMs);
@@ -56,18 +69,36 @@ const realClock: ChaosClock = {
  * and ties fire in scheduling order — so reordering produced by jittered latency
  * (a later chunk with a shorter delay overtaking an earlier one) is exactly
  * reproducible. The owner of time, made explicit. [LAW:no-shared-mutable-globals]
+ *
+ * It is also a {@link Clock}, so a deadline kept on one is crossed by
+ * {@link advance} in the same order as its `schedule`d callbacks.
+ * [LAW:one-source-of-truth]
  */
-export class ManualClock implements ChaosClock {
-  private now = 0;
+export class ManualClock implements ChaosClock, Clock {
+  private time = 0;
   private seq = 0;
   private readonly queue: { dueAt: number; seq: number; fn: () => void }[] = [];
 
   schedule(fn: () => void, delayMs: number): void {
     this.queue.push({
-      dueAt: this.now + Math.max(0, delayMs),
+      dueAt: this.time + Math.max(0, delayMs),
       seq: this.seq++,
       fn,
     });
+  }
+
+  /** This clock's virtual time, in milliseconds since it was made. */
+  now(): number {
+    return this.time;
+  }
+
+  after(ms: number, fn: () => void): () => void {
+    const seq = this.seq;
+    this.schedule(fn, ms);
+    return () => {
+      const idx = this.queue.findIndex((q) => q.seq === seq);
+      if (idx !== -1) this.queue.splice(idx, 1);
+    };
   }
 
   /** Number of callbacks still waiting to fire. */
@@ -83,15 +114,15 @@ export class ManualClock implements ChaosClock {
    * request/response settles in one `advance`.
    */
   advance(ms: number): void {
-    const target = this.now + ms;
+    const target = this.time + ms;
     for (;;) {
       const next = this.earliestDue(target);
       if (next === undefined) break;
-      this.now = Math.max(this.now, next.dueAt);
+      this.time = Math.max(this.time, next.dueAt);
       this.remove(next);
       next.fn();
     }
-    this.now = Math.max(this.now, target);
+    this.time = Math.max(this.time, target);
   }
 
   /** Fire all pending callbacks regardless of their due time (drain). */
@@ -99,7 +130,7 @@ export class ManualClock implements ChaosClock {
     for (;;) {
       const next = this.earliestDue(Infinity);
       if (next === undefined) break;
-      this.now = Math.max(this.now, next.dueAt);
+      this.time = Math.max(this.time, next.dueAt);
       this.remove(next);
       next.fn();
     }

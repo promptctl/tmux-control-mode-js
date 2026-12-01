@@ -1,11 +1,20 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
-import { BRIDGE_PORT, WEB_PORT } from "./shared/config";
+import {
+  BRIDGE_HOST,
+  BRIDGE_PORT,
+  FIREHOSE_WS_PATH,
+  TMUX_WS_PATH,
+  WEB_PORT,
+} from "./shared/config";
+import { MIRROR_WS_PATH } from "./shared/mirror-frame";
+import { COLLAB_WS_PATH } from "./shared/collab-frame";
+import { COPILOT_PATH } from "./shared/copilot-frame";
 
 // Four HTML entries, one toolchain. Vite emits:
-//   dist/index.html             (web entry, web/main.tsx → WebSocketBridge)
-//   dist/electron/index.html    (electron entry, web/main-electron.tsx → ElectronBridge)
+//   dist/index.html             (web entry, web/main.tsx → webSocketBridge)
+//   dist/electron/index.html    (electron entry, web/main-electron.tsx → electronBridge)
 //   dist/mirror.html            (read-only viewer, web/main-mirror.tsx → MirrorViewerBridge)
 //   dist/collab.html            (read-write collaborator, web/main-collab.tsx → CollabBridge)
 //
@@ -20,6 +29,21 @@ import { BRIDGE_PORT, WEB_PORT } from "./shared/config";
 // flips it.
 const electronBuild = process.env.ELECTRON_BUILD === "1";
 
+// [LAW:one-source-of-truth] The dev server forwards each bridge route by the
+// path the page and the bridge both import. The mirror and collab socket
+// paths differ from their pages (`/mirror.html`, `/collab.html`), which Vite
+// serves itself, so no prefix-matched proxy shadows a page.
+const bridgeSocket = {
+  target: `ws://${BRIDGE_HOST}:${BRIDGE_PORT}`,
+  ws: true,
+  changeOrigin: true,
+};
+// The AI co-pilot's LLM relay is the one plain-HTTP route.
+const bridgeHttp = {
+  target: `http://${BRIDGE_HOST}:${BRIDGE_PORT}`,
+  changeOrigin: true,
+};
+
 export default defineConfig({
   plugins: [react()],
   base: electronBuild ? "./" : "/",
@@ -27,34 +51,11 @@ export default defineConfig({
     port: WEB_PORT,
     strictPort: true,
     proxy: {
-      "/ws": {
-        target: `ws://localhost:${BRIDGE_PORT}`,
-        ws: true,
-        changeOrigin: true,
-      },
-      // Read-only pane-mirror endpoint the second-browser viewer dials. A path
-      // distinct from the `/mirror.html` PAGE (which Vite serves statically) so
-      // this prefix-matched proxy never shadows the page.
-      "/mirror-ws": {
-        target: `ws://localhost:${BRIDGE_PORT}`,
-        ws: true,
-        changeOrigin: true,
-      },
-      // Collaborative (read-write) pane endpoint the second-browser page dials.
-      // A path distinct from the `/collab.html` PAGE (served statically) so this
-      // prefix-matched proxy never shadows the page.
-      "/collab-ws": {
-        target: `ws://localhost:${BRIDGE_PORT}`,
-        ws: true,
-        changeOrigin: true,
-      },
-      // AI co-pilot LLM relay — the ONE non-WebSocket bridge route (an HTTP
-      // request/response RPC). `ws` is omitted; this is a plain http proxy to
-      // the bridge, which holds the LLM endpoint + key.
-      "/copilot": {
-        target: `http://localhost:${BRIDGE_PORT}`,
-        changeOrigin: true,
-      },
+      [TMUX_WS_PATH]: bridgeSocket,
+      [FIREHOSE_WS_PATH]: bridgeSocket,
+      [MIRROR_WS_PATH]: bridgeSocket,
+      [COLLAB_WS_PATH]: bridgeSocket,
+      [COPILOT_PATH]: bridgeHttp,
     },
   },
   build: {

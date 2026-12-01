@@ -33,6 +33,12 @@ import type { MomentDiffStore } from "../moment-diff-store.ts";
 import type { CellChange, MomentDiff } from "../moment-diff-engine.ts";
 import { activityHistogram } from "../session-recording-engine.ts";
 import { historyDepth } from "../scrollback-engine.ts";
+import {
+  CaptureControls,
+  CaptureStage,
+  Centered,
+  formatTime,
+} from "./CaptureControls.tsx";
 
 const FONT_FAMILY =
   '"JetBrainsMono Nerd Font Mono", "JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace';
@@ -64,7 +70,7 @@ export const MomentDiffView = observer(function MomentDiffView({
   demoStore,
   store,
 }: Props) {
-  const ready = demoStore.connState === "ready";
+  const ready = demoStore.ready;
   const diff = store.diff;
 
   return (
@@ -78,22 +84,11 @@ export const MomentDiffView = observer(function MomentDiffView({
             record a session, then drag two playheads — see which cells changed
             between any two moments of a pane's history
           </Text>
-          <PhaseBadge store={store} ready={ready} />
-          <RecordControls store={store} ready={ready} />
-          {store.limitHit && (
-            <Text size="xs" c="orange">
-              recording hit the size cap and auto-stopped
-            </Text>
-          )}
-          {store.seedTruncated && (
-            <Text size="xs" c="orange">
-              only the first panes were seeded (too many open)
-            </Text>
-          )}
+          <CaptureControls capture={store.capture} ready={ready} />
         </Group>
       </Paper>
 
-      {store.phase === "review" && <PaneSelector store={store} />}
+      {store.capture.phase.kind === "review" && <PaneSelector store={store} />}
 
       <Group
         align="stretch"
@@ -115,94 +110,15 @@ export const MomentDiffView = observer(function MomentDiffView({
           <DiffArea store={store} ready={ready} diff={diff} />
         </Paper>
 
-        {store.phase === "review" && diff !== null && (
+        {store.capture.phase.kind === "review" && diff !== null && (
           <SummaryPanel diff={diff} />
         )}
       </Group>
 
-      {store.phase === "review" && store.timeline !== null && (
+      {store.capture.phase.kind === "review" && store.timeline !== null && (
         <ScrubBar store={store} />
       )}
     </Stack>
-  );
-});
-
-// ---------------------------------------------------------------------------
-// Phase badge + record controls (mirrors the .9 time machine)
-// ---------------------------------------------------------------------------
-
-const PhaseBadge = observer(function PhaseBadge({
-  store,
-  ready,
-}: {
-  store: MomentDiffStore;
-  ready: boolean;
-}) {
-  if (!ready)
-    return (
-      <Badge variant="light" color="yellow">
-        bridge connecting
-      </Badge>
-    );
-  if (store.seeding)
-    return (
-      <Badge variant="light" color="grape">
-        capturing scrollback…
-      </Badge>
-    );
-  const map: Record<
-    MomentDiffStore["phase"],
-    { color: string; label: string }
-  > = {
-    idle: { color: "gray", label: "ready to record" },
-    recording: { color: "red", label: "● recording" },
-    review: { color: "green", label: "review" },
-  };
-  const s = map[store.phase];
-  return (
-    <Badge
-      variant={store.phase === "recording" ? "filled" : "light"}
-      color={s.color}
-    >
-      {s.label}
-    </Badge>
-  );
-});
-
-const RecordControls = observer(function RecordControls({
-  store,
-  ready,
-}: {
-  store: MomentDiffStore;
-  ready: boolean;
-}) {
-  if (store.phase === "recording")
-    return (
-      <Group gap="xs">
-        <Button size="xs" color="red" onClick={() => store.stopRecording()}>
-          Stop ⏹
-        </Button>
-        <Badge variant="light" color="gray">
-          {formatTime(store.liveDurationMs)}
-        </Badge>
-      </Group>
-    );
-  return (
-    <Group gap="xs">
-      <Button
-        size="xs"
-        color="red"
-        disabled={!ready || store.seeding}
-        onClick={() => store.startRecording()}
-      >
-        Record ●
-      </Button>
-      {store.phase === "review" && (
-        <Button size="xs" variant="default" onClick={() => store.reset()}>
-          New recording
-        </Button>
-      )}
-    </Group>
   );
 });
 
@@ -258,47 +174,28 @@ const DiffArea = observer(function DiffArea({
   ready: boolean;
   diff: MomentDiff | null;
 }) {
-  if (!ready) return <Centered>Connecting to bridge…</Centered>;
-  if (store.seeding)
-    return <Centered>Capturing every pane's scrollback…</Centered>;
-  if (store.phase === "idle")
-    return (
-      <Centered>
-        Hit <b>&nbsp;Record&nbsp;</b> — every pane is seeded up front, then the
-        live stream is recorded. Then drag the A and B playheads to diff any two
-        moments.
-      </Centered>
-    );
-  if (store.phase === "recording")
-    return (
-      <Centered>
-        ● Recording {formatTime(store.liveDurationMs)} — produce output in any
-        pane, then hit Stop to diff it.
-      </Centered>
-    );
-  if (diff === null) return <Centered>No seeded pane to diff.</Centered>;
-  return <DiffGrid diff={diff} />;
-});
-
-function Centered({ children }: { children: React.ReactNode }) {
   return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        textAlign: "center",
-        padding: "0 var(--mantine-spacing-md)",
-      }}
-    >
-      <Text c="dimmed" size="sm">
-        {children}
-      </Text>
-    </div>
+    <CaptureStage
+      capture={store.capture}
+      ready={ready}
+      idle={
+        <>
+          Hit <b>&nbsp;Record&nbsp;</b> — every pane is seeded up front, then
+          the live stream is recorded. Then drag the A and B playheads to diff
+          any two moments.
+        </>
+      }
+      recording="produce output in any pane, then hit Stop to diff it."
+      review={() =>
+        diff === null ? (
+          <Centered>No seeded pane to diff.</Centered>
+        ) : (
+          <DiffGrid diff={diff} />
+        )
+      }
+    />
   );
-}
+});
 
 function DiffGrid({ diff }: { diff: MomentDiff }) {
   const rows = [];
@@ -647,12 +544,3 @@ function Sparkline({ histogram }: { histogram: readonly number[] }) {
 }
 
 // ---------------------------------------------------------------------------
-
-/** `m:ss.t` — minutes:seconds.tenths. */
-function formatTime(ms: number): string {
-  const totalSec = ms / 1000;
-  const min = Math.floor(totalSec / 60);
-  const sec = Math.floor(totalSec % 60);
-  const tenths = Math.floor((ms % 1000) / 100);
-  return `${min}:${sec.toString().padStart(2, "0")}.${tenths}`;
-}
