@@ -101,8 +101,9 @@ export class SenderRegistry {
    * register that opens it, never by whatever a renderer names.
    */
   registered(event: IpcMainEventLike, proxy: ProxyId): ProxyPeer | undefined {
-    if (livePage(event) === undefined) return undefined;
-    return this.pages.get(event.sender)?.proxies.get(proxy);
+    const live = livePage(event);
+    if (live === undefined) return undefined;
+    return this.pages.get(live.sender)?.proxies.get(proxy);
   }
 
   private openPage(live: LivePage): PageState {
@@ -215,15 +216,16 @@ export class SenderRegistry {
    * shown now.
    */
   unregister(event: IpcMainEventLike, rawProxy: unknown): void {
-    if (livePage(event) === undefined) return;
+    const live = livePage(event);
     const proxy = parseProxyId(rawProxy);
-    if (proxy === null) return;
-    const page = this.pages.get(event.sender);
+    if (live === undefined || proxy === null) return;
+    const wc = live.sender;
+    const page = this.pages.get(wc);
     const state = page?.proxies.get(proxy);
     if (page === undefined || state === undefined) return;
     page.proxies.delete(proxy);
     this.release(state);
-    if (page.proxies.size === 0) this.teardown(event.sender);
+    if (page.proxies.size === 0) this.teardown(wc);
   }
 
   /**

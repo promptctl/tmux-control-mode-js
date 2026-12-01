@@ -19,7 +19,9 @@ All notable changes to this project are documented here. Format follows
   that has ended. `LivePage.watchEnd(onEnd)` tells when the page ends, so
   what the host opened for it closes with it: its WebContents is destroyed,
   it commits a new document, its renderer dies, or a failed load commits an
-  error page.
+  error page. Watch a page while handling the message that named it: a
+  reload can reuse the page's frame host, and a page that ended that way
+  first looks like the page after it.
 - `./chaos`: `Clock`, a clock that reads its time (`now()`) and sets a timer
   it can take back (`after(ms, fn)`). `ManualClock` is one, so a deadline or
   a backoff kept on a `Clock` runs on it in a test, in the same order as its

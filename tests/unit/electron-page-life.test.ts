@@ -5,8 +5,22 @@
 // the IPC hub.
 
 import { describe, expect, it } from "vitest";
-import { livePage } from "../../src/connectors/electron/main.js";
+import { livePage, type LivePage } from "../../src/connectors/electron/main.js";
 import { createIpcHub, type FakeRenderer } from "./_helpers/ipc-hub.js";
+
+/** The page `r` shows now. */
+function shown(r: FakeRenderer): LivePage {
+  const page = livePage(r.event);
+  if (page === undefined) throw new Error("the page shown is not live");
+  return page;
+}
+
+/** Watch `page`, counting the ends it tells. */
+function watch(page: LivePage): { ends: () => number; stop: () => void } {
+  let ends = 0;
+  const stop = page.watchEnd(() => (ends += 1));
+  return { ends: () => ends, stop };
+}
 
 /** A page shown now, and the ends its watch has told. */
 function watched(): {
@@ -15,12 +29,15 @@ function watched(): {
   stop: () => void;
 } {
   const r = createIpcHub().createRenderer();
-  const page = livePage(r.event);
-  if (page === undefined) throw new Error("the page shown is not live");
-  let ends = 0;
-  const stop = page.watchEnd(() => (ends += 1));
-  return { r, ends: () => ends, stop };
+  return { r, ...watch(shown(r)) };
 }
+
+/** Ends a page's frame host shows, so they are seen after they happen. */
+const ENDS_SEEN_AFTER: [string, (r: FakeRenderer) => unknown][] = [
+  ["navigated to a new frame host", (r) => r.navigate({ swapFrame: true })],
+  ["lost its renderer", (r) => r.crash()],
+  ["was destroyed", (r) => r.destroy()],
+];
 
 const ENDS: [string, (r: FakeRenderer) => unknown][] = [
   ["its WebContents is destroyed", (r) => r.destroy()],
@@ -40,21 +57,17 @@ describe("livePage", () => {
     expect(livePage(r.event)?.sender).toBe(r.sender);
   });
 
-  it.each([
-    [
-      "navigated to a new frame host",
-      (r: FakeRenderer) => r.navigate({ swapFrame: true }),
-    ],
-    ["lost its renderer", (r: FakeRenderer) => r.crash()],
-    ["was destroyed", (r: FakeRenderer) => r.destroy()],
-  ])("is undefined for a page that %s", async (_name, end) => {
-    const r = createIpcHub().createRenderer();
-    const sent = r.event;
+  it.each(ENDS_SEEN_AFTER)(
+    "is undefined for a page that %s",
+    async (_name, end) => {
+      const r = createIpcHub().createRenderer();
+      const sent = r.event;
 
-    await end(r);
+      await end(r);
 
-    expect(livePage(sent)).toBeUndefined();
-  });
+      expect(livePage(sent)).toBeUndefined();
+    },
+  );
 
   it("is undefined for a subframe's message", () => {
     const r = createIpcHub().createRenderer();
@@ -77,6 +90,34 @@ describe("LivePage.watchEnd", () => {
       expect(r.pageListenerCount()).toBe(0);
     },
   );
+
+  it.each(ENDS_SEEN_AFTER)(
+    "tells once, after the call, of a page that %s before the watch began",
+    async (_name, end) => {
+      const r = createIpcHub().createRenderer();
+      const page = shown(r);
+      await end(r);
+
+      const { ends } = watch(page);
+      expect(ends()).toBe(0);
+      await Promise.resolve();
+
+      expect(ends()).toBe(1);
+      expect(r.pageListenerCount()).toBe(0);
+    },
+  );
+
+  it("tells nothing of a page that ended before the watch began once stopped", async () => {
+    const r = createIpcHub().createRenderer();
+    const page = shown(r);
+    r.destroy();
+
+    const { ends, stop } = watch(page);
+    stop();
+    await Promise.resolve();
+
+    expect(ends()).toBe(0);
+  });
 
   it("does not tell when a failed load commits nothing", () => {
     const { r, ends } = watched();

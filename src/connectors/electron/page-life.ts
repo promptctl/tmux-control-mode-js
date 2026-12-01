@@ -45,13 +45,14 @@ export class LivePage {
   /**
    * Hear the page end: its WebContents is destroyed, its main frame commits
    * a new document, its renderer dies, or a failed load commits an error
-   * page. `onEnd` runs once, when it does, and never during this call.
+   * page. `onEnd` runs once, when it does, and never during this call: a
+   * page that ended before the watch began is told on a microtask.
    * Returns a function that stops listening, after which `onEnd` never runs.
    *
    * [LAW:no-ambient-temporal-coupling] Watch the page while handling the
    *   message that named it. Electron names a page only by its frame host,
-   *   and a reload can reuse the host: a page that ended before the watch
-   *   began is not told apart from the page after it.
+   *   and a reload can reuse the host: a page that ended that way before the
+   *   watch began is not told apart from the page after it.
    */
   watchEnd(onEnd: () => void): () => void {
     const wc = this.sender;
@@ -79,6 +80,10 @@ export class LivePage {
     }
     for (const e of PAGE_END_EVENTS) wc.once(e, end);
     wc.on("did-fail-load", onLoadFailed);
+    // [LAW:no-silent-failure] The listeners hear every end from now on. A
+    //   page that ended before now emitted its end unheard, so it is told
+    //   after this call returns.
+    if (!showsFrame(wc, this.frame)) queueMicrotask(end);
     return stop;
   }
 }
