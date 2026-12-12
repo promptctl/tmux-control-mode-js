@@ -82,6 +82,25 @@ describe("whenReady", () => {
     );
   });
 
+  it.each(["before", "after"] as const)(
+    "refuses a failed startup block observed %s whenReady starts without waiting for exit",
+    async (timing) => {
+      const { client, server } = rig();
+      const rejectAttach = () => {
+        const guard = { timestamp: 1, commandNumber: 1, flags: 0 };
+        server.emit({ type: "begin", ...guard });
+        server.emit({ type: "error", ...guard });
+      };
+      if (timing === "before") rejectAttach();
+      const ready = whenReady(client, new ManualClock());
+      if (timing === "after") rejectAttach();
+      await expect(ready).rejects.toThrow(
+        "tmux did not attach: tmux command failed (%error)",
+      );
+      expect(client.connectionState.status).toBe("closed");
+    },
+  );
+
   it("refuses a client tmux ends first, with tmux's reason", async () => {
     await expect(
       whenReady(refusedClient("can't find session: main"), new ManualClock()),

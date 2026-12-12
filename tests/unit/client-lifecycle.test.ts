@@ -333,6 +333,18 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
     await expect(late).rejects.toMatchObject({ reason });
   });
 
+  it("retains the failed startup reply before exit and across later unsolicited replies", () => {
+    const transport = createFakeTransport();
+    const client = new TmuxClient(transport);
+    transport.feed("%begin 1 1 0\ncan't find session: nope\n%error 1 1 0\n");
+    transport.feed("%begin 2 2 0\n%end 2 2 0\n");
+    expect(client.startupCommandError?.message).toBe(
+      "can't find session: nope",
+    );
+    transport.feed("%exit\n");
+    transport.triggerClose("exit 1");
+  });
+
   it("keeps every line written before tmux refuses its start, in order", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);

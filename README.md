@@ -238,6 +238,11 @@ peer lasts one page: a reload, a navigation or a renderer crash ends it as a
 closed socket ends a WebSocket peer, taking the page's sizes and subscriptions
 with it.
 
+On the host, a `TmuxClient` reaches `ready` when tmux answers its startup
+command. At that point, `client.startupCommandError` holds the error if tmux
+rejected the command or its reply was malformed. A host that requires a
+successful attach can check this before accepting a peer.
+
 - `cross-session-layout-*` events reach a peer once it calls
   `enableCrossSessionLayoutChange`.
 - `connection-state` and `reconnected` describe each client's own connection.
@@ -499,6 +504,10 @@ sessions, create one first:
 ```bash
 tmux new-session -d -s demo
 ```
+
+In the web demo, detaching also stops the firehose and cancels any pending
+firehose retry. If a reader or recorder stays active, capture resumes when the
+reconnected page is ready. Bytes produced while detached are outside that capture.
 
 The browser imports only TypeScript *types* from `@promptctl/tmux-control-mode-js` — all
 protocol parsing and encoding happens in the Node bridge. This proves you can

@@ -164,7 +164,8 @@ export interface TmuxBridge extends ClientSizeSurface {
    *
    * A subscription is the want: the taps are open while any handler is
    * subscribed and close when the last disposer runs, and taps that end
-   * without being asked reopen while still wanted (./firehose-feed.ts).
+   * without being asked reopen while still wanted. Explicit disconnect suspends
+   * all taps until the command connection is ready again (./firehose-feed.ts).
    */
   onFirehose(handler: FirehoseHandler): () => void;
 

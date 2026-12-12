@@ -69,16 +69,10 @@ afterEach(async () => {
   open = [];
 });
 
-/** What tmux says when it ends a client before attaching it. */
-const NOT_ATTACHED = "no sessions";
-
-/**
- * Each spawned client attaches (`attached`), or tmux ends it before its
- * startup reply the way `spawnTmux` sees it: after the client is handed over,
- * `%exit` with tmux's reason, then the transport's close.
- */
+/** Run a page's startup against the mock transport, with control over when
+ * its startup reply and exit reach the bridge. */
 async function startRig(
-  attached = true,
+  start: (server: MockTmuxServer) => void = (server) => server.start(),
   complete: CompleteChat = () => Promise.resolve("ok"),
 ): Promise<Rig> {
   let spawned = 0;
@@ -89,13 +83,7 @@ async function startRig(
       spawned += 1;
       const server = new MockTmuxServer();
       const client = new TmuxClient(server);
-      if (attached) server.start();
-      else {
-        queueMicrotask(() => {
-          server.emit({ type: "exit", reason: NOT_ATTACHED });
-          server.close();
-        });
-      }
+      queueMicrotask(() => start(server));
       return client;
     },
     startFirehose: () => ({
@@ -240,18 +228,39 @@ describe("the demo bridge server", () => {
     }
   });
 
-  it("sends no welcome when tmux ends the client before attaching it, and the page retries with tmux's reason", async () => {
-    const rig = await startRig(false);
-    const { client, state } = await pageState(rig.port);
-    // A fault the page retries; a refusal would end it for good.
-    expect(state.status).toBe("reconnecting");
-    expect(
-      state.status === "reconnecting" ? state.lastError?.message : undefined,
-    ).toContain(NOT_ATTACHED);
-    // The retry waits out its backoff: no second client yet.
-    expect(rig.spawned()).toBe(1);
-    await client.close();
-  });
+  it.each([
+    {
+      reason: "no sessions",
+      start(server: MockTmuxServer) {
+        server.emit({ type: "exit", reason: "no sessions" });
+        server.close();
+      },
+    },
+    {
+      reason: "tmux command failed (%error)",
+      start(server: MockTmuxServer) {
+        const guard = { timestamp: 1, commandNumber: 1, flags: 0 };
+        server.emit({ type: "begin", ...guard });
+        server.emit({ type: "error", ...guard });
+        // No exit yet: the bridge must reject on the startup reply alone.
+      },
+    },
+  ])(
+    "sends no welcome and reports $reason to the retrying page",
+    async ({ start, reason }) => {
+      const rig = await startRig(start);
+      const { client, state } = await pageState(rig.port);
+      try {
+        expect(state).toMatchObject({
+          status: "reconnecting",
+          lastError: { message: expect.stringContaining(reason) },
+        });
+        expect(rig.spawned()).toBe(1);
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it("closes a socket that sends a frame outside the protocol, and still serves the next page", async () => {
     const rig = await startRig();
@@ -408,7 +417,7 @@ describe("the demo bridge server", () => {
 
   it("closes once however many callers ask, without waiting on an LLM that has not answered", async () => {
     const asked = deferred<undefined>();
-    const rig = await startRig(true, () => {
+    const rig = await startRig(undefined, () => {
       asked.resolve(undefined);
       return new Promise<string>(() => undefined);
     });

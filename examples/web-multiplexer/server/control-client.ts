@@ -229,6 +229,11 @@ async function startup(client: TmuxClient, clock: Clock): Promise<Startup> {
   if (client.connectionState.status !== "connecting") over();
   try {
     await settled;
+    // [LAW:one-source-of-truth] Protocol readiness includes a failed first
+    // command. Only its recorded reply can confirm this client's attach.
+    const failure = client.startupCommandError;
+    if (failure !== undefined)
+      return { kind: "ended", reason: failure.message };
     if (ended !== null) return { kind: "ended", reason: ended };
     // TmuxClient's closed state keeps no cause, so an end heard only that way
     // can name none.

@@ -143,6 +143,11 @@ export class LibraryBridge implements TmuxBridge {
       (message) => this.reportError(message),
       this.onObserverError,
     );
+    this.states.subscribe((state) => {
+      if (state.status === "closed" && state.reason === "disposed")
+        this.firehose.suspend();
+      if (state.status === "ready") this.firehose.resume();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -227,9 +232,9 @@ export class LibraryBridge implements TmuxBridge {
 
   disconnect(): void {
     const previous = this.link;
-    if (previous.kind === "none") return;
+    if (previous.kind === "none" && this.states.current === DISPOSED) return;
     this.link = { kind: "none" };
-    this.letGo(previous);
+    if (previous.kind === "open") this.letGo(previous);
     this.states.announce(DISPOSED);
   }
 

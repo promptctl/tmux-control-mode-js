@@ -11,6 +11,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   encodePaneOutput,
+  PANE_OUTPUT_MAGIC,
   encodeServerFrame,
 } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
@@ -166,6 +167,16 @@ describe("webSocketBridge firehose", () => {
   });
 
   it.each([
+    {
+      name: "a truncated pane header",
+      data: arrayBuffer(new Uint8Array([PANE_OUTPUT_MAGIC])),
+      reason: "truncated",
+    },
+    {
+      name: "reserved pane flags",
+      data: arrayBuffer(new Uint8Array([PANE_OUTPUT_MAGIC, 1, 0, 0, 0, 2])),
+      reason: "reserved flag",
+    },
     { name: "a text frame", data: "hello", reason: "not binary" },
     {
       name: "a binary frame that is not pane output",
@@ -210,6 +221,36 @@ describe("webSocketBridge firehose", () => {
     expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
     expect(statuses).toEqual(["closed", "opening", "reopening", "opening"]);
   });
+
+  it.each(["live", "retrying"])(
+    "explicit disconnect suspends a %s feed until the reconnected page is ready",
+    async (phase) => {
+      bridge.connect();
+      hub.open();
+      hub.welcome();
+      await tick();
+      const received: number[] = [];
+      const dispose = bridge.onFirehose((paneId) => received.push(paneId));
+      const first = hub.latest();
+      if (phase === "retrying") hub.fireClose();
+      bridge.detach();
+      expect(first.readyState).toBe(3);
+      first.fire("message", { data: paneOutput(1, [1]) });
+      const unlisten = bridge.onFirehose(() => undefined);
+      unlisten();
+      clock.advance(FIRST_REOPEN_MS);
+      bridge.connect();
+      hub.open();
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
+      hub.welcome();
+      await tick();
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+      hub.latest().fire("message", { data: paneOutput(2, [1]) });
+      expect(received).toEqual([2]);
+      dispose();
+      bridge.disconnect();
+    },
+  );
 
   it("says the firehose is opening until its socket opens", () => {
     const statuses: string[] = [];
