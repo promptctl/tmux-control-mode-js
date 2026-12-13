@@ -7,6 +7,10 @@ date: 2026-04-06
 
 # Phase 5 — Summary
 
+> **Historical results from April 2026.** The demo now uses the library's
+> WebSocket connector. See the [current setup](../../../README.md#demo) and
+> [priorities for future changes](../../../AGENTS.md).
+
 ## What shipped
 
 A reference web multiplexer at `examples/web-multiplexer/`:
@@ -73,19 +77,6 @@ Browser (Vite + React + Mantine + xterm.js)        Bridge (Node: ws + http)     
 
 - No production deployment path (no Dockerfile, no auth). The demo is explicitly a functional example.
 - No session-creation UI. Create sessions with `tmux new-session -d -s <name>` and they appear via `%sessions-changed`.
-- No pane-splitting UI buttons. `split-window` via tmux keybindings triggers `%layout-change` and the UI updates. If you want buttons, add them.
+- No pane-splitting UI buttons. `split-window` via tmux keybindings triggers `%layout-change` and the UI updates.
 - No resize propagation from browser → tmux (tmux uses its own sizing based on the server's TTY; the demo doesn't attempt to coordinate).
-- Integration tests against the demo itself. The demo is UI code; its validation is "does it render and behave" which is a manual smoke check.
-
-## How to run it
-
-```bash
-npm run demo:install   # one-time: installs examples/web-multiplexer deps
-npm run demo           # starts bridge (:5174) + vite (:5173); open http://localhost:5173
-```
-
-The demo connects to your **existing host tmux server**. Make sure you have at least one session:
-
-```bash
-tmux new-session -d -s demo
-```
+- This phase used a manual UI smoke check. The repository now exercises the example in automated integration and end-to-end tests.

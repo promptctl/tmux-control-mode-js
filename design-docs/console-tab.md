@@ -1,6 +1,6 @@
 # Console — design
 
-**Status:** design.
+**Status:** Original design. The [example priorities](../AGENTS.md) govern future work.
 **Date:** 2026-05-04 (rev 2026-05-05).
 **Scope:** adds a fourth `AppMode` to `examples/web-multiplexer/`,
 alongside Multiplexer / Inspector / Heatmap.
@@ -9,8 +9,9 @@ alongside Multiplexer / Inspector / Heatmap.
 
 ## What this is
 
-A **Console** tab that turns the browser into a live operator surface
-for the underlying tmux server. Two functions, side-by-side:
+The **Console** demonstrates two ways to get a result from tmux through
+the library. The UI and persistence details below describe one implementation.
+Keep them only where they help a reader try commands and observe the results.
 
 - **REPL** — type a tmux command, see the response with timing.
 - **Format Playground** — pick a target (session/window/pane), type
@@ -217,7 +218,7 @@ Light-touch additions to `UiStore`:
 | Field                           | Persisted? | Why |
 |---|---|---|
 | `appMode === "console"`         | yes (existing) | already round-trips. |
-| `console.commandHistory` (≤50)  | yes        | recall across reloads is table stakes for a REPL. |
+| `console.commandHistory` (≤50)  | yes        | lets a reader repeat a command after reloading. |
 | `console.lastFormat`            | yes        | iterating on a format and reloading mid-iteration is common. |
 | `console.lastTarget`            | yes        | sticky targeting matches operator expectation. |
 | `console.lastMode`              | yes        | mode preference. |
@@ -229,15 +230,14 @@ as past history.
 
 ---
 
-## Edge cases (the production bar)
+## Behavior to demonstrate
 
 - **Unmount during a pending command.** The store outlives the view
   (owned by `App.tsx`); the resolution still lands. Switching back
   shows the resolved entry.
-- **Live subscription across tab switches.** Subscription stays
-  alive — tmux keys subscriptions by name and rate-limits per-name,
-  so leaving it active costs nothing visible. Tear-down only on
-  `dispose()`.
+- **Live subscription across tab switches.** Make the lifetime clear.
+  A subscription that outlives its view needs an owner that disposes it
+  when the demonstration ends.
 - **Bridge disconnects mid-command.** The execute call rejects; the
   entry transitions to the error variant carrying the actual error
   message — never a swallowed log.
@@ -256,12 +256,10 @@ as past history.
 
 ---
 
-## What "production quality" means concretely
+## Review the example
 
 - Discriminated state for REPL entries — `status` is the discriminant,
   no nullable bag-of-fields.
-- MobX store with explicit lifecycle, not React state.
-- Persistence via the existing `UiStore` reaction pattern.
 - Subscription lifecycle owned by the store, mechanically prevents
   leaks.
 - Bounded ring for history; no unbounded growth; pending entries
@@ -319,8 +317,8 @@ The foundation blocks both panes; the panes are independent. Per
 
 ## Future tabs (out of scope, listed for context)
 
-The brainstorm's other ideas remain viable. Each warrants its own
-design when its turn comes:
+Consider these ideas only if they teach a library capability that the existing
+examples leave unclear.
 
 - **Layout designer** — visual splitter editor.
 - **Snapshot/restore** — needs the fidelity question answered (TUI
