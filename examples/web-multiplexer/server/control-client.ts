@@ -22,7 +22,6 @@ import {
   TmuxClient,
   TransportClosedError,
   spawnTmux,
-  type ConnectionState,
 } from "@promptctl/tmux-control-mode-js";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 import { describeError } from "../shared/describe-error.js";
@@ -131,30 +130,31 @@ export class DedicatedControlClient {
       console.warn(`${this.label} tmux did not start: ${error.reason}`);
       return Promise.reject(error);
     }
-    const ready = startup(client, this.clock).then((outcome) => {
-      if (outcome.kind === "ended") {
-        // A command waiting on `ready()` meets a connection gone, as the
-        // library's commands report one.
-        const error = new TransportClosedError(outcome.reason);
+    const ready = waitForStartup(client, this.clock).then((timeout) => {
+      const reason = timeout ?? attachFailure(client);
+      if (reason !== undefined) {
+        const error = new TransportClosedError(reason);
         this.end(client, error);
         throw error;
       }
+      // [LAW:single-enforcer] Startup owns early exits. Only a successful
+      // handoff starts watching for the loss of a live client.
+      client.on("exit", ({ reason }) =>
+        this.end(client, new TransportClosedError(reason)),
+      );
       return client;
     });
     this.slot = { kind: "live", client, ready };
-    client.on("exit", ({ reason }) =>
-      this.end(client, new TransportClosedError(reason)),
-    );
     return ready;
   }
 
   /**
    * The live `client`'s connection has ended, as `error` tells.
-   * [LAW:single-enforcer] A live client's end is recorded here once, whichever
-   *   observer hears it first: its startup ending it, or `exit` after.
+   * [LAW:single-enforcer] Startup failures and later exits both start the
+   * same respawn delay.
    */
   private end(client: TmuxClient, error: TransportClosedError): void {
-    // Our own `close()`, or the other observer, has already let go of it.
+    // Our own `close()` may already have let go of it.
     if (!this.isLive(client)) return;
     this.slot = { kind: "ended", error, at: this.clock.now() };
     // `exit` can come on tmux's `%exit` line, before the transport closes,
@@ -168,85 +168,56 @@ export class DedicatedControlClient {
   }
 }
 
-/** How a client's startup came out: ready for commands, or ended first and
- *  why, in words a person reads. */
-type Startup =
-  | { readonly kind: "ready" }
-  | { readonly kind: "ended"; readonly reason: string };
+/** [LAW:one-source-of-truth] Only tmux's startup result confirms an attach.
+ * Protocol readiness alone includes a rejected command. */
+function attachFailure(client: TmuxClient): string | undefined {
+  const state = client.startupState;
+  switch (state.status) {
+    case "ready":
+      return undefined;
+    case "failed":
+      return state.reason;
+    case "ended":
+      return state.reason ?? "tmux ended the connection with no reason given";
+    case "pending":
+      throw new Error("tmux startup has not settled");
+  }
+}
 
-/**
- * `client` once it is ready for commands and has not ended. Rejects with "tmux
- * did not attach" and why if its connection ends first, in the same delivery
- * as its attach included, or if tmux has not answered its startup within
- * `STARTUP_DEADLINE_MS`. The caller follows the client's end from when it
- * resumes.
- * [LAW:single-enforcer] The one definition of "settled" for every client the
- * demo spawns (see THE COLD-START RACE), and the one place a client whose
- * startup failed is closed, so no caller can leave it running.
- */
 export async function whenReady(
   client: TmuxClient,
   clock: Clock = SYSTEM_CLOCK,
 ): Promise<TmuxClient> {
-  const outcome = await startup(client, clock);
-  if (outcome.kind === "ended") {
+  const timeout = await waitForStartup(client, clock);
+  const reason = timeout ?? attachFailure(client);
+  if (reason !== undefined) {
     client.close();
-    throw new Error(`tmux did not attach: ${outcome.reason}`);
+    throw new Error(`tmux did not attach: ${reason}`);
   }
   return client;
 }
 
-/**
- * How `client`'s startup comes out. Never rejects.
- * [LAW:no-ambient-temporal-coupling] The outcome is read once the delivery
- *   that settled it has finished, so an end tmux sends in the same delivery
- *   as its attach is heard: a client that comes out ready has not ended by
- *   the time its caller resumes, and the caller follows its end from there.
- */
-async function startup(client: TmuxClient, clock: Clock): Promise<Startup> {
-  let ended: string | null = null;
-  let over: () => void = () => undefined;
-  const settled = new Promise<void>((resolve) => {
-    over = resolve;
+/** [LAW:no-ambient-temporal-coupling] Events only wake the waiter. Read the
+ * client's current state at handoff so an intervening exit is visible. */
+async function waitForStartup(
+  client: TmuxClient,
+  clock: Clock,
+): Promise<string | undefined> {
+  if (client.startupState.status !== "pending") return;
+  return new Promise((resolve) => {
+    const finish = (timeout?: string): void => {
+      cancel();
+      client.off("connection-state", wake);
+      client.off("exit", wake);
+      resolve(timeout);
+    };
+    const wake = (): void => finish();
+    const cancel = clock.after(STARTUP_DEADLINE_MS, () =>
+      finish(
+        `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
+      ),
+    );
+    client.on("connection-state", wake);
+    client.on("exit", wake);
   });
-  const end = (reason: string): void => {
-    ended ??= reason;
-    over();
-  };
-  const onState = ({ state }: { state: ConnectionState }): void => {
-    if (state.status === "ready") over();
-  };
-  const onExit = ({ reason }: { reason?: string }): void =>
-    end(reason ?? "tmux ended the connection with no reason given");
-  const cancelDeadline = clock.after(STARTUP_DEADLINE_MS, () =>
-    end(
-      `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
-    ),
-  );
-  client.on("connection-state", onState);
-  client.on("exit", onExit);
-  // Read, then follow: a client already settled when handed over is read now.
-  if (client.connectionState.status !== "connecting") over();
-  try {
-    await settled;
-    // [LAW:one-source-of-truth] Protocol readiness includes a failed first
-    // command. Only its recorded reply can confirm this client's attach.
-    const failure = client.startupCommandError;
-    if (failure !== undefined)
-      return { kind: "ended", reason: failure.message };
-    if (ended !== null) return { kind: "ended", reason: ended };
-    // TmuxClient's closed state keeps no cause, so an end heard only that way
-    // can name none.
-    if (client.connectionState.status === "closed") {
-      return {
-        kind: "ended",
-        reason: "the connection had already closed, with no cause kept",
-      };
-    }
-    return { kind: "ready" };
-  } finally {
-    cancelDeadline();
-    client.off("connection-state", onState);
-    client.off("exit", onExit);
-  }
 }

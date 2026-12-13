@@ -200,6 +200,19 @@ describe("DemoHost: the first attach", () => {
     expect(r.host.view()).toEqual({ kind: "connecting", socket: "a" });
   });
 
+  it("does not install a bridge after an exit queued during attach", async () => {
+    const r = hostRig();
+    const { server } = attach(r, 0);
+    server.start();
+    queueMicrotask(() => server.emit({ type: "exit", reason: "detached" }));
+    await r.host.started;
+    expect(r.host.view()).toMatchObject({
+      kind: "disconnected",
+      reason: expect.stringContaining("detached"),
+    });
+    expect(r.log).toEqual([]);
+  });
+
   it("fails visibly, keeps answering the page, and a switch then connects", async () => {
     const r = hostRig();
     exit(attach(r, 0).server, "can't find session: main");
