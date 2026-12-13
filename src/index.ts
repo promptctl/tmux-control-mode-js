@@ -4,6 +4,7 @@
 export { TmuxClient } from "./client.js";
 export type {
   TmuxConnection,
+  StartupState,
   SubscriptionSurface,
   ClientSizeSurface,
   ClientSizeClaim,

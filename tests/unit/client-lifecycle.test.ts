@@ -338,12 +338,41 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
     const client = new TmuxClient(transport);
     transport.feed("%begin 1 1 0\ncan't find session: nope\n%error 1 1 0\n");
     transport.feed("%begin 2 2 0\n%end 2 2 0\n");
-    expect(client.startupCommandError?.message).toBe(
-      "can't find session: nope",
-    );
+    expect(client.startupState).toEqual({
+      status: "failed",
+      reason: "can't find session: nope",
+    });
     transport.feed("%exit\n");
     transport.triggerClose("exit 1");
+    expect(client.startupState).toEqual({
+      status: "ended",
+      reason: "can't find session: nope",
+    });
   });
+
+  it.each(["%end 2 1 0", "%end 1 2 0", "%error 1 1 1", "%end 1"])(
+    "rejects %s as a startup terminator and recovers for later commands",
+    (end) => {
+      const transport = createFakeTransport();
+      const client = new TmuxClient(transport);
+      expect(client.startupState).toEqual({ status: "pending" });
+      const replies = vi.fn();
+      client.on("unsolicited-response", replies);
+      transport.feed(`%begin 1 1 0\n${end}\n%begin 2 3 0\n%end 2 3 0\n`);
+      expect(client.startupState).toEqual({
+        status: "failed",
+        reason: expect.stringContaining(end),
+      });
+      expect(replies).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          response: expect.objectContaining({
+            commandNumber: 3,
+            success: true,
+          }),
+        }),
+      );
+    },
+  );
 
   it("keeps every line written before tmux refuses its start, in order", async () => {
     const t = createFakeTransport();

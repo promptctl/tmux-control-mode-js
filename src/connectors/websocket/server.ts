@@ -138,7 +138,7 @@ export interface WebSocketBridgeOptions<Identity = unknown> {
 
   /**
    * Produce (or look up) the TmuxClient backing a new connection. The client
-   * must be live: one whose `connectionState` is already `closed` is refused
+   * must be live: one that has already announced exit or closed is refused
    * at hello with BRIDGE_CLOSED, and when a client closes later (tmux died,
    * its transport failed, or it was disposed) every connection on it is
    * closed with BRIDGE_CLOSED. A shared client therefore has to be replaced
@@ -962,9 +962,18 @@ class Connection<Identity> {
     // reaches the listener whatever runs in between, and this one read
     // covers everything before it. [LAW:no-ambient-temporal-coupling]
     const upstream = client.connectionState;
-    if (upstream.status === "closed") {
+    // %exit can arrive between the factory returning and this continuation,
+    // before the transport reports its close. Never welcome that client.
+    if (
+      upstream.status === "closed" ||
+      client.startupState.status === "ended"
+    ) {
       unwind();
-      this.closeForUpstream(upstream);
+      this.closeForUpstream(
+        upstream.status === "closed"
+          ? upstream
+          : { status: "closed", reason: "exit" },
+      );
       return;
     }
 

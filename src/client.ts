@@ -154,6 +154,14 @@ type TerminatorError = Extract<ProtocolErrorMessage, { kind: "terminator" }>;
 // a terminator the parser could not read.
 type BlockReply = CommandResponse | TmuxCommandError | TmuxProtocolError;
 
+/** Whether a host can hand out this client after its startup command.
+ * A protocol-ready connection can have a failed command or an early %exit. */
+export type StartupState =
+  | { readonly status: "pending" }
+  | { readonly status: "ready" }
+  | { readonly status: "failed"; readonly reason: string }
+  | { readonly status: "ended"; readonly reason: string | undefined };
+
 function blockReply(
   block: OpenBlock,
   terminator: EndMessage | ErrorMessage | TerminatorError,
@@ -243,21 +251,38 @@ export class TmuxClient
   private currentConnectionState: ConnectionState = { status: "connecting" };
   private userClosed = false;
 
-  // tmux may print a diagnostic before sending any startup block. Once a
-  // block arrives, only its reply describes the startup command's outcome.
-  private startupDiagnostic: string | undefined;
-  private firstReplyError: TmuxCommandError | TmuxProtocolError | undefined;
+  // [LAW:types-are-the-program] A startup reply replaces any earlier text.
+  // Keep the diagnostic itself, never an Error a listener could edit.
+  private startup:
+    | { status: "pending"; diagnostic?: string }
+    | { status: "ready" }
+    | { status: "failed"; reason: string; protocol: boolean } = {
+    status: "pending",
+  };
 
-  /** The first startup block's failure, available once the protocol is ready.
-   * Later unsolicited replies cannot overwrite the startup command's result. */
-  get startupCommandError(): TmuxCommandError | TmuxProtocolError | undefined {
-    return this.firstReplyError;
+  /** Read after a connection-state or exit event, including events that
+   * preceded listener registration. [LAW:one-source-of-truth] */
+  get startupState(): StartupState {
+    const start = this.startup;
+    if (this.announcedExit) {
+      return {
+        status: "ended",
+        reason:
+          start.status === "failed" ? start.reason : this.announcedExit.reason,
+      };
+    }
+    return start.status === "failed"
+      ? { status: "failed", reason: start.reason }
+      : { status: start.status };
   }
 
+  // A malformed reply explains a failed attach, but isn't tmux's exit text.
   private get startupFailure(): string | undefined {
-    return this.firstReplyError instanceof TmuxCommandError
-      ? this.firstReplyError.message
-      : this.startupDiagnostic;
+    const start = this.startup;
+    if (start.status === "pending") return start.diagnostic;
+    return start.status === "failed" && !start.protocol
+      ? start.reason
+      : undefined;
   }
 
   // [LAW:single-enforcer] The 'exit' this connection announced, once: tmux's
@@ -328,13 +353,12 @@ export class TmuxClient
     //   reply to its start says why (see startupReplied); after, each is
     //   announced.
     this.parser.onUnguardedLine = receive((line: string) => {
-      if (this.currentConnectionState.status !== "connecting") {
+      if (this.startup.status !== "pending") {
         this.emit({ type: "unguarded-line", line });
       } else if (line !== "") {
-        this.startupDiagnostic =
-          this.startupDiagnostic === undefined
-            ? line
-            : `${this.startupDiagnostic}\n${line}`;
+        const previous = this.startup.diagnostic;
+        this.startup.diagnostic =
+          previous === undefined ? line : `${previous}\n${line}`;
       }
     });
 
@@ -601,7 +625,7 @@ export class TmuxClient
   // or a second %exit from a misbehaving transport) changes nothing.
   private recordExit(reason: string | undefined): ExitMessage {
     if (this.announcedExit !== undefined) return this.announcedExit;
-    this.announcedExit = { type: "exit", reason };
+    this.announcedExit = Object.freeze({ type: "exit", reason });
     this.announce(this.announcedExit);
     return this.announcedExit;
   }
@@ -614,9 +638,15 @@ export class TmuxClient
   // is not its failure, and a later unsolicited reply finds 'ready' and
   // changes neither.
   private startupReplied(reply: BlockReply): void {
-    if (this.currentConnectionState.status !== "connecting") return;
-    this.startupDiagnostic = undefined;
-    this.firstReplyError = reply instanceof Error ? reply : undefined;
+    if (this.startup.status !== "pending" || this.announcedExit) return;
+    this.startup =
+      reply instanceof Error
+        ? {
+            status: "failed",
+            reason: reply.message,
+            protocol: reply instanceof TmuxProtocolError,
+          }
+        : { status: "ready" };
     this.transition({ status: "ready" });
     this.router.onTransportReady((cmd) => this.execute(cmd));
   }

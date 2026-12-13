@@ -2,7 +2,11 @@
 // Streaming, line-oriented, push-based parser for the tmux control mode protocol.
 // Pure TypeScript — no Node.js dependencies. Works in browser, Deno, Bun.
 
-import type { ProtocolErrorMessage, TmuxMessage } from "./types.js";
+import type {
+  BeginMessage,
+  ProtocolErrorMessage,
+  TmuxMessage,
+} from "./types.js";
 import { decodeOctalEscapes } from "./decode.js";
 import { windowLayoutFields } from "./layout.js";
 import { parseUint } from "./uint.js";
@@ -313,7 +317,7 @@ export const WIRE_MESSAGE_TYPES: ReadonlySet<string> = new Set(PARSERS.keys());
 // from what follows it, so synchronization is lost until `reset()`.
 type StreamPosition =
   | { readonly at: "between-blocks" }
-  | { readonly at: "in-block"; readonly commandNumber: number }
+  | { readonly at: "in-block"; readonly begin: BeginMessage }
   | { readonly at: "lost-sync" };
 
 const BETWEEN_BLOCKS: StreamPosition = { at: "between-blocks" };
@@ -504,7 +508,7 @@ export class TmuxParser {
       // terminal data the renderer decodes, and other command output (list-*,
       // display-message) is ASCII or consumer-decoded. One byte pipe, no lossy
       // decode.
-      this.onOutputLine?.(position.commandNumber, line);
+      this.onOutputLine?.(position.begin.commandNumber, line);
       return;
     }
 
@@ -525,6 +529,17 @@ export class TmuxParser {
     let msg: TmuxMessage;
     try {
       msg = parser(argsStr);
+      // [LAW:parse-dont-validate] Only the matching guard can confirm this
+      // command (SPEC §5.1). Recover exactly as for an unreadable terminator.
+      if (inResponseBlock && (msg.type === "end" || msg.type === "error")) {
+        const { timestamp, commandNumber, flags } = position.begin;
+        if (
+          msg.timestamp !== timestamp ||
+          msg.commandNumber !== commandNumber ||
+          msg.flags !== flags
+        )
+          malformed();
+      }
     } catch (err) {
       if (!(err instanceof MalformedLine)) throw err;
       // [LAW:no-silent-failure] Every unreadable known-type line is reported.
@@ -538,7 +553,7 @@ export class TmuxParser {
               {
                 type: "protocol-error",
                 kind: "terminator",
-                commandNumber: position.commandNumber,
+                commandNumber: position.begin.commandNumber,
                 line,
               },
               BETWEEN_BLOCKS,
@@ -554,7 +569,7 @@ export class TmuxParser {
     // Update the stream position.
     // [LAW:single-enforcer] Begin/end/error state transitions happen here only.
     if (msg.type === "begin") {
-      this.position = { at: "in-block", commandNumber: msg.commandNumber };
+      this.position = { at: "in-block", begin: msg };
     } else if (msg.type === "end" || msg.type === "error") {
       this.position = BETWEEN_BLOCKS;
     }
