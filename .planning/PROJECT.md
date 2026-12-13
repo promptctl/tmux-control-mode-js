@@ -39,14 +39,12 @@ These are the gaps between the current codebase and full `SPEC.md` compliance. E
 - [ ] **`pause-after` flow control wired through client** (SPEC §16). Setting `pause-after=N` and reacting to `%pause`/`%continue` events with a usable client API.
 - [ ] **Empty-line detach** (SPEC §4.1). `client.detach()` distinct from `client.close()` — sends `\n` to trigger `CLIENT_EXIT`.
 - [ ] **Integration test pass against real tmux** for every notification type in SPEC §23 and every client→server command exposed by the library. Gated by `TMUX_INTEGRATION=1`. This is the machine-verifiable definition of "done."
-- [ ] **Demo web multiplexer** — an example web app in `examples/web-multiplexer/` that proves the library integrates cleanly with a real UI: xterm.js terminals, Mantine UI chrome, a small Node.js bridge server consuming `TmuxClient` and forwarding messages to the browser via WebSocket. The library itself remains Node-only with zero UI/Electron dependencies; the demo is a pure consumer.
+- [ ] **Demo web multiplexer** — exercise the library's public API in a small, readable consumer at `examples/web-multiplexer/`. Use the integration to find library defects and awkward API requirements. Keep application dependencies in the example workspace.
 
 ### Out of Scope
 
-- **Library-level Electron, xterm.js, or UI dependencies** — the library must remain a pure Node.js protocol library. The demo app is a consumer in `examples/`, not part of the library's runtime deps. — *non-negotiable: a UI-agnostic library is the whole point*
-- **Generic WebSocket transport in the library itself** — the demo's bridge is specific to the demo. A general-purpose browser transport may come later if a real consumer needs it. — *avoid speculative abstraction*
-- **Terminal emulation in the library proper** (`src/`) — the realized terminal-integration layer ships as the separate `@promptctl/pane-terminal` workspace package (`PaneStream` / `TerminalSink` / `XtermSink` / `<PaneTerminal>`; design in `design-docs/pane-session-v2.md`), keeping the protocol library itself UI-agnostic with zero UI deps. — *consumers integrate however they want; the library stays minimal*
-- **Production deployment of the demo** — the demo is a functional example, not a deployable product. No auth, no multi-user, no hardening. — *its job is to verify the API, not to be shipped*
+- **Demo-specific dependencies and UI policy in the library** — keep the protocol usable independently of any UI. The library now provides public WebSocket, Electron and window-terminal entry points. Use those where applicable and keep demo-specific choices in the example.
+- **Production deployment of the demo** — its purpose is to demonstrate and validate the library locally. Preserve safeguards for the user's tmux server.
 - **High-level convenience methods unrelated to control mode** (e.g., wrappers for arbitrary tmux commands beyond what the spec covers). Consumers can call `client.execute("any-tmux-command")`. — *scope is the protocol, not the tmux command surface*
 - **Compatibility with tmux older than 3.2** — the library's minimum supported tmux is **3.2** (load-bearing features: subscriptions, pane flow control, `%client-detached`; see README Compatibility section). SPEC.md is derived from `next-3.7` (commit `5c30b145`) but no known breaking changes exist between 3.2 and 3.7 for the wire surface this library uses. Pre-3.2 protocol quirks are out of scope. — *spec is the contract*
 
