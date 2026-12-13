@@ -6,6 +6,7 @@
 //   nothing, and `active` is read off the hold itself.
 
 import { makeAutoObservable, observable } from "mobx";
+import type { FirehoseHandler, TmuxBridge } from "./bridge.ts";
 
 // [LAW:types-are-the-program] A closed hold has no disposer to call twice.
 type Held =
@@ -45,4 +46,42 @@ export class Subscription {
     this.held = CLOSED;
     held.dispose();
   }
+}
+
+/** [LAW:no-ambient-temporal-coupling] A live view reads one continuous
+ * stream. A gap ends it just like leaving the view, even if the next tap
+ * reuses the same pane IDs. Recordings have their own end policy. */
+export function readFirehose(
+  bridge: TmuxBridge,
+  reset: () => void,
+  receive: FirehoseHandler,
+): () => void {
+  const offStatus = bridge.onFirehoseStatus(({ kind }) => {
+    if (kind === "suspended" || kind === "reopening" || kind === "failed")
+      reset();
+  });
+  const offBytes = bridge.onFirehose(receive);
+  return () => {
+    offStatus();
+    offBytes();
+    reset();
+  };
+}
+
+/** [LAW:one-type-per-behavior] Each view drains its pane buffers on its
+ * own cadence. Reset both the queued chunks and the parser between taps. */
+export function bufferFirehose<T>(
+  bridge: TmuxBridge,
+  panes: Map<number, T[]>,
+  decode: (data: Uint8Array) => T,
+  reset: () => void,
+): () => void {
+  return readFirehose(bridge, reset, (paneId, data) => {
+    let chunks = panes.get(paneId);
+    if (chunks === undefined) {
+      chunks = [];
+      panes.set(paneId, chunks);
+    }
+    chunks.push(decode(data));
+  });
 }

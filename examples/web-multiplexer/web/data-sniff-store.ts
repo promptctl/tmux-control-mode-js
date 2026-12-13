@@ -18,7 +18,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import { DataSniffEngine, type SniffedBlock } from "./data-sniff-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -35,14 +35,9 @@ export type {
 export class DataSnifferStore {
   /** The firehose subscription, held while sniffer mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    }),
+    bufferFirehose(this.bridge, this.accum, bytesToLatin1, () =>
+      this.clearFeed(),
+    ),
   );
   /** True while sniffer mode is active. */
   get active(): boolean {
@@ -112,10 +107,6 @@ export class DataSnifferStore {
    */
   stop(): void {
     this.tap.close();
-    this.accum.clear();
-    this.engine.clear();
-    this.selectedId = null;
-    this.version++;
   }
 
   /** Drop the feed without leaving the mode (the "clear" button). */

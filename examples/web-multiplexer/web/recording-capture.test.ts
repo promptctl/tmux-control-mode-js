@@ -88,7 +88,7 @@ function rig(
     { label: "test", seeds, openReview: () => "review state" },
     clock,
   );
-  return { capture, clock, taps, closes, tmux };
+  return { capture, clock, taps, closes, tmux, feed };
 }
 
 const lost = (reason: string): TapEnd => ({ kind: "lost", reason });
@@ -107,6 +107,25 @@ afterEach(() => {
 });
 
 describe("RecordingCapture", () => {
+  it("ends the tape visibly on detach and keeps new output out of review", () => {
+    const { capture, feed, taps } = rig("none");
+    capture.start();
+    capture.startRecording();
+    taps[0].bytes(1, bytes(65));
+    feed.suspend();
+    feed.resume();
+    taps[1].bytes(1, bytes(66));
+    const phase = capture.phase;
+    if (phase.kind !== "review") throw new Error(`in ${phase.kind}`);
+    expect(phase.frozen.ended).toEqual({
+      kind: "feed-ended",
+      reason: "the page disconnected",
+    });
+    expect(phase.frozen.recording.chunks.map((c) => c.bytes)).toEqual([
+      bytes(65),
+    ]);
+    capture.stop();
+  });
   it("records only the bytes after the seeds land, and freezes them for review", async () => {
     const { capture, clock, taps, tmux } = rig();
     capture.start();

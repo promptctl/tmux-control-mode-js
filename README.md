@@ -238,6 +238,12 @@ peer lasts one page: a reload, a navigation or a renderer crash ends it as a
 closed socket ends a WebSocket peer, taking the page's sizes and subscriptions
 with it.
 
+On the host, `connectionState` reaches `ready` when tmux answers, even if
+the startup command failed. Check `client.startupState` before handing a
+client to a peer. Its status is `pending` until the reply, `ready` on success,
+`failed` with a reason for a rejected or malformed reply, or `ended` as soon
+as tmux exits, even before the transport closes.
+
 - `cross-session-layout-*` events reach a peer once it calls
   `enableCrossSessionLayoutChange`.
 - `connection-state` and `reconnected` describe each client's own connection.
@@ -504,6 +510,10 @@ It uses the library's `WebSocketTmuxClient` to connect to `/ws`. On the
 [Node server](examples/web-multiplexer/server/bridge.ts), `createWebSocketBridge`
 connects the page to a `TmuxClient` that talks to local tmux. Both ends use
 the same public WebSocket connector you can use in your application.
+
+Detaching stops the web demo's pane capture and cancels any pending retry.
+An active recording ends there and remains available for review. Reconnect
+to read fresh output or start a new recording.
 
 Try these views to see different parts of the API in action.
 

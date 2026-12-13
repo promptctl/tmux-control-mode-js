@@ -61,8 +61,7 @@ export const MAX_REOPEN_MS = 30_000;
 //   `OpenFirehose` runs, so whatever a tap reports from inside the call lands
 //   like any other event. `delivering` is whether its transport has opened.
 type Slot =
-  | { readonly kind: "suspended" }
-  | { readonly kind: "unwanted" }
+  | { readonly kind: "idle" }
   | {
       readonly kind: "tapped";
       readonly id: number;
@@ -79,13 +78,17 @@ type Slot =
     }
   | { readonly kind: "failed"; readonly reason: string };
 
-const UNWANTED = { kind: "unwanted" } as const;
+const IDLE = { kind: "idle" } as const;
+const SUSPENDED: FirehoseStatus = { kind: "suspended" };
 const OPENING: FirehoseStatus = { kind: "opening" };
 const OPEN: FirehoseStatus = { kind: "open" };
 const CLOSED: FirehoseStatus = { kind: "closed" };
 
 export class FirehoseFeed {
-  private slot: Slot = UNWANTED;
+  private slot: Slot = IDLE;
+  // [LAW:one-source-of-truth] Detach outlives individual subscriptions.
+  // A protocol failure lasts until the last subscriber leaves.
+  private enabled = true;
   private lastId = 0;
   private readonly handlers: Subscribers<FirehoseHandler> = new Set();
   private readonly statuses: StateChannel<FirehoseStatus>;
@@ -96,7 +99,7 @@ export class FirehoseFeed {
     private readonly report: (message: string) => void,
     private readonly onHandlerThrow: (err: unknown) => void,
   ) {
-    this.statuses = new StateChannel(statusOf(UNWANTED), onHandlerThrow);
+    this.statuses = new StateChannel(CLOSED, onHandlerThrow);
   }
 
   /** Where the feed stands, as its status handlers last heard. */
@@ -107,11 +110,10 @@ export class FirehoseFeed {
   /** Receive the firehose's bytes; the firehose is open while any do. */
   subscribe(handler: FirehoseHandler): () => void {
     const unsubscribe = subscribe(this.handlers, handler);
-    if (this.slot.kind === "unwanted") this.openTap(0);
+    this.reconcile();
     return () => {
       unsubscribe();
-      if (this.handlers.size === 0 && this.slot.kind !== "suspended")
-        this.release(UNWANTED);
+      this.reconcile();
     };
   }
 
@@ -126,13 +128,27 @@ export class FirehoseFeed {
   /** [LAW:no-ambient-temporal-coupling] Detach closes the tap or cancels
    * its retry. Subscriptions survive until their own disposers run. */
   suspend(): void {
-    if (this.slot.kind !== "suspended") this.release({ kind: "suspended" });
+    this.enabled = false;
+    this.reconcile();
   }
 
   resume(): void {
-    if (this.slot.kind !== "suspended") return;
-    this.slot = UNWANTED;
-    if (this.handlers.size > 0) this.openTap(0);
+    this.enabled = true;
+    this.reconcile();
+  }
+
+  private reconcile(): void {
+    const wanted = this.handlers.size > 0;
+    const slot = this.slot;
+    if (wanted && slot.kind === "failed") return;
+    if (wanted && this.enabled) {
+      if (slot.kind === "idle") this.openTap(0);
+      return;
+    }
+    this.slot = IDLE;
+    if (slot.kind === "tapped") slot.tap?.close();
+    if (slot.kind === "waiting") slot.cancel();
+    this.announce(IDLE);
   }
 
   private openTap(ends: number): void {
@@ -146,6 +162,7 @@ export class FirehoseFeed {
     };
     this.slot = opening;
     this.announce(opening);
+    if (this.slot !== opening) return;
     let tap: FirehoseTap;
     try {
       tap = this.open({
@@ -190,7 +207,8 @@ export class FirehoseFeed {
       this.slot = open;
       if (!slot.delivering) this.announce(open);
     }
-    notifyEach(this.handlers, this.onHandlerThrow, paneId, data);
+    if (holdsTap(this.slot, id))
+      notifyEach(this.handlers, this.onHandlerThrow, paneId, data);
   }
 
   private ended(id: number, end: TapEnd): void {
@@ -233,32 +251,12 @@ export class FirehoseFeed {
     }
   }
 
-  private release(
-    next: Extract<Slot, { kind: "unwanted" | "suspended" }>,
-  ): void {
-    const slot = this.slot;
-    this.slot = next;
-    switch (slot.kind) {
-      case "suspended":
-      case "unwanted":
-        return;
-      case "tapped":
-        slot.tap?.close();
-        break;
-      case "waiting":
-        slot.cancel();
-        break;
-      case "failed":
-        break;
-    }
-    this.announce(next);
-  }
-
   /** Tell the status handlers the feed reached `slot`, unless a later move
    *  has already superseded it (that move announces itself). */
   private announce(slot: Slot): void {
     if (this.slot !== slot) return;
-    this.statuses.announce(statusOf(slot));
+    const status = statusOf(slot, this.handlers.size > 0);
+    if (status !== this.status) this.statuses.announce(status);
   }
 }
 
@@ -269,11 +267,10 @@ function holdsTap(
   return slot.kind === "tapped" && slot.id === id;
 }
 
-function statusOf(slot: Slot): FirehoseStatus {
+function statusOf(slot: Slot, wanted: boolean): FirehoseStatus {
   switch (slot.kind) {
-    case "suspended":
-    case "unwanted":
-      return CLOSED;
+    case "idle":
+      return wanted ? SUSPENDED : CLOSED;
     case "tapped":
       return slot.delivering ? OPEN : OPENING;
     case "waiting":

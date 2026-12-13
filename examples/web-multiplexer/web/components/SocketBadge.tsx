@@ -282,6 +282,13 @@ function firehoseView(status: FirehoseStatus): FirehoseView {
         color: "gray",
         tooltip: "No view is reading the firehose",
       };
+    case "suspended":
+      return {
+        label: "firehose: paused",
+        color: "yellow",
+        tooltip:
+          "Reconnect to read new output. Start a new recording to capture it.",
+      };
     case "opening":
       return {
         label: "firehose: opening",

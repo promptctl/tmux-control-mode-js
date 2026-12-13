@@ -39,6 +39,27 @@ function paneOutput(paneId: number, bytes: number[]): ArrayBuffer {
   return arrayBuffer(encodePaneOutput({ paneId, data: new Uint8Array(bytes) }));
 }
 
+function reservedFlags(): ArrayBuffer {
+  const frame = paneOutput(2, []);
+  new Uint8Array(frame)[1] = 1;
+  return frame;
+}
+
+// [LAW:no-ambient-temporal-coupling] The welcome has taken effect when
+// the bridge reports ready, regardless of how the socket schedules frames.
+async function welcome(): Promise<void> {
+  const ready = new Promise<void>((resolve) => {
+    const off = bridge.onState((state) => {
+      if (state.status === "ready") {
+        off();
+        resolve();
+      }
+    });
+  });
+  hub.welcome();
+  await ready;
+}
+
 let hub: MockWebSocketHub;
 let clock: ManualClock;
 let bridge: LibraryBridge;
@@ -174,7 +195,7 @@ describe("webSocketBridge firehose", () => {
     },
     {
       name: "reserved pane flags",
-      data: arrayBuffer(new Uint8Array([PANE_OUTPUT_MAGIC, 1, 0, 0, 0, 2])),
+      data: reservedFlags(),
       reason: "reserved flag",
     },
     { name: "a text frame", data: "hello", reason: "not binary" },
@@ -227,8 +248,7 @@ describe("webSocketBridge firehose", () => {
     async (phase) => {
       bridge.connect();
       hub.open();
-      hub.welcome();
-      await tick();
+      await welcome();
       const received: number[] = [];
       const dispose = bridge.onFirehose((paneId) => received.push(paneId));
       const first = hub.latest();
@@ -236,14 +256,11 @@ describe("webSocketBridge firehose", () => {
       bridge.detach();
       expect(first.readyState).toBe(3);
       first.fire("message", { data: paneOutput(1, [1]) });
-      const unlisten = bridge.onFirehose(() => undefined);
-      unlisten();
       clock.advance(FIRST_REOPEN_MS);
       bridge.connect();
       hub.open();
       expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
-      hub.welcome();
-      await tick();
+      await welcome();
       expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
       hub.latest().fire("message", { data: paneOutput(2, [1]) });
       expect(received).toEqual([2]);
@@ -251,6 +268,33 @@ describe("webSocketBridge firehose", () => {
       bridge.disconnect();
     },
   );
+
+  it("keeps a replacement reader paused even when disconnect runs inside a ready handler", async () => {
+    const statuses: string[] = [];
+    bridge.onFirehoseStatus((s) => statuses.push(s.kind));
+    const first = bridge.onFirehose(() => undefined);
+    bridge.connect();
+    hub.open();
+    const detached = new Promise<void>((resolve) => {
+      const off = bridge.onState((s) => {
+        if (s.status !== "ready") return;
+        off();
+        bridge.disconnect();
+        first();
+        bridge.onFirehose(() => undefined);
+        resolve();
+      });
+    });
+    hub.welcome();
+    await detached;
+    expect(statuses.slice(-3)).toEqual(["suspended", "closed", "suspended"]);
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
+    bridge.connect();
+    hub.open();
+    await welcome();
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+    bridge.disconnect();
+  });
 
   it("says the firehose is opening until its socket opens", () => {
     const statuses: string[] = [];
