@@ -205,7 +205,8 @@ interface TmuxCommander {
 }
 ```
 
-`TmuxClient` satisfies it structurally. So does the `BridgeClient` used by the demo's WebSocket bridge. So does any fake you write in a unit test. No inheritance, no registration — if it has those two methods, it works.
+`TmuxClient`, the demo's [`LibraryBridge`](examples/web-multiplexer/web/library-bridge.ts),
+and any test fake with those two methods satisfy this interface structurally.
 
 ---
 
@@ -491,7 +492,10 @@ function dispatch(action: Action): void {
 }
 ```
 
-This is how you build a first-class UI around tmux: keep the chord-recognition engine, override the actions you care about, and delegate the rest. The demo under `examples/web-multiplexer/` uses exactly this pattern to intercept `kill-pane` and `kill-window` for a confirm modal while forwarding everything else to `dispatchAction`.
+The demo's [keymap controller](examples/web-multiplexer/web/keymap-controller.ts)
+uses `handleKey` for chord recognition. It asks for confirmation before killing
+a pane or window, opens the sidebar for `choose-session`, and delegates tmux
+commands to `dispatchAction`.
 
 ### Targeting a specific pane
 
@@ -560,7 +564,9 @@ Tmux has a `repeat-time` / `escape-time` concept; this library does not. Once th
 
 The engine state is per-binding. If you instantiate multiple `KeymapBinding`s, each has its own state — which is almost certainly wrong if they share a `TmuxClient`: pressing `C-b` in one pane would leave the *other* panes' keymaps still in root mode.
 
-The demo solves this by putting one binding on the `DemoStore`, shared across all `PaneTerminal` instances. Do the same in your app.
+Share one engine per client session. The demo keeps its engine state in one
+`KeymapController` owned by `DemoStore`. A consumer using `bindKeymap` can
+simply share one binding.
 
 ### Bare modifier keydowns are ignored
 
@@ -689,5 +695,5 @@ const INITIAL_STATE: KeymapState;   // { mode: "root" }
 - `src/keymap/bind.ts` — `bindKeymap` + built-in dispatcher
 - `tests/unit/keymap/*.test.ts` — engine + dispatcher unit tests (pure, no tmux)
 - `tests/integration/keymap.test.ts` — end-to-end against a real tmux server
-- `examples/web-multiplexer/web/store.ts` — demo: creates the shared binding
+- `examples/web-multiplexer/web/store.ts` — creates the shared keymap controller
 - `examples/web-multiplexer/web/App.tsx` — demo: routes document-level `keydown` (capture phase, ahead of xterm's own handler) into the keymap via `keymap-controller.ts`

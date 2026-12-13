@@ -1,18 +1,25 @@
 # Showcase / Demo Strategy
 
-The `examples/` directory is not a toy. It serves three jobs at once:
+The library is the deliverable. Each example should let a developer see a
+capability in action, follow the public API calls that make it work, and
+adapt them to their own application. Keep the example as small as that lesson
+allows. See [the repository priorities](../AGENTS.md) for implementation and review.
 
-1. **Edge-case validation** — every demo stresses parts of the API the unit tests can't reach (timing, backpressure, multi-pane coordination, real terminal output).
-2. **Limitation discovery** — when a demo is awkward to write, that awkwardness *is* the feedback. It tells us where the library's shape is wrong, where a missing primitive lives, or where an invariant should be hoisted into the core.
-3. **Canonical reference** — these are the examples users will copy from. Treat every line as the public face of the project. No shortcuts, no "good enough for a demo," no `any`, no swallowed errors.
+An awkward example is feedback about the API. Try the simplest public call
+sequence first. If callers must duplicate protocol or lifecycle logic, isolate
+that problem in a library test. If the complexity comes from the proposed UI,
+narrow the demonstration. Keep the example typed, show errors and limitations,
+and release the resources it acquires.
 
-A good demo is one that **could not reasonably exist without tmux control mode** — i.e. would be absurd or impossible with one PTY per pane. Lean into that asymmetry. If the same thing is easy with `node-pty`, it's a weak demo.
+For example, showing how to subscribe to one pane and dispose the subscription
+can be a complete lesson. A multi-pane stress test earns its complexity when
+the point is to demonstrate behavior under load.
 
 ---
 
 ## Axes of coverage
 
-When picking demos, try to span these axes so the showcase doubles as informal conformance:
+Use these topics to spot gaps across the collection. A single example can focus on one topic.
 
 | Axis | What it stresses |
 |---|---|
@@ -25,11 +32,13 @@ When picking demos, try to span these axes so the showcase doubles as informal c
 | **Parsing depth** | ANSI/CSI/OSC/DCS/SGR, Sixel, iTerm/Kitty image protocols, hyperlinks |
 | **Recording / replay** | Deterministic byte-stream capture, time-travel debugging |
 
-A demo that hits 3+ axes is gold. A demo that hits 1 is fine if that axis is otherwise uncovered.
-
 ---
 
 ## Demo ideas
+
+These notes collect experiments, observations and possible extensions. They
+describe what each idea can teach. They carry no commitment to build a feature
+or to reproduce the complexity of an existing example.
 
 ### Already on the table
 - **Full-text search across all pane scrollback** — *ships today* as the "Scrollback Search" mode of `examples/web-multiplexer/`. A trigram inverted index (`web/trigram-index.ts`) is seeded from `capture-pane -p -S - -E -` across every pane in every session and kept live by decoding `%output` into plain text (`web/ansi-text.ts`) and appending incrementally. Stresses: history, throughput, multiplex breadth.
@@ -160,10 +169,8 @@ A demo that hits 3+ axes is gold. A demo that hits 1 is fine if that axis is oth
 
 ## Selection criteria
 
-When picking the next demo to build, prefer ones that:
-1. Cover an axis no existing demo covers.
-2. Can only exist because of control mode (not just "a terminal in a browser").
-3. Would force a real edge case in the library API to surface.
-4. Are visually obvious in 5 seconds — a screenshot should sell it.
-
-A demo that scores 4/4 is the next thing to build. 3/4 is a strong candidate. 2/4 is filler.
+Prefer the smallest example that answers a real consumer question. Before
+adding a mode, check whether a shorter use of an existing view or a focused
+library test would answer it. A new view earns its place when seeing the
+interaction helps a reader understand the API. Stop once the reader can run
+it, trace the calls and recognize both success and failure.

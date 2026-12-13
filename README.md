@@ -479,10 +479,9 @@ backpressure the harness cannot create deterministically.
 
 ## Demo
 
-`examples/web-multiplexer/` is a reference web multiplexer that exercises the
-library end-to-end. It's a Node bridge server (imports `TmuxClient` directly,
-spawns your local tmux) plus a browser frontend (React + Mantine + xterm.js)
-that talks to the bridge over WebSocket.
+The [web multiplexer](examples/web-multiplexer/) is a runnable example for
+learning the library and testing how easily its public APIs fit together.
+It is intended for local use only and provides no authentication.
 
 ```bash
 pnpm install   # once at the repo root — workspaces install demo deps; library itself still has zero runtime deps
@@ -500,22 +499,19 @@ sessions, create one first:
 tmux new-session -d -s demo
 ```
 
-The browser imports only TypeScript *types* from `@promptctl/tmux-control-mode-js` — all
-protocol parsing and encoding happens in the Node bridge. This proves you can
-drive a real web UI with this library without pulling it into the browser
-bundle. The demo is not production code (no auth, no multi-user, no
-hardening); it exists to validate the library's API and provide an
-integration pattern you can copy.
+To follow one connection, start in [the browser](examples/web-multiplexer/web/ws-bridge.ts).
+It uses the library's `WebSocketTmuxClient` to connect to `/ws`. On the
+[Node server](examples/web-multiplexer/server/bridge.ts), `createWebSocketBridge`
+connects the page to a `TmuxClient` that talks to local tmux. Both ends use
+the same public WebSocket connector you can use in your application.
 
-The header toggles between three views, all driven from the same `BridgeClient`:
+Try these views to see different parts of the API in action.
 
 - **Multiplexer** — the full xterm.js experience: every session, window, and
   pane live, with keystroke forwarding and resize handling. Exercises the
   round-trip input path and pane output rendering.
-- **Protocol Inspector** — Wireshark for tmux control mode. Every frame that
-  crosses the WebSocket lands in a ring buffer with timing, direction, and
-  request/response correlation. Filter by direction, message type, or
-  substring; click any row to see decoded payload and jump to its response.
+- **Protocol Inspector** — see the commands the page sends, how long their
+  replies take, and which tmux events arrive alongside them.
 - **Activity Heatmap** — a live grid of every pane in every session, each cell
   glowing in proportion to its current output byte-rate. A decay tick keeps
   quiet panes visible next to loud ones. Click a cell to jump to that pane in
