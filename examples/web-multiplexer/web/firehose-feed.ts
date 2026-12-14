@@ -6,12 +6,7 @@
 //   without being asked is reopened here, after a backoff, for as long as it
 //   is still wanted. No consumer opens, closes or re-arms the taps itself.
 
-import {
-  StateChannel,
-  notifyEach,
-  subscribe,
-  type Subscribers,
-} from "./fan-out.ts";
+import { StateChannel, subscribe, type Subscribers } from "./fan-out.ts";
 import type {
   FirehoseHandler,
   FirehoseStatus,
@@ -207,8 +202,17 @@ export class FirehoseFeed {
       this.slot = open;
       if (!slot.delivering) this.announce(open);
     }
-    if (holdsTap(this.slot, id))
-      notifyEach(this.handlers, this.onHandlerThrow, paneId, data);
+    // [LAW:no-ambient-temporal-coupling] A handler can detach the feed
+    // and reset the next reader before this chunk reaches it.
+    for (const entry of [...this.handlers]) {
+      if (!holdsTap(this.slot, id)) break;
+      if (!this.handlers.has(entry)) continue;
+      try {
+        entry.handler(paneId, data);
+      } catch (err) {
+        this.onHandlerThrow(err);
+      }
+    }
   }
 
   private ended(id: number, end: TapEnd): void {

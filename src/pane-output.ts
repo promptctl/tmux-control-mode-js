@@ -75,6 +75,8 @@ export interface ChunkPayload {
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
  * - `gap()`, when provided, separates streams on a surviving attachment.
  *   It runs before replacement output. Discard partial parser state here.
+ *   A pane ID means only that pane left this scope and produced output.
+ *   With no ID, the whole connection was replaced.
  *   Like write(), it must be synchronous and non-throwing.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
@@ -83,7 +85,7 @@ export interface ChunkPayload {
  */
 export interface BytesSink {
   write(msg: ChunkPayload): void;
-  gap?(): void;
+  gap?(paneId?: number): void;
   end(): void;
 }
 
@@ -385,6 +387,12 @@ export class SinkRegistry {
   // Monotone: every attach draws a strictly greater seq than all before it.
   private lastSeq = 0;
 
+  // [LAW:one-source-of-truth] A move only interrupts a reader if bytes
+  // actually went elsewhere. Remember the last recipients, not a copy of
+  // the topology, which may change several times between two chunks.
+  private readonly lastWindow = new Map<number, Bucket>();
+  private readonly lastSession = new Map<number, Bucket>();
+
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
    *
@@ -489,14 +497,10 @@ export class SinkRegistry {
     const paneSnap = everyScope
       ? snapshotBucket(this.paneAttachments.get(msg.paneId))
       : undefined;
-    const windowSnap =
-      meta !== undefined
-        ? snapshotBucket(this.windowAttachments.get(meta.windowId))
-        : undefined;
-    const sessionSnap =
-      meta !== undefined
-        ? snapshotBucket(this.sessionAttachments.get(meta.sessionId))
-        : undefined;
+    const window = meta && this.windowAttachments.get(meta.windowId);
+    const session = meta && this.sessionAttachments.get(meta.sessionId);
+    const windowSnap = snapshotBucket(window);
+    const sessionSnap = snapshotBucket(session);
     const serverSnap = everyScope
       ? snapshotBucket(this.serverAttachments)
       : undefined;
@@ -505,10 +509,32 @@ export class SinkRegistry {
       admission.kind === "live"
         ? Number.POSITIVE_INFINITY
         : admission.attachedBy;
+    if (meta !== undefined && this.hasTopologyDependentSinks()) {
+      this.trackReaders(this.lastWindow, msg.paneId, window, by);
+      this.trackReaders(this.lastSession, msg.paneId, session, by);
+    }
     writeSnapshot(paneSnap, msg, by);
     writeSnapshot(windowSnap, msg, by);
     writeSnapshot(sessionSnap, msg, by);
     writeSnapshot(serverSnap, msg, by);
+  }
+
+  private trackReaders(
+    last: Map<number, Bucket>,
+    paneId: number,
+    current: Bucket | undefined,
+    by: number,
+  ): void {
+    const previous = last.get(paneId);
+    if (previous === current) return;
+    if (current) last.set(paneId, current);
+    else last.delete(paneId);
+    if (previous) {
+      for (const { sink, seq } of previous) {
+        if (seq > by) break;
+        sink.gap?.(paneId);
+      }
+    }
   }
 
   /**
@@ -563,9 +589,15 @@ export class SinkRegistry {
 
   /** Notify attachments that survived the loss of the previous stream. */
   gap(attachedBy: number): void {
-    const attached = this.buckets().flatMap((bucket) => [...bucket]);
-    for (const { seq, sink } of attached) {
-      if (seq <= attachedBy) sink.gap?.();
+    this.lastWindow.clear();
+    this.lastSession.clear();
+    // [LAW:no-ambient-temporal-coupling] The sequence excludes new
+    // arrivals. Live Set iteration skips a sibling disposed mid-delivery.
+    for (const bucket of this.buckets()) {
+      for (const { seq, sink } of bucket) {
+        if (seq > attachedBy) break;
+        sink.gap?.();
+      }
     }
   }
 
@@ -582,6 +614,8 @@ export class SinkRegistry {
    * transport adapter re-implements the sweep.
    */
   endAll(): void {
+    this.lastWindow.clear();
+    this.lastSession.clear();
     const buckets = this.buckets();
     const attached = buckets.flatMap((bucket) => [...bucket]);
     // Clear the buckets first so existing disposers cannot double-end.
@@ -599,9 +633,11 @@ export class SinkRegistry {
         return; // serverAttachments is never pruned
       case "session":
         this.sessionAttachments.delete(scope.sessionId);
+        if (!this.sessionAttachments.size) this.lastSession.clear();
         return;
       case "window":
         this.windowAttachments.delete(scope.windowId);
+        if (!this.windowAttachments.size) this.lastWindow.clear();
         return;
       case "pane":
         this.paneAttachments.delete(scope.paneId);

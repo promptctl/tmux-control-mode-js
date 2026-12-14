@@ -74,13 +74,13 @@ interface LiveConnection {
   readonly run: RunCommand;
   readonly located: Set<number>;
   readonly hold: Hold;
+  readonly inFlight: Set<symbol>;
 }
 type Connection =
   | { readonly phase: "none" }
   | LiveConnection
   | {
       readonly phase: "lost";
-      readonly run: RunCommand;
       readonly attachedBy: number;
     };
 
@@ -189,10 +189,6 @@ export class TopologyRouter {
   // Bytes refused because holding them would exceed HELD_BYTES_LIMIT. The
   // refusal is reported at the next settle.
   private refusedBytes = 0;
-  // Topology queries started and not yet settled. Only bootstrap(),
-  // refreshWindow() and ask() start queries, so the router owns this
-  // count; the epoch tracker answers staleness, not liveness.
-  private inFlight = 0;
 
   constructor(
     delivery: DeliveryQueue,
@@ -238,7 +234,7 @@ export class TopologyRouter {
   //   Drops the action when no connection can carry it — a detached control-mode
   //   client's pauses are moot, so teardown-time continues simply do not fire.
   private sendPaneAction(paneId: number, action: PaneAction): void {
-    if (this.connection.phase === "none") return;
+    if (this.connection.phase !== "live") return;
     const run = this.connection.run;
     // Fire-and-forget: a rejection means the pane already went away, which is
     // fine for a best-effort suppression action. [LAW:no-silent-failure] does
@@ -261,7 +257,8 @@ export class TopologyRouter {
    * any session- or window-scoped sinks are already attached.
    *
    * Idempotent for the same readiness state — re-calling with the same
-   * connection context (e.g., on reconnect) triggers a fresh bootstrap.
+   * runner triggers a fresh bootstrap. A replacement runner starts a new
+   * stream. Queued sends in `beforeBootstrap` run after that boundary.
    */
   onTransportReady(runCommand: RunCommand, beforeBootstrap?: () => void): void {
     this.delivery.step(() => this.ready(runCommand, beforeBootstrap));
@@ -270,21 +267,38 @@ export class TopologyRouter {
   private ready(runCommand: RunCommand, beforeBootstrap?: () => void): void {
     // [LAW:no-ambient-temporal-coupling] Only a replacement proves a gap.
     // A loss followed by close still owes consumers their final flush.
+    const previous = this.connection;
+    if (previous.phase === "live" && previous.run !== runCommand)
+      this.lost(previous.run);
     if (this.connection.phase === "lost")
       this.sinks.gap(this.connection.attachedBy);
-    this.connection = {
-      phase: "live",
-      run: runCommand,
-      located: new Set(),
-      hold: { chunks: [], bytes: 0 },
-    };
+    // [LAW:one-source-of-truth] Re-announcing the same runner keeps both
+    // the held bytes and the queries that can still place them.
+    if (this.connection.phase !== "live") {
+      this.connection = {
+        phase: "live",
+        run: runCommand,
+        located: new Set(),
+        hold: { chunks: [], bytes: 0 },
+        inFlight: new Set(),
+      };
+    }
     // [LAW:single-enforcer] A new runner is a connection change even when
     //   no loss announced the old one (an adapter may re-announce ready):
     //   the epoch makes the old runner's answers stale.
     this.epoch.supersedeAll();
     // Queued commands may synchronously deliver bytes. They follow the
     // stream boundary and precede the topology query they can affect.
-    beforeBootstrap?.();
+    if (beforeBootstrap) {
+      const { inFlight } = this.connection;
+      const replay = Symbol();
+      inFlight.add(replay);
+      try {
+        beforeBootstrap();
+      } finally {
+        inFlight.delete(replay);
+      }
+    }
     // [LAW:no-ambient-temporal-coupling] No interest "replay" is needed here.
     //   Before a runner exists, sendPaneAction drops every action — but the
     //   only panes the tracker can mark interesting pre-ready are pane-scope
@@ -315,7 +329,6 @@ export class TopologyRouter {
     if (this.connection.phase !== "live" || this.connection.run !== run) return;
     this.connection = {
       phase: "lost",
-      run,
       attachedBy: this.sinks.attachSeq(),
     };
     // [LAW:single-enforcer] The epoch is the one staleness authority: losing
@@ -323,8 +336,16 @@ export class TopologyRouter {
     this.epoch.supersedeAll();
     // The rows describe a server this client can no longer see; the next
     // connection's bootstrap holds output until it seeds, so none misroutes.
-    this.topology.seed([]);
+    this.clearTopology();
   };
+
+  // [LAW:single-enforcer] Pause state belongs to the server that applied
+  // it. A replacement server starts with every pane running.
+  private clearTopology(): void {
+    this.topology.seed([]);
+    this.suppressor?.dispose();
+    this.interest?.recompute();
+  }
 
   /**
    * Called by the transport adapter when the connection closes.
@@ -343,7 +364,7 @@ export class TopologyRouter {
     // [LAW:no-ambient-temporal-coupling] There is no connection now, so the
     //   suppressor's continue actions drop at the sender — this clears local
     //   paused-pane state without writing to a dead transport.
-    this.suppressor?.dispose();
+    this.clearTopology();
     this.refusedBytes = 0;
     this.sinks.endAll();
   };
@@ -392,11 +413,11 @@ export class TopologyRouter {
   private posting(sink: BytesSink): BytesSink {
     let target = sink;
     const write = (chunk: ChunkPayload): void => target.write(chunk);
-    const gap = (): void => sink.gap?.();
+    const gap = (paneId?: number): void => sink.gap?.(paneId);
     const end = (): void => sink.end();
     return {
       write: (chunk) => this.delivery.post(write, chunk),
-      gap: () => this.delivery.post(gap, undefined),
+      gap: (paneId) => this.delivery.post(gap, paneId),
       end: () => {
         target = DETACHED;
         this.delivery.post(end, undefined);
@@ -440,7 +461,7 @@ export class TopologyRouter {
       if (
         conn.phase === "live" &&
         this.sinks.hasTopologyDependentSinks() &&
-        this.inFlight > 0
+        conn.inFlight.size > 0
       ) {
         this.hold(conn.hold, payload);
       }
@@ -503,7 +524,7 @@ export class TopologyRouter {
     //   or dropped whole, never with a gap.
     for (const h of unplaced) this.locate(h.chunk.paneId);
     // Already copied and counted once; keeping them cannot exceed the cap.
-    const kept = this.inFlight > 0 ? unplaced : [];
+    const kept = conn.inFlight.size > 0 ? unplaced : [];
     conn.hold.chunks = kept;
     conn.hold.bytes = kept.reduce((n, h) => n + h.chunk.data.byteLength, 0);
   }
@@ -591,20 +612,42 @@ export class TopologyRouter {
   // Private — bootstrap and per-window refresh
   // ---------------------------------------------------------------------------
 
+  // [LAW:single-enforcer] Only this connection's outstanding queries can
+  // place its held output. A retired runner may never answer.
+  private async query(
+    conn: LiveConnection,
+    command: string,
+    settle: (reply: Outcome<CommandResponse>) => void,
+  ): Promise<void> {
+    const query = Symbol();
+    conn.inFlight.add(query);
+    await this.delivery.settle(
+      () => conn.run(command),
+      (reply) => {
+        try {
+          settle(reply);
+        } finally {
+          if (conn.inFlight.delete(query) && this.connection === conn)
+            this.releaseHeld();
+        }
+      },
+    );
+  }
+
   // [LAW:single-enforcer] One bootstrap implementation. No transport adapter
   //   re-implements it.
   private async bootstrap(): Promise<void> {
     const conn = this.queryConnection();
     if (conn === null) return;
-    const run = conn.run;
+    // [LAW:single-enforcer] A full listing supersedes every earlier
+    // query. None can place held output or delay a new locate now.
     const gen = this.epoch.startBootstrap();
-    this.inFlight++;
+    conn.inFlight.clear();
     const command = `list-panes -a -F '${PANE_LIST_FORMAT}'`;
     // [LAW:no-ambient-temporal-coupling] The reply is an entry point: it
     //   settles as one step, so no sink or listener runs mid-settle.
-    await this.delivery.settle(
-      () => run(command),
-      (reply) => this.settleBootstrap(gen, command, reply),
+    await this.query(conn, command, (reply) =>
+      this.settleBootstrap(gen, command, reply),
     );
   }
 
@@ -662,9 +705,6 @@ export class TopologyRouter {
       //   later success recovers a starved sink — no ambient retry timer needed.
       //   [LAW:no-ambient-temporal-coupling]
       this.reportError(topologyError("bootstrap", err));
-    } finally {
-      this.inFlight--;
-      this.releaseHeld();
     }
   }
 
@@ -692,13 +732,10 @@ export class TopologyRouter {
   private async refreshWindow(windowId: number): Promise<void> {
     const conn = this.queryConnection();
     if (conn === null) return;
-    const run = conn.run;
     const gen = this.epoch.startWindowRefresh(windowId);
-    this.inFlight++;
     const command = `list-panes -t @${windowId} -F '${PANE_LIST_FORMAT}'`;
-    await this.delivery.settle(
-      () => run(command),
-      (reply) => this.settleWindowRefresh(windowId, gen, command, reply),
+    await this.query(conn, command, (reply) =>
+      this.settleWindowRefresh(windowId, gen, command, reply),
     );
   }
 
@@ -732,9 +769,6 @@ export class TopologyRouter {
         void this.bootstrap();
         this.reportError(topologyError(`refresh of @${windowId}`, err));
       }
-    } finally {
-      this.inFlight--;
-      this.releaseHeld();
     }
   }
 
@@ -751,7 +785,8 @@ export class TopologyRouter {
   //   asked about.
   private locate(paneId: number): void {
     const conn = this.queryConnection();
-    if (conn === null || this.inFlight > 0 || conn.located.has(paneId)) return;
+    if (conn === null || conn.inFlight.size > 0 || conn.located.has(paneId))
+      return;
     conn.located.add(paneId);
     void this.ask(paneId);
   }
@@ -763,11 +798,9 @@ export class TopologyRouter {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startLocate();
-    this.inFlight++;
     const command = `list-panes -t %${paneId} -F '${PANE_LIST_FORMAT}'`;
-    await this.delivery.settle(
-      () => conn.run(command),
-      (reply) => this.settleLocate(paneId, gen, command, reply),
+    await this.query(conn, command, (reply) =>
+      this.settleLocate(paneId, gen, command, reply),
     );
   }
 
@@ -800,9 +833,6 @@ export class TopologyRouter {
         void this.bootstrap();
         this.reportError(topologyError(`locate of %${paneId}`, err));
       }
-    } finally {
-      this.inFlight--;
-      this.releaseHeld();
     }
   }
 }

@@ -112,7 +112,7 @@ describe("FirehoseFeed", () => {
     }
   });
 
-  it.each(["detach", "loss"])(
+  it.each(["detach", "loss", "detach in a reader"])(
     "keeps text on opposite sides of %s separate",
     (gap) => {
       vi.useFakeTimers();
@@ -125,14 +125,19 @@ describe("FirehoseFeed", () => {
       const matcher = new RegexMatcherStore(bridge);
       const text = new TextEncoder();
       try {
+        const stop = feed.subscribe((_pane, data) => {
+          if (gap === "detach in a reader" && data[0] === "R".charCodeAt(0))
+            feed.suspend();
+        });
         reader.start();
         matcher.setPattern("^ERROR$");
         matcher.start();
         taps[0].events.bytes(1, text.encode("E"));
         vi.advanceTimersByTime(200);
         taps[0].events.bytes(1, text.encode("R"));
-        if (gap === "detach") {
-          feed.suspend();
+        stop();
+        if (gap !== "loss") {
+          if (gap === "detach") feed.suspend();
           feed.resume();
         } else {
           taps[0].events.ended(lost("disconnected"));

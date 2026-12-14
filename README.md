@@ -400,8 +400,9 @@ joins chunks within a connection. If a subscription survives a reconnect,
 it drops incomplete lines and starts fresh, even for the same pane ID.
 `createTextStreamSink` also discards any unfinished UTF-8 character.
 
-A custom byte sink can implement `gap()` to reset its parser before the
-replacement stream starts. A permanent close or disposal calls `end()`
+A custom byte sink can implement `gap(paneId?)` to reset its parser.
+A pane ID means that pane produced output outside the subscribed scope.
+An omitted ID means the whole connection was replaced. A permanent close or disposal calls `end()`
 once. The line sink flushes its trailing text on final disposal.
 
 ## Idle pane suppression (opt-in)
