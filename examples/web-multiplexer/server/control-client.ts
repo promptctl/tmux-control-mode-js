@@ -4,12 +4,8 @@
 // endpoint each own one for as long as the bridge runs, and tmux may restart
 // under them in that time.
 //
-// THE COLD-START RACE (see tmux-showcase-bhx.14): the FIRST command issued on a
-// freshly spawned `tmux -C` client can race the control-mode handshake — it may
-// be written before tmux is ready to correlate it. Every command therefore goes
-// to a client `ready()` has handed out, and `ready()` hands one out only once it
-// has settled. [LAW:one-source-of-truth] [LAW:no-ambient-temporal-coupling] the
-// "settled before first command" ordering has a single, named owner.
+// TmuxClient.waitForStartup owns the handshake. The demo owns how long
+// to wait and when to replace an ended connection.
 //
 // THE CONNECTION'S LIFETIME: a client whose connection ends is dropped, and a
 // `ready()` after the respawn delay spawns a fresh one, so the owner recovers
@@ -130,8 +126,8 @@ export class DedicatedControlClient {
       console.warn(`${this.label} tmux did not start: ${error.reason}`);
       return Promise.reject(error);
     }
-    const ready = waitForStartup(client, this.clock).then((timeout) => {
-      const reason = timeout ?? attachFailure(client);
+    const ready = startupFailure(client, this.clock).then((failure) => {
+      const reason = failure ?? exitReason(client);
       if (reason !== undefined) {
         const error = new TransportClosedError(reason);
         this.end(client, error);
@@ -168,28 +164,20 @@ export class DedicatedControlClient {
   }
 }
 
-/** [LAW:one-source-of-truth] Only tmux's startup result confirms an attach.
- * Protocol readiness alone includes a rejected command. */
-function attachFailure(client: TmuxClient): string | undefined {
+// [LAW:no-ambient-temporal-coupling] Recheck at the point of handoff.
+// A successful startup cannot promise that the connection stayed open.
+function exitReason(client: TmuxClient): string | undefined {
   const state = client.startupState;
-  switch (state.status) {
-    case "ready":
-      return undefined;
-    case "failed":
-      return state.reason;
-    case "ended":
-      return state.reason ?? "tmux ended the connection with no reason given";
-    case "pending":
-      throw new Error("tmux startup has not settled");
-  }
+  return state.status === "ended"
+    ? (state.reason ?? "tmux ended the connection with no reason given")
+    : undefined;
 }
 
 export async function whenReady(
   client: TmuxClient,
   clock: Clock = SYSTEM_CLOCK,
 ): Promise<TmuxClient> {
-  const timeout = await waitForStartup(client, clock);
-  const reason = timeout ?? attachFailure(client);
+  const reason = (await startupFailure(client, clock)) ?? exitReason(client);
   if (reason !== undefined) {
     client.close();
     throw new Error(`tmux did not attach: ${reason}`);
@@ -197,27 +185,24 @@ export async function whenReady(
   return client;
 }
 
-/** [LAW:no-ambient-temporal-coupling] Events only wake the waiter. Read the
- * client's current state at handoff so an intervening exit is visible. */
-async function waitForStartup(
+async function startupFailure(
   client: TmuxClient,
   clock: Clock,
 ): Promise<string | undefined> {
-  if (client.startupState.status !== "pending") return;
-  return new Promise((resolve) => {
-    const finish = (timeout?: string): void => {
-      cancel();
-      client.off("connection-state", wake);
-      client.off("exit", wake);
-      resolve(timeout);
-    };
-    const wake = (): void => finish();
-    const cancel = clock.after(STARTUP_DEADLINE_MS, () =>
-      finish(
+  const deadline = new AbortController();
+  const cancel = clock.after(STARTUP_DEADLINE_MS, () =>
+    deadline.abort(
+      new Error(
         `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
       ),
-    );
-    client.on("connection-state", wake);
-    client.on("exit", wake);
-  });
+    ),
+  );
+  try {
+    await client.waitForStartup(deadline.signal);
+    return undefined;
+  } catch (err) {
+    return describeError(err);
+  } finally {
+    cancel();
+  }
 }

@@ -260,20 +260,65 @@ export class TmuxClient
     status: "pending",
   };
 
-  /** Read after a connection-state or exit event, including events that
-   * preceded listener registration. [LAW:one-source-of-truth] */
+  private readonly startupWaiters = new Set<() => void>();
+
+  /** [LAW:one-source-of-truth] The latest known outcome, including exits
+   * that preceded listener registration or followed a successful wait. */
   get startupState(): StartupState {
     const start = this.startup;
-    if (this.announcedExit) {
+    if (this.announcedExit || this.userClosed) {
       return {
         status: "ended",
         reason:
-          start.status === "failed" ? start.reason : this.announcedExit.reason,
+          start.status === "failed" ? start.reason : this.announcedExit?.reason,
       };
     }
     return start.status === "failed"
       ? { status: "failed", reason: start.reason }
       : { status: start.status };
+  }
+
+  /**
+   * Wait for the startup command to succeed. Reject on refusal, malformed
+   * reply or a known end of the connection. Aborting cancels only this wait.
+   * Check startupState again if handing off after further asynchronous work.
+   */
+  async waitForStartup(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.startupState.status === "pending") {
+      await new Promise<void>((resolve, reject) => {
+        const wake = (): void => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        };
+        const abort = (): void => {
+          this.startupWaiters.delete(wake);
+          reject(signal?.reason);
+        };
+        this.startupWaiters.add(wake);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
+
+    // [LAW:no-ambient-temporal-coupling] A reply and %exit can share a
+    // delivery. Read the outcome when resuming, never from the wakeup.
+    const state = this.startupState;
+    switch (state.status) {
+      case "ready":
+        return;
+      case "failed":
+      case "ended":
+        throw new Error(
+          state.reason ?? "tmux ended the connection with no reason given",
+        );
+      case "pending":
+        throw new Error("tmux startup has not settled");
+    }
+  }
+
+  private wakeStartupWaiters(): void {
+    for (const wake of this.startupWaiters) wake();
+    this.startupWaiters.clear();
   }
 
   // A malformed reply explains a failed attach, but isn't tmux's exit text.
@@ -542,6 +587,7 @@ export class TmuxClient
   close(): void {
     this.delivery.step(() => {
       this.userClosed = true;
+      this.wakeStartupWaiters();
       this.transport.close();
     });
   }
@@ -626,6 +672,7 @@ export class TmuxClient
   private recordExit(reason: string | undefined): ExitMessage {
     if (this.announcedExit !== undefined) return this.announcedExit;
     this.announcedExit = Object.freeze({ type: "exit", reason });
+    this.wakeStartupWaiters();
     this.announce(this.announcedExit);
     return this.announcedExit;
   }
@@ -647,6 +694,7 @@ export class TmuxClient
             protocol: reply instanceof TmuxProtocolError,
           }
         : { status: "ready" };
+    this.wakeStartupWaiters();
     this.transition({ status: "ready" });
     this.router.onTransportReady((cmd) => this.execute(cmd));
   }

@@ -92,10 +92,12 @@ describe("whenReady", () => {
 
   it("refuses a mismatched startup guard without waiting for exit", async () => {
     const { client, server } = rig();
-    const attached = whenReady(client, new ManualClock());
+    const clock = new ManualClock();
+    const attached = whenReady(client, clock);
     server.emit({ type: "begin", timestamp: 1, commandNumber: 1, flags: 0 });
     server.emit({ type: "end", timestamp: 1, commandNumber: 2, flags: 0 });
     await expect(attached).rejects.toThrow("malformed guard terminator");
+    expect(clock.pending).toBe(0);
   });
 
   it("refuses a client tmux ends as it attaches, before the caller resumes, with tmux's reason", async () => {

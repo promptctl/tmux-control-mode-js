@@ -123,6 +123,7 @@ const client = new TmuxClient(
   spawnTmux(watchServerArgs("main")),
   watchServerOptions,
 );
+await client.waitForStartup();
 const self = await getOwnClient(client);
 ```
 
@@ -239,8 +240,14 @@ closed socket ends a WebSocket peer, taking the page's sizes and subscriptions
 with it.
 
 On the host, `connectionState` reaches `ready` when tmux answers, even if
-the startup command failed. Check `client.startupState` before handing a
-client to a peer. Its status is `pending` until the reply, `ready` on success,
+the startup command failed. Use `await client.waitForStartup()` to require
+success, even if the reply already arrived. A rejected or malformed reply
+or an ended connection rejects the wait with its diagnostic. An optional
+signal, as in `client.waitForStartup(AbortSignal.timeout(10_000))`, cancels
+only that wait. The owner still closes the client.
+
+If handing the client to a peer after another async step, check
+`client.startupState` again. Its status is `pending` until the reply, `ready` on success,
 `failed` with a reason for a rejected or malformed reply, or `ended` as soon
 as tmux exits, even before the transport closes.
 

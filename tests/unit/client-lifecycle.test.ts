@@ -71,6 +71,59 @@ function createFakeTransport(): FakeTransport {
   };
 }
 
+describe("TmuxClient.waitForStartup", () => {
+  it("accepts a successful reply before or after the wait and releases the abort listener", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const controller = new AbortController();
+    const removed = vi.spyOn(controller.signal, "removeEventListener");
+    const waiting = client.waitForStartup(controller.signal);
+    t.feed(STARTUP_GREETING);
+    await waiting;
+    expect(removed).toHaveBeenCalledWith("abort", expect.any(Function));
+    await client.waitForStartup();
+  });
+
+  it("cancels only the requested wait and honors an already aborted signal", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const controller = new AbortController();
+    const cancelled = client.waitForStartup(controller.signal);
+    const other = client.waitForStartup();
+    const reason = new Error("deadline");
+    controller.abort(reason);
+    await expect(cancelled).rejects.toBe(reason);
+    await expect(client.waitForStartup(controller.signal)).rejects.toBe(reason);
+    t.feed(STARTUP_GREETING);
+    await other;
+  });
+
+  it.each([
+    ["%begin 1 1 0\nno session\n%error 1 1 0\n", "no session"],
+    ["%begin 1 1 0\n%end 1 2 0\n", "malformed guard terminator"],
+    [STARTUP_GREETING + "%exit detached\n", "detached"],
+    ["%exit refused\n", "refused"],
+  ])("rejects pending and late waits for %j", async (wire, reason) => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const waiting = client.waitForStartup();
+    t.feed(wire);
+    await expect(waiting).rejects.toThrow(reason);
+    t.triggerClose("child exited");
+    await expect(client.waitForStartup()).rejects.toThrow(reason);
+  });
+
+  it("ends outstanding waits on close even if the transport closes later", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const waiting = client.waitForStartup();
+    client.close();
+    await expect(waiting).rejects.toThrow("ended");
+    t.feed(STARTUP_GREETING);
+    await expect(client.waitForStartup()).rejects.toThrow("ended");
+  });
+});
+
 describe("TmuxClient — settles every pending promise on transport close", () => {
   it("rejects a queued command (send accepted, %begin never arrived)", async () => {
     const t = createFakeTransport();
