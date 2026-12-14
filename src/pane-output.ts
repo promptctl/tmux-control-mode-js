@@ -73,6 +73,9 @@ export interface ChunkPayload {
  *
  * - `write(msg)` MUST be synchronous and non-throwing.
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
+ * - `gap()`, when provided, separates streams on a surviving attachment.
+ *   It runs before replacement output. Discard partial parser state here.
+ *   Like write(), it must be synchronous and non-throwing.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
  *   sinks implement it as a no-op. [LAW:types-are-the-program]: optional
@@ -80,6 +83,7 @@ export interface ChunkPayload {
  */
 export interface BytesSink {
   write(msg: ChunkPayload): void;
+  gap?(): void;
   end(): void;
 }
 
@@ -546,6 +550,25 @@ export class SinkRegistry {
     }
   }
 
+  // [LAW:one-source-of-truth] Both lifecycle notifications reach every
+  // scope. Snapshot before delivery so callbacks cannot extend the sweep.
+  private buckets(): Bucket[] {
+    return [
+      this.serverAttachments,
+      ...this.sessionAttachments.values(),
+      ...this.windowAttachments.values(),
+      ...this.paneAttachments.values(),
+    ];
+  }
+
+  /** Notify attachments that survived the loss of the previous stream. */
+  gap(attachedBy: number): void {
+    const attached = this.buckets().flatMap((bucket) => [...bucket]);
+    for (const { seq, sink } of attached) {
+      if (seq <= attachedBy) sink.gap?.();
+    }
+  }
+
   /**
    * End every attached sink and clear all buckets.
    *
@@ -559,27 +582,15 @@ export class SinkRegistry {
    * transport adapter re-implements the sweep.
    */
   endAll(): void {
-    // Collect inner bucket references before clearing outer maps.
-    const innerBuckets: Bucket[] = [
-      ...this.sessionAttachments.values(),
-      ...this.windowAttachments.values(),
-      ...this.paneAttachments.values(),
-    ];
-    // Collect all sinks before any bucket is mutated.
-    const allSinks: BytesSink[] = [
-      ...this.serverAttachments.values(),
-      ...innerBuckets.flatMap((b) => [...b.values()]),
-    ].map((a) => a.sink);
-    // Clear inner buckets first — existing disposers see empty bucket and
-    // become no-ops, preventing double-end on concurrent disposal.
-    for (const b of innerBuckets) b.clear();
-    // Clear server bucket and outer maps.
-    this.serverAttachments.clear();
+    const buckets = this.buckets();
+    const attached = buckets.flatMap((bucket) => [...bucket]);
+    // Clear the buckets first so existing disposers cannot double-end.
+    for (const bucket of buckets) bucket.clear();
     this.sessionAttachments.clear();
     this.windowAttachments.clear();
     this.paneAttachments.clear();
     // Call end() on collected sinks exactly once each.
-    for (const sink of allSinks) sink.end();
+    for (const { sink } of attached) sink.end();
   }
 
   private pruneEmptyBucket(scope: PaneScope): void {

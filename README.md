@@ -393,6 +393,17 @@ Things to know:
   the terminal sits at the top of its cell.
 - Floating panes (tmux 3.8) are not shown.
 
+## Reading pane output across reconnects
+
+`attachLineSink(client, ({ paneId, line }) => console.log(paneId, line))`
+joins chunks within a connection. If a subscription survives a reconnect,
+it drops incomplete lines and starts fresh, even for the same pane ID.
+`createTextStreamSink` also discards any unfinished UTF-8 character.
+
+A custom byte sink can implement `gap()` to reset its parser before the
+replacement stream starts. A permanent close or disposal calls `end()`
+once. The line sink flushes its trailing text on final disposal.
+
 ## Idle pane suppression (opt-in)
 
 By default tmux streams output for **every** pane to a control-mode client,

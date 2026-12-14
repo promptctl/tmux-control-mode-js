@@ -81,6 +81,37 @@ function newRouter(options?: TopologyRouterOptions): TopologyRouter {
 // ---------------------------------------------------------------------------
 
 describe("TopologyRouter — transport lifecycle", () => {
+  it("marks a gap only on the attachments spanning the lost connection", () => {
+    const router = newRouter();
+    const events: string[] = [];
+    const watch = (name: string) => ({
+      write() {},
+      gap: () => events.push(name),
+      end: () => events.push(`end ${name}`),
+    });
+    router.onTransportReady(noop);
+    router.attachBytesSink(watch("server"));
+    router.attachBytesSink(watch("session"), { scope: sessionScope(1) });
+    router.attachBytesSink(watch("window"), { scope: windowScope(2) });
+    router.attachBytesSink(watch("pane"), { scope: paneScope(3) });
+    const dispose = router.attachBytesSink(watch("disposed"));
+    router.onTransportLost(noop);
+    dispose();
+    router.attachBytesSink(watch("new"));
+    const next = () => Promise.resolve(makeOkResponse());
+    router.onTransportReady(next);
+    router.onTransportLost(noop);
+    router.onTransportReady(next);
+    expect(events.sort()).toEqual([
+      "end disposed",
+      "pane",
+      "server",
+      "session",
+      "window",
+    ]);
+    router.onTransportClose();
+  });
+
   it("onTransportReady provides the runCommand and triggers bootstrap when topology-dependent sinks exist", async () => {
     const router = newRouter();
     const calls: string[] = [];

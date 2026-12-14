@@ -149,6 +149,7 @@ function stripTrailingCR(s: string): string {
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
+ * A reconnect discards partial lines and unfinished UTF-8 characters.
  * Returns an idempotent disposer. On dispose, any partial line still in the
  * per-pane buffer is flushed through `onLine` exactly when this is the last
  * line consumer admitting that pane.
@@ -200,6 +201,11 @@ export function attachLineSink(
       for (const line of state.lines) {
         onLine({ line, paneId: msg.paneId });
       }
+    },
+
+    gap(): void {
+      // [LAW:one-source-of-truth] All consumers share this stream boundary.
+      registry.perPane.clear();
     },
 
     end(): void {

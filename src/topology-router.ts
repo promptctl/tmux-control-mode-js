@@ -78,7 +78,11 @@ interface LiveConnection {
 type Connection =
   | { readonly phase: "none" }
   | LiveConnection
-  | { readonly phase: "lost"; readonly run: RunCommand };
+  | {
+      readonly phase: "lost";
+      readonly run: RunCommand;
+      readonly attachedBy: number;
+    };
 
 const NO_CONNECTION: Connection = { phase: "none" };
 
@@ -259,11 +263,15 @@ export class TopologyRouter {
    * Idempotent for the same readiness state — re-calling with the same
    * connection context (e.g., on reconnect) triggers a fresh bootstrap.
    */
-  onTransportReady(runCommand: RunCommand): void {
-    this.delivery.step(this.ready, runCommand);
+  onTransportReady(runCommand: RunCommand, beforeBootstrap?: () => void): void {
+    this.delivery.step(() => this.ready(runCommand, beforeBootstrap));
   }
 
-  private readonly ready = (runCommand: RunCommand): void => {
+  private ready(runCommand: RunCommand, beforeBootstrap?: () => void): void {
+    // [LAW:no-ambient-temporal-coupling] Only a replacement proves a gap.
+    // A loss followed by close still owes consumers their final flush.
+    if (this.connection.phase === "lost")
+      this.sinks.gap(this.connection.attachedBy);
     this.connection = {
       phase: "live",
       run: runCommand,
@@ -274,6 +282,9 @@ export class TopologyRouter {
     //   no loss announced the old one (an adapter may re-announce ready):
     //   the epoch makes the old runner's answers stale.
     this.epoch.supersedeAll();
+    // Queued commands may synchronously deliver bytes. They follow the
+    // stream boundary and precede the topology query they can affect.
+    beforeBootstrap?.();
     // [LAW:no-ambient-temporal-coupling] No interest "replay" is needed here.
     //   Before a runner exists, sendPaneAction drops every action — but the
     //   only panes the tracker can mark interesting pre-ready are pane-scope
@@ -285,7 +296,7 @@ export class TopologyRouter {
     //   The bootstrap below recomputes the full universe and pauses the
     //   genuinely-idle panes with the runner set.
     void this.bootstrap();
-  };
+  }
 
   /**
    * Called by the transport adapter the moment the connection that `run`
@@ -302,7 +313,11 @@ export class TopologyRouter {
     // [LAW:single-enforcer] The same identity rule as every query path: late
     //   evidence about an earlier connection says nothing about the current one.
     if (this.connection.phase !== "live" || this.connection.run !== run) return;
-    this.connection = { phase: "lost", run };
+    this.connection = {
+      phase: "lost",
+      run,
+      attachedBy: this.sinks.attachSeq(),
+    };
     // [LAW:single-enforcer] The epoch is the one staleness authority: losing
     //   the connection supersedes every query in flight on it.
     this.epoch.supersedeAll();
@@ -377,9 +392,11 @@ export class TopologyRouter {
   private posting(sink: BytesSink): BytesSink {
     let target = sink;
     const write = (chunk: ChunkPayload): void => target.write(chunk);
+    const gap = (): void => sink.gap?.();
     const end = (): void => sink.end();
     return {
       write: (chunk) => this.delivery.post(write, chunk),
+      gap: () => this.delivery.post(gap, undefined),
       end: () => {
         target = DETACHED;
         this.delivery.post(end, undefined);

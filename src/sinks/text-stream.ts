@@ -54,6 +54,11 @@ export function createTextStreamSink(
     write(msg): void {
       handler(decoder.decode(msg.data, { stream: true }));
     },
+    gap(): void {
+      // [LAW:no-ambient-temporal-coupling] Reset without emitting a tail
+      // from the interrupted stream as text from its replacement.
+      decoder.decode();
+    },
     end(): void {
       handler(decoder.decode());
     },
