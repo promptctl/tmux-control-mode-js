@@ -101,6 +101,9 @@ describe("TmuxClient.waitForStartup", () => {
   it.each([
     ["%begin 1 1 0\nno session\n%error 1 1 0\n", "no session"],
     ["%begin 1 1 0\n%end 1 2 0\n", "malformed guard terminator"],
+    ["%begin 1 1 0 extra\n%end 1 1 0\n", "malformed %begin"],
+    ["%begin 1 1 7\n%end 1 1 7\n", "malformed %begin"],
+    ["%begin 1 1 0\n%end 1 1 0 error\n", "malformed guard terminator"],
     [STARTUP_GREETING + "%exit detached\n", "detached"],
     ["%exit refused\n", "refused"],
   ])("rejects pending and late waits for %j", async (wire, reason) => {

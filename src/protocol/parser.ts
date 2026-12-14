@@ -76,12 +76,16 @@ function parseGuard(
   args: string,
 ): TmuxMessage {
   const parts = args.split(" ");
-  if (parts.length < 3) malformed();
+  // [LAW:parse-dont-validate] SPEC §5.1 defines exactly three fields.
+  // Only a control command (1) or an unsolicited block (0) can own a reply.
+  if (parts.length !== 3) malformed();
+  const flags = readUint(parts[2]);
+  if (flags !== 0 && flags !== 1) malformed();
   return {
     type,
     timestamp: readUint(parts[0]),
     commandNumber: readUint(parts[1]),
-    flags: readUint(parts[2]),
+    flags,
   };
 }
 

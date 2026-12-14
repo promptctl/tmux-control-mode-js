@@ -1988,7 +1988,10 @@ describe("WebSocket bridge — upstream close", () => {
     const ws = connectRunning(bridge);
     await flush();
     expect(readJsonFrames(ws).some((f) => f.k === "welcome")).toBe(false);
-    expect(fatalFrames(ws)[0].error.code).toBe("BRIDGE_CLOSED");
+    expect(fatalFrames(ws)[0].error).toMatchObject({
+      code: "BRIDGE_CLOSED",
+      message: "detached",
+    });
     ws.fireClose(1011, "ended");
     client.close();
   });

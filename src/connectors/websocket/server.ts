@@ -964,15 +964,22 @@ class Connection<Identity> {
     const upstream = client.connectionState;
     // %exit can arrive between the factory returning and this continuation,
     // before the transport reports its close. Never welcome that client.
-    if (
-      upstream.status === "closed" ||
-      client.startupState.status === "ended"
-    ) {
+    const startup = client.startupState;
+    if (upstream.status === "closed") {
       unwind();
       this.closeForUpstream(
-        upstream.status === "closed"
-          ? upstream
-          : { status: "closed", reason: "exit" },
+        upstream,
+        startup.status === "ended" ? startup.reason : undefined,
+      );
+      return;
+    }
+    if (startup.status === "ended") {
+      // [LAW:no-silent-failure] The peer missed the exit event. Preserve
+      // its diagnostic without inventing a transport close category.
+      unwind();
+      this.sendFatalAndClose(
+        "BRIDGE_CLOSED",
+        startup.reason ?? "upstream tmux connection ended",
       );
       return;
     }
@@ -1204,6 +1211,7 @@ class Connection<Identity> {
   // an idle tmux.
   private closeForUpstream(
     state: Extract<TmuxConnectionState, { status: "closed" }>,
+    diagnostic?: string,
   ): void {
     // Emitted ahead of the fatal rather than behind its write-once guard:
     // when an earlier fatal already holds the wire, the upstream's death is
@@ -1216,7 +1224,7 @@ class Connection<Identity> {
     });
     this.sendFatalAndClose(
       "BRIDGE_CLOSED",
-      `upstream tmux connection closed (${state.reason})`,
+      diagnostic ?? `upstream tmux connection closed (${state.reason})`,
     );
   }
 
