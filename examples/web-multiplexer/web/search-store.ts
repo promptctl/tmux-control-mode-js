@@ -124,6 +124,12 @@ export class SearchStore {
           }
           chunks.push(bytesToLatin1(data));
         },
+        gap: () => {
+          // Keep complete lines queued since the last tick. A reused pane
+          // ID cannot complete a line from the previous server.
+          this.tick();
+          this.assemblers.clear();
+        },
         end: () => undefined,
       },
       { scope: serverScope },

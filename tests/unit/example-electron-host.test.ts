@@ -11,6 +11,7 @@ import { MockTmuxServer } from "../../src/mock/index.js";
 // The demo resolves the package to dist/, so its clients come from there too.
 import { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import { ManualClock } from "../../src/chaos/index.js";
+import * as control from "../../examples/web-multiplexer/server/control-client.js";
 import { STARTUP_DEADLINE_MS } from "../../examples/web-multiplexer/server/control-client.js";
 import type { CompleteChat } from "../../examples/web-multiplexer/server/copilot.js";
 import type { FirehoseSink } from "../../examples/web-multiplexer/server/pane-firehose.js";
@@ -198,6 +199,25 @@ describe("DemoHost: the first attach", () => {
   it("reads as connecting until tmux answers its startup", () => {
     const r = hostRig();
     expect(r.host.view()).toEqual({ kind: "connecting", socket: "a" });
+  });
+
+  it("refuses an exit between a successful attach and installing the bridge", async () => {
+    // [LAW:verifiable-goals] Resolve the handoff before the exit without
+    // depending on how many awaits the real handshake needs.
+    const ready = vi
+      .spyOn(control, "whenReady")
+      .mockImplementationOnce((client) => Promise.resolve(client));
+    const r = hostRig();
+    ready.mockRestore();
+    const { server } = attach(r, 0);
+    server.start();
+    server.emit({ type: "exit", reason: "detached" });
+    await r.host.started;
+    expect(r.host.view()).toMatchObject({
+      kind: "disconnected",
+      reason: expect.stringContaining("detached"),
+    });
+    expect(r.log).toEqual([]);
   });
 
   it("fails visibly, keeps answering the page, and a switch then connects", async () => {

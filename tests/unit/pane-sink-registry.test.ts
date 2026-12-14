@@ -62,6 +62,22 @@ function recorder(): Recorder {
 // SinkRegistry.dispatch — snapshot semantics and per-scope routing
 // ---------------------------------------------------------------------------
 
+it("a gap handler can end another attachment before its gap is delivered", () => {
+  const registry = new SinkRegistry();
+  const seen: string[] = [];
+  registry.attach({ write() {}, gap: () => stop(), end() {} }, serverScope);
+  const stop = registry.attach(
+    {
+      write() {},
+      gap: () => seen.push("gap"),
+      end: () => seen.push("end"),
+    },
+    serverScope,
+  );
+  registry.gap(registry.attachSeq());
+  expect(seen).toEqual(["end"]);
+});
+
 describe("SinkRegistry.dispatch", () => {
   it("delivers a chunk only to sinks attached when the chunk arrived (pre-dispatch snapshot)", () => {
     const reg = new SinkRegistry();

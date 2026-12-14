@@ -71,6 +71,82 @@ function createFakeTransport(): FakeTransport {
   };
 }
 
+describe("TmuxClient.waitForStartup", () => {
+  it("accepts a successful reply before or after the wait and releases the abort listener", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const controller = new AbortController();
+    const removed = vi.spyOn(controller.signal, "removeEventListener");
+    const waiting = client.waitForStartup(controller.signal);
+    t.feed(STARTUP_GREETING);
+    await waiting;
+    expect(removed).toHaveBeenCalledWith("abort", expect.any(Function));
+    await client.waitForStartup();
+  });
+
+  it("cancels only the requested wait and honors an already aborted signal", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const controller = new AbortController();
+    const cancelled = client.waitForStartup(controller.signal);
+    const other = client.waitForStartup();
+    const reason = new Error("deadline");
+    controller.abort(reason);
+    await expect(cancelled).rejects.toBe(reason);
+    await expect(client.waitForStartup(controller.signal)).rejects.toBe(reason);
+    t.feed(STARTUP_GREETING);
+    await other;
+  });
+
+  it.each([
+    ["%begin 1 1 0\nno session\n%error 1 1 0\n", "no session"],
+    ["%begin 1 1 0\n%end 1 2 0\n", "malformed guard terminator"],
+    ["%begin 1 1 0 extra\n%end 1 1 0\n", "malformed %begin"],
+    ["%begin 1 1 7\n%end 1 1 7\n", "malformed %begin"],
+    ["%begin 1 1 0\n%end 1 1 0 error\n", "malformed guard terminator"],
+    ["%error 1 1 0\n" + STARTUP_GREETING, "missing %begin"],
+    ["%end broken\n" + STARTUP_GREETING, "missing %begin"],
+    ["%end\r\n" + STARTUP_GREETING, "missing %begin"],
+    ["%error\r\r\n" + STARTUP_GREETING, "missing %begin"],
+    [STARTUP_GREETING + "%exit detached\n", "detached"],
+    ["%exit refused\n", "refused"],
+  ])("rejects pending and late waits for %j", async (wire, reason) => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const waiting = client.waitForStartup();
+    t.feed(wire);
+    await expect(waiting).rejects.toThrow(reason);
+    t.triggerClose("child exited");
+    await expect(client.waitForStartup()).rejects.toThrow(reason);
+  });
+
+  it("sees the same delivery's exit even when waiting inside the ready handler", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    let wait: Promise<void> | undefined;
+    client.on("connection-state", ({ state }) => {
+      if (state.status === "ready") wait = client.waitForStartup();
+    });
+    t.feed(STARTUP_GREETING + "%exit detached\n");
+    await expect(wait).rejects.toThrow("detached");
+  });
+
+  it("ends outstanding waits on close even if the transport closes later", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    client.attachBytesSink(
+      { write() {}, end() {} },
+      { scope: sessionScope(1) },
+    );
+    const waiting = client.waitForStartup();
+    client.close();
+    await expect(waiting).rejects.toThrow("ended");
+    t.feed(STARTUP_GREETING);
+    expect(t.sent).toEqual([]);
+    await expect(client.waitForStartup()).rejects.toThrow("ended");
+  });
+});
+
 describe("TmuxClient — settles every pending promise on transport close", () => {
   it("rejects a queued command (send accepted, %begin never arrived)", async () => {
     const t = createFakeTransport();
@@ -332,6 +408,47 @@ describe("TmuxClient — why the connection ended reaches 'exit' and every rejec
     await expect(late).rejects.toBeInstanceOf(TransportClosedError);
     await expect(late).rejects.toMatchObject({ reason });
   });
+
+  it("retains the failed startup reply before exit and across later unsolicited replies", () => {
+    const transport = createFakeTransport();
+    const client = new TmuxClient(transport);
+    transport.feed("%begin 1 1 0\ncan't find session: nope\n%error 1 1 0\n");
+    transport.feed("%begin 2 2 0\n%end 2 2 0\n");
+    expect(client.startupState).toEqual({
+      status: "failed",
+      reason: "can't find session: nope",
+    });
+    transport.feed("%exit\n");
+    transport.triggerClose("exit 1");
+    expect(client.startupState).toEqual({
+      status: "ended",
+      reason: "can't find session: nope",
+    });
+  });
+
+  it.each(["%end 2 1 0", "%end 1 2 0", "%error 1 1 1", "%end 1"])(
+    "rejects %s as a startup terminator and recovers for later commands",
+    (end) => {
+      const transport = createFakeTransport();
+      const client = new TmuxClient(transport);
+      expect(client.startupState).toEqual({ status: "pending" });
+      const replies = vi.fn();
+      client.on("unsolicited-response", replies);
+      transport.feed(`%begin 1 1 0\n${end}\n%begin 2 3 0\n%end 2 3 0\n`);
+      expect(client.startupState).toEqual({
+        status: "failed",
+        reason: expect.stringContaining(end),
+      });
+      expect(replies).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          response: expect.objectContaining({
+            commandNumber: 3,
+            success: true,
+          }),
+        }),
+      );
+    },
+  );
 
   it("keeps every line written before tmux refuses its start, in order", async () => {
     const t = createFakeTransport();

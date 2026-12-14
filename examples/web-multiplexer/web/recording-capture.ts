@@ -301,6 +301,8 @@ function feedDown(status: FirehoseStatus): string | null {
       return null;
     case "closed":
       return "the firehose closed";
+    case "suspended":
+      return "the page disconnected";
     case "opening":
       return "it has not opened yet";
     case "reopening":

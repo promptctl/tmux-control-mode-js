@@ -85,9 +85,6 @@ export const CopilotView = observer(function CopilotView({
             {store.commandCount}
             {store.commandCount >= 1000 ? "+" : ""} commands
           </Badge>
-          <Badge variant="light" color={store.active ? "green" : "yellow"}>
-            {store.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Select
             size="xs"
             placeholder="pick a pane with history…"

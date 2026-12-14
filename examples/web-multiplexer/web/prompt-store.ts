@@ -25,7 +25,7 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import { PromptEngine, type CommandRecord } from "./prompt-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -40,14 +40,12 @@ export type { CommandRecord, CommandStatus } from "./prompt-engine.ts";
 export class PromptStore {
   /** The firehose subscription, held while command-palette mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(data);
-    }),
+    bufferFirehose(
+      this.bridge,
+      this.accum,
+      (data) => data.slice(),
+      () => this.clearHistory(),
+    ),
   );
   /** True while command-palette mode is active. */
   get active(): boolean {
@@ -112,10 +110,6 @@ export class PromptStore {
    */
   stop(): void {
     this.tap.close();
-    this.accum.clear();
-    this.engine.clear();
-    this.selectedId = null;
-    this.version++;
   }
 
   /** Drop the history without leaving the mode (the "clear" button). */

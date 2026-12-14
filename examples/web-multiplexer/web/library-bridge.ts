@@ -143,6 +143,10 @@ export class LibraryBridge implements TmuxBridge {
       (message) => this.reportError(message),
       this.onObserverError,
     );
+    this.states.subscribe((state) => {
+      if (state.status === "ready" && state === this.states.current)
+        this.firehose.resume();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -227,9 +231,12 @@ export class LibraryBridge implements TmuxBridge {
 
   disconnect(): void {
     const previous = this.link;
-    if (previous.kind === "none") return;
+    if (previous.kind === "none" && this.states.current === DISPOSED) return;
     this.link = { kind: "none" };
-    this.letGo(previous);
+    // [LAW:no-ambient-temporal-coupling] A reader can predate connect().
+    // Stop capture here, even when state notifications are queued.
+    this.firehose.suspend();
+    if (previous.kind === "open") this.letGo(previous);
     this.states.announce(DISPOSED);
   }
 

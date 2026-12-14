@@ -81,9 +81,6 @@ export const CommandPaletteView = observer(function CommandPaletteView({
             {store.commandCount}
             {store.commandCount >= 1000 ? "+" : ""} commands
           </Badge>
-          <Badge variant="light" color={store.active ? "green" : "yellow"}>
-            {store.active ? "firehose live" : "firehose off"}
-          </Badge>
           <TextInput
             size="xs"
             placeholder="filter commands…"

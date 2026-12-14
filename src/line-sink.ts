@@ -13,7 +13,7 @@
 //   Each has one attach function; the four scope kinds are values that
 //   parameterize either behavior, not new methods.
 // [LAW:single-enforcer] Per-pane streaming UTF-8 decode lives in exactly one
-//   place — `PerPaneLineState`. N line consumers attached for the same pane
+//   place — `PerPaneLineState`. N readers of the same scope and pane
 //   share one `TextDecoder` and one partial-line buffer; the chunk is decoded
 //   exactly once per arrival regardless of consumer count. Message-object
 //   identity is the "already decoded this chunk" token, so no auxiliary
@@ -32,6 +32,7 @@ import {
   type AttachOptions,
   type BytesSink,
   type ChunkPayload,
+  type PaneScope,
 } from "./pane-output.js";
 
 // ---------------------------------------------------------------------------
@@ -68,8 +69,8 @@ interface AttachBytes {
 // ---------------------------------------------------------------------------
 
 interface PerPaneLineState {
-  // [LAW:single-enforcer] One streaming decoder per pane, shared across every
-  //   line consumer admitting that pane.
+  // [LAW:single-enforcer] One streaming decoder per scope and pane, shared across every
+  //   line consumer in this scope admitting that pane.
   readonly decoder: TextDecoder;
   // Partial trailing line carried between chunks.
   buffer: string;
@@ -101,25 +102,34 @@ function newPerPaneLineState(): PerPaneLineState {
   };
 }
 
-class LineRegistry {
-  // [LAW:one-source-of-truth] Per-pane state lives only here for the client.
-  //   Each `attachLineSink` call references this same registry via the module-
-  //   level WeakMap; no per-call copy of decoder or buffer exists.
-  readonly perPane = new Map<number, PerPaneLineState>();
+// [LAW:one-source-of-truth] A server reader gets a chunk live, while
+// a session reader may get its copy later, after topology places the pane.
+// Only readers of the same scope share a delivery history.
+function scopeKey(scope: PaneScope): string {
+  switch (scope.kind) {
+    case "server":
+      return "server";
+    case "pane":
+      return `pane:${scope.paneId}`;
+    case "session":
+      return `session:${scope.sessionId}`;
+    case "window":
+      return `window:${scope.windowId}`;
+  }
 }
 
-// [LAW:no-shared-mutable-globals] Module-scope WeakMap is a single owner with
-//   an explicit API (`getOrCreateRegistry`). Entries are reachable only while
-//   the client is reachable; GC collects them automatically.
+type LineRegistry = Map<string, Map<number, PerPaneLineState>>;
+
+// [LAW:no-shared-mutable-globals] Each client's state dies with that client.
 const registries = new WeakMap<object, LineRegistry>();
 
 function getOrCreateRegistry(client: object): LineRegistry {
-  let r = registries.get(client);
-  if (r === undefined) {
-    r = new LineRegistry();
-    registries.set(client, r);
+  let registry = registries.get(client);
+  if (registry === undefined) {
+    registry = new Map();
+    registries.set(client, registry);
   }
-  return r;
+  return registry;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,13 +159,14 @@ function stripTrailingCR(s: string): string {
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
+ * A reconnect discards partial lines and unfinished UTF-8 characters.
  * Returns an idempotent disposer. On dispose, any partial line still in the
  * per-pane buffer is flushed through `onLine` exactly when this is the last
- * line consumer admitting that pane.
+ * line consumer in this scope admitting that pane.
  *
  * Internally registers one `BytesSink` per call with `client.attachBytesSink`,
  * delegating per-pane streaming decode to a shared `LineRegistry`. N
- * consumers on the same pane share one decoder — one decode per chunk.
+ * consumers of the same scope and pane share one decoder — one decode per chunk.
  *
  * @see BytesSink for the lower-level byte contract.
  * @see PaneScope for the scope union.
@@ -166,14 +177,20 @@ export function attachLineSink(
   options?: AttachOptions,
 ): () => void {
   const registry = getOrCreateRegistry(client);
+  const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
   const byteSink: BytesSink = {
     write(msg: ChunkPayload): void {
-      let state = registry.perPane.get(msg.paneId);
+      let panes = registry.get(key);
+      if (panes === undefined) {
+        panes = new Map();
+        registry.set(key, panes);
+      }
+      let state = panes.get(msg.paneId);
       if (state === undefined) {
         state = newPerPaneLineState();
-        registry.perPane.set(msg.paneId, state);
+        panes.set(msg.paneId, state);
       }
 
       // [LAW:single-enforcer] Decode-and-split runs at most once per chunk.
@@ -202,11 +219,20 @@ export function attachLineSink(
       }
     },
 
+    gap(paneId): void {
+      // [LAW:one-source-of-truth] A scope can miss one pane's output
+      // while its other panes remain continuous.
+      if (paneId === undefined) registry.delete(key);
+      else registry.get(key)?.delete(paneId);
+    },
+
     end(): void {
       // [LAW:dataflow-not-control-flow] Lifecycle decision is data-driven:
       //   the admitting-consumer set decides whether the per-pane state stays
       //   alive (size > 0) or is flushed and dropped (size === 0).
-      for (const [paneId, state] of registry.perPane) {
+      const panes = registry.get(key);
+      if (panes === undefined) return;
+      for (const [paneId, state] of panes) {
         const removed = state.admittingConsumers.delete(consumer);
         if (!removed) continue;
         if (state.admittingConsumers.size > 0) continue;
@@ -215,11 +241,12 @@ export function attachLineSink(
         // through THIS consumer, then drop the state.
         const tail = state.decoder.decode();
         const final = stripTrailingCR(state.buffer + tail);
-        registry.perPane.delete(paneId);
+        panes.delete(paneId);
         if (final.length > 0) {
           onLine({ line: final, paneId });
         }
       }
+      if (panes.size === 0) registry.delete(key);
     },
   };
 

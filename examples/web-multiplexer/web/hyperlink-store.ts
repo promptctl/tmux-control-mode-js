@@ -17,7 +17,7 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import { HyperlinkEngine, type LinkEntry } from "./hyperlink-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -30,14 +30,12 @@ export type { LinkEntry } from "./hyperlink-engine.ts";
 export class HyperlinkStore {
   /** The firehose subscription, held while hyperlink mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(data);
-    }),
+    bufferFirehose(
+      this.bridge,
+      this.accum,
+      (data) => data.slice(),
+      () => this.clearLinks(),
+    ),
   );
   /** True while hyperlink mode is active. */
   get active(): boolean {
@@ -108,10 +106,6 @@ export class HyperlinkStore {
    */
   stop(): void {
     this.tap.close();
-    this.accum.clear();
-    this.engine.clear();
-    this.selectedUri = null;
-    this.version++;
   }
 
   /** Drop the registry without leaving the mode (the "clear" button). */

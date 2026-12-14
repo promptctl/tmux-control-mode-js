@@ -123,6 +123,7 @@ const client = new TmuxClient(
   spawnTmux(watchServerArgs("main")),
   watchServerOptions,
 );
+await client.waitForStartup();
 const self = await getOwnClient(client);
 ```
 
@@ -237,6 +238,18 @@ startup command's reply usually comes before any peer. An Electron renderer's
 peer lasts one page: a reload, a navigation or a renderer crash ends it as a
 closed socket ends a WebSocket peer, taking the page's sizes and subscriptions
 with it.
+
+On the host, `connectionState` reaches `ready` when tmux answers, even if
+the startup command failed. Use `await client.waitForStartup()` to require
+success, even if the reply already arrived. A rejected or malformed reply
+or an ended connection rejects the wait with its diagnostic. An optional
+signal, as in `client.waitForStartup(AbortSignal.timeout(10_000))`, cancels
+only that wait. The owner still closes the client.
+
+If handing the client to a peer after another async step, check
+`client.startupState` again. Its status is `pending` until the reply, `ready` on success,
+`failed` with a reason for a rejected or malformed reply, or `ended` as soon
+as tmux exits, even before the transport closes.
 
 - `cross-session-layout-*` events reach a peer once it calls
   `enableCrossSessionLayoutChange`.
@@ -380,6 +393,35 @@ Things to know:
   the terminal sits at the top of its cell.
 - Floating panes (tmux 3.8) are not shown.
 
+## Reading pane output across reconnects
+
+For a browser client, import the readers from `/browser`. The Node entry
+also exports them. This example logs lines from a connected
+`WebSocketTmuxClient` until the page is hidden.
+
+```ts
+import { attachLineSink } from "@promptctl/tmux-control-mode-js/browser";
+
+const stop = attachLineSink(client, ({ paneId, line }) => {
+  console.log(paneId, line);
+});
+
+// Release this reader without closing the shared client.
+window.addEventListener("pagehide", stop, { once: true });
+```
+
+Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
+If the connection changes between them, the reader drops the incomplete
+prefix and emits `"llo"`. For streaming UTF-8 without line splitting,
+attach one `createTextStreamSink(handler)` per `paneScope(id)`. It also
+discards any unfinished UTF-8 character on reconnect.
+
+A custom byte sink can implement `gap(paneId?)` to reset its parser.
+A pane ID means that pane produced output outside the subscribed scope.
+An omitted ID means the whole connection was replaced. A permanent close
+or disposal calls `end()` once. The last line reader in a scope flushes
+its trailing text on disposal.
+
 ## Idle pane suppression (opt-in)
 
 By default tmux streams output for **every** pane to a control-mode client,
@@ -504,6 +546,10 @@ It uses the library's `WebSocketTmuxClient` to connect to `/ws`. On the
 [Node server](examples/web-multiplexer/server/bridge.ts), `createWebSocketBridge`
 connects the page to a `TmuxClient` that talks to local tmux. Both ends use
 the same public WebSocket connector you can use in your application.
+
+Detaching stops the web demo's pane capture and cancels any pending retry.
+An active recording ends there and remains available for review. Reconnect
+to read fresh output or start a new recording.
 
 Try these views to see different parts of the API in action.
 

@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { attachLineSink } from "../../src/line-sink.js";
 import { DeliveryQueue } from "../../src/delivery-queue.js";
 import { HELD_BYTES_LIMIT, TopologyRouter } from "../../src/topology-router.js";
 import type { TopologyRouterOptions } from "../../src/topology-router.js";
@@ -81,6 +82,37 @@ function newRouter(options?: TopologyRouterOptions): TopologyRouter {
 // ---------------------------------------------------------------------------
 
 describe("TopologyRouter — transport lifecycle", () => {
+  it("marks a gap only on the attachments spanning the lost connection", () => {
+    const router = newRouter();
+    const events: string[] = [];
+    const watch = (name: string) => ({
+      write() {},
+      gap: () => events.push(name),
+      end: () => events.push(`end ${name}`),
+    });
+    router.onTransportReady(noop);
+    router.attachBytesSink(watch("server"));
+    router.attachBytesSink(watch("session"), { scope: sessionScope(1) });
+    router.attachBytesSink(watch("window"), { scope: windowScope(2) });
+    router.attachBytesSink(watch("pane"), { scope: paneScope(3) });
+    const dispose = router.attachBytesSink(watch("disposed"));
+    router.onTransportLost(noop);
+    dispose();
+    router.attachBytesSink(watch("new"));
+    const next = () => Promise.resolve(makeOkResponse());
+    router.onTransportReady(next);
+    router.onTransportLost(noop);
+    router.onTransportReady(next);
+    expect(events.sort()).toEqual([
+      "end disposed",
+      "pane",
+      "server",
+      "session",
+      "window",
+    ]);
+    router.onTransportClose();
+  });
+
   it("onTransportReady provides the runCommand and triggers bootstrap when topology-dependent sinks exist", async () => {
     const router = newRouter();
     const calls: string[] = [];
@@ -703,6 +735,136 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
   const settle = () => new Promise<void>((r) => setTimeout(r, 0));
   const paneIdsOf = (s: ReturnType<typeof makeSink>) =>
     s.chunks.map((c) => c.paneId);
+
+  it.each(["explicit loss", "direct replacement"])(
+    "isolates live and replayed line readers on %s",
+    async (transition) => {
+      const router = newRouter();
+      const live: string[] = [];
+      const scoped: string[] = [];
+      attachLineSink(router, ({ line }) => live.push(line));
+      attachLineSink(router, ({ line }) => scoped.push(line), {
+        scope: sessionScope(1),
+      });
+      const first = controlledRun();
+      router.onTransportReady(first.run);
+      router.dispatchBytes(makeChunk(1, Buffer.from("old")));
+      if (transition === "explicit loss") router.onTransportLost(first.run);
+      const next = controlledRun();
+      router.onTransportReady(next.run);
+      router.dispatchBytes(makeChunk(1, Buffer.from("a")));
+      next.replies[0].resolve(makeOkResponse(["%1 @10 $1"]));
+      await settle();
+      router.dispatchBytes(makeChunk(1, Buffer.from("b\n")));
+      expect(live).toEqual(["ab"]);
+      expect(scoped).toEqual(["ab"]);
+      router.onTransportClose();
+    },
+  );
+
+  it("resets only a pane whose bytes went outside the subscribed session", async () => {
+    const router = newRouter();
+    const scoped: string[] = [];
+    const all: string[] = [];
+    attachLineSink(router, ({ line }) => scoped.push(line), {
+      scope: sessionScope(1),
+    });
+    attachLineSink(router, ({ line }) => all.push(line));
+    let session = 1;
+    router.onTransportReady(async () =>
+      makeOkResponse([`%1 @1 $${session}`, "%2 @2 $1"]),
+    );
+    await settle();
+    const write = (id: number, data: string) =>
+      router.dispatchBytes(makeChunk(id, Buffer.from(data)));
+    write(1, "mis");
+    write(2, "un");
+    session = 2;
+    router.handleNotification({ type: "sessions-changed" });
+    await settle();
+    write(1, "sing\n");
+    session = 1;
+    router.handleNotification({ type: "sessions-changed" });
+    await settle();
+    write(1, "leading\n");
+    write(2, "broken\n");
+    expect(scoped).toEqual(["leading", "unbroken"]);
+    expect(all).toEqual(["missing", "leading", "unbroken"]);
+    router.onTransportClose();
+  });
+
+  it("starts idle suppression afresh and sends nothing to the retired runner", async () => {
+    const router = newRouter({ idlePaneSuppression: true });
+    const first = controlledRun();
+    router.onTransportReady(first.run);
+    first.replies[0].resolve(makeOkResponse(["%1 @1 $1"]));
+    await settle();
+    const sent = first.replies.length;
+    router.onTransportLost(first.run);
+    router.attachBytesSink(makeSink(), { scope: paneScope(3) });
+    expect(first.replies).toHaveLength(sent);
+    const next = controlledRun();
+    router.onTransportReady(next.run);
+    next.replies[0].resolve(makeOkResponse(["%1 @1 $1"]));
+    await settle();
+    expect(next.replies.map((r) => r.cmd)).toContain(
+      "refresh-client -A '%1:pause'",
+    );
+    router.onTransportClose();
+  });
+
+  it("holds output from synchronous replay for the following bootstrap", async () => {
+    const router = newRouter();
+    const sink = makeSink();
+    router.attachBytesSink(sink, { scope: sessionScope(1) });
+    const current = controlledRun();
+    router.onTransportReady(current.run, () =>
+      router.dispatchBytes(makeChunk(1)),
+    );
+    expect(current.locates).toHaveLength(0);
+    current.replies[0].resolve(makeOkResponse(["%1 @10 $1"]));
+    await settle();
+    expect(paneIdsOf(sink)).toEqual([1]);
+    router.dispatchBytes(makeChunk(2));
+    expect(current.locates).toHaveLength(1);
+    router.onTransportReady(current.run);
+    current.replies[1].resolve(makeOkResponse(["%1 @10 $1", "%2 @10 $1"]));
+    await settle();
+    router.dispatchBytes(makeChunk(3));
+    expect(current.locates[1].cmd).toContain("-t %3");
+    expect(paneIdsOf(sink)).toEqual([1, 2]);
+  });
+
+  it("keeps held bytes across repeated readiness on the same stream", async () => {
+    const router = newRouter();
+    const sink = makeSink();
+    router.attachBytesSink(sink, { scope: sessionScope(1) });
+    const current = controlledRun();
+    router.onTransportReady(current.run);
+    router.dispatchBytes(makeChunk(1));
+    router.onTransportReady(current.run);
+    current.replies[1].resolve(makeOkResponse(["%1 @10 $1"]));
+    await settle();
+    expect(paneIdsOf(sink)).toEqual([1]);
+  });
+
+  it("locates panes without waiting for the previous server to reply", async () => {
+    const router = newRouter();
+    const sink = makeSink();
+    router.attachBytesSink(sink, { scope: sessionScope(1) });
+    const first = controlledRun();
+    router.onTransportReady(first.run);
+    router.onTransportLost(first.run);
+    const next = controlledRun();
+    router.onTransportReady(next.run);
+    next.replies[0].resolve(makeOkResponse([]));
+    await settle();
+    router.dispatchBytes(makeChunk(1));
+    expect(next.locates).toHaveLength(1);
+    next.locates[0].resolve(makeOkResponse(["%1 @10 $1"]));
+    await settle();
+    expect(paneIdsOf(sink)).toEqual([1]);
+  });
 
   it("delivers a chunk that beat the attach-triggered bootstrap once it lands", async () => {
     const router = newRouter();

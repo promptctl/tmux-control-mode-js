@@ -786,17 +786,13 @@ export class WebSocketTmuxClient
     conn.phase = ready;
     this.setConnectionState({ status: "ready" });
     ready.heartbeat.start();
-    // Restore this client's coverage on the new peer before anything queued
-    // during the outage, so a queued disable lands after the enables it undoes.
-    this.replayCrossSessionLayoutEnables(conn);
-    this.outbox.flush();
-    // [LAW:one-source-of-truth] TopologyRouter owns bootstrap and sink-registry management.
-    //   After the phase is ready, so the bootstrap's execute() is transmitted,
-    //   and after the queued calls, so the bootstrap sees what they changed.
-    // [LAW:no-ambient-temporal-coupling] A send above that ended this
-    //   connection already finalized it; the router takes only a live
-    //   connection's runner.
-    if (this.connection === conn) this.router.onTransportReady(ready.run);
+    // [LAW:no-ambient-temporal-coupling] Even a synchronous reply to a
+    // replay belongs to the new stream. Restore coverage before queued
+    // disables, then bootstrap the topology those calls may have changed.
+    this.router.onTransportReady(ready.run, () => {
+      this.replayCrossSessionLayoutEnables(conn);
+      this.outbox.flush();
+    });
   }
 
   private onResult(frame: ReceivedResultFrame): void {

@@ -1975,6 +1975,27 @@ describe("WebSocket bridge — upstream close", () => {
     ]);
   });
 
+  it("never welcomes a client that emitted %exit before the transport closed", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const bridge = createWebSocketBridge({
+      createClient: () => {
+        queueMicrotask(() => t.feed("%exit detached\n"));
+        return client;
+      },
+    });
+    const ws = connectRunning(bridge);
+    await flush();
+    expect(readJsonFrames(ws).some((f) => f.k === "welcome")).toBe(false);
+    expect(fatalFrames(ws)[0].error).toMatchObject({
+      code: "BRIDGE_CLOSED",
+      message: "detached",
+    });
+    ws.fireClose(1011, "ended");
+    client.close();
+  });
+
   it("a shared upstream that already closed before createClient returned it is refused at hello, never opened", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);

@@ -108,9 +108,6 @@ export const RegexMatcherView = observer(function RegexMatcherView({
               {regexStore.matchCount >= 2000 ? "+" : ""} matches
             </Badge>
           )}
-          <Badge variant="light" color={regexStore.active ? "green" : "yellow"}>
-            {regexStore.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Text size="xs" c="dimmed" style={{ marginLeft: "auto" }}>
             click a hit to jump to that pane
           </Text>

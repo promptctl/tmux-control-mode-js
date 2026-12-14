@@ -93,9 +93,6 @@ export const ImageExtractorView = observer(function ImageExtractorView({
             {imageStore.imageCount}
             {imageStore.imageCount >= 400 ? "+" : ""} images
           </Badge>
-          <Badge variant="light" color={imageStore.active ? "green" : "yellow"}>
-            {imageStore.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Text size="xs" c="dimmed" style={{ marginLeft: "auto" }}>
             click an image to jump to its pane
           </Text>

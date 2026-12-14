@@ -95,7 +95,8 @@ export type WireHandler = (entry: WireEntry) => void;
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
 
 /**
- * Where the firehose stands. `closed`: nothing subscribes to it. `opening`: a
+ * Where the firehose stands. `closed`: no readers. `suspended`: readers
+ * awaiting reconnect after explicit detach. `opening`: a
  * tap is asked for and its transport has not opened. `open`: the tap's
  * transport is open, and it delivers. `reopening`: the tap ended for `reason`, and the next opens after
  * `waitMs`; `attempt` counts the ends since a byte last arrived. `failed`: a
@@ -103,6 +104,7 @@ export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
  */
 export type FirehoseStatus =
   | { readonly kind: "closed" }
+  | { readonly kind: "suspended" }
   | { readonly kind: "opening" }
   | { readonly kind: "open" }
   | {
@@ -164,7 +166,8 @@ export interface TmuxBridge extends ClientSizeSurface {
    *
    * A subscription is the want: the taps are open while any handler is
    * subscribed and close when the last disposer runs, and taps that end
-   * without being asked reopen while still wanted (./firehose-feed.ts).
+   * without being asked reopen while still wanted. Explicit disconnect suspends
+   * all taps until the command connection is ready again (./firehose-feed.ts).
    */
   onFirehose(handler: FirehoseHandler): () => void;
 

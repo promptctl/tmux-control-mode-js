@@ -138,7 +138,7 @@ export interface WebSocketBridgeOptions<Identity = unknown> {
 
   /**
    * Produce (or look up) the TmuxClient backing a new connection. The client
-   * must be live: one whose `connectionState` is already `closed` is refused
+   * must be live: one that has already announced exit or closed is refused
    * at hello with BRIDGE_CLOSED, and when a client closes later (tmux died,
    * its transport failed, or it was disposed) every connection on it is
    * closed with BRIDGE_CLOSED. A shared client therefore has to be replaced
@@ -962,9 +962,25 @@ class Connection<Identity> {
     // reaches the listener whatever runs in between, and this one read
     // covers everything before it. [LAW:no-ambient-temporal-coupling]
     const upstream = client.connectionState;
+    // %exit can arrive between the factory returning and this continuation,
+    // before the transport reports its close. Never welcome that client.
+    const startup = client.startupState;
     if (upstream.status === "closed") {
       unwind();
-      this.closeForUpstream(upstream);
+      this.closeForUpstream(
+        upstream,
+        startup.status === "ended" ? startup.reason : undefined,
+      );
+      return;
+    }
+    if (startup.status === "ended") {
+      // [LAW:no-silent-failure] The peer missed the exit event. Preserve
+      // its diagnostic without inventing a transport close category.
+      unwind();
+      this.sendFatalAndClose(
+        "BRIDGE_CLOSED",
+        startup.reason ?? "upstream tmux connection ended",
+      );
       return;
     }
 
@@ -1195,6 +1211,7 @@ class Connection<Identity> {
   // an idle tmux.
   private closeForUpstream(
     state: Extract<TmuxConnectionState, { status: "closed" }>,
+    diagnostic?: string,
   ): void {
     // Emitted ahead of the fatal rather than behind its write-once guard:
     // when an earlier fatal already holds the wire, the upstream's death is
@@ -1207,7 +1224,8 @@ class Connection<Identity> {
     });
     this.sendFatalAndClose(
       "BRIDGE_CLOSED",
-      `upstream tmux connection closed (${state.reason})`,
+      `upstream tmux connection closed (${state.reason})` +
+        (diagnostic === undefined ? "" : `: ${diagnostic}`),
     );
   }
 

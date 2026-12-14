@@ -285,6 +285,13 @@ export class DemoHost {
     if (this.connection !== attempt) return;
     let bridge: InstalledBridge;
     try {
+      // [LAW:no-ambient-temporal-coupling] An exit can precede this
+      // continuation even when the attach itself succeeded.
+      const state = client.startupState;
+      if (state.status === "ended")
+        throw new Error(
+          `tmux did not attach: ${state.reason ?? "connection ended"}`,
+        );
       bridge = this.deps.installBridge(client);
     } catch (err) {
       this.move(failed(socket, err));

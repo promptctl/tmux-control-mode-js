@@ -27,7 +27,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
 import { now, queryPaneGeometry } from "./recording-capture.ts";
-import { Subscription } from "./subscription.ts";
+import { readFirehose, Subscription } from "./subscription.ts";
 import { describeError } from "../shared/describe-error.ts";
 import {
   emulate,
@@ -60,6 +60,7 @@ export interface PaneStat {
 }
 
 interface PaneBuf {
+  geometry: GridSize;
   chunks: SourceChunk[];
   retainedBytes: number;
   streamBytes: number; // absolute bytes ever seen (drives baseOffset)
@@ -71,8 +72,10 @@ export class ByteAttributionStore {
    *  opening starts the capture clock. */
   private readonly tap = new Subscription(() => {
     this.captureStartedAt = now();
-    return this.bridge.onFirehose((paneId, data) =>
-      this.onFirehoseBytes(paneId, data),
+    return readFirehose(
+      this.bridge,
+      () => this.reset(),
+      (paneId, data) => this.onFirehoseBytes(paneId, data),
     );
   });
   /** Which pane the attribution grid reconstructs. */
@@ -87,8 +90,6 @@ export class ByteAttributionStore {
   // --- non-observable capture state ---
   private readonly perPane = new Map<number, PaneBuf>();
   private readonly chunkById = new Map<number, SourceChunk>();
-  private readonly geometry = new Map<number, GridSize>();
-  private readonly geometryRequested = new Set<number>();
   private captureStartedAt = 0;
   private nextChunkId = 1;
   private dirty = false;
@@ -100,8 +101,6 @@ export class ByteAttributionStore {
       | "bridge"
       | "perPane"
       | "chunkById"
-      | "geometry"
-      | "geometryRequested"
       | "captureStartedAt"
       | "nextChunkId"
       | "dirty"
@@ -112,8 +111,6 @@ export class ByteAttributionStore {
       bridge: false,
       perPane: false,
       chunkById: false,
-      geometry: false,
-      geometryRequested: false,
       captureStartedAt: false,
       nextChunkId: false,
       dirty: false,
@@ -147,6 +144,17 @@ export class ByteAttributionStore {
     this.tap.close();
   }
 
+  private reset(): void {
+    this.perPane.clear();
+    this.chunkById.clear();
+    this.paneList = [];
+    this.selectedPaneId = null;
+    this.grid = null;
+    this.frozen = false;
+    this.dirty = false;
+    this.captureStartedAt = now();
+  }
+
   // -------------------------------------------------------------------------
   // Capture
   // -------------------------------------------------------------------------
@@ -156,8 +164,15 @@ export class ByteAttributionStore {
     const bytes = data.slice();
     let buf = this.perPane.get(paneId);
     if (buf === undefined) {
-      buf = { chunks: [], retainedBytes: 0, streamBytes: 0, trimmed: false };
+      buf = {
+        geometry: DEFAULT_SIZE,
+        chunks: [],
+        retainedBytes: 0,
+        streamBytes: 0,
+        trimmed: false,
+      };
       this.perPane.set(paneId, buf);
+      this.requestGeometry(paneId, buf);
     }
     const chunk: SourceChunk = {
       chunkId: this.nextChunkId++,
@@ -170,7 +185,6 @@ export class ByteAttributionStore {
     buf.streamBytes += bytes.length;
     this.chunkById.set(chunk.chunkId, chunk);
     this.trimWindow(buf);
-    this.requestGeometry(paneId);
 
     if (this.selectedPaneId === null) this.selectedPaneId = paneId;
     if (paneId === this.selectedPaneId) this.dirty = true;
@@ -194,13 +208,14 @@ export class ByteAttributionStore {
    * [LAW:no-silent-failure] a failed query, or a reply that is not a size, is
    * logged, not silently mis-sized.
    */
-  private requestGeometry(paneId: number): void {
-    if (this.geometryRequested.has(paneId)) return;
-    this.geometryRequested.add(paneId);
+  private requestGeometry(paneId: number, buf: PaneBuf): void {
     void queryPaneGeometry(this.bridge, paneId).then(
       (geo) => {
-        this.geometry.set(paneId, geo);
-        if (paneId === this.selectedPaneId) this.dirty = true;
+        // [LAW:locality-or-seam] A late reply belongs to that capture,
+        // even if a different server has since reused the pane number.
+        buf.geometry = geo;
+        if (this.perPane.get(paneId) === buf && paneId === this.selectedPaneId)
+          this.dirty = true;
       },
       (err: unknown) =>
         console.warn(
@@ -242,7 +257,7 @@ export class ByteAttributionStore {
   /** The geometry the selected pane's grid is reconstructed at. */
   sizeFor(paneId: number | null): GridSize {
     if (paneId === null) return DEFAULT_SIZE;
-    return this.geometry.get(paneId) ?? DEFAULT_SIZE;
+    return this.perPane.get(paneId)?.geometry ?? DEFAULT_SIZE;
   }
 
   /** The retained chunk a cell points at, or null if it was trimmed away. */

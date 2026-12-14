@@ -9,7 +9,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
 import { SearchStore, type SearchConnection } from "./search-store.ts";
 import { fakeSinkRegistry } from "./fake-sink-registry.ts";
-import { OK } from "./fake-bridge.ts";
+import { OK, fakeBridge } from "./fake-bridge.ts";
+import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
+import type { PaneOutputHandler, StateHandler } from "./bridge.ts";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -20,6 +22,37 @@ afterEach(() => {
 });
 
 describe("SearchStore live feed", () => {
+  it("keeps complete search results without joining lines across a bridge replacement", () => {
+    let state!: StateHandler;
+    let output!: PaneOutputHandler;
+    const bridge = fakeBridge({
+      onState(handler) {
+        state = handler;
+        return () => {};
+      },
+      onPaneOutput(handler) {
+        output = handler;
+        return () => {};
+      },
+    });
+    const store = new SearchStore(new BridgePaneStreamClient(bridge));
+    const write = (text: string) =>
+      output({ paneId: 7, data: new TextEncoder().encode(text) });
+    state({ status: "ready" });
+    write("before\nmi");
+    vi.advanceTimersByTime(200);
+    write("dway\nmis");
+    state({ status: "closed", reason: "disposed" });
+    state({ status: "ready" });
+    write("leading\n");
+    vi.advanceTimersByTime(200);
+    for (const line of ["before", "midway", "leading"]) {
+      store.setQuery(line);
+      expect(store.results.map((hit) => hit.text)).toEqual([line]);
+    }
+    store.dispose();
+  });
+
   it("indexes the lines a pane's server-scope sink receives, and detaches on dispose", () => {
     const { registry, attached } = fakeSinkRegistry();
     const store = new SearchStore({
