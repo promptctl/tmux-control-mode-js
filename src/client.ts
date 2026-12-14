@@ -285,20 +285,19 @@ export class TmuxClient
    */
   async waitForStartup(signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    if (this.startupState.status === "pending") {
-      await new Promise<void>((resolve, reject) => {
-        const wake = (): void => {
-          signal?.removeEventListener("abort", abort);
-          resolve();
-        };
-        const abort = (): void => {
-          this.startupWaiters.delete(wake);
-          reject(signal?.reason);
-        };
-        this.startupWaiters.add(wake);
-        signal?.addEventListener("abort", abort, { once: true });
-      });
-    }
+    await new Promise<void>((resolve, reject) => {
+      if (this.startupState.status !== "pending") return resolve();
+      const wake = (): void => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = (): void => {
+        this.startupWaiters.delete(wake);
+        reject(signal?.reason);
+      };
+      this.startupWaiters.add(wake);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
 
     // [LAW:no-ambient-temporal-coupling] A reply and %exit can share a
     // delivery. Read the outcome when resuming, never from the wakeup.
@@ -390,6 +389,12 @@ export class TmuxClient
       receive(this.handleProtocolError.bind(this)),
     );
 
+    // [LAW:no-ambient-temporal-coupling] A reply lacking its beginning
+    // cannot let a later hook's reply stand in for the handshake.
+    this.parser.onOrphanGuard = receive((line: string) => {
+      if (this.startupState.status === "pending")
+        this.lostLine(`missing %begin before ${JSON.stringify(line)}`);
+    });
     this.parser.onOutputLine = (_commandNumber, line) => {
       this.openBlock?.output.push(line);
     };
@@ -685,7 +690,7 @@ export class TmuxClient
   // is not its failure, and a later unsolicited reply finds 'ready' and
   // changes neither.
   private startupReplied(reply: BlockReply): void {
-    if (this.startup.status !== "pending" || this.announcedExit) return;
+    if (this.startupState.status !== "pending") return;
     this.startup =
       reply instanceof Error
         ? {
@@ -857,11 +862,7 @@ export class TmuxClient
         // The transport closes after the end is committed, so its close
         // signal, even a synchronous one, changes nothing.
         this.announce(error);
-        this.endConnection(
-          `malformed %begin: ${JSON.stringify(error.line)}`,
-          "transport-error",
-        );
-        this.transport.close();
+        this.lostLine(`malformed %begin: ${JSON.stringify(error.line)}`);
         return;
       }
       case "line":

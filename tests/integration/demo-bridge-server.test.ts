@@ -239,7 +239,7 @@ describe("the demo bridge server", () => {
     {
       reason: "tmux command failed (%error)",
       start(server: MockTmuxServer) {
-        const guard = { timestamp: 1, commandNumber: 1, flags: 0 };
+        const guard = { timestamp: 1, commandNumber: 1, flags: 0 } as const;
         server.emit({ type: "begin", ...guard });
         server.emit({ type: "error", ...guard });
         // No exit yet: the bridge must reject on the startup reply alone.

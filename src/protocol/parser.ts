@@ -7,6 +7,7 @@ import type {
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./types.js";
+import { isGuardFlags } from "./types.js";
 import { decodeOctalEscapes } from "./decode.js";
 import { windowLayoutFields } from "./layout.js";
 import { parseUint } from "./uint.js";
@@ -80,7 +81,7 @@ function parseGuard(
   // Only a control command (1) or an unsolicited block (0) can own a reply.
   if (parts.length !== 3) malformed();
   const flags = readUint(parts[2]);
-  if (flags !== 0 && flags !== 1) malformed();
+  if (!isGuardFlags(flags)) malformed();
   return {
     type,
     timestamp: readUint(parts[0]),
@@ -362,6 +363,10 @@ export class TmuxParser {
    */
   onOutputLine: ((commandNumber: number, line: string) => void) | null = null;
 
+  /** A terminator outside a block, even if its fields were unreadable.
+   * The raw text is diagnostic. Only the parser classifies the guard. */
+  onOrphanGuard: ((line: string) => void) | null = null;
+
   /**
    * Optional callback for a non-`%` line outside any response block, its
    * trailing `\r` run stripped. tmux writes one in place of a guard block
@@ -567,17 +572,21 @@ export class TmuxParser {
             : [{ type: "protocol-error", kind: "line", line }, position];
       this.position = next;
       this.reportProtocolError(report);
+      if (!inResponseBlock && isBlockTerminator) this.onOrphanGuard?.(line);
       return;
     }
 
     // Update the stream position.
     // [LAW:single-enforcer] Begin/end/error state transitions happen here only.
     if (msg.type === "begin") {
-      this.position = { at: "in-block", begin: msg };
+      // [LAW:one-source-of-truth] An observer can edit the emitted object.
+      // Keep the wire identity private until the matching terminator.
+      this.position = { at: "in-block", begin: { ...msg } };
     } else if (msg.type === "end" || msg.type === "error") {
       this.position = BETWEEN_BLOCKS;
     }
 
     this.emit(msg);
+    if (!inResponseBlock && isBlockTerminator) this.onOrphanGuard?.(line);
   }
 }

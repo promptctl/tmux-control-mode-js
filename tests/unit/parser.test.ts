@@ -70,6 +70,16 @@ function asType<T extends TmuxMessage["type"]>(
 // Fixture: startup.txt
 // ---------------------------------------------------------------------------
 
+it("keeps the opening guard private when a JavaScript observer edits its message", () => {
+  const parser = new TmuxParser((msg) => {
+    if (msg.type === "begin") Object.assign(msg, { commandNumber: 99 });
+  }, unexpected);
+  const owners: number[] = [];
+  parser.onOutputLine = (command) => owners.push(command);
+  parser.feed("%begin 1 1 0\nhello\n%end 1 1 0\n");
+  expect(owners).toEqual([1]);
+});
+
 describe("fixture: startup.txt", () => {
   it("emits expected messages in order", () => {
     const { messages } = collect(fixtureContent("startup.txt"));

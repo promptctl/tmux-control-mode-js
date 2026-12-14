@@ -104,6 +104,10 @@ describe("TmuxClient.waitForStartup", () => {
     ["%begin 1 1 0 extra\n%end 1 1 0\n", "malformed %begin"],
     ["%begin 1 1 7\n%end 1 1 7\n", "malformed %begin"],
     ["%begin 1 1 0\n%end 1 1 0 error\n", "malformed guard terminator"],
+    ["%error 1 1 0\n" + STARTUP_GREETING, "missing %begin"],
+    ["%end broken\n" + STARTUP_GREETING, "missing %begin"],
+    ["%end\r\n" + STARTUP_GREETING, "missing %begin"],
+    ["%error\r\r\n" + STARTUP_GREETING, "missing %begin"],
     [STARTUP_GREETING + "%exit detached\n", "detached"],
     ["%exit refused\n", "refused"],
   ])("rejects pending and late waits for %j", async (wire, reason) => {
@@ -116,13 +120,29 @@ describe("TmuxClient.waitForStartup", () => {
     await expect(client.waitForStartup()).rejects.toThrow(reason);
   });
 
+  it("sees the same delivery's exit even when waiting inside the ready handler", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    let wait: Promise<void> | undefined;
+    client.on("connection-state", ({ state }) => {
+      if (state.status === "ready") wait = client.waitForStartup();
+    });
+    t.feed(STARTUP_GREETING + "%exit detached\n");
+    await expect(wait).rejects.toThrow("detached");
+  });
+
   it("ends outstanding waits on close even if the transport closes later", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);
+    client.attachBytesSink(
+      { write() {}, end() {} },
+      { scope: sessionScope(1) },
+    );
     const waiting = client.waitForStartup();
     client.close();
     await expect(waiting).rejects.toThrow("ended");
     t.feed(STARTUP_GREETING);
+    expect(t.sent).toEqual([]);
     await expect(client.waitForStartup()).rejects.toThrow("ended");
   });
 });

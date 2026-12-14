@@ -26,6 +26,7 @@ import type {
   WindowLayoutFields,
   WindowRecord,
 } from "../../protocol/types.js";
+import { isGuardFlags, type GuardFlags } from "../../protocol/types.js";
 import { windowLayoutFields } from "../../protocol/layout.js";
 import type { ChunkPayload } from "../../pane-output.js";
 
@@ -411,6 +412,7 @@ interface WireKind<T> {
   readonly shape: string;
 }
 
+const GUARD_FLAGS: WireKind<GuardFlags> = { is: isGuardFlags, shape: "0 or 1" };
 const NUMBER: WireKind<number> = { is: isNumber, shape: "a number" };
 const STRING: WireKind<string> = { is: isString, shape: "a string" };
 const STRING_OR_NULL: WireKind<string | null> = {
@@ -642,19 +644,19 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
     type: "begin",
     timestamp: m.read("timestamp", NUMBER),
     commandNumber: m.read("commandNumber", NUMBER),
-    flags: m.read("flags", NUMBER),
+    flags: m.read("flags", GUARD_FLAGS),
   }),
   end: (m) => ({
     type: "end",
     timestamp: m.read("timestamp", NUMBER),
     commandNumber: m.read("commandNumber", NUMBER),
-    flags: m.read("flags", NUMBER),
+    flags: m.read("flags", GUARD_FLAGS),
   }),
   error: (m) => ({
     type: "error",
     timestamp: m.read("timestamp", NUMBER),
     commandNumber: m.read("commandNumber", NUMBER),
-    flags: m.read("flags", NUMBER),
+    flags: m.read("flags", GUARD_FLAGS),
   }),
   pause: (m) => ({ type: "pause", paneId: m.read("paneId", NUMBER) }),
   continue: (m) => ({ type: "continue", paneId: m.read("paneId", NUMBER) }),

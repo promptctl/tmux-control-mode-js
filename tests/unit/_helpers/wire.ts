@@ -25,7 +25,7 @@ export function block(
     timestamp: commandNumber,
     commandNumber,
     flags: CONTROL_FLAGS,
-  };
+  } as const;
   return [
     serializeMessage({ type: "begin", ...guard }),
     ...output,

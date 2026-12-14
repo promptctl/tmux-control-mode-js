@@ -1224,7 +1224,8 @@ class Connection<Identity> {
     });
     this.sendFatalAndClose(
       "BRIDGE_CLOSED",
-      diagnostic ?? `upstream tmux connection closed (${state.reason})`,
+      `upstream tmux connection closed (${state.reason})` +
+        (diagnostic === undefined ? "" : `: ${diagnostic}`),
     );
   }
 
