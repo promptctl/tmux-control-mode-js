@@ -82,7 +82,7 @@ export class DemoStore {
     this.connection = new ConnectionController(client, this.model, this.log);
     this.refresh = new RefreshPolicy(client, this.model);
     this.selection = new SelectionController(client, this.model, this.refresh);
-    this.keymap = new KeymapController(client, this.model, this.refresh, hooks);
+    this.keymap = new KeymapController(client, this.log, hooks);
 
     makeAutoObservable<
       this,

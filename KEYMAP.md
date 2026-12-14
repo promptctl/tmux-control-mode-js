@@ -175,7 +175,8 @@ Unbound keys *in prefix mode* are swallowed silently — same as tmux's own beha
 The convenience layer. Creates a closure with the state machine and an `Action` → tmux-command dispatcher.
 
 ```ts
-interface KeymapBinding {
+interface KeymapBinding<R = unknown, D = void> {
+  onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;
   onStateChange(listener: (state: KeymapState) => void): () => void;
@@ -194,14 +195,38 @@ bound.onStateChange((state) => {
 
 `onStateChange` fires only on *transitions*, not on every keystroke. Pressing a non-prefix key in root mode does not notify. Returning to root after a bound chord does notify. Unsubscribe by calling the returned function.
 
+### Command results
+
+`handleKey` decides immediately whether to consume the key. Subscribe before the first chord to see each dispatched action as it settles. A prefix by itself and unbound input produce no results. Unsubscribing stops delivery even for outstanding requests.
+
+```ts
+import { bindKeymap, defaultTmuxKeymap, dispatchAction } from "@promptctl/tmux-control-mode-js/keymap";
+
+const binding = bindKeymap(client, defaultTmuxKeymap());
+const stop = binding.onResult((outcome) => {
+  switch (outcome.kind) {
+    case "command": console.log(outcome.action, outcome.response.output); break;
+    case "error": console.error(outcome.action, outcome.error); break;
+    case "detach": console.log(outcome.result); break;
+  }
+});
+
+// When driving the engine yourself, await the same outcome directly.
+const outcome = await dispatchAction(client, { type: "new-window" });
+if (outcome.kind === "error") console.error(outcome.error);
+stop();
+```
+
+An error carries the original thrown value, including a `TmuxCommandError` with its response or a transport rejection. A resolved command carries the value returned by your commander. Detach has no tmux reply. Its result on a `TmuxClient` is a send receipt, so check `result.ok` for local refusal. A void commander supplies no receipt.
+
 ### `TmuxCommander`
 
 The minimal interface the dispatcher needs:
 
 ```ts
-interface TmuxCommander {
-  execute(command: string): unknown;   // send a raw tmux command
-  detach(): void;                      // detach this client from tmux
+interface TmuxCommander<R = unknown, D = void> {
+  execute(command: string): R;   // send a raw tmux command
+  detach(): D;                      // detach this client from tmux
 }
 ```
 
@@ -644,12 +669,13 @@ interface HandleResult {
   readonly handled: boolean;
 }
 
-interface TmuxCommander {
-  execute(command: string): unknown;
-  detach(): void;
+interface TmuxCommander<R = unknown, D = void> {
+  execute(command: string): R;
+  detach(): D;
 }
 
-interface KeymapBinding {
+interface KeymapBinding<R = unknown, D = void> {
+  onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;
   onStateChange(listener: (state: KeymapState) => void): () => void;
@@ -670,12 +696,12 @@ function handleKey(
 
 function defaultTmuxKeymap(): Keymap;
 
-function bindKeymap(client: TmuxCommander, keymap: Keymap): KeymapBinding;
+function bindKeymap<R, D>(client: TmuxCommander<R, D>, keymap: Keymap): KeymapBinding<R, D>;
 
 // Canonical Action → tmux-command mapping. Exported so consumers who drive
 // the pure engine themselves can delegate the unchanged actions here
 // instead of reimplementing the switch.
-function dispatchAction(client: TmuxCommander, action: Action): void;
+function dispatchAction<R, D>(client: TmuxCommander<R, D>, action: Action): Promise<ActionResult<R, D>>;
 ```
 
 ### Constants
