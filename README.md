@@ -393,6 +393,25 @@ Things to know:
   the terminal sits at the top of its cell.
 - Floating panes (tmux 3.8) are not shown.
 
+## Capturing a pane screen
+
+`capturePane(client, paneId)` returns styled text with soft wraps joined across the full history. To reproduce the physical rows, use `capturePaneScreen` from the root or browser entry point.
+
+```ts
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+
+const screen = await capturePaneScreen(client, paneId);
+const { cols, rows } = screen.geometry;
+const transcript = await capturePaneScreen(client, paneId, {
+  history: "all",
+  format: "plain",
+});
+```
+
+The default includes the visible rows with ANSI formatting. Each line is a byte array without a newline. A nonnegative history count requests up to that many preceding rows. The last `rows` lines form the viewport. A physical snapshot preserves row boundaries but carries no soft-wrap markers or cursor state.
+
+tmux answers the capture and its dimensions on one command line. A subsequent resize requires a new snapshot. Blank rows remain present. Refused commands and unreadable replies reject the promise.
+
 ## Reading pane output across reconnects
 
 For a browser client, import the readers from `/browser`. The Node entry

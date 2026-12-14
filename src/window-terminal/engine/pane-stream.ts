@@ -53,7 +53,7 @@ import {
   sendKeyBytes,
   TmuxReplyFormatError,
 } from "../../browser.js";
-import { displayMessageFormat } from "../../protocol/encoder.js";
+import { screenCommand } from "../../pane-screen.js";
 import type { CommandResponse } from "../../protocol/index.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
@@ -817,33 +817,14 @@ export class PaneStream implements ReseedTarget {
     // `cycle` starts as `draw`. If the pane moves before the resolution
     // below, `markSeedStale` or `resized` changes what it does with it.
 
-    // Capture flags: -p stdout, -e SGR escapes, -q quiet (no error if the pane
-    // is in copy/view mode), -N preserve trailing spaces. We deliberately do
-    // NOT pass -J (join wrapped lines): -J collapses a wrapped line into one
-    // output line, so the captured line count no longer equals the screen row
-    // count — which breaks the row-exact seed normalization that the cursor
-    // alignment depends on. The trade-off (seeded scrollback carries hard
-    // breaks and won't reflow on a later resize) is cosmetic and confined to
-    // history; live output after the seed is unaffected.
-    const captureCmd =
-      this.historyLines > 0
-        ? `capture-pane -peqN -S -${this.historyLines} -t %${this.paneId}`
-        : `capture-pane -peqN -t %${this.paneId}`;
-    // Cursor position, the terminal modes the captured grid content cannot
-    // carry (alt screen, autowrap, origin, cursor visibility, application
-    // cursor/keypad, insert) and the scroll region, plus pane_height +
-    // history_size which size the row-exact normalization below, and
-    // pane_width, which with pane_height is the size the capture was taken
-    // at. capture-pane -e emits SGR colour/attrs and SO/SI, never DEC private
-    // modes — so a TUI pane (vim/less) would seed with the wrong input modes
-    // unless we restore them explicitly.
-    const stateCmd = displayMessageFormat(SEED_STATE_FORMAT, `%${this.paneId}`);
-
-    // One command line: tmux runs both commands without parsing pane bytes
-    // in between, so the cursor and modes describe the captured grid. Its
-    // output is the capture's lines, then the state line; its number is the
-    // capture's, whose `%begin` says which buffered bytes the snapshot holds.
-    const command = `${captureCmd} ; ${stateCmd}`;
+    // [LAW:one-source-of-truth] Keep the capture command number for the
+    // %begin cut. The final row includes cursor and modes as well as size.
+    const command = screenCommand(
+      this.paneId,
+      this.historyLines,
+      "ansi",
+      SEED_STATE_FORMAT,
+    );
     let outcome: Outcome<CommandResponse>;
     try {
       const value = await this.client.execute(command);

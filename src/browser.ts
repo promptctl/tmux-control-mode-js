@@ -146,3 +146,9 @@ export type {
   OwnClient,
   PaneProcess,
 } from "./commands/index.js";
+
+export {
+  capturePaneScreen,
+  type PaneScreen,
+  type ScreenCaptureOptions,
+} from "./pane-screen.js";

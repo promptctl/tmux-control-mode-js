@@ -31,6 +31,7 @@
 //   [LAW:carrying-cost] the .5 model stays the single authority for "bytes up to
 //   a moment"; .9 adds only the seed and the unified position mapping on top.
 
+import {latin1ToBytes} from "@promptctl/tmux-control-mode-js/browser";
 import {
   type PaneGeometry,
   type Recording,
@@ -79,17 +80,6 @@ export interface Timeline {
 const CLEAR = new TextEncoder().encode("\x1b[0m\x1b[H\x1b[2J");
 /** Row separator fed to the sink — CR returns the cursor to column 0, LF drops a row. */
 const CRLF = new TextEncoder().encode("\r\n");
-
-/**
- * Reconstruct each byte of a latin1 byte-faithful string (the shape of
- * `CommandResponse.output` — one char per source byte, codepoint = byte value).
- * `capture-pane -e` ESC sequences and raw UTF-8 multibyte glyphs survive intact.
- */
-function latin1ToBytes(s: string): Uint8Array {
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
-  return out;
-}
 
 /**
  * Freeze a `capture-pane` reply (the lines between `%begin`/`%end`) into a

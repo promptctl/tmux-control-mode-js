@@ -156,3 +156,9 @@ export type {
   PaneProcess,
 } from "./commands/index.js";
 export { watchServerArgs, watchServerOptions } from "./watch-server.js";
+
+export {
+  capturePaneScreen,
+  type PaneScreen,
+  type ScreenCaptureOptions,
+} from "./pane-screen.js";

@@ -19,11 +19,8 @@
 //   snapshot — so that the snapshot→live ORDERING is one value's shape, not
 //   a convention re-enforced across separate `seed()`/`write()` calls.
 
-/** A grid's size in cells: a pane's (`pane_width`, `pane_height`) or a window's. */
-export interface Grid {
-  readonly cols: number;
-  readonly rows: number;
-}
+import type { Grid } from "../../pane-screen.js";
+export type { Grid } from "../../pane-screen.js";
 
 /**
  * Renderer-side seam consumed by `PaneStream`.

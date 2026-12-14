@@ -62,14 +62,16 @@ describe("buildMirrorSeed", () => {
   const decode = (b: Uint8Array): string => new TextDecoder().decode(b);
 
   it("leads with a clear so a fresh terminal paints a clean screen", () => {
-    const out = decode(buildMirrorSeed(["hello"]));
+    const out = decode(buildMirrorSeed([new TextEncoder().encode("hello")]));
     expect(out.startsWith("\x1b[H\x1b[2J\x1b[3J")).toBe(true);
   });
 
   it("joins captured rows with CRLF and preserves escape sequences", () => {
-    const rows = ["\x1b[31mred\x1b[0m", "plain"];
+    const rows = ["\x1b[31mred\x1b[0m", "café"].map((s) =>
+      new TextEncoder().encode(s),
+    );
     const out = decode(buildMirrorSeed(rows));
-    expect(out).toBe("\x1b[H\x1b[2J\x1b[3J\x1b[31mred\x1b[0m\r\nplain");
+    expect(out).toBe("\x1b[H\x1b[2J\x1b[3J\x1b[31mred\x1b[0m\r\ncafé");
   });
 
   it("emits only the clear for an empty capture (no spurious newline)", () => {

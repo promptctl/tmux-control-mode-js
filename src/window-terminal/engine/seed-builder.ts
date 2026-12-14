@@ -23,7 +23,8 @@ import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
 import { parseUint } from "../../protocol/uint.js";
-import type { Grid } from "./terminal-sink.js";
+import { dimension, screenLines, type Grid } from "../../pane-screen.js";
+export { parseGrid } from "../../pane-screen.js";
 
 /**
  * The replayable snapshot of a pane: the raw seed bytes, which leave the
@@ -75,24 +76,6 @@ export interface SeedState {
 }
 
 /**
- * A grid's size from tmux's decimal width and height fields (`pane_width`,
- * `pane_height`); `null` unless both are positive integers written in digits.
- */
-export function parseGrid(
-  width: string | undefined,
-  height: string | undefined,
-): Grid | null {
-  const [cols, rows] = [dimension(width), dimension(height)];
-  return cols === undefined || rows === undefined ? null : { cols, rows };
-}
-
-// One grid dimension: a positive integer written in digits.
-function dimension(field: string | undefined): number | undefined {
-  const n = field === undefined ? undefined : parseUint(field);
-  return n === 0 ? undefined : n;
-}
-
-/**
  * Reconstruct a pane's seed bytes from a tmux capture.
  *
  * @param captureOutput — `capture-pane -peqN` output, one string per screen row
@@ -111,32 +94,10 @@ export function buildSeed(
 ): Seed {
   const { size, historySize } = state;
 
-  // [LAW:dataflow-not-control-flow] The cursor lands correctly by making the
-  // seed the exact shape tmux's grid has — not by adjusting the CUP. The seed
-  // places the cursor with a viewport-relative CUP. xterm anchors its viewport
-  // to the bottom of the buffer, so the viewport's top aligns with tmux's
-  // visible-screen top ONLY when the seed ends with exactly `pane_height`
-  // rows. capture-pane (no -J) emits one line per screen row plus a trailing
-  // \n after the last row, which the parser turns into a spurious "" tail.
-  // But tmux also elides trailing blank rows ambiguously: a genuine blank
-  // bottom row is indistinguishable from that artifact. Stripping one "" can
-  // therefore drop a real blank row, leaving the seed a row short — then the
-  // bottom-anchored viewport pulls a scrollback row up into view and the
-  // cursor renders one row above its true position.
-  //
-  // Fix: strip the single trailing artifact, then PAD trailing blank rows
-  // back up to the true grid height — `min(historyLines, history_size)`
-  // history rows plus `pane_height` visible rows. The visible screen is then
-  // exactly `pane_height` rows by construction and the CUP is correct.
-  const stripped =
-    captureOutput.length > 0 && captureOutput[captureOutput.length - 1] === ""
-      ? captureOutput.slice(0, -1)
-      : captureOutput.slice();
-  const targetRows = Math.min(historyLines, historySize) + size.rows;
-  const lines =
-    stripped.length < targetRows
-      ? stripped.concat(new Array(targetRows - stripped.length).fill(""))
-      : stripped;
+  const lines = screenLines(
+    captureOutput,
+    Math.min(historyLines, historySize) + size.rows,
+  );
   const cursor = cursorRow(state, lines);
 
   // [LAW:no-ambient-temporal-coupling] The seed's order, owned here: the

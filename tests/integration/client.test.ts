@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
@@ -1380,6 +1381,40 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     dispose();
     expect(received()).toContain("cmd-test-marker");
   }, 15000);
+
+  it("captures a styled screen at its physical width, with optional history", async () => {
+    sessionName = uniqueName("screen");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    const target = "%" + paneId;
+    await client.execute("resize-window -t " + target + " -x 10 -y 3");
+    tmux(socketName, [
+      "respawn-pane",
+      "-k",
+      "-t",
+      target,
+      "sh",
+      "-c",
+      "printf '\\033[2J\\033[Hold\\n\\033[31mabcdefghijk\\033[0m\\ndone'; exec cat",
+    ]);
+    await waitForPaneText(client, paneId, "done");
+    const screen = await capturePaneScreen(client, paneId, { format: "plain" });
+    const text = (row: Uint8Array) => new TextDecoder().decode(row).trimEnd();
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+    expect(screen.lines.map(text)).toEqual(["abcdefghij", "k", "done"]);
+    const history = await capturePaneScreen(client, paneId, { history: "all" });
+    expect(history.lines.map(text).at(-4)).toContain("old");
+    expect(history.lines.map(text).at(-3)).toContain("\x1b[");
+    expect(text((await capturePane(client, paneId)).bytes)).toContain(
+      "abcdefghijk",
+    );
+    await client.execute("resize-window -t " + target + " -x 14 -y 4");
+    expect((await capturePaneScreen(client, paneId)).geometry).toEqual({
+      cols: 14,
+      rows: 4,
+    });
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+  });
 
   it("CMD-04: capturePane() returns the pane's full history as byte-faithful bytes with a matching line count", async () => {
     sessionName = uniqueName("cmd-cap");

@@ -94,7 +94,9 @@ function historyConnection(history: string[]): {
     ...fakeSinkRegistry().registry,
     execute: (command) => {
       commands.push(command);
-      const output = command.startsWith("list-panes") ? ["%7"] : history;
+      const output = command.startsWith("list-panes")
+        ? ["%7"]
+        : [...history, "", "80\t1\t" + history.length + "\t"];
       return Promise.resolve({ ...OK, output });
     },
     on: (event: string, h: (ev: never) => void) => {
@@ -125,7 +127,7 @@ describe("SearchStore backfill", () => {
     await store.ensureBackfilled();
     expect(commands).toEqual([
       "list-panes -a -F '#{pane_id}'",
-      "capture-pane -p -S - -E - -t %7",
+      expect.stringContaining("capture-pane -pqN -S - -t %7"),
     ]);
 
     reconnect();

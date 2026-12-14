@@ -21,6 +21,11 @@
 // [LAW:one-source-of-truth] This module is the authoritative shape of the
 //   mirror wire. Server and viewer both import it; neither re-declares it.
 
+import {
+  bytesToLatin1,
+  latin1ToBytes,
+} from "@promptctl/tmux-control-mode-js/protocol";
+
 /**
  * The pane geometry, sent once before the seed so the viewer can `resize` its
  * sink before the seed is drawn. Re-sent if the pane's size changes under it.
@@ -197,13 +202,13 @@ export function mirrorSocketUrl(wsBase: string, paneId: number): string {
 const CLEAR_SCREEN = "\x1b[H\x1b[2J\x1b[3J";
 
 /**
- * Assemble the seed frame bytes from a `capture-pane -e -p` reply (one string
+ * Assemble the seed frame bytes from a `capture-pane -e -p` reply (one byte array
  * per visible row, escape sequences preserved). The result is `clear ++ rows`
  * joined by CRLF — exactly the bytes that, written into a fresh terminal,
  * reproduce the pane's current screen. The live tap's bytes are written on top
  * unchanged. [LAW:one-source-of-truth] one assembly, server-side, so every
  * viewer's first paint is identical.
  */
-export function buildMirrorSeed(rows: readonly string[]): Uint8Array {
-  return new TextEncoder().encode(CLEAR_SCREEN + rows.join("\r\n"));
+export function buildMirrorSeed(rows: readonly Uint8Array[]): Uint8Array {
+  return latin1ToBytes(CLEAR_SCREEN + rows.map(bytesToLatin1).join("\r\n"));
 }
