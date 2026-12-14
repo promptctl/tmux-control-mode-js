@@ -395,15 +395,32 @@ Things to know:
 
 ## Reading pane output across reconnects
 
-`attachLineSink(client, ({ paneId, line }) => console.log(paneId, line))`
-joins chunks within a connection. If a subscription survives a reconnect,
-it drops incomplete lines and starts fresh, even for the same pane ID.
-`createTextStreamSink` also discards any unfinished UTF-8 character.
+For a browser client, import the readers from `/browser`. The Node entry
+also exports them. This example logs lines from a connected
+`WebSocketTmuxClient` until the page is hidden.
+
+```ts
+import { attachLineSink } from "@promptctl/tmux-control-mode-js/browser";
+
+const stop = attachLineSink(client, ({ paneId, line }) => {
+  console.log(paneId, line);
+});
+
+// Release this reader without closing the shared client.
+window.addEventListener("pagehide", stop, { once: true });
+```
+
+Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
+If the connection changes between them, the reader drops the incomplete
+prefix and emits `"llo"`. For streaming UTF-8 without line splitting,
+attach one `createTextStreamSink(handler)` per `paneScope(id)`. It also
+discards any unfinished UTF-8 character on reconnect.
 
 A custom byte sink can implement `gap(paneId?)` to reset its parser.
 A pane ID means that pane produced output outside the subscribed scope.
-An omitted ID means the whole connection was replaced. A permanent close or disposal calls `end()`
-once. The line sink flushes its trailing text on final disposal.
+An omitted ID means the whole connection was replaced. A permanent close
+or disposal calls `end()` once. The last line reader in a scope flushes
+its trailing text on disposal.
 
 ## Idle pane suppression (opt-in)
 

@@ -1,8 +1,8 @@
 // tmux-control-mode-js/browser — browser-safe runtime surface
 //
 // The pane-output consumer primitives (sinks, scopes, topology) plus the
-// shared types, with ZERO Node.js coupling. The Node-only transport, client,
-// and command modules live behind the root entry (`.`); a browser / Deno / Bun
+// shared types, with ZERO Node.js coupling. The Node-only transport and
+// client live behind the root entry (`.`); a browser / Deno / Bun
 // consumer imports from here and never pulls `node:*` into its bundle.
 //
 // [LAW:decomposition] The real seam is between the pure pane-output core and
@@ -12,6 +12,15 @@
 //   re-exported here transitively reaches the transport layer.
 // [LAW:one-source-of-truth] Re-exports only — every symbol's definition lives
 //   in its owning module, identical to the root entry's view of it.
+
+// [LAW:one-way-deps] Both readers depend only on the byte sink contract
+// and TextDecoder. A browser can use them without the spawn transport.
+export {
+  attachLineSink,
+  type LineEvent,
+  type LineHandler,
+} from "./line-sink.js";
+export { createTextStreamSink } from "./sinks/text-stream.js";
 
 export {
   serverScope,

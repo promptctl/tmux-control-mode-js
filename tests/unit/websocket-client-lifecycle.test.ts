@@ -35,7 +35,8 @@ import {
   attachLineSink,
   createTextStreamSink,
   paneScope,
-} from "@promptctl/tmux-control-mode-js";
+  type LineHandler,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { sessionScope } from "../../src/pane-output.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
@@ -817,8 +818,9 @@ describe("pane streams across a reconnect", () => {
     const second: string[] = [];
     const text: string[] = [];
     const lifecycle: string[] = [];
-    attachLineSink(client, ({ line }) => lines.push(line));
-    attachLineSink(client, ({ line }) => second.push(line));
+    const collect: LineHandler = ({ line }) => lines.push(line);
+    const stopFirst = attachLineSink(client, collect);
+    const stopSecond = attachLineSink(client, ({ line }) => second.push(line));
     client.attachBytesSink(
       createTextStreamSink((s) => text.push(s)),
       { scope: paneScope(1) },
@@ -848,12 +850,29 @@ describe("pane streams across a reconnect", () => {
     hub.open();
     hub.latest().send = () => output(0xa9, ...Buffer.from("leading\nfinal"));
     hub.welcome();
+    stopFirst();
+    stopSecond();
+    stopSecond();
+    output(...Buffer.from("after disposal\n"));
     await client.close();
     await command;
-    expect(lifecycle).toEqual(["write", "write", "gap", "write", "end"]);
+    expect(lifecycle).toEqual([
+      "write",
+      "write",
+      "gap",
+      "write",
+      "write",
+      "end",
+    ]);
     expect(lines).toEqual(["é", "�leading"]);
     expect(second).toEqual(["é", "�leading", "final"]);
-    expect(text).toEqual(["", "é\nmis", "�leading\nfinal", ""]);
+    expect(text).toEqual([
+      "",
+      "é\nmis",
+      "�leading\nfinal",
+      "after disposal\n",
+      "",
+    ]);
   });
 
   it("flushes the tail on a permanent close without announcing a replacement", async () => {
