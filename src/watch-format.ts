@@ -4,16 +4,20 @@ import { deliver } from "./deliver.js";
 import type { TmuxEventMap } from "./emitter.js";
 import {
   asError,
+  TmuxCommandError,
   isAlreadyUnsubscribed,
   TmuxReplyFormatError,
 } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
 import {
   escapeFreeTextField,
+  readFreeText,
   unescapeFreeTextField,
 } from "./protocol/free-text.js";
 import type { PaneScope } from "./pane-output.js";
 import { paneIdOf, windowIdOf } from "./protocol/targets.js";
+import { displayMessageFormat } from "./protocol/encoder.js";
+import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
@@ -55,10 +59,69 @@ type RawQuery = {
   readonly target?: never;
 };
 
-export function formatTarget(target: FormatTarget): string {
+function formatTarget(target: FormatTarget): string {
   return target.kind === "pane"
     ? paneIdOf(target.paneId)
     : windowIdOf(target.windowId);
+}
+
+// [LAW:one-source-of-truth] Use the same text encoding for one reply and
+// a live subscription. The empty literal makes even constant text an expression.
+function textField(format: string) {
+  return escapeFreeTextField("#{l:}" + format);
+}
+
+type Reader = Pick<TmuxConnection, "execute">;
+
+/** Read several named expressions together. Names stay in JavaScript. */
+export async function readFormats<K extends string>(
+  client: Reader,
+  {
+    target,
+    fields,
+  }: {
+    readonly target?: FormatTarget;
+    readonly fields: Readonly<Record<K, string>>;
+    readonly what?: never;
+  },
+): Promise<Record<K, string>> {
+  const at = target === undefined ? undefined : formatTarget(target);
+  const names = Object.keys(fields) as K[];
+  // [LAW:parse-dont-validate] display-message can succeed without finding
+  // its target. Check identity in this reply, never in a separate lookup.
+  const identity = target?.kind === "window" ? "#{window_id}" : "#{pane_id}";
+  const command = displayMessageFormat(
+    recordFormat([identity, ...names.map((k) => textField(fields[k]))]),
+    at,
+  );
+  const reply = await client.execute(command);
+  if (!reply.success) throw new TmuxCommandError(reply);
+  const { output } = reply;
+  const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (!row || row.length !== names.length + 1)
+    throw new TmuxReplyFormatError(command, output);
+  if (at !== undefined && row[0] !== at)
+    throw new Error(`tmux could not resolve format target ${at}`);
+  return Object.fromEntries(
+    names.map((name, i) => {
+      const value = readFreeText(row[i + 1]);
+      if (value === undefined) throw new TmuxReplyFormatError(command, output);
+      return [name, value];
+    }),
+  ) as Record<K, string>;
+}
+
+/** Evaluate the same query accepted by watchFormat once. */
+export async function readFormat(
+  client: Reader,
+  query: FormatQuery,
+): Promise<string> {
+  return (
+    await readFormats(client, {
+      target: query.target,
+      fields: { value: query.format },
+    })
+  ).value;
 }
 
 /** Observe a tmux format across ready lifetimes of a borrowed connection. */
@@ -67,31 +130,24 @@ export function watchFormat(
   query: FormatQuery | RawQuery,
   listener: (state: FormatState) => void,
 ): Watch {
-  // [LAW:parse-dont-validate] Keep expanded newlines inside one notification.
-  // An empty literal makes even constant text an expression for tmux's s///.
   const { format } = query;
   const what =
     query.what ??
     (query.target === undefined ? "" : formatTarget(query.target));
-  return watchReports(
-    client,
-    what,
-    escapeFreeTextField("#{l:}" + format),
-    (state) => {
-      if (state.status !== "value") return listener(state);
-      const value = unescapeFreeTextField(state.report.value);
-      if (value === undefined)
-        return listener({
-          status: "error",
-          error: new TmuxReplyFormatError(format, [state.report.value]),
-        });
-      listener({
-        status: "value",
-        value: latin1ToText(value),
-        report: { ...state.report, value },
+  return watchReports(client, what, textField(format), (state) => {
+    if (state.status !== "value") return listener(state);
+    const value = unescapeFreeTextField(state.report.value);
+    if (value === undefined)
+      return listener({
+        status: "error",
+        error: new TmuxReplyFormatError(format, [state.report.value]),
       });
-    },
-  );
+    listener({
+      status: "value",
+      value: latin1ToText(value),
+      report: { ...state.report, value },
+    });
+  });
 }
 
 // [LAW:single-enforcer] The tree and the text watcher own different wire

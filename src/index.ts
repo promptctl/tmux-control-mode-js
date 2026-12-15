@@ -175,6 +175,8 @@ export {
 } from "./pane-screen.js";
 
 export {
+  readFormat,
+  readFormats,
   watchFormat,
   type FormatTarget,
   type FormatQuery,

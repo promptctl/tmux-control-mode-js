@@ -9,10 +9,15 @@ import {
 } from "@promptctl/tmux-control-mode-js";
 import {
   focusPane,
+  readFormat,
+  readFormats,
+  watchFormat,
+  paneScope,
+  windowScope,
   selectWindow,
   selectPane,
 } from "@promptctl/tmux-control-mode-js/browser";
-import { uniqueSocket, tmux } from "../helpers/integration.js";
+import { uniqueSocket, tmux, readUntil } from "../helpers/integration.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 
 describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
@@ -36,6 +41,52 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       client?.close();
       killTmuxServer(socketPath);
     });
+
+    it("reads and watches the same text and keeps named fields separate", async () => {
+      run("split-window", "-d", "-t", "%0", "sleep 60");
+      const text = "café's \\ \trow\nnext";
+      run("set-option", "-p", "-t", "%1", "@label", text);
+      const target = paneScope(1);
+      const query = { target, format: "it's #{@label}" };
+      const seen: string[] = [];
+      const live = watchFormat(client, query, (s) => {
+        if (s.status === "value") seen.push(s.value);
+      });
+      try {
+        const value = await readFormat(client, query);
+        expect(value).toBe("it's " + text);
+        const named = await readFormats(client, {
+          target,
+          fields: { label: "#{@label}", id: "#{pane_id}", blank: "#{@none}" },
+        });
+        expect(named).toEqual({ label: text, id: "%1", blank: "" });
+        expect(await readFormat(client, { format: "#{pane_id}" })).toBe("%0");
+        expect(
+          await readFormat(client, {
+            target: windowScope(0),
+            format: "#{window_id}",
+          }),
+        ).toBe("@0");
+        await readUntil(
+          () => seen,
+          (values) => values.includes(value),
+          "initial value",
+          3500,
+        );
+        run("set-option", "-p", "-t", "%1", "@label", "changed");
+        await readUntil(
+          () => seen,
+          (values) => values.includes("it's changed"),
+          "changed value",
+          3500,
+        );
+      } finally {
+        await live.dispose();
+      }
+      await expect(
+        readFormat(client, { target: paneScope(88), format: "#{pane_id}" }),
+      ).rejects.toThrow(/%88/);
+    }, 10000);
 
     it("uses an exact destination, never a session prefix, and returns ready", async () => {
       await expect(

@@ -202,9 +202,16 @@ One command resolves the whole location before switching. A stale or mismatched 
 Pass your existing connection to either the root or browser export. This example follows the title of pane %3.
 
 ~~~ts
-import { paneScope, watchFormat } from "@promptctl/tmux-control-mode-js/browser";
+import { paneScope, readFormat, readFormats, watchFormat } from "@promptctl/tmux-control-mode-js/browser";
 
-const title = watchFormat(client, { target: paneScope(3), format: "#{pane_title}" }, (state) => {
+const target = paneScope(3);
+const query = { target, format: "#{pane_title}" };
+console.log(await readFormat(client, query));
+const details = await readFormats(client, {
+  target,
+  fields: { command: "#{pane_current_command}", directory: "#{pane_current_path}" },
+});
+const title = watchFormat(client, query, (state) => {
   if (state.status === "value") console.log(state.value);
   if (state.status === "error") console.error(state.error);
 });
@@ -212,6 +219,8 @@ const title = watchFormat(client, { target: paneScope(3), format: "#{pane_title}
 // When the view closes
 await title.dispose();
 ~~~
+
+Omit `target` for the current context. A one-time read returns UTF-8 text, including empty strings. Named fields come from one reply. A missing explicit target rejects. Live pane and window subscriptions report changes in the attached session.
 
 Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration starts in loading and produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The report carries tmux IDs and the byte-preserving value with wire escaping removed, including any embedded newlines. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
 

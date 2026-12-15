@@ -28,7 +28,11 @@ import { makeAutoObservable, runInAction } from "mobx";
 import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
 import { asCommandResponse } from "../shared/command-response.ts";
 import {
+  readFormat,
   watchFormat,
+  paneScope,
+  windowScope,
+  type FormatQuery,
   type TmuxConnection,
   type SubscriptionSurface,
   type TmuxEventMap,
@@ -56,31 +60,14 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/**
- * Quote one argument for tmux's control-mode command lexer: wrap in single
- * quotes and escape any embedded single quote as the `'\''` sequence (close
- * quote, backslash-escaped literal quote, reopen). Verified against tmux 3.6a
- * control mode — `it's` round-trips through both `display-message -p` and
- * `refresh-client -B`. [LAW:single-enforcer] every tmux command the Playground
- * builds runs its dynamic parts through this one helper, so format strings reach
- * tmux intact regardless of embedded quotes. [FRAMING:representation] quoting is
- * a property of the wire encoding, applied only at the command callsite — the
- * persisted format string never carries it.
- */
-export function quoteTmuxArg(arg: string): string {
-  return `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-/**
- * The tmux `<what>` selector for a subscription / one-shot target. `active` maps
- * to the empty selector (session scope), which tmux evaluates against the
- * client's active pane — so `active` naturally tracks whatever pane is current.
- * An explicit target carries its concrete pane token (e.g. `%3`). A pane context
- * can resolve session/window/pane formats alike, so one target shape serves
- * every format. [LAW:one-type-per-behavior]
- */
-function targetWhat(target: PlaygroundTarget): string {
-  return target.kind === "active" ? "" : target.target;
+// The target dropdown persists pane tokens from earlier sessions.
+function query(target: PlaygroundTarget, format: string): FormatQuery {
+  if (target.kind === "active") return { format };
+  const id = Number(target.target.slice(1));
+  return {
+    format,
+    target: target.target.startsWith("@") ? windowScope(id) : paneScope(id),
+  };
 }
 
 /**
@@ -94,7 +81,7 @@ function targetWhat(target: PlaygroundTarget): string {
  * state is data; refresh reconciles current → desired, not a branch on history.
  */
 function subscriptionSig(target: PlaygroundTarget, format: string): string {
-  return `${targetWhat(target)} ${format}`;
+  return `${target.kind === "active" ? "" : target.target} ${format}`;
 }
 
 export class ConsoleStore {
@@ -367,49 +354,23 @@ export class ConsoleStore {
     void this.runOneShot(target, format, token);
   }
 
-  /**
-   * Evaluate the format once via `display-message -p`. tmux resolves `-t` against
-   * the target pane (omitted for `active`, which uses the client's active pane).
-   * A `%error` becomes `success: false` carrying the diagnostic (via
-   * `asCommandResponse`); a transport failure rejects — both land in the error
-   * variant. [LAW:no-silent-failure] the real message rides the result.
-   *
-   * The token guard drops a stale resolution: if a newer evaluation was issued
-   * (mode/target/format changed) while this one was in flight, its result is
-   * discarded rather than overwriting the newer state.
-   */
+  // [LAW:no-ambient-temporal-coupling] A late result belongs to the
+  // evaluation that requested it, even when the controls have changed.
   private async runOneShot(
     target: PlaygroundTarget,
     format: string,
     token: number,
   ): Promise<void> {
-    const targetArg = target.kind === "active" ? "" : ` -t ${target.target}`;
-    const command = `display-message -p${targetArg} ${quoteTmuxArg(format)}`;
-    const result = await this.evalOneShot(command);
+    let result: PlaygroundResult;
+    try {
+      const value = await readFormat(this.bridge, query(target, format));
+      result = { status: "value", value, updateCount: 1 };
+    } catch (error) {
+      result = { status: "error", message: errorMessage(error) };
+    }
     runInAction(() => {
       if (token === this.evalToken) this.playgroundResult = result;
     });
-  }
-
-  private async evalOneShot(command: string): Promise<PlaygroundResult> {
-    try {
-      const resp = await this.bridge.execute(command).catch(asCommandResponse);
-      if (resp.success) {
-        return {
-          status: "value",
-          value: resp.output.map(decodeLine).join("\n"),
-          updateCount: 1,
-        };
-      }
-      return {
-        status: "error",
-        message:
-          resp.output.map(decodeLine).join("\n") ||
-          "evaluation failed (%error)",
-      };
-    } catch (err) {
-      return { status: "error", message: errorMessage(err) };
-    }
   }
 
   private startSubscription(
@@ -419,30 +380,26 @@ export class ConsoleStore {
   ): void {
     this.liveSig = sig;
     this.playgroundResult = { status: "idle" };
-    const watch = watchFormat(
-      this.bridge,
-      { what: targetWhat(target), format },
-      (state) => {
-        runInAction(() => {
-          if (state.status === "value") {
-            const prev = this.playgroundResult;
-            this.playgroundResult = {
-              status: "value",
-              value: state.value,
-              updateCount: (prev.status === "value" ? prev.updateCount : 0) + 1,
-            };
-          } else if (state.status === "waiting") {
-            this.playgroundResult = { status: "idle" };
-          } else if (state.status === "error") {
-            this.teardownSubscription();
-            this.playgroundResult = {
-              status: "error",
-              message: errorMessage(state.error),
-            };
-          }
-        });
-      },
-    );
+    const watch = watchFormat(this.bridge, query(target, format), (state) => {
+      runInAction(() => {
+        if (state.status === "value") {
+          const prev = this.playgroundResult;
+          this.playgroundResult = {
+            status: "value",
+            value: state.value,
+            updateCount: (prev.status === "value" ? prev.updateCount : 0) + 1,
+          };
+        } else if (state.status === "waiting") {
+          this.playgroundResult = { status: "idle" };
+        } else if (state.status === "error") {
+          this.teardownSubscription();
+          this.playgroundResult = {
+            status: "error",
+            message: errorMessage(state.error),
+          };
+        }
+      });
+    });
     this.disposeSubscription = () => {
       void watch
         .dispose()
