@@ -72,7 +72,7 @@ try {
 
 Use `connect()` for interaction or `connectWatcher()` to stay out of window sizing and receive pane output on demand. Both attach to an existing server, leave the session environment alone and resolve after tmux accepts the attach. A failed startup rejects with the diagnostic and closes the client. Close a successful client when finished.
 
-Both accept one optional object. Set `targetSession` to an exact name or numeric session ID, or omit it for tmux's choice. A `socketPath` can be a socket name or path. Use `tmuxPath` or `env` to choose the executable or child environment. For a custom transport, construct `TmuxClient` directly.
+Both accept one optional object. Set `targetSession` to an exact name or numeric session ID, or omit it for tmux's choice. Use a numeric ID for names like `$0` that tmux also reads as selectors. A `socketPath` can be a socket name or path. Use `tmuxPath` or `env` to choose the executable or child environment. For a custom transport, construct `TmuxClient` directly.
 
 ## Opening a window in a session
 

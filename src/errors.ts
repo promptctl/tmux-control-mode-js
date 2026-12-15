@@ -342,3 +342,10 @@ export const isAlreadyUnsubscribed = (err: unknown): boolean =>
 /** A rejection or a throw as an Error: itself when it is one. */
 export const asError = (value: unknown): Error =>
   value instanceof Error ? value : new Error(String(value));
+
+// [LAW:no-silent-failure] A custom executor can return a %error as data.
+// Never interpret its diagnostic as a record or continue a multi-step launch.
+export function successfulReply(reply: CommandResponse): CommandResponse {
+  if (!reply.success) throw new TmuxCommandError(reply);
+  return reply;
+}

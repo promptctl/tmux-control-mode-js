@@ -456,6 +456,23 @@ export function displayMessageFormat(format: string, target?: string): string {
   return `display-message -p${at} ${tmuxEscape(format)}`;
 }
 
+// [LAW:one-source-of-truth] Like subscriptions, list-panes expands a
+// format without display-message's extra strftime pass over '%' literals.
+export function listFormat(format: string, target?: string): string {
+  const at = target === undefined ? "" : " -t " + tmuxEscape(target);
+  const filter = target?.startsWith("%")
+    ? "#{==:#{pane_id}," + target + "}"
+    : "#{pane_active}";
+  return (
+    "list-panes" +
+    at +
+    " -f " +
+    tmuxEscape(filter) +
+    " -F " +
+    tmuxEscape(format)
+  );
+}
+
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
 // its line grammar lives in commands/index.ts (parseOwnClientLine). Name goes
 // last because it is the only field that is not a single space-free token: a
@@ -479,11 +496,12 @@ export interface PaneLocation {
 
 // [LAW:no-ambient-temporal-coupling] tmux resolves a complete location
 // before changing focus. A linked window alone cannot name its session.
-export function switchClient(target: number | PaneLocation): string {
+export function switchClient(sessionId: number, target?: PaneLocation): string {
+  const session = sessionIdOf(sessionId);
   const at =
-    typeof target === "number"
-      ? sessionIdOf(target)
-      : `${sessionIdOf(target.sessionId)}:${windowIdOf(target.windowId)}.${paneIdOf(target.paneId)}`;
+    target === undefined
+      ? session
+      : `${session}:${windowIdOf(target.windowId)}.${paneIdOf(target.paneId)}`;
   return `switch-client -E -t ${tmuxEscape(at)}`;
 }
 export function selectWindow(windowId: number, sessionId?: number): string {
@@ -515,6 +533,8 @@ export interface SplitPaneOptions extends PaneProcess {
 
 export function splitPane(options: SplitPaneOptions): string {
   const { paneId, orientation, select } = options;
+  if (orientation !== "horizontal" && orientation !== "vertical")
+    throw new RangeError("Expected horizontal or vertical orientation");
   const split = splitWindow({
     target: paneIdOf(paneId),
     vertical: orientation === "vertical",

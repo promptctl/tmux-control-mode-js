@@ -47,8 +47,8 @@ function fakeConnection(output: readonly string[]): {
 it("never splits the active pane when the required numeric ID is absent or raw", async () => {
   const { client, sent } = fakeConnection([]);
   for (const paneId of [undefined, "0"]) {
-    // @ts-expect-error exercise JavaScript callers
     await expect(
+      // @ts-expect-error exercise JavaScript callers
       splitPane(client, { paneId, orientation: "horizontal" }),
     ).rejects.toThrow(RangeError);
   }
@@ -273,6 +273,24 @@ it("hands the allocated window to the caller when setup fails", async () => {
   expect(sent.at(-1)).toBe("kill-window -t @3");
   expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
 });
+it("stops before launching if the adapter returns a refused option as data", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const execute = client.execute;
+  client.execute = async (command) => {
+    const reply = await execute(command);
+    return command.startsWith("set-option")
+      ? { ...reply, success: false, output: ["refused"] }
+      : reply;
+  };
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true }),
+  ).rejects.toMatchObject({
+    created: { windowId: 3, paneId: 7 },
+    cause: { message: "refused" },
+  });
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+
 it("validates retained launch input before allocating a resource", async () => {
   const { client, sent } = fakeConnection([]);
   await expect(

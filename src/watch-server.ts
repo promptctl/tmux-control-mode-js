@@ -45,10 +45,10 @@ const WATCH_CLIENT_FLAGS = "ignore-size,no-detach-on-destroy";
  * constructed with: no pane output unless a sink asks for it, and its sizes
  * kept out of window sizing (the `ignore-size` flag those arguments set).
  */
-export const watchServerOptions: TmuxClientOptions = {
+export const watchServerOptions: TmuxClientOptions = Object.freeze({
   idlePaneSuppression: true,
   ignoreSize: true,
-};
+});
 
 /**
  * Arguments for `spawnTmux` that attach a watcher. With `targetSession`, to
@@ -61,22 +61,26 @@ export const watchServerOptions: TmuxClientOptions = {
  * server with `(await getOwnClient(client)).flags`.
  */
 export function watchServerArgs(targetSession?: string | number): string[] {
-  return [
-    "-N",
-    "attach-session",
-    "-E",
-    "-f",
-    WATCH_CLIENT_FLAGS,
-    ...destination(targetSession),
-  ];
+  return attach(targetSession, ["-f", WATCH_CLIENT_FLAGS]);
 }
 
 // [LAW:domain-language] A name is exact, a number is a session ID.
 // Omitting the destination delegates the choice to tmux.
-function destination(session?: string | number): string[] {
-  if (session === undefined) return [];
+function attach(
+  session: string | number | undefined,
+  flags: string[] = [],
+): string[] {
+  const args = ["-N", "attach-session", "-E", ...flags];
+  if (session === undefined) return args;
   if (session === "") throw new RangeError("targetSession must not be empty");
+  // [LAW:parse-dont-validate] Even after '=', tmux interprets $N as
+  // an ID and splits a window or pane selector at ':' or '.'.
+  if (typeof session === "string" && /[.:\0]|^\$\d+$/.test(session))
+    throw new RangeError(
+      "Ambiguous targetSession name. Use the numeric session ID.",
+    );
   return [
+    ...args,
     "-t",
     typeof session === "string" ? `=${session}` : sessionIdOf(session),
   ];
@@ -114,14 +118,7 @@ export async function connect({
   targetSession,
   ...spawn
 }: ConnectOptions = {}): Promise<TmuxClient> {
-  return ready(
-    new TmuxClient(
-      spawnTmux(
-        ["-N", "attach-session", "-E", ...destination(targetSession)],
-        spawn,
-      ),
-    ),
-  );
+  return ready(new TmuxClient(spawnTmux(attach(targetSession), spawn)));
 }
 
 /** Attach a watcher excluded from sizing, with output on demand. */

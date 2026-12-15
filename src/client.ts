@@ -84,6 +84,8 @@ export interface TmuxClientOptions extends TopologyRouterOptions {
 // needs from a tmux connection is these five capabilities.
 // ---------------------------------------------------------------------------
 
+// [LAW:composability] Command helpers need no connection or event lifecycle.
+export type Executor = Pick<TmuxConnection, "execute">;
 export interface TmuxConnection {
   /** A peer-aware dispatch path for both raw helpers on a shared transport.
    * [LAW:composability] Explicit so an adapter may implement its public

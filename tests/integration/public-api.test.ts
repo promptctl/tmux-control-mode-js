@@ -145,17 +145,20 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
 
     it("reads and watches the same text and keeps named fields separate", async () => {
       run("split-window", "-d", "-t", "%0", "sleep 60");
-      const text = "café's \\ \trow\nnext";
+      const text = "café's \\ \trow\nnext\r";
       run("set-option", "-p", "-t", "%1", "@label", text);
       const target = paneScope(1);
-      const query = { target, format: "it's #{@label}" };
+      const query = {
+        target,
+        format: "25% off %Y #{pane_id} } it's #{@label}",
+      };
       const seen: string[] = [];
       const live = watchFormat(client, query, (s) => {
         if (s.status === "value") seen.push(s.value);
       });
       try {
         const value = await readFormat(client, query);
-        expect(value).toBe("it's " + text);
+        expect(value).toBe("25% off %Y %1 } it's " + text);
         const named = await readFormats(client, {
           target,
           fields: { label: "#{@label}", id: "#{pane_id}", blank: "#{@none}" },
@@ -177,7 +180,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         run("set-option", "-p", "-t", "%1", "@label", "changed");
         await readUntil(
           () => seen,
-          (values) => values.includes("it's changed"),
+          (values) => values.includes("25% off %Y %1 } it's changed"),
           "changed value",
           3500,
         );
@@ -193,6 +196,11 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       await expect(
         connectWatcher({ socketPath, targetSession: "wor" }),
       ).rejects.toThrow(/session|wor/);
+      for (const targetSession of ["work:0", "work.0", "$0"]) {
+        await expect(connect({ socketPath, targetSession })).rejects.toThrow(
+          /numeric session ID/,
+        );
+      }
       const watcher = await connectWatcher({ socketPath, targetSession: 0 });
       try {
         expect((await listPanes(watcher))[0].sessionId).toBe(0);

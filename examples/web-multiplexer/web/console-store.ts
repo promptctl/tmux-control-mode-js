@@ -28,6 +28,7 @@ import { makeAutoObservable, runInAction } from "mobx";
 import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
 import { asCommandResponse } from "../shared/command-response.ts";
 import {
+  TmuxCommandError,
   readFormat,
   watchFormat,
   paneScope,
@@ -57,6 +58,10 @@ function decodeLine(line: string): string {
 }
 
 function errorMessage(err: unknown): string {
+  if (err instanceof TmuxCommandError)
+    return (
+      asCommandResponse(err).output.map(decodeLine).join("\n") || err.message
+    );
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -334,7 +339,7 @@ export class ConsoleStore {
    * Reconcile the live evaluation to the persisted (mode, target, format). In
    * subscribed mode an unchanged signature is a no-op so the subscription
    * survives view re-mounts; otherwise the old flow is torn down and the new one
-   * started. In one-shot mode every call issues a fresh `display-message`.
+   * started. In one-shot mode every call issues a fresh read.
    * [LAW:dataflow-not-control-flow] the same reconcile runs regardless of which
    * setter (or the ready handler, or the view on mount) called it — the inputs
    * are data, not a per-caller branch.

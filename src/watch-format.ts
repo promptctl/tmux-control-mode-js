@@ -1,10 +1,14 @@
-import type { SubscriptionSurface, TmuxConnection } from "./client.js";
+import type {
+  Executor,
+  SubscriptionSurface,
+  TmuxConnection,
+} from "./client.js";
 import type { ConnectionState } from "./connection-state.js";
 import { deliver } from "./deliver.js";
 import type { TmuxEventMap } from "./emitter.js";
 import {
   asError,
-  TmuxCommandError,
+  successfulReply,
   isAlreadyUnsubscribed,
   TmuxReplyFormatError,
 } from "./errors.js";
@@ -16,7 +20,7 @@ import {
 } from "./protocol/free-text.js";
 import type { PaneScope } from "./pane-output.js";
 import { paneIdOf, windowIdOf } from "./protocol/targets.js";
-import { displayMessageFormat } from "./protocol/encoder.js";
+import { listFormat } from "./protocol/encoder.js";
 import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
@@ -68,35 +72,46 @@ function formatTarget(target: FormatTarget): string {
 // [LAW:one-source-of-truth] Use the same text encoding for one reply and
 // a live subscription. The empty literal makes even constant text an expression.
 function textField(format: string) {
-  return escapeFreeTextField("#{l:}" + format);
+  // A literal closing brace outside a format becomes a delimiter when
+  // nested in the escaping expression. Keep tmux's own #} and ## escapes.
+  let depth = 0;
+  const nested = format.replace(/#[#{}]|}/g, (token) => {
+    if (token === "#{") depth++;
+    if (token === "}") {
+      if (!depth) return "#}";
+      depth--;
+    }
+    return token;
+  });
+  return escapeFreeTextField("#{l:}" + nested);
 }
-
-type Reader = Pick<TmuxConnection, "execute">;
 
 /** Read several named expressions together. Names stay in JavaScript. */
 export async function readFormats<K extends string>(
-  client: Reader,
+  client: Executor,
   {
     target,
     fields,
+    what,
   }: {
     readonly target?: FormatTarget;
     readonly fields: Readonly<Record<K, string>>;
     readonly what?: never;
   },
 ): Promise<Record<K, string>> {
+  if (what !== undefined)
+    throw new TypeError(
+      "Use target for one-time reads. Raw what selectors are subscription-only.",
+    );
   const at = target === undefined ? undefined : formatTarget(target);
   const names = Object.keys(fields) as K[];
-  // [LAW:parse-dont-validate] display-message can succeed without finding
-  // its target. Check identity in this reply, never in a separate lookup.
+  // [LAW:parse-dont-validate] Check identity in this reply, never in a separate lookup.
   const identity = target?.kind === "window" ? "#{window_id}" : "#{pane_id}";
-  const command = displayMessageFormat(
+  const command = listFormat(
     recordFormat([identity, ...names.map((k) => textField(fields[k]))]),
     at,
   );
-  const reply = await client.execute(command);
-  if (!reply.success) throw new TmuxCommandError(reply);
-  const { output } = reply;
+  const { output } = successfulReply(await client.execute(command));
   const row = output.length === 1 ? recordFields(output[0]) : undefined;
   if (!row || row.length !== names.length + 1)
     throw new TmuxReplyFormatError(command, output);
@@ -113,12 +128,13 @@ export async function readFormats<K extends string>(
 
 /** Evaluate the same query accepted by watchFormat once. */
 export async function readFormat(
-  client: Reader,
+  client: Executor,
   query: FormatQuery,
 ): Promise<string> {
   return (
     await readFormats(client, {
       target: query.target,
+      what: query.what,
       fields: { value: query.format },
     })
   ).value;
@@ -134,20 +150,27 @@ export function watchFormat(
   const what =
     query.what ??
     (query.target === undefined ? "" : formatTarget(query.target));
-  return watchReports(client, what, textField(format), (state) => {
-    if (state.status !== "value") return listener(state);
-    const value = unescapeFreeTextField(state.report.value);
-    if (value === undefined)
-      return listener({
-        status: "error",
-        error: new TmuxReplyFormatError(format, [state.report.value]),
+  return watchReports(
+    client,
+    what,
+    recordFormat([textField(format)]),
+    (state) => {
+      if (state.status !== "value") return listener(state);
+      const row = recordFields(state.report.value);
+      const value =
+        row?.length === 1 ? unescapeFreeTextField(row[0]) : undefined;
+      if (value === undefined)
+        return listener({
+          status: "error",
+          error: new TmuxReplyFormatError(format, [state.report.value]),
+        });
+      listener({
+        status: "value",
+        value: latin1ToText(value),
+        report: { ...state.report, value },
       });
-    listener({
-      status: "value",
-      value: latin1ToText(value),
-      report: { ...state.report, value },
-    });
-  });
+    },
+  );
 }
 
 // [LAW:single-enforcer] The tree and the text watcher own different wire

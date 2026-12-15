@@ -129,7 +129,7 @@ function subEvent(name: string, value: string): EmitterTmuxMessage {
     windowId: -1,
     windowIndex: -1,
     paneId: -1,
-    value,
+    value: value + "\t",
   };
 }
 
@@ -480,11 +480,11 @@ describe("ConsoleStore — Playground one-shot", () => {
     const { store, rig } = oneShotStore();
     store.setPlaygroundFormat("#{bogus");
 
-    rig.execCalls[0].d.resolve(errResp(["invalid format"]));
+    rig.execCalls[0].d.resolve(errResp(["cafÃ©", "invalid format"]));
     await tick();
     expect(store.playgroundResult).toEqual({
       status: "error",
-      message: "invalid format",
+      message: "café\ninvalid format",
     });
   });
 
@@ -570,7 +570,7 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     const { store, rig } = subscribedStore();
     store.setPlaygroundMode("one-shot");
     expect(rig.unsubscribe).toHaveBeenCalledWith(rig.name());
-    expect(rig.execCalls[0].command).toContain("display-message");
+    expect(rig.execCalls[0].command).toContain("list-panes");
     rig.emit(subEvent(rig.name(), "late"));
     expect(store.playgroundResult.status).not.toBe("value");
   });

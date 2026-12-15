@@ -11,7 +11,7 @@
 // [LAW:single-enforcer] Shared connections expose their peer-aware
 // subscription owner. Only a direct connection issues raw commands here.
 
-import type { TmuxConnection } from "../client.js";
+import type { Executor, TmuxConnection } from "../client.js";
 import type {
   CommandResponse,
   NewWindowResult,
@@ -82,6 +82,7 @@ import {
   meetsTmuxVersion,
 } from "../tmux-compat.js";
 import {
+  successfulReply,
   PaneCwdUnavailableError,
   TmuxReplyFormatError,
   UnsupportedTmuxVersionError,
@@ -162,9 +163,10 @@ async function createResource(
   client: Executor,
   command: string,
 ): Promise<NewWindowResult> {
-  const response = await client.execute(command);
+  const response = successfulReply(await client.execute(command));
   const result = parseNewWindowReply(response.output);
   if (result === null) {
+    // [LAW:effects-at-boundaries] The command arguments carry process environment values.
     throw new TmuxReplyFormatError(command.split(" ", 1)[0], response.output);
   }
   return result;
@@ -202,13 +204,15 @@ export async function newWindow(
   client: TmuxConnection,
   options: NewWindowOptions,
 ): Promise<NewWindowResult> {
+  // [LAW:no-ambient-temporal-coupling] Only a retained launch needs a
+  // process-free window. Install the option before the process can exit.
   if (!options.keepOnFailure)
     return createResource(client, encodeNewWindow(options, options));
   const start = prepareRespawn(options);
   const created = await newEmptyWindow(client, options);
   try {
-    await client.execute(retainFailure(created.paneId));
-    await client.execute(start(created.paneId));
+    successfulReply(await client.execute(retainFailure(created.paneId)));
+    successfulReply(await client.execute(start(created.paneId)));
     return created;
   } catch (cause) {
     throw new WindowSetupError(created, cause);
@@ -531,7 +535,6 @@ export async function queryClipboard(
   return client.execute(refreshClientQueryClipboard());
 }
 
-type Executor = Pick<TmuxConnection, "execute">;
 export type { PaneLocation, CellSize, SplitPaneOptions };
 
 /** Switch this client without copying its environment to the destination. */
@@ -561,7 +564,7 @@ export async function focusPane(
   client: Executor,
   location: PaneLocation,
 ): Promise<CommandResponse> {
-  return client.execute(switchClient(location));
+  return client.execute(switchClient(location.sessionId, location));
 }
 
 export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {

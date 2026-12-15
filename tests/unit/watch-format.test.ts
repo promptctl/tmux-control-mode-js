@@ -7,6 +7,8 @@ import {
   splitWindow,
   TransportSendError,
   watchFormat,
+  readFormat,
+  readFormats,
   subscribeRaw,
   unsubscribe,
   type FormatState,
@@ -33,7 +35,7 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   const retired = watchFormat(client, title, record);
   const other = client.subscriptionNamed("%3");
   expect(other).not.toEqual(first);
-  client.injectSubscriptionChanged(first, 3, "editor");
+  client.injectSubscriptionChanged(first, 3, "editor\t");
   const stop = retired.dispose();
   await vi.runAllTimersAsync();
   await stop;
@@ -44,7 +46,7 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   const current = client.subscriptionNamed("%3");
   client.injectSubscriptionChanged(other, 3, "disposed");
   client.injectSubscriptionChanged(first, 3, "stale");
-  client.injectSubscriptionChanged(current, 3, "shell");
+  client.injectSubscriptionChanged(current, 3, "shell\t");
   const done = live.dispose();
   client.injectSubscriptionChanged(current, 3, "late");
   await vi.runAllTimersAsync();
@@ -128,16 +130,27 @@ it("keeps pane and window zero distinct across input and subscriptions", async (
   client.injectSubscriptionChanged(
     client.subscriptionNamed("@0"),
     1,
-    "active",
+    "active\t",
     { windowId: 0 },
   );
   client.injectSubscriptionChanged(
     client.subscriptionNamed("%0"),
     0,
-    "original",
+    "original\t",
   );
   expect(values).toEqual(["window active", "pane original"]);
   await Promise.all([win.dispose(), pane.dispose()]);
+});
+
+it("does not silently read the active pane for a raw subscription selector", async () => {
+  const client = new FakeTmuxClient();
+  // @ts-expect-error JavaScript caller reuses a raw subscription.
+  await expect(readFormat(client, title)).rejects.toThrow(/target/);
+  await expect(
+    // @ts-expect-error JavaScript caller reuses a raw subscription.
+    readFormats(client, { ...title, fields: { title: title.format } }),
+  ).rejects.toThrow(/target/);
+  expect(client.commands()).toEqual([]);
 });
 
 it("refuses invalid ids before issuing a command", () => {
