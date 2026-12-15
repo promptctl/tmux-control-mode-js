@@ -347,6 +347,39 @@ as tmux exits, even before the transport closes.
   reports its own socket.
 - `topology-error` is each client's own: it reports that client's pane table.
 
+## A live pane with your own renderer
+
+Use `/pane-stream` on a ready connection for a pane in the attached session.
+It works without a DOM or xterm dependency. Here `renderer` is a terminal
+emulator that consumes bytes in order.
+
+```ts
+import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
+
+const pane = watchPane(client, paneId, {
+  history: 500,
+  sink: {
+    resize(cols, rows) { renderer.resize(cols, rows); },
+    seed(snapshot, trailing) {
+      renderer.write(snapshot);
+      for (const bytes of trailing) renderer.write(bytes);
+    },
+    write(bytes) { renderer.write(bytes); },
+  },
+  onError: error => console.error(error),
+});
+
+pane.dispose();
+```
+
+The seed restores terminal state including the cursor, followed by bytes
+written after capture. Apply each replacement at its reported size. The
+stream captures again on resize, resume after lost output and reconnect.
+A failed capture reports an error and forwards buffered bytes without
+replacing the screen. Treat byte arrays as borrowed. The caller owns the
+renderer and connection. Disposing stops delivery immediately. Remote
+cleanup failures reach `onError`.
+
 ## One live pane in the browser
 
 With `@xterm/xterm` installed and its CSS loaded, mount a pane in the ready control client's attached session.

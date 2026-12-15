@@ -2836,7 +2836,6 @@ describe("Electron IPC bridge — each proxy on a page is its own peer", () => {
       write: () => undefined,
       resize: () => undefined,
       isVisible: () => true,
-      dispose: () => undefined,
     });
     await vi.waitFor(() => expect(stream.state).toBe("live"));
     expect(seeds).toHaveLength(1);

@@ -1,11 +1,6 @@
 import { deliver } from "../../deliver.js";
-import type { TmuxEventMap } from "../../browser.js";
-import { PaneStream, type PaneConnection } from "../engine/pane-stream.js";
-import {
-  cellResized,
-  layoutPanes,
-  type PaneRect,
-} from "../engine/window-model.js";
+import { sendKeyBytes } from "../../browser.js";
+import { watchPane, type PaneConnection } from "../engine/watch-pane.js";
 import { paneNumber, terminalPane, type PaneId } from "../ids.js";
 import { parseHistory } from "../options.js";
 import { FittedXtermSink } from "./fitted-xterm-sink.js";
@@ -48,41 +43,24 @@ export function mountPaneTerminal(
     },
     onError,
   );
-  // [LAW:no-ambient-temporal-coupling] A zoom immediately undone may
-  // never change the sampled size. Compare the preview cell across successive layouts.
-  const stream = new PaneStream({
-    client: connection,
-    paneId: paneNumber(pane),
-    historyLines: history,
-  });
-  let previous: PaneRect | undefined;
-  const layout = (event: TmuxEventMap["layout-change"]) => {
-    const view = layoutPanes(event);
-    if (view.kind === "malformed") return onError(new Error(view.reason));
-    const rect = view.panes.find((cell) => cell.id === pane)?.rect;
-    if (!rect) return;
-    const changed = !previous || cellResized(previous, rect);
-    previous = rect;
-    if (changed) stream.resized();
-  };
-  connection.on("layout-change", layout);
-  stream.on("error", ({ cause }) => onError(cause));
+  const id = paneNumber(pane);
+  const watch = watchPane(connection, id, { sink, history, onError });
   // [LAW:effects-at-boundaries] A viewer never sends keystrokes unless
   // the embedding application explicitly requests forwarding.
   const offInput =
     options.input === "forward"
       ? sink.onInput((bytes) => {
-          void stream.sendKeyBytes(bytes).catch(onError);
+          void sendKeyBytes(connection, id, bytes).catch(onError);
         })
       : undefined;
-  stream.attach(sink);
+  let disposed = false;
   return {
     setFont: (px) => sink.setFont(px),
     dispose() {
-      if (stream.state === "disposed") return;
-      connection.off("layout-change", layout);
+      if (disposed) return;
+      disposed = true;
       offInput?.();
-      stream.dispose(onError);
+      watch.dispose();
       sink.dispose();
     },
   };

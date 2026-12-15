@@ -1,6 +1,6 @@
 // examples/web-multiplexer/web/webgl-grid-sink.ts
 //
-// WebGLGridSink — a `TerminalSink` (the window-terminal data-out contract) that
+// WebGLGridSink — a `PaneSink` (the window-terminal data-out contract) that
 // is NOT xterm. It is the whole thesis of this demo made concrete: the sink
 // interface is renderer-agnostic, so a `PaneStream` can drive a from-scratch
 // WebGL grid renderer exactly as it drives `XtermSink`. The sink turns raw pane
@@ -15,7 +15,7 @@
 // [LAW:effects-at-boundaries] This sink is the boundary where bytes become a
 //   grid; it holds no GL and no clock. The grid it exposes is pure data.
 
-import type { TerminalSink } from "./window-terminal-internals.ts";
+import type { PaneSink } from "@promptctl/tmux-control-mode-js/pane-stream";
 import {
   AttributionEngine,
   type GridSize,
@@ -28,7 +28,7 @@ import type { RenderGrid } from "./webgl-atlas-engine.ts";
  *  is screen-only (cols×rows) and apps repaint on SIGWINCH. */
 const REPLAY_BUFFER_BYTES = 256 * 1024;
 
-export class WebGLGridSink implements TerminalSink {
+export class WebGLGridSink implements PaneSink {
   private size: GridSize;
   private engine: AttributionEngine;
 
@@ -51,10 +51,10 @@ export class WebGLGridSink implements TerminalSink {
     this.engine = new AttributionEngine(this.size);
   }
 
-  // --- TerminalSink ---------------------------------------------------------
+  // --- PaneSink ---------------------------------------------------------
 
   seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
-    // The snapshot is the whole picture (TerminalSink.seed), so the replay log
+    // The snapshot is the whole picture (PaneSink.seed), so the replay log
     // restarts at it: a resize replays from the latest seed, not from the
     // bytes it supersedes. Then the snapshot and its trailing bytes, in order
     // — same ingest path as write().

@@ -6,6 +6,8 @@
 // behavioural contract directly.
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { layoutString } from "../../helpers/layout.js";
+import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import { drawnSeed } from "../../helpers/drawn-terminal.js";
 import {
@@ -1596,5 +1598,120 @@ describe("PaneStream — event listeners", () => {
     expect(kept).toEqual(["seeding", "live"]);
     expect(dropped).toEqual([]);
     stream.dispose();
+  });
+});
+
+describe("public watchPane", () => {
+  function readyClient() {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    client.setExecuteResponse((c) =>
+      c.startsWith("display-message") ? seedStateLine({ cursor_x: 3 }) : "abc",
+    );
+    return client;
+  }
+  it("cuts the capture at its own reply and restores cursor before live output", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const onError = vi.fn();
+    const watch = watchPane(client, PANE_ID, { sink, onError });
+    client.injectOutput(PANE_ID, new Uint8Array([97]));
+    printAfterNextBegin(client, new Uint8Array([255]));
+    await flushTicks();
+    client.injectOutput(PANE_ID, new Uint8Array([128]));
+    expect(sink.events[0]).toBe("resize(80x24)");
+    expect(sink.seeds).toHaveLength(1);
+    const screen = await drawnSeed(sink.seeds[0], { cols: 80, rows: 24 });
+    expect(screen.cursor).toEqual({ row: 0, col: 3 });
+    expect(screen.rows[0]).toBe("abc");
+    expect(sink.writes).toEqual([new Uint8Array([255]), new Uint8Array([128])]);
+    expect(onError).not.toHaveBeenCalled();
+    watch.dispose();
+  });
+
+  it("replaces a stale capture, resizes and recovers after dropped output", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const onError = vi.fn();
+    let count = 0;
+    client.setExecuteResponse((c) =>
+      c.startsWith("display-message")
+        ? seedStateLine({ pane_width: count <= 2 ? 80 : 90 })
+        : c.startsWith("capture-pane")
+          ? `picture-${++count}`
+          : "",
+    );
+    const watch = watchPane(client, PANE_ID, { sink, onError });
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+    await flushTicks();
+    expect(sink.seedTexts).toHaveLength(1);
+    expect(sink.seedTexts[0]).toContain("picture-2");
+    client.injectLayoutChange(
+      1,
+      layoutString("90x24,0,0,7"),
+      layoutString("90x24,0,0,7"),
+      "",
+    );
+    await flushTicks();
+    expect(sink.events[2]).toBe("resize(90x24)");
+    client.injectNotification({ type: "pause", paneId: PANE_ID });
+    client.injectNotification({ type: "continue", paneId: PANE_ID });
+    await flushTicks();
+    expect(sink.seedTexts.at(-1)).toContain("picture-4");
+    expect(onError).not.toHaveBeenCalled();
+    watch.dispose();
+  });
+
+  it.each(["resize", "seed"] as const)(
+    "can dispose inside %s without continuing the handoff",
+    async (phase) => {
+      const client = readyClient();
+      const first = new RecordingSink();
+      const second = new RecordingSink();
+      const onError = vi.fn();
+      const watch = watchPane(client, PANE_ID, { sink: first, onError });
+      first[phase] = () => watch.dispose();
+      const peer = watchPane(client, PANE_ID, { sink: second, onError });
+      client.injectLayoutChange(
+        1,
+        layoutString("90x24,0,0,7"),
+        layoutString("90x24,0,0,7"),
+        "",
+      );
+      await flushTicks();
+      client.injectOutput(PANE_ID, new Uint8Array([3]));
+      expect(first.seeds).toHaveLength(0);
+      expect(first.writes).toHaveLength(0);
+      expect(second.writes).toHaveLength(1);
+      expect(client.held().sinks).toBe(1);
+      expect(client.capturePaneCount()).toBe(3);
+      expect(onError).not.toHaveBeenCalled();
+      peer.dispose();
+      watch.dispose();
+      await flushTicks();
+      expect(client.held()).toEqual({
+        listeners: [],
+        subscriptions: [],
+        sinks: 0,
+      });
+    },
+  );
+  it("reports registration and capture failures independently", async () => {
+    const client = readyClient();
+    const onError = vi.fn();
+    const sub = new Error("subscription refused");
+    const capture = new Error("capture refused");
+    client.setExecuteFailure((c) =>
+      isSubscribe(c) ? sub : c.startsWith("capture-pane") ? capture : null,
+    );
+    const watch = watchPane(client, PANE_ID, {
+      sink: new RecordingSink(),
+      onError,
+    });
+    await flushTicks();
+    expect(onError).toHaveBeenCalledWith(sub);
+    expect(onError).toHaveBeenCalledWith(capture);
+    watch.dispose();
   });
 });

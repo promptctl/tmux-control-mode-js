@@ -53,11 +53,11 @@ export interface FormatQuery {
   readonly format: string;
   readonly what?: never;
 }
-type RawQuery = {
+interface RawQuery {
   readonly what: string;
   readonly format: string;
   readonly target?: never;
-};
+}
 
 function formatTarget(target: FormatTarget): string {
   return target.kind === "pane"

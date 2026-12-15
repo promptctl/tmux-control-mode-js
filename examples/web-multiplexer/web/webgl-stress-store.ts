@@ -3,11 +3,11 @@
 // WebGLStressStore — the IO + state boundary for the WebGL terminal-grid stress
 // demo. It owns two clearly-separated things and one effect:
 //   1. the SOURCE of cells, as a value: "live" panes (real bytes through a
-//      PaneStream + WebGLGridSink) or "synthetic" generated load. The renderer
+//      pane stream + WebGLGridSink) or "synthetic" generated load. The renderer
 //      sees only `RenderGrid[]` and cannot tell them apart.
 //      [LAW:dataflow-not-control-flow]
 //   2. the LOAD + METRICS state (spec, fps, breaking point).
-//   the effect: live mode opens a PaneStream per pane of the current window and
+//   the effect: live mode opens a pane stream per pane of the current window and
 //   reconciles that set on a ticker.
 //
 // Timing has two NAMED owners, never ambient: the reconcile ticker (the live
@@ -16,11 +16,14 @@
 // whatever grids exist; the ticker only maintains the set.
 // [LAW:no-ambient-temporal-coupling]
 //
-// [LAW:effects-at-boundaries] PaneStream lifecycle + the ticker live here; the
+// [LAW:effects-at-boundaries] pane stream lifecycle + the ticker live here; the
 //   atlas/stress engines and the grid it exposes are pure.
 
 import { makeAutoObservable, runInAction } from "mobx";
-import { PaneStream } from "./window-terminal-internals.ts";
+import {
+  watchPane,
+  type PaneWatch,
+} from "@promptctl/tmux-control-mode-js/pane-stream";
 import type { DemoStore, PaneInfo } from "./store.ts";
 import { WebGLGridSink } from "./webgl-grid-sink.ts";
 import type { RenderGrid } from "./webgl-atlas-engine.ts";
@@ -34,7 +37,7 @@ import {
   type LoadSpec,
 } from "./webgl-stress-engine.ts";
 
-/** Reconcile the live PaneStream set against the current window this often. */
+/** Reconcile the live pane stream set against the current window this often. */
 const RECONCILE_INTERVAL_MS = 250;
 /** Inter-frame intervals kept for the FPS window (~1s at 60fps). */
 const FPS_WINDOW = 60;
@@ -46,7 +49,7 @@ const TARGET_FPS = 55;
 export type GridSource = "live" | "synthetic";
 
 interface LivePane {
-  readonly stream: PaneStream;
+  readonly stream: PaneWatch;
   readonly sink: WebGLGridSink;
   width: number;
   height: number;
@@ -87,7 +90,7 @@ export class WebGLStressStore {
     });
 
     // A reconnect drops the previous server's panes; the ticker re-reconciles,
-    // and each PaneStream reseeds itself, so the feed survives a socket swap.
+    // and each pane stream reseeds itself, so the feed survives a socket swap.
     this.disposeOnState = this.demo.client.onState(() => {
       if (this.active && this.source === "live") this.reconcile();
     });
@@ -106,7 +109,7 @@ export class WebGLStressStore {
     this.reconcile();
   }
 
-  /** Leave the mode: tear down every live PaneStream and stop the ticker. */
+  /** Leave the mode: tear down every live pane stream and stop the ticker. */
   stop(): void {
     if (!this.active) return;
     this.active = false;
@@ -242,33 +245,26 @@ export class WebGLStressStore {
     for (const [id, lp] of this.live) {
       if (!desired.has(id)) {
         lp.stream.dispose();
+        lp.sink.dispose();
         this.live.delete(id);
       }
     }
     for (const [id, info] of desired) {
       const existing = this.live.get(id);
-      if (existing === undefined) {
-        this.addLivePane(info);
-      } else if (
-        existing.width !== info.width ||
-        existing.height !== info.height
-      ) {
-        // [LAW:one-source-of-truth] The stream sizes the sink, at the size
-        //   its next capture was taken at; the layout only says to take it.
-        existing.stream.resized();
+      if (existing) {
         existing.width = info.width;
         existing.height = info.height;
-      }
+      } else if (this.demo.paneStreamClient.connectionState.status === "ready")
+        this.addLivePane(info);
     }
   }
 
   private addLivePane(info: PaneInfo): void {
     const sink = new WebGLGridSink({ cols: info.width, rows: info.height });
-    const stream = new PaneStream({
-      client: this.demo.paneStreamClient,
-      paneId: info.id,
+    const stream = watchPane(this.demo.paneStreamClient, info.id, {
+      sink,
+      onError: (cause) => console.warn("WebGL pane failed", cause),
     });
-    stream.attach(sink);
     this.live.set(info.id, {
       stream,
       sink,
@@ -278,7 +274,10 @@ export class WebGLStressStore {
   }
 
   private teardownLive(): void {
-    for (const lp of this.live.values()) lp.stream.dispose();
+    for (const lp of this.live.values()) {
+      lp.stream.dispose();
+      lp.sink.dispose();
+    }
     this.live.clear();
   }
 }

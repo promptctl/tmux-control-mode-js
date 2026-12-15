@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
+import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
-  TmuxClient,
   connect,
   connectWatcher,
   selectSession,
