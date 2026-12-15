@@ -1314,6 +1314,82 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(sink.chunks.map((c) => c.data[0])).toEqual([1]);
   });
 
+  it("interrupts only the readers that missed a refused middle chunk", async () => {
+    const errors: string[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
+      errors.push(e.message),
+    );
+    const { run, replies } = controlledRun();
+    const pane = trace(router, paneScope(5));
+    const server = trace(router);
+    const session = trace(router, sessionScope(1));
+    const window = trace(router, windowScope(2));
+    const lines: string[] = [];
+    attachLineSink(router, ({ line }) => lines.push(line), {
+      scope: sessionScope(1),
+    });
+    router.onTransportReady(run);
+    write(router, 5, "PRE");
+    write(router, 6, "KEPT");
+    const lost = "X".repeat(HELD_BYTES_LIMIT);
+    write(router, 5, lost);
+    const late = trace(router, sessionScope(1));
+    write(router, 5, "POST\n");
+    write(router, 6, "GOING\n");
+    const rows = makeOkResponse(["%5 @2 $1", "%6 @2 $1"]);
+    replies[0].resolve(rows);
+    await settle();
+    expect(session.events).toEqual([]);
+    replies[1].resolve(rows);
+    await settle();
+
+    const replay = ["5:PRE", "6:KEPT", "gap 5", "5:POST\n", "6:GOING\n"];
+    expect(session.events).toEqual(replay);
+    expect(window.events).toEqual(replay);
+    expect(lines).toEqual(["POST", "KEPTGOING"]);
+    expect(late.events).toEqual(["5:POST\n", "6:GOING\n"]);
+    expect(pane.events).toEqual(["5:PRE", "5:" + lost, "5:POST\n"]);
+    expect(server.events).toEqual([
+      "5:PRE",
+      "6:KEPT",
+      "5:" + lost,
+      "5:POST\n",
+      "6:GOING\n",
+    ]);
+    expect(errors).toEqual([
+      "topology hold overflow: " +
+        HELD_BYTES_LIMIT +
+        " bytes of early output for unplaced panes were not delivered to session/window sinks",
+    ]);
+  });
+
+  it("coalesces final refusals before a live suffix or disposal", async () => {
+    const errors: string[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
+      errors.push(e.message),
+    );
+    const { run, replies } = controlledRun();
+    const session = trace(router, sessionScope(1));
+    const lines: string[] = [];
+    const stop = attachLineSink(router, ({ line }) => lines.push(line), {
+      scope: windowScope(2),
+    });
+    router.onTransportReady(run);
+    write(router, 5, "PRE");
+    const huge = makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT));
+    router.dispatchBytes(huge);
+    router.dispatchBytes(huge);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    stop();
+    expect(lines).toEqual([]);
+    expect(session.events).toEqual(["5:PRE", "gap 5"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain(String(2 * HELD_BYTES_LIMIT) + " bytes");
+    write(router, 5, "POST\n");
+    expect(session.events).toEqual(["5:PRE", "gap 5", "5:POST\n"]);
+  });
+
   it("refuses output past the hold cap and reports it", async () => {
     const errors: Error[] = [];
     const router = new TopologyRouter(new DeliveryQueue(), (e) =>

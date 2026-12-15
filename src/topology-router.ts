@@ -57,14 +57,16 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 // that may place them is outstanding. Each chunk carries the attach seq at
 // arrival so replay never reaches a sink attached afterwards. `bytes` is
 // their total, capped at HELD_BYTES_LIMIT.
-interface HeldChunk {
-  readonly chunk: ChunkPayload;
+interface HeldEvent {
+  readonly paneId: number;
   readonly attachedBy: number;
-  gapAfter: boolean;
+  // [LAW:types-are-the-program] A gap has no data, distinct from a
+  // zero-length write. At most one gap per retained chunk.
+  readonly data: Uint8Array | null;
 }
 interface Hold {
-  chunks: HeldChunk[];
-  readonly last: Map<number, HeldChunk>;
+  events: HeldEvent[];
+  readonly last: Map<number, HeldEvent>;
   bytes: number;
 }
 
@@ -285,7 +287,7 @@ export class TopologyRouter {
         phase: "live",
         run: runCommand,
         located: new Set(),
-        hold: { chunks: [], last: new Map(), bytes: 0 },
+        hold: { events: [], last: new Map(), bytes: 0 },
         inFlight: new Set(),
       };
     }
@@ -498,29 +500,33 @@ export class TopologyRouter {
     const size = payload.data.byteLength;
     if (hold.bytes + size > HELD_BYTES_LIMIT) {
       this.refusedBytes += size;
+      this.interruptScoped(payload.paneId);
       return;
     }
     hold.bytes += size;
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
     const held = {
-      chunk: { ...payload, data: payload.data.slice() },
+      paneId: payload.paneId,
+      data: payload.data.slice(),
       attachedBy: this.sinks.attachSeq(),
-      gapAfter: false,
     };
-    hold.chunks.push(held);
+    hold.events.push(held);
     hold.last.set(payload.paneId, held);
   }
 
   // [LAW:no-ambient-temporal-coupling] An immediate reset would let a held
-  // prefix replay *after* its gap. Carry the break on the last accepted
-  // chunk instead, so consecutive losses cost no extra space.
+  // prefix replay *after* its gap. Keep the break in arrival order but
+  // only if that pane has retained bytes since the previous break.
   private interruptScoped(paneId: number): void {
     const conn = this.connection;
-    const last = conn.phase === "live" && conn.hold.last.get(paneId);
-    if (!last) return this.sinks.scopedGap(paneId);
-    if (last.gapAfter) return;
-    last.gapAfter = true;
+    const hold = conn.phase === "live" ? conn.hold : undefined;
+    const last = hold?.last.get(paneId);
+    if (!hold || !last) return this.sinks.scopedGap(paneId);
+    if (last.data === null) return;
+    const gap = { paneId, data: null, attachedBy: last.attachedBy };
+    hold.events.push(gap);
+    hold.last.set(paneId, gap);
     for (const reader of this.sinks.scopedReaders(paneId, last.attachedBy)) {
       const pending = this.deferred.get(reader) ?? new Set<number>();
       pending.add(paneId);
@@ -550,28 +556,31 @@ export class TopologyRouter {
     const conn = this.connection;
     // Output held on an earlier connection went with it.
     if (conn.phase !== "live") return;
-    const unplaced: Hold["chunks"] = [];
-    for (const h of conn.hold.chunks) {
-      const meta = this.topology.get(h.chunk.paneId);
-      if (meta === undefined) unplaced.push(h);
-      else {
-        this.sinks.dispatch(h.chunk, meta, {
-          kind: "replay",
-          attachedBy: h.attachedBy,
-        });
-        if (h.gapAfter) this.sinks.scopedGap(h.chunk.paneId, h.attachedBy);
-        conn.hold.last.delete(h.chunk.paneId);
+    const { hold } = conn;
+    const unplaced: HeldEvent[] = [];
+    for (const event of hold.events) {
+      const { paneId, data, attachedBy } = event;
+      const meta = this.topology.get(paneId);
+      if (meta === undefined) {
+        unplaced.push(event);
+        continue;
       }
+      hold.last.delete(paneId);
+      if (data === null) this.sinks.scopedGap(paneId, attachedBy);
+      else
+        this.sinks.dispatch({ paneId, data }, meta, {
+          kind: "replay",
+          attachedBy,
+        });
     }
-    // [LAW:dataflow-not-control-flow] Every unplaced pane is asked about
-    //   before any chunk's fate is decided, so a pane's held output is kept
-    //   or dropped whole, never with a gap.
-    for (const h of unplaced) this.locate(h.chunk.paneId);
-    // Already copied and counted once; keeping them cannot exceed the cap.
-    const kept = conn.inFlight.size > 0 ? unplaced : [];
-    if (kept.length === 0) conn.hold.last.clear();
-    conn.hold.chunks = kept;
-    conn.hold.bytes = kept.reduce((n, h) => n + h.chunk.data.byteLength, 0);
+    // Every unplaced pane is considered before deciding any chunk's fate.
+    for (const paneId of hold.last.keys()) this.locate(paneId);
+    if (conn.inFlight.size === 0) {
+      hold.last.clear();
+      unplaced.length = 0;
+    }
+    hold.events = unplaced;
+    hold.bytes = unplaced.reduce((n, h) => n + (h.data?.byteLength ?? 0), 0);
   }
 
   // ---------------------------------------------------------------------------

@@ -75,7 +75,8 @@ export interface ChunkPayload {
  * - `write(msg)` MUST be synchronous and non-throwing.
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
  * - `gap(paneId)` signals a break in that pane's stream, in write order.
- *   A tmux pause or output outside the subscription interrupts continuity.
+ *   A tmux pause, output outside this scope or an overflow while waiting
+ *   for window/session placement interrupts continuity.
  *   Discard partial parser state for that pane. The next bytes may begin
  *   mid-line or mid-character. With no ID, the whole connection was replaced.
  *   Like write(), it must be synchronous and non-throwing.

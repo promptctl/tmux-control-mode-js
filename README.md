@@ -587,6 +587,14 @@ the whole connection was replaced. A permanent close or disposal calls
 `end()` once. The last line reader in a scope flushes only uninterrupted
 trailing text on disposal.
 
+Window and session readers may have to wait for tmux to identify a
+pane. The client holds up to 4 MiB of output across unplaced panes.
+A chunk that will not fit is dropped for those readers. Smaller chunks
+can still fit. The affected readers get a pane gap between the retained
+prefix and any later bytes. Pane and server readers already received the
+whole stream. The `topology-error` event reports the total refused byte
+count when a query settles. Use `gap` for the position of a break.
+
 ## Idle pane suppression (opt-in)
 
 By default tmux streams output for **every** pane to a control-mode client,
