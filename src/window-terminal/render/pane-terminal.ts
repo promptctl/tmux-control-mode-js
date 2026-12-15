@@ -1,8 +1,10 @@
 import { deliver } from "../../deliver.js";
 import { sendKeyBytes } from "../../browser.js";
-import { watchPane, type PaneConnection } from "../engine/watch-pane.js";
-import { paneNumber, terminalPane, type PaneId } from "../ids.js";
-import { parseHistory } from "../options.js";
+import {
+  preparePaneWatch,
+  type PaneConnection,
+} from "../engine/prepare-pane-watch.js";
+import type { PaneId } from "../ids.js";
 import { FittedXtermSink } from "./fitted-xterm-sink.js";
 import { parseXtermOptions, type XtermOptions } from "./xterm-options.js";
 
@@ -30,38 +32,40 @@ export function mountPaneTerminal(
 ): PaneTerminal {
   const { connection } = options;
   const onError = (cause: unknown) => deliver([options.onError], cause);
-  const pane = terminalPane(options.pane);
-  const history = parseHistory(options.history);
-  if (connection.connectionState.status !== "ready")
-    throw new Error("Mount a pane on a ready tmux connection");
+  const pane = preparePaneWatch(connection, options.pane, options.history);
   const sink = new FittedXtermSink(
     {
       container: element,
-      scrollback: history,
+      scrollback: pane.history,
       fontSize: options.fontSize,
       xterm: parseXtermOptions(options.xterm).given,
     },
     onError,
   );
-  const id = paneNumber(pane);
-  const watch = watchPane(connection, id, { sink, history, onError });
+  const watch = pane.attach({
+    sink,
+    onError(cause, phase) {
+      if (phase === "renderer") dispose();
+      onError(cause);
+    },
+  });
   // [LAW:effects-at-boundaries] A viewer never sends keystrokes unless
   // the embedding application explicitly requests forwarding.
   const offInput =
     options.input === "forward"
       ? sink.onInput((bytes) => {
-          void sendKeyBytes(connection, id, bytes).catch(onError);
+          void sendKeyBytes(connection, pane.paneId, bytes).catch(onError);
         })
       : undefined;
+  // [LAW:no-ambient-temporal-coupling] Input and display end together,
+  // including when the renderer fails before the host unmounts.
   let disposed = false;
-  return {
-    setFont: (px) => sink.setFont(px),
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      offInput?.();
-      watch.dispose();
-      sink.dispose();
-    },
-  };
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    offInput?.();
+    watch.dispose();
+    sink.dispose();
+  }
+  return { setFont: (px) => sink.setFont(px), dispose };
 }

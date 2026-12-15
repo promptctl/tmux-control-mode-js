@@ -1,19 +1,6 @@
-// examples/web-multiplexer/web/webgl-grid-sink.ts
-//
-// WebGLGridSink — a `PaneSink` (the window-terminal data-out contract) that
-// is NOT xterm. It is the whole thesis of this demo made concrete: the sink
-// interface is renderer-agnostic, so a `PaneStream` can drive a from-scratch
-// WebGL grid renderer exactly as it drives `XtermSink`. The sink turns raw pane
-// bytes into a screen of cells the WebGL renderer can paint.
-//
-// The window-terminal engine gives the renderer NO cell grid — it forwards opaque bytes and
-// names xterm "the single decoding authority". A non-xterm renderer must own a
-// VT emulator; this sink reuses byte-attribution's `AttributionEngine` whole
-// (the repo's one tested VT-grid emulator) rather than minting a second.
-// [LAW:one-source-of-truth] [LAW:carrying-cost]
-//
-// [LAW:effects-at-boundaries] This sink is the boundary where bytes become a
-//   grid; it holds no GL and no clock. The grid it exposes is pure data.
+// watchPane supplies the snapshot and ordered bytes. The demo's
+// AttributionEngine interprets them as the cells WebGL paints.
+// [LAW:effects-at-boundaries] The sink needs neither a clock nor GL.
 
 import type { PaneSink } from "@promptctl/tmux-control-mode-js/pane-stream";
 import {
@@ -23,18 +10,10 @@ import {
 } from "./byte-attribution-engine.ts";
 import type { RenderGrid } from "./webgl-atlas-engine.ts";
 
-/** Recent bytes retained per pane to replay on resize. Bounds memory; very old
- *  off-screen content is lost on a resize, which is acceptable because the grid
- *  is screen-only (cols×rows) and apps repaint on SIGWINCH. */
-const REPLAY_BUFFER_BYTES = 256 * 1024;
-
 export class WebGLGridSink implements PaneSink {
   private size: GridSize;
   private engine: AttributionEngine;
 
-  // Bounded replay log, only consulted on resize.
-  private readonly buffer: SourceChunk[] = [];
-  private bufferedBytes = 0;
   private nextChunkId = 0;
   private streamBytes = 0;
 
@@ -54,11 +33,10 @@ export class WebGLGridSink implements PaneSink {
   // --- PaneSink ---------------------------------------------------------
 
   seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
-    // The snapshot is the whole picture (PaneSink.seed), so the replay log
-    // restarts at it: a resize replays from the latest seed, not from the
-    // bytes it supersedes. Then the snapshot and its trailing bytes, in order
-    // — same ingest path as write().
-    this.clear();
+    // [LAW:one-source-of-truth] Each resize comes with a replacement
+    // snapshot, so no replay of the previous screen is necessary.
+    this.engine = new AttributionEngine(this.size);
+    this.dirty = true;
     this.ingest(captured);
     for (const chunk of trailing) this.ingest(chunk);
   }
@@ -68,29 +46,11 @@ export class WebGLGridSink implements PaneSink {
   }
 
   resize(cols: number, rows: number): void {
-    const next: GridSize = { cols: Math.max(1, cols), rows: Math.max(1, rows) };
-    if (next.cols === this.size.cols && next.rows === this.size.rows) return;
-    this.size = next;
-    this.engine = new AttributionEngine(next);
-    for (const chunk of this.buffer) this.engine.pushBytes(chunk);
-    this.dirty = true;
-  }
-
-  clear(): void {
-    this.buffer.length = 0;
-    this.bufferedBytes = 0;
-    this.engine = new AttributionEngine(this.size);
-    this.dirty = true;
-  }
-
-  isVisible(): boolean {
-    return true;
+    this.size = { cols, rows };
   }
 
   dispose(): void {
     this.disposed = true;
-    this.buffer.length = 0;
-    this.bufferedBytes = 0;
     this.cached = null;
   }
 
@@ -118,12 +78,6 @@ export class WebGLGridSink implements PaneSink {
     };
     this.streamBytes += bytes.length;
     this.engine.pushBytes(chunk);
-    this.buffer.push(chunk);
-    this.bufferedBytes += bytes.length;
-    while (this.bufferedBytes > REPLAY_BUFFER_BYTES && this.buffer.length > 1) {
-      const evicted = this.buffer.shift();
-      if (evicted !== undefined) this.bufferedBytes -= evicted.bytes.length;
-    }
     this.dirty = true;
   }
 }

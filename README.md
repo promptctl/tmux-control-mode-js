@@ -378,7 +378,9 @@ stream captures again on resize, resume after lost output and reconnect.
 A failed capture reports an error and forwards buffered bytes without
 replacing the screen. Treat byte arrays as borrowed. The caller owns the
 renderer and connection. Disposing stops delivery immediately. Remote
-cleanup failures reach `onError`.
+cleanup failures reach `onError(cause, phase)`. The `renderer` phase means a sink
+callback threw and the watch stopped. Callbacks run synchronously. A renderer
+that queues work must copy borrowed bytes before returning and preserve order.
 
 ## One live pane in the browser
 

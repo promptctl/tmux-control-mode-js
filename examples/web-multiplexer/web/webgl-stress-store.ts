@@ -19,7 +19,7 @@
 // [LAW:effects-at-boundaries] pane stream lifecycle + the ticker live here; the
 //   atlas/stress engines and the grid it exposes are pure.
 
-import { makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, observable, runInAction } from "mobx";
 import {
   watchPane,
   type PaneWatch,
@@ -32,7 +32,6 @@ import {
   fpsFromFrameTimes,
   generateFrame,
   rampDecision,
-  totalCells,
   type FpsStats,
   type LoadSpec,
 } from "./webgl-stress-engine.ts";
@@ -51,8 +50,6 @@ export type GridSource = "live" | "synthetic";
 interface LivePane {
   readonly stream: PaneWatch;
   readonly sink: WebGLGridSink;
-  width: number;
-  height: number;
 }
 
 export class WebGLStressStore {
@@ -73,7 +70,8 @@ export class WebGLStressStore {
 
   private frame = 0;
   private readonly frameTimes: number[] = [];
-  private readonly live = new Map<number, LivePane>();
+  paneError: string | null = null;
+  private readonly live = observable.map<number, LivePane>([], { deep: false });
   private reconcileTimer: number | null = null;
   private readonly disposeOnState: () => void;
 
@@ -182,16 +180,6 @@ export class WebGLStressStore {
     return generateFrame(this.spec, this.frame);
   }
 
-  /** Cells the current source asks to be painted (before any GL). */
-  get requestedCells(): number {
-    if (this.source === "live") {
-      let n = 0;
-      for (const lp of this.live.values()) n += lp.width * lp.height;
-      return n;
-    }
-    return totalCells(this.spec);
-  }
-
   get livePaneCount(): number {
     return this.live.size;
   }
@@ -250,11 +238,10 @@ export class WebGLStressStore {
       }
     }
     for (const [id, info] of desired) {
-      const existing = this.live.get(id);
-      if (existing) {
-        existing.width = info.width;
-        existing.height = info.height;
-      } else if (this.demo.paneStreamClient.connectionState.status === "ready")
+      if (
+        !this.live.has(id) &&
+        this.demo.paneStreamClient.connectionState.status === "ready"
+      )
         this.addLivePane(info);
     }
   }
@@ -263,14 +250,17 @@ export class WebGLStressStore {
     const sink = new WebGLGridSink({ cols: info.width, rows: info.height });
     const stream = watchPane(this.demo.paneStreamClient, info.id, {
       sink,
-      onError: (cause) => console.warn("WebGL pane failed", cause),
+      onError: (cause, phase) =>
+        runInAction(() => {
+          this.paneError =
+            "Pane " + info.id + " (" + phase + ") " + String(cause);
+          if (phase === "renderer") {
+            sink.dispose();
+            this.live.delete(info.id);
+          }
+        }),
     });
-    this.live.set(info.id, {
-      stream,
-      sink,
-      width: info.width,
-      height: info.height,
-    });
+    this.live.set(info.id, { stream, sink });
   }
 
   private teardownLive(): void {
@@ -279,6 +269,7 @@ export class WebGLStressStore {
       lp.sink.dispose();
     }
     this.live.clear();
+    this.paneError = null;
   }
 }
 
