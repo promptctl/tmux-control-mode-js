@@ -11,7 +11,7 @@
 // [LAW:single-enforcer] execute() is the sole dispatch path; these functions
 // are thin wrappers, not an alternate escape hatch.
 
-import type { TmuxConnection } from "../client.js";
+import type { TmuxConnection, SubscriptionSurface } from "../client.js";
 import type {
   CommandResponse,
   NewWindowResult,
@@ -331,18 +331,20 @@ export function setPaneAction(
 }
 
 export async function subscribeRaw(
-  client: TmuxConnection,
+  client: TmuxConnection & Partial<SubscriptionSurface>,
   name: string,
   what: string,
   format: string,
 ): Promise<CommandResponse> {
+  if (client.subscribeRaw) return client.subscribeRaw(name, what, format);
   return client.execute(refreshClientSubscribe(name, what, format));
 }
 
 export async function unsubscribe(
-  client: TmuxConnection,
+  client: TmuxConnection & Partial<SubscriptionSurface>,
   name: string,
 ): Promise<CommandResponse> {
+  if (client.unsubscribe) return client.unsubscribe(name);
   return client.execute(refreshClientUnsubscribe(name));
 }
 

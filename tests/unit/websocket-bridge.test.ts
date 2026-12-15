@@ -269,6 +269,51 @@ function readJsonFrames(ws: FakeWs): ServerFrame[] {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
+  it("orders same-name disposal behind authorization of a pending subscribe", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    let allow!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      allow = resolve;
+    });
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      authorize: async ({ method }) => {
+        if (method === "subscribeRaw") await gate;
+        return { allow: true };
+      },
+    });
+    const ws = createFakeWs();
+    void bridge.handleConnection(ws);
+    ws.feedClient({ k: "hello" });
+    await flush();
+    ws.feedClient({
+      k: "call",
+      id: "sub",
+      method: "subscribeRaw",
+      args: ["title", "", "#{pane_title}"],
+    });
+    ws.feedClient({
+      k: "call",
+      id: "stop",
+      method: "unsubscribe",
+      args: ["title"],
+    });
+    await flush();
+    allow();
+    await flush();
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await flush();
+    expect(t.sent).toHaveLength(2);
+    t.feed(replyTo(t.sent[1], [], "end", 2));
+    await flush();
+    expect(readJsonFrames(ws)).toContainEqual(
+      expect.objectContaining({ id: "stop", ok: true }),
+    );
+    ws.fireClose(1000, "done");
+  });
+
   it("rejects unsubscribe of a name the connection does not own", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);

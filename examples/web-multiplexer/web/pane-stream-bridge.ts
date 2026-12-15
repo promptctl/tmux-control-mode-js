@@ -34,8 +34,6 @@ import {
   DeliveryQueue,
   TopologyRouter,
   isConnectionGone,
-  subscribeRaw,
-  unsubscribe,
 } from "@promptctl/tmux-control-mode-js/browser";
 import { PaneStream } from "./window-terminal-internals.ts";
 import type {
@@ -202,11 +200,11 @@ export class BridgePaneStreamClient
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    return subscribeRaw(this, name, what, format);
+    return this.bridge.subscribeRaw(name, what, format);
   }
 
   unsubscribe(name: string): Promise<CommandResponse> {
-    return unsubscribe(this, name);
+    return this.bridge.unsubscribe(name);
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {

@@ -1,3 +1,4 @@
+import { subscribeRaw, unsubscribe } from "../../src/browser.js";
 // tests/unit/electron-bridge.test.ts
 // Unit tests for the Electron IPC bridge: createMainBridge + createRendererBridge.
 //
@@ -2847,10 +2848,15 @@ describe("Electron IPC bridge — each proxy on a page is its own peer", () => {
     const { hub, t, r } = rig();
     const a = createRendererBridge(r.ipcRenderer);
     const b = createRendererBridge(r.ipcRenderer);
-    await a.subscribeRaw("focus", "", "#{pane_id}");
+    await subscribeRaw(a, "focus", "", "#{pane_id}");
     await b.subscribeRaw("focus", "", "#{pane_id}");
 
-    await a.unsubscribe("focus");
+    const seen: string[] = [];
+    b.on("subscription-changed", (event) => seen.push(event.value));
+    await unsubscribe(a, "focus");
+    t.feed("%subscription-changed focus $1 @0 0 %0 : %7\n");
+    await hub.settled();
+    expect(seen).toEqual(["%7"]);
     await hub.settled();
     expect(t.commands()).not.toContain(refreshClientUnsubscribe("focus"));
 

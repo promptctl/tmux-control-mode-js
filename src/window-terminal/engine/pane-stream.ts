@@ -34,7 +34,7 @@ import {
   type Seed,
   type SeedState,
 } from "./seed-builder.js";
-import { uniqueToken } from "./token.js";
+import { uniqueToken } from "../../token.js";
 import { rethrowUnlessUnsubscribed } from "./teardown.js";
 // [LAW:one-way-deps] The window-terminal engine runs in the browser; it imports
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`

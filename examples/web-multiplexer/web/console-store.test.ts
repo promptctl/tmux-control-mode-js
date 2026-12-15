@@ -23,7 +23,8 @@ import {
   REPL_RING_CAP,
 } from "./console-types.ts";
 import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
-import type { EventHandler, StateHandler, TmuxBridge } from "./bridge.ts";
+import type { EventHandler, StateHandler } from "./bridge.ts";
+import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
 import { deferred, tick, type Deferred } from "./test-utils.ts";
 import { fakeBridge } from "./fake-bridge.ts";
 
@@ -50,17 +51,18 @@ interface Call {
 
 /** A bridge whose `execute` is controllable: each call records its command and
  *  returns a deferred the test settles by hand (resolve ok/error, or reject). */
-function replBridge(): { bridge: TmuxBridge; calls: Call[] } {
+function replBridge(): { bridge: BridgePaneStreamClient; calls: Call[] } {
   const calls: Call[] = [];
   return {
-    bridge: {
-      ...fakeBridge(),
-      execute: (command: string) => {
-        const d = deferred<CommandResponse>();
-        calls.push({ command, d });
-        return d.promise;
-      },
-    },
+    bridge: new BridgePaneStreamClient(
+      fakeBridge({
+        execute: (command: string) => {
+          const d = deferred<CommandResponse>();
+          calls.push({ command, d });
+          return d.promise;
+        },
+      }),
+    ),
     calls,
   };
 }
@@ -73,43 +75,49 @@ function errResp(output: readonly string[]): CommandResponse {
   return { commandNumber: 0, timestamp: 0, output, success: false };
 }
 
-/**
- * A bridge that records every executed command, lets the test settle one-shot
- * calls by hand, and lets it push `%subscription-changed` / connection-state
- * events to the store's live listeners. `eventListeners` is the leak probe:
- * exactly one is registered while a subscription is live, zero otherwise.
- */
-function playgroundBridge(): {
-  bridge: TmuxBridge;
-  execCalls: Call[];
-  eventListeners: Set<EventHandler>;
-  emit: (ev: EmitterTmuxMessage) => void;
-  fireState: (s: ConnectionState) => void;
-} {
+function playgroundBridge(ready = true) {
   const execCalls: Call[] = [];
-  const eventListeners = new Set<EventHandler>();
-  const stateListeners = new Set<StateHandler>();
-  return {
-    bridge: {
-      ...fakeBridge(),
-      execute: (command: string) => {
+  const events = new Set<EventHandler>();
+  const states = new Set<StateHandler>();
+  const subscribeRaw = vi.fn(
+    (_name: string, _what: string, _format: string) => {
+      const d = deferred<CommandResponse>();
+      registrations.push(d);
+      return d.promise;
+    },
+  );
+  const registrations: Deferred<CommandResponse>[] = [];
+  const unsubscribe = vi.fn((_name: string) => Promise.resolve(ok([])));
+  const bridge = new BridgePaneStreamClient(
+    fakeBridge({
+      execute(command) {
         const d = deferred<CommandResponse>();
         execCalls.push({ command, d });
         return d.promise;
       },
-      onEvent: (h: EventHandler) => {
-        eventListeners.add(h);
-        return () => void eventListeners.delete(h);
+      subscribeRaw,
+      unsubscribe,
+      onEvent(h) {
+        events.add(h);
+        return () => events.delete(h);
       },
-      onState: (h: StateHandler) => {
-        stateListeners.add(h);
-        return () => void stateListeners.delete(h);
+      onState(h) {
+        states.add(h);
+        return () => states.delete(h);
       },
-    },
+    }),
+  );
+  const fireState = (state: ConnectionState) => states.forEach((h) => h(state));
+  if (ready) fireState({ status: "ready" });
+  return {
+    bridge,
     execCalls,
-    eventListeners,
-    emit: (ev) => eventListeners.forEach((h) => h(ev)),
-    fireState: (s) => stateListeners.forEach((h) => h(s)),
+    subscribeRaw,
+    unsubscribe,
+    registrations,
+    fireState,
+    emit: (ev: EmitterTmuxMessage) => events.forEach((h) => h(ev)),
+    name: () => subscribeRaw.mock.calls.at(-1)![0],
   };
 }
 
@@ -123,10 +131,6 @@ function subEvent(name: string, value: string): EmitterTmuxMessage {
     paneId: -1,
     value,
   };
-}
-
-function commandsOf(calls: readonly Call[]): string[] {
-  return calls.map((c) => c.command);
 }
 
 beforeEach(() => {
@@ -200,7 +204,10 @@ describe("ConsoleStore — foundation", () => {
       lastTarget: { kind: "explicit", target: "@2" },
       lastMode: "subscribed",
     };
-    const store = new ConsoleStore(fakeBridge(), ui);
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      ui,
+    );
 
     expect(store.commandHistory).toEqual(["kill-pane"]);
     expect(store.playgroundFormat).toBe("#{window_name}");
@@ -209,13 +216,19 @@ describe("ConsoleStore — foundation", () => {
   });
 
   it("starts with an empty ring and an idle playground result", () => {
-    const store = new ConsoleStore(fakeBridge(), new UiStore());
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      new UiStore(),
+    );
     expect(store.replEntries).toEqual([]);
     expect(store.playgroundResult).toEqual({ status: "idle" });
   });
 
   it("dispose() is a safe no-op when no subscription is live", () => {
-    const store = new ConsoleStore(fakeBridge(), new UiStore());
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      new UiStore(),
+    );
     expect(() => {
       store.dispose();
       store.dispose();
@@ -303,7 +316,10 @@ describe("ConsoleStore — REPL submit", () => {
 
   it("writes the submitted command back to persisted recall history", async () => {
     const ui = new UiStore();
-    const store = new ConsoleStore(fakeBridge(), ui);
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      ui,
+    );
 
     await store.submit("list-sessions");
     expect(ui.console.commandHistory).toEqual(["list-sessions"]);
@@ -326,7 +342,10 @@ describe("ConsoleStore — REPL submit", () => {
 
 describe("ConsoleStore — REPL ring", () => {
   it("bounds the ring at REPL_RING_CAP, evicting oldest resolved rows", async () => {
-    const store = new ConsoleStore(fakeBridge(), new UiStore());
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      new UiStore(),
+    );
     for (let i = 0; i < REPL_RING_CAP + 5; i++) await store.submit(`cmd${i}`);
 
     expect(store.replEntries).toHaveLength(REPL_RING_CAP);
@@ -360,7 +379,10 @@ describe("ConsoleStore — REPL ring", () => {
 
   it("clear() empties the live ring but leaves persisted recall history intact", async () => {
     const ui = new UiStore();
-    const store = new ConsoleStore(fakeBridge(), ui);
+    const store = new ConsoleStore(
+      new BridgePaneStreamClient(fakeBridge()),
+      ui,
+    );
 
     await store.submit("keep");
     store.clear();
@@ -388,7 +410,7 @@ describe("ConsoleStore — recall", () => {
   function seeded(history: readonly string[]): ConsoleStore {
     const ui = new UiStore();
     for (const cmd of history) ui.pushConsoleCommand(cmd);
-    return new ConsoleStore(fakeBridge(), ui);
+    return new ConsoleStore(new BridgePaneStreamClient(fakeBridge()), ui);
   }
 
   it("walks older with Up and newer with Down, no wraparound", () => {
@@ -546,76 +568,36 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     return { store, rig };
   }
 
-  it("installs exactly one subscription on entering subscribed mode", () => {
-    const { rig } = subscribedStore();
-    expect(rig.eventListeners.size).toBe(1);
-    expect(rig.execCalls.at(-1)?.command).toBe(
-      "refresh-client -B 'playground::#{session_name}: #{window_name}'",
-    );
-  });
-
-  it("subscribes the active pane with an empty <what> and an explicit pane by token", () => {
+  it("keeps one registration across refresh, releases each replaced target and format", () => {
     const { store, rig } = subscribedStore();
+    store.refresh();
+    expect(rig.subscribeRaw.mock.calls).toEqual([
+      [rig.name(), "", DEFAULT_FORMAT],
+    ]);
+    const active = rig.name();
     store.setPlaygroundTarget({ kind: "explicit", target: "%5" });
-    expect(rig.eventListeners.size).toBe(1);
-    expect(rig.execCalls.at(-1)?.command).toBe(
-      "refresh-client -B 'playground:%5:#{session_name}: #{window_name}'",
+    const explicit = rig.name();
+    expect(rig.subscribeRaw).toHaveBeenLastCalledWith(
+      explicit,
+      "%5",
+      DEFAULT_FORMAT,
     );
-  });
-
-  it("tears down before re-subscribing on a format change — never leaks a subscription", () => {
-    const { store, rig } = subscribedStore();
     store.setPlaygroundFormat("#{pane_pid}");
-    store.setPlaygroundFormat("#{pane_current_command}");
-
-    // One listener live at all times — every re-subscribe removed the prior.
-    expect(rig.eventListeners.size).toBe(1);
-
-    // Each re-subscribe is preceded by a `refresh-client -B playground` removal.
-    const cmds = commandsOf(rig.execCalls);
-    expect(
-      cmds.filter((c) => c === "refresh-client -B playground"),
-    ).toHaveLength(2);
-    expect(cmds.at(-1)).toBe(
-      "refresh-client -B 'playground::#{pane_current_command}'",
+    expect(rig.subscribeRaw).toHaveBeenLastCalledWith(
+      rig.name(),
+      "%5",
+      "#{pane_pid}",
     );
+    expect(rig.unsubscribe.mock.calls).toEqual([[active], [explicit]]);
   });
 
-  it("a target change while subscribed tears down and re-subscribes (single active)", () => {
+  it("releases the watch before a one-shot read", () => {
     const { store, rig } = subscribedStore();
-    store.setPlaygroundTarget({ kind: "explicit", target: "%7" });
-
-    expect(rig.eventListeners.size).toBe(1);
-    const cmds = commandsOf(rig.execCalls);
-    expect(cmds).toContain("refresh-client -B playground");
-    expect(cmds.at(-1)).toBe(
-      "refresh-client -B 'playground:%7:#{session_name}: #{window_name}'",
-    );
-  });
-
-  it("switching to one-shot tears down the subscription before issuing display-message", () => {
-    const { store, rig } = subscribedStore();
-    const before = rig.execCalls.length;
     store.setPlaygroundMode("one-shot");
-
-    expect(rig.eventListeners.size).toBe(0); // listener removed
-    const after = commandsOf(rig.execCalls).slice(before);
-    expect(after).toEqual([
-      "refresh-client -B playground",
-      "display-message -p '#{session_name}: #{window_name}'",
-    ]); // teardown strictly precedes the one-shot
-  });
-
-  it("an identical refresh is a no-op — the subscription survives view re-mounts", () => {
-    const { store, rig } = subscribedStore();
-    const listenerBefore = [...rig.eventListeners][0];
-    const callsBefore = rig.execCalls.length;
-
-    store.refresh(); // e.g. the view re-mounting on a tab switch
-
-    expect(rig.eventListeners.size).toBe(1);
-    expect([...rig.eventListeners][0]).toBe(listenerBefore); // same listener, not rebuilt
-    expect(rig.execCalls).toHaveLength(callsBefore); // no new command issued
+    expect(rig.unsubscribe).toHaveBeenCalledWith(rig.name());
+    expect(rig.execCalls[0].command).toContain("display-message");
+    rig.emit(subEvent(rig.name(), "late"));
+    expect(store.playgroundResult.status).not.toBe("value");
   });
 
   it("applies subscription values, counting updates and ignoring other subscriptions", () => {
@@ -625,14 +607,14 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     rig.emit(subEvent("sessions", "not-mine")); // demo's own subscription — ignored
     expect(store.playgroundResult).toEqual({ status: "idle" });
 
-    rig.emit(subEvent("playground", "vim"));
+    rig.emit(subEvent(rig.name(), "vim"));
     expect(store.playgroundResult).toEqual({
       status: "value",
       value: "vim",
       updateCount: 1,
     });
 
-    rig.emit(subEvent("playground", "nvim"));
+    rig.emit(subEvent(rig.name(), "nvim"));
     expect(store.playgroundResult).toEqual({
       status: "value",
       value: "nvim",
@@ -642,7 +624,7 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
 
   it("decodes latin1-container subscription values", () => {
     const { store, rig } = subscribedStore();
-    rig.emit(subEvent("playground", "cafÃ©"));
+    rig.emit(subEvent(rig.name(), "cafÃ©"));
     expect(store.playgroundResult).toEqual({
       status: "value",
       value: "café",
@@ -652,7 +634,7 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
 
   it("re-subscribing resets the update counter and result to idle", () => {
     const { store, rig } = subscribedStore();
-    rig.emit(subEvent("playground", "a"));
+    rig.emit(subEvent(rig.name(), "a"));
     expect(store.playgroundResult).toEqual({
       status: "value",
       value: "a",
@@ -667,59 +649,38 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     const { store, rig } = subscribedStore();
     store.dispose();
 
-    expect(rig.eventListeners.size).toBe(0);
-    expect(commandsOf(rig.execCalls).at(-1)).toBe(
-      "refresh-client -B playground",
-    );
-
-    // A late event from the dropped subscription is ignored.
-    rig.emit(subEvent("playground", "late"));
+    expect(rig.unsubscribe).toHaveBeenCalledWith(rig.name());
+    rig.emit(subEvent(rig.name(), "late"));
     expect(store.playgroundResult).toEqual({ status: "idle" });
   });
 
-  it("resets liveSig/disposeSubscription and drops the listener when the subscribe execute() rejects, so a later refresh() retries instead of no-op'ing forever", async () => {
+  it("shows a failed registration and retries on refresh", async () => {
     const { store, rig } = subscribedStore();
-    expect(rig.eventListeners.size).toBe(1);
-    const callsBefore = rig.execCalls.length;
-
-    rig.execCalls[0].d.reject(new Error("bridge closed"));
+    rig.registrations[0].reject(new Error("bridge closed"));
     await tick();
-
-    // The dead listener from the failed attempt is gone...
-    expect(rig.eventListeners.size).toBe(0);
-
-    // ...and refresh() with the SAME (mode, target, format) actually retries
-    // rather than no-op'ing on a stale liveSig that thinks a subscription
-    // is still live.
-    store.refresh();
-    expect(rig.execCalls.length).toBeGreaterThan(callsBefore);
-    expect(rig.eventListeners.size).toBe(1);
-  });
-
-  it("surfaces a rejected subscribe as a visible error, not a silent forever-idle result", async () => {
-    const { store, rig } = subscribedStore();
-
-    rig.execCalls[0].d.reject(new Error("bridge closed"));
-    await tick();
-
     expect(store.playgroundResult).toEqual({
       status: "error",
       message: "bridge closed",
     });
+    store.refresh();
+    expect(rig.subscribeRaw).toHaveBeenCalledTimes(2);
   });
 
-  it("installs the subscription when the bridge reaches ready (boot into subscribed)", () => {
-    // Persisted mode is subscribed, but the store is constructed before the
-    // bridge is ready: the ready handler reconciles to the desired state.
-    const rig = playgroundBridge();
+  it("installs the saved selection on ready and reattaches on reconnect", () => {
+    const rig = playgroundBridge(false);
     const ui = new UiStore();
     ui.setConsoleMode("subscribed");
     const store = new ConsoleStore(rig.bridge, ui);
-    expect(rig.eventListeners.size).toBe(0); // nothing yet — bridge not ready
-
+    expect(rig.subscribeRaw).not.toHaveBeenCalled();
     rig.fireState({ status: "ready" });
-    expect(rig.eventListeners.size).toBe(1);
-    expect(store.playgroundMode).toBe("subscribed");
+    rig.fireState({ status: "reconnecting", attempt: 1 });
+    rig.fireState({ status: "ready" });
+    expect(rig.subscribeRaw).toHaveBeenCalledTimes(2);
+    rig.emit(subEvent(rig.name(), "current"));
+    expect(store.playgroundResult).toMatchObject({
+      value: "current",
+      updateCount: 1,
+    });
   });
 });
 

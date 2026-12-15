@@ -16,12 +16,20 @@ import type {
   ChunkPayload,
   ClientSizeSurface,
   ConnectionState,
+  SubscriptionSurface,
   EmitterTmuxMessage,
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
 /** One call the page made on its connection: a `TmuxBridge` method and its arguments. */
 export type BridgeRequest =
+  | {
+      readonly kind: "subscribeRaw";
+      readonly name: string;
+      readonly what: string;
+      readonly format: string;
+    }
+  | { readonly kind: "unsubscribe"; readonly name: string }
   | { readonly kind: "execute"; readonly command: string }
   | {
       readonly kind: "sendKeys";
@@ -137,7 +145,7 @@ export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
  * output (`.catch(asCommandResponse)` recovers it as a value); any other
  * rejection is a bridge failure.
  */
-export interface TmuxBridge extends ClientSizeSurface {
+export interface TmuxBridge extends ClientSizeSurface, SubscriptionSurface {
   execute(command: string): Promise<CommandResponse>;
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
 

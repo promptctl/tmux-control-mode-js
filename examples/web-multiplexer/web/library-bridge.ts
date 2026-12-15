@@ -23,6 +23,7 @@ import type {
   ChunkPayload,
   ClientSizeSurface,
   ConnectionState,
+  SubscriptionSurface,
   EmitterMessage,
   EmitterTmuxMessage,
   TmuxConnection,
@@ -54,7 +55,8 @@ import { SYSTEM_CLOCK, type Clock } from "../shared/clock.ts";
 import { describeError } from "../shared/describe-error.ts";
 
 /** What both library connections offer the page. */
-export interface BridgeConnection extends TmuxConnection, ClientSizeSurface {
+export interface BridgeConnection
+  extends TmuxConnection, ClientSizeSurface, SubscriptionSurface {
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
   close(): void | Promise<void>;
 }
@@ -152,6 +154,19 @@ export class LibraryBridge implements TmuxBridge {
   // ---------------------------------------------------------------------------
   // Calls
   // ---------------------------------------------------------------------------
+
+  subscribeRaw(
+    name: string,
+    what: string,
+    format: string,
+  ): Promise<CommandResponse> {
+    return this.call({ kind: "subscribeRaw", name, what, format }, (c) =>
+      c.subscribeRaw(name, what, format),
+    );
+  }
+  unsubscribe(name: string): Promise<CommandResponse> {
+    return this.call({ kind: "unsubscribe", name }, (c) => c.unsubscribe(name));
+  }
 
   execute(command: string): Promise<CommandResponse> {
     return this.call({ kind: "execute", command }, (c) => c.execute(command));

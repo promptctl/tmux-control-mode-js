@@ -502,6 +502,7 @@ class Connection<Identity> {
   private readonly rateLimiter: RateLimiter;
   private readonly heartbeat: Heartbeat;
   private readonly callPump: CallPump;
+  private readonly admissions = new Map<string, Promise<AuthorizeResult>>();
   private readonly handshake: Handshake<Identity>;
 
   private closed!: () => void;
@@ -1043,7 +1044,24 @@ class Connection<Identity> {
       return;
     }
 
-    const authResult = await this.safeAuthorize(frame, state.ctx.identity);
+    // [LAW:no-ambient-temporal-coupling] A slow authorization must not
+    // let disposal overtake registration. Only order admission for one
+    // peer/name. Replies and unrelated calls remain independent.
+    const name =
+      frame.method === "subscribeRaw" || frame.method === "unsubscribe"
+        ? frame.args[0]
+        : undefined;
+    const approval = this.safeAuthorize(frame, state.ctx.identity);
+    const prior =
+      typeof name === "string" ? this.admissions.get(name) : undefined;
+    const admission = prior
+      ? Promise.all([prior, approval]).then(([, result]) => result)
+      : approval;
+    if (typeof name === "string") this.admissions.set(name, admission);
+    const authResult = await admission;
+    if (typeof name === "string" && this.admissions.get(name) === admission)
+      this.admissions.delete(name);
+    if (this.state !== state) return;
     this.emit({
       kind: "call",
       identity: this.identity,

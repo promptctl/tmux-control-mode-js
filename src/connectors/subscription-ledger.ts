@@ -31,16 +31,6 @@ interface SubscriptionRecord {
   readonly format: string;
   /** Peers currently holding this name (refcount = owners.size). */
   readonly owners: Set<Peer>;
-  /**
-   * The in-flight `client.subscribeRaw` promise for the FIRST subscriber that
-   * created this record. Cleared to `undefined` once the call settles.
-   * While present, concurrent subscribers with a matching `(what, format)`
-   * AWAIT this promise before claiming ownership — never short-circuit to
-   * a synthesized OK based on an optimistic record. This closes a race
-   * where a concurrent peer would otherwise resolve OK before tmux has
-   * confirmed the binding, and a subsequent tmux rejection on the first
-   * call would leave the second peer holding a phantom subscription.
-   */
   inflight: Promise<CommandResponse> | undefined;
 }
 
@@ -87,16 +77,8 @@ export class SubscriptionLedger {
     return false;
   }
 
-  /**
-   * Forward a `subscribeRaw` RPC through the bridge.
-   *
-   * [LAW:dataflow-not-control-flow] Concurrent subscribes to the same name
-   * share fate via a single `inflight` promise stored on the record. The first
-   * subscriber installs the record + issues client.subscribeRaw; subsequent
-   * peers with a matching (what, format) AWAIT that promise before claiming
-   * ownership. If tmux rejects, every queued peer sees the same rejection — no
-   * peer is left holding a phantom subscription.
-   */
+  // [LAW:no-ambient-temporal-coupling] Record every owner before yielding.
+  // A peer may leave while another still awaits their shared command.
   async subscribe(
     peer: Peer,
     name: string,
@@ -119,34 +101,9 @@ export class SubscriptionLedger {
             `(what, format) pair; unsubscribe first if you need to update it`,
         );
       }
-      // Queue on the in-flight subscribe (if any). Awaiting here means a
-      // tmux rejection on the first call rejects every queued peer too —
-      // the same shape every async caller already handles. The first
-      // call's catch path has cleared the record by the time we resume,
-      // so success/failure is the only branch.
-      if (existing.inflight !== undefined) {
-        await existing.inflight;
-      }
-      // [LAW:one-source-of-truth] After the inflight settles, the record we
-      // queued on may have been torn down WHILE we waited: a concurrent
-      // last-owner `releasePeer` deletes it from `subscriptions` and fires the
-      // tmux unsubscribe, even though our await resolved OK (the failure case
-      // rethrows above and never reaches here). Claiming ownership on that
-      // detached record would strand us with a phantom — a `name` in
-      // `ownedByPeer` with no record in `subscriptions` — so we would believe
-      // we are subscribed while tmux, having unsubscribed, sends us nothing.
-      // Re-check record identity; if it was superseded, retry from the top so
-      // we either join the live record or become a fresh first owner. (When no
-      // await happened the map is unchanged and this is trivially true.)
-      if (this.subscriptions.get(name) !== existing) {
-        return this.subscribe(peer, name, what, format);
-      }
-      // Claim ownership of the surviving record.
-      if (!owned.has(name)) {
-        owned.add(name);
-        existing.owners.add(peer);
-      }
-      return emptyKeysResponse();
+      owned.add(name);
+      existing.owners.add(peer);
+      return existing.inflight ?? emptyKeysResponse();
     }
 
     const inflight = this.deps.client.execute(
@@ -169,7 +126,7 @@ export class SubscriptionLedger {
       // ENTIRE record (and every owner who optimistically joined while
       // the call was in flight) so the system stays consistent. Any peer
       // still awaiting `inflight` will see the same rejection re-thrown.
-      record.inflight = undefined;
+      if (this.subscriptions.get(name) !== record) throw err;
       for (const owner of record.owners) {
         this.ownedByPeer.get(owner)?.delete(name);
       }
@@ -203,37 +160,17 @@ export class SubscriptionLedger {
           `connection from tearing down another's subscriptions)`,
       );
     }
-    // [LAW:one-source-of-truth] If the original subscribe is still in
-    // flight, queued joiners are awaiting the same `inflight` promise and
-    // have not yet claimed ownership in `record.owners`. Releasing this
-    // peer before the joiners' post-await blocks run would let the
-    // last-owner check fire too early, deleting the record from
-    // `subscriptions` while joiners still mutate their owned sets — the
-    // joiners would end up with phantom entries pointing at a detached
-    // record. Awaiting `inflight` and yielding one microtask lets every
-    // queued `subscribe` continuation run first, so by the time
-    // `releaseName` runs the owner set reflects post-join state.
-    const rec = this.subscriptions.get(name);
-    if (rec !== undefined && rec.inflight !== undefined) {
+    const record = this.subscriptions.get(name);
+    if (record?.inflight) {
       try {
-        await rec.inflight;
+        await record.inflight;
       } catch {
-        // Subscribe rejection rolls back the record (see subscribe's catch);
-        // this peer's owned-set entry is cleared as part of that rollback.
-        // The re-check below sees an empty slot and returns synthesized OK —
-        // the bridge never installed the binding, so no `client.unsubscribe`
-        // is owed.
+        // A refused registration was already rolled back.
+        return emptyKeysResponse();
       }
-      // Yield once more so any joiner whose continuation was queued AFTER
-      // this await still gets to claim ownership before we evaluate
-      // last-owner. Microtask ordering is FIFO; this drain is the cheap
-      // correctness anchor that makes the ordering observable to us.
-      await Promise.resolve();
-    }
-    // Re-check after the await — rollback or a peer teardown during the
-    // wait may have already cleared this peer's slot.
-    if (!owned.has(name)) {
-      return emptyKeysResponse();
+      if (this.subscriptions.get(name) !== record || !owned.has(name)) {
+        return emptyKeysResponse();
+      }
     }
     owned.delete(name);
     const lastOwner = this.releaseName(name, peer);

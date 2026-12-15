@@ -88,17 +88,6 @@ export const REPL_RING_CAP = 200;
 export const CONSOLE_HISTORY_CAP = 50;
 
 /**
- * The single tmux subscription name the Playground ever installs. Exactly one
- * subscription is live at a time (the store tears the old one down before
- * starting a new one), so a stable name is correct: re-subscribing under the
- * same name and explicitly removing it are the only two operations.
- * [LAW:one-source-of-truth] every `%subscription-changed` the Playground reacts
- * to is filtered by this name, so the demo's own `sessions`/`windows`/`panes`
- * subscriptions never bleed into the Playground result.
- */
-export const PLAYGROUND_SUB = "playground";
-
-/**
  * A Playground format preset: a human label and the tmux format it loads into
  * the input. Fixed set (≤6), not user-editable in v1. Every preset is
  * pane-context-evaluable — a pane target can resolve session/window/pane

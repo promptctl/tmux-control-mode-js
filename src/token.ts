@@ -1,4 +1,4 @@
-// src/window-terminal/engine/token.ts
+// src/token.ts
 //
 // Tokens that name this page's tmux subscriptions. tmux keys `refresh-client
 // -B` subscriptions by name per control client, and through a WebSocket bridge

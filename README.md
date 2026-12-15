@@ -172,6 +172,26 @@ has no name yet, such as one about to call `listSessions`.
 Events in other sessions that tmux does not send to a control client are relayed
 separately (`cross-session-layout-change`).
 
+## Watching a format
+
+Pass your existing connection to either the root or browser export. This example follows the title of pane %3.
+
+~~~ts
+import { watchFormat } from "@promptctl/tmux-control-mode-js/browser";
+
+const title = watchFormat(client, { what: "%3", format: "#{pane_title}" }, (state) => {
+  if (state.status === "value") console.log(state.value);
+  if (state.status === "error") console.error(state.error);
+});
+
+// When the view closes
+await title.dispose();
+~~~
+
+Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The raw report carries tmux IDs and the same byte-preserving value as the subscription-changed event. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
+
+For explicit wire names, subscribeRaw and unsubscribe work as methods or free functions. On a shared bridge the name belongs to each requesting peer once. Matching requests share a registration until the last peer releases it or leaves. A different selector or format conflicts. A bare command connection without subscription methods can only send the raw command. Use the managed watcher for independently disposable consumers on the same connection.
+
 ## A server as MobX observables
 
 `./mobx` models a tmux server as [MobX](https://mobx.js.org) observables, over

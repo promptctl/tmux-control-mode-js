@@ -152,3 +152,5 @@ export {
   type PaneScreen,
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
+
+export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
