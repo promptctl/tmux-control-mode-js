@@ -2,7 +2,9 @@
 // Spawn arguments and client options for a connection that watches a whole
 // tmux server without disturbing it — tmux-server-events-6sp.s3u, 6sp.6fc.
 
-import type { TmuxClientOptions } from "./client.js";
+import { spawnTmux, type SpawnOptions } from "./transport/index.js";
+import { sessionIdOf } from "./protocol/targets.js";
+import { TmuxClient, type TmuxClientOptions } from "./client.js";
 
 //
 // [LAW:one-source-of-truth] The watcher's arguments are defined here only.
@@ -58,9 +60,73 @@ export const watchServerOptions: TmuxClientOptions = {
  * tmux ignores client flags it does not know; confirm them on the running
  * server with `(await getOwnClient(client)).flags`.
  */
-export function watchServerArgs(targetSession?: string): string[] {
-  // [LAW:dataflow-not-control-flow] The target is a list of arguments that is
-  // empty when tmux is to pick; the same argv is assembled either way.
-  const target = targetSession === undefined ? [] : ["-t", `=${targetSession}`];
-  return ["-N", "attach-session", "-E", "-f", WATCH_CLIENT_FLAGS, ...target];
+export function watchServerArgs(targetSession?: string | number): string[] {
+  return [
+    "-N",
+    "attach-session",
+    "-E",
+    "-f",
+    WATCH_CLIENT_FLAGS,
+    ...destination(targetSession),
+  ];
+}
+
+// [LAW:domain-language] A name is exact, a number is a session ID.
+// Omitting the destination delegates the choice to tmux.
+function destination(session?: string | number): string[] {
+  if (session === undefined) return [];
+  if (session === "") throw new RangeError("targetSession must not be empty");
+  return [
+    "-t",
+    typeof session === "string" ? `=${session}` : sessionIdOf(session),
+  ];
+}
+export interface ConnectOptions extends SpawnOptions {
+  /** Exact session name or numeric ID. Omit for tmux's normal choice. */
+  readonly targetSession?: string | number;
+}
+
+// [LAW:single-enforcer] MobX exposes startup as state. Promise callers
+// await it. Both attach with the same process flags and sizing policy.
+export function spawnWatcher({
+  targetSession,
+  ...spawn
+}: ConnectOptions): TmuxClient {
+  return new TmuxClient(
+    spawnTmux(watchServerArgs(targetSession), spawn),
+    watchServerOptions,
+  );
+}
+
+async function ready(client: TmuxClient): Promise<TmuxClient> {
+  // [LAW:no-ambient-temporal-coupling] Ownership passes only on success.
+  try {
+    await client.waitForStartup();
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
+
+/** Attach an interactive control client to an existing server. Close it when done. */
+export async function connect({
+  targetSession,
+  ...spawn
+}: ConnectOptions = {}): Promise<TmuxClient> {
+  return ready(
+    new TmuxClient(
+      spawnTmux(
+        ["-N", "attach-session", "-E", ...destination(targetSession)],
+        spawn,
+      ),
+    ),
+  );
+}
+
+/** Attach a watcher excluded from sizing, with output on demand. */
+export async function connectWatcher(
+  options: ConnectOptions = {},
+): Promise<TmuxClient> {
+  return ready(spawnWatcher(options));
 }

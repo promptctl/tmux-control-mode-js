@@ -160,7 +160,13 @@ export type {
   TmuxVersionCheck,
   PaneProcess,
 } from "./commands/index.js";
-export { watchServerArgs, watchServerOptions } from "./watch-server.js";
+export {
+  connect,
+  connectWatcher,
+  type ConnectOptions,
+  watchServerArgs,
+  watchServerOptions,
+} from "./watch-server.js";
 
 export {
   capturePaneScreen,

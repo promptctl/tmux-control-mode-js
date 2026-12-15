@@ -44,8 +44,8 @@ actually called:
 - `newEmptyWindow(client, { sessionId })` — needs tmux **3.8+** (`new-window -E`; tmux 3.7 rejects the flag as unknown). On older tmux it rejects with `UnsupportedTmuxVersionError` and opens no window.
 - `respawnPane(client, paneId, ...)` — needs tmux **3.8+**. Before 3.8, respawning a pane while a control client is attached (which every connection of this library is) can crash the tmux server, ending every session on it; tmux 3.8 fixed it (issue 5498 in its CHANGES). On older tmux it rejects with `UnsupportedTmuxVersionError` and leaves the pane as it was. A raw `respawn-pane` sent through `execute()` is not gated.
 - Each of the calls above that needs a newer tmux rejects with `UnrecognizedTmuxVersionError` (carrying the raw reply) when the running tmux reports a version that is not a tmux version shape — e.g. OpenBSD base's `openbsd-7.4` — rather than guessing whether the feature is there.
-- `watchServer()` (`./mobx`) — needs tmux **3.4+**, which added the `#{L:}` loop it reads clients through. On older tmux its `connection` closes with `reason: "tmux-version"`, naming both versions, and it sends nothing more. It attaches as `watchServerArgs` does (next item), and a pane's screen counts cells as [a window in the browser](#a-window-in-the-browser) does, so as tmux 3.8 does.
-- `watchServerArgs` — its `no-detach-on-destroy` client flag needs tmux **3.6+**. Older tmux silently ignores it, so the watcher exits when its attached session ends instead of moving to another one; `(await getOwnClient(client)).flags` shows whether the flag took effect.
+- `watchServer()` (`./mobx`) — needs tmux **3.4+**, which added the `#{L:}` loop it reads clients through. On older tmux its `connection` closes with `reason: "tmux-version"`, naming both versions, and it sends nothing more. It attaches as `connectWatcher` does (next item), and a pane's screen counts cells as [a window in the browser](#a-window-in-the-browser) does, so as tmux 3.8 does.
+- `connectWatcher` — its `no-detach-on-destroy` client flag needs tmux **3.6+**. Older tmux silently ignores it, so the watcher exits when its attached session ends instead of moving to another one; `(await getOwnClient(client)).flags` shows whether the flag took effect.
 
 Some notifications are parsed on every tmux but only emitted by a newer one;
 on older tmux the listener simply never fires:
@@ -56,6 +56,23 @@ on older tmux the listener simply never fires:
 
 No known breaking changes through tmux 3.7 (the version `SPEC.md` is derived
 from).
+
+## Connecting
+
+```ts
+import { connect, listSessions } from "@promptctl/tmux-control-mode-js";
+
+const client = await connect();
+try {
+  console.log(await listSessions(client));
+} finally {
+  client.close();
+}
+```
+
+Use `connect()` for interaction or `connectWatcher()` to stay out of window sizing and receive pane output on demand. Both attach to an existing server, leave the session environment alone and resolve after tmux accepts the attach. A failed startup rejects with the diagnostic and closes the client. Close a successful client when finished.
+
+Both accept one optional object. Set `targetSession` to an exact name or numeric session ID, or omit it for tmux's choice. A `socketPath` can be a socket name or path. Use `tmuxPath` or `env` to choose the executable or child environment. For a custom transport, construct `TmuxClient` directly.
 
 ## Opening a window in a session
 
@@ -113,25 +130,17 @@ One connection can follow every session on a server as an extra client that
 creates, resizes and reconfigures nothing:
 
 ```ts
-import {
-  TmuxClient, spawnTmux, watchServerArgs, watchServerOptions, getOwnClient,
-} from "@promptctl/tmux-control-mode-js";
+import { connectWatcher, getOwnClient } from "@promptctl/tmux-control-mode-js";
 
-// watchServerOptions: no pane output unless a sink asks for it, and the
-// client's sizes kept out of window sizing.
-const client = new TmuxClient(
-  spawnTmux(watchServerArgs("main")),
-  watchServerOptions,
-);
-await client.waitForStartup();
+const client = await connectWatcher({ targetSession: "work" });
 const self = await getOwnClient(client);
 ```
 
-`watchServerArgs()` with no session name attaches to the session a bare
+`connectWatcher()` with no session name attaches to the session a bare
 `tmux attach-session` from the same process would land in, for a consumer that
 has no name yet, such as one about to call `listSessions`.
 
-- **Attaches, never creates.** `watchServerArgs` attaches to an existing session,
+- **Attaches, never creates.** `connectWatcher` attaches to an existing session,
   so the watcher adds no session the user can see. It cannot watch a server that
   has no sessions.
 - **Never starts a server.** With none running, tmux exits instead of starting
@@ -143,9 +152,7 @@ has no name yet, such as one about to call `listSessions`.
   only: a `switch-client` the watcher sends later copies them into the session
   it switches to unless it carries `-E` too.
 - **Never resizes.** `ignore-size` keeps the watcher out of window sizing, even if
-  it sets a size of its own. Construct the client with `watchServerOptions`:
-  without its `ignoreSize`, the client's size methods clear the flag to put it
-  into sizing.
+  it sets a size of its own. The watcher keeps that flag even when declaring a size.
 - **Outlives sessions, not the server.** `no-detach-on-destroy` moves the watcher
   to another session when its own one ends (`session-changed`). When the last
   session ends, tmux exits as usual and the watcher gets `exit`.
@@ -262,7 +269,7 @@ autorun(() => {
   reports as none, such as a running pane's `exit`.
 - **Switches at once.** A pane, window or session switch moves `focus` as tmux
   sends it; a size, a flag, a title or a path changes within about a second.
-- **The watcher is a client.** `watchServer` attaches as `watchServerArgs`
+- **The watcher is a client.** `watchServer` attaches as `connectWatcher`
   does ([Watching a whole server](#watching-a-whole-server)). `ownSession` is
   the session it is attached to, and `clients` leaves it out.
 - **Focus.** `focus` is the client on a terminal that tmux flags as focused,

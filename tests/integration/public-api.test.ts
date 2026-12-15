@@ -1,7 +1,8 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import {
   TmuxClient,
-  spawnTmux,
+  connect,
+  connectWatcher,
   selectSession,
   listPanes,
   sendKeys,
@@ -29,14 +30,26 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     beforeEach(async () => {
       socketPath = uniqueSocket("public");
       run("new-session", "-d", "-s", "work", "sleep 60");
-      client = new TmuxClient(
-        spawnTmux(["attach-session", "-t", "work"], { socketPath }),
-      );
-      await client.waitForStartup();
+      client = await connect({ socketPath, targetSession: "work" });
     });
     afterEach(() => {
       client?.close();
       killTmuxServer(socketPath);
+    });
+
+    it("uses an exact destination, never a session prefix, and returns ready", async () => {
+      await expect(
+        connectWatcher({ socketPath, targetSession: "wor" }),
+      ).rejects.toThrow(/session|wor/);
+      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
+      try {
+        expect((await listPanes(watcher))[0].sessionId).toBe(0);
+      } finally {
+        watcher.close();
+      }
+      await expect(
+        connect({ socketPath: uniqueSocket("missing") }),
+      ).rejects.toThrow(/server|connect/);
     });
 
     it("follows a link after rename and renumber, without partially switching on a stale hit", async () => {

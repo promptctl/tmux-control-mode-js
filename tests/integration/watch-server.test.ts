@@ -15,13 +15,12 @@ import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
   uniqueSocket,
   waitForEvent,
-  waitReady,
   withSecondClient,
   tmux,
 } from "../helpers/integration.js";
 import { TmuxClient } from "../../src/client.js";
 import { getOwnClient } from "../../src/commands/index.js";
-import { watchServerArgs, watchServerOptions } from "../../src/watch-server.js";
+import { watchServerArgs, connectWatcher } from "../../src/watch-server.js";
 import {
   NO_DETACH_ON_DESTROY_MIN_VERSION,
   meetsTmuxVersion,
@@ -66,13 +65,11 @@ describe.skipIf(!RUN_INTEGRATION)(
     let watcher: TmuxClient;
 
     const spawnWatcher = (targetSession?: string) =>
-      new TmuxClient(
-        spawnTmux(watchServerArgs(targetSession), {
-          socketPath: socketName,
-          env: WATCHER_ENV,
-        }),
-        watchServerOptions,
-      );
+      connectWatcher({
+        targetSession,
+        socketPath: socketName,
+        env: WATCHER_ENV,
+      });
 
     // The session the server's own client list has `client` attached to.
     const sessionOf = async (client: TmuxClient) => {
@@ -114,8 +111,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           SESSION_AUTH_SOCK,
         ]);
       }
-      watcher = spawnWatcher("a");
-      await waitReady(watcher);
+      watcher = await spawnWatcher("a");
     });
 
     afterEach(() => {
@@ -148,9 +144,8 @@ describe.skipIf(!RUN_INTEGRATION)(
     });
 
     it("attaches without a target to the session with no client, passing over the one a watcher holds, and leaves its environment as it was", async () => {
-      const untargeted = spawnWatcher();
+      const untargeted = await spawnWatcher();
       try {
-        await waitReady(untargeted);
         expect(await sessionOf(untargeted)).toBe("b");
         expect(sessionAuthSocks(["b"])).toEqual([UNTOUCHED]);
       } finally {
