@@ -1030,6 +1030,32 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.onTransportClose();
   });
 
+  it("keeps synchronous resumed output behind the pause while applying a listing", async () => {
+    const router = newRouter({ idlePaneSuppression: true });
+    const session = trace(router, sessionScope(1));
+    const { run, replies } = controlledRun();
+    let resume = false;
+    router.onTransportReady((cmd) => {
+      if (!cmd.startsWith("refresh-client")) return run(cmd);
+      if (resume && cmd.includes("%5:continue")) {
+        router.handleNotification({ type: "continue", paneId: 5 });
+        write(router, 5, "POST\n");
+      }
+      return Promise.resolve(makeOkResponse());
+    });
+    const rows = makeOkResponse(["%5 @2 $1"]);
+    replies[0].resolve(rows);
+    await settle();
+    write(router, 5, "ORIG");
+    router.handleNotification({ type: "window-add", windowId: 2 });
+    write(router, 5, "PRE");
+    router.handleNotification({ type: "pause", paneId: 5 });
+    resume = true;
+    replies[1].resolve(rows);
+    await settle();
+    expect(session.events).toEqual(["5:ORIG", "5:PRE", "gap 5", "5:POST\n"]);
+  });
+
   it("starts idle suppression afresh and sends nothing to the retired runner", async () => {
     const router = newRouter({ idlePaneSuppression: true });
     const first = controlledRun();

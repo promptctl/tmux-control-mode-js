@@ -441,7 +441,7 @@ export class TopologyRouter {
       // [LAW:effects-at-boundaries] Only explicit cancellation silences
       // user callbacks. Close still owes the reader its gap before end.
       cancel: () => {
-        reset = resetBeforeFlush(sink.end) ?? (() => undefined);
+        reset = resetBeforeFlush(sink) ?? (() => undefined);
       },
       end: () => {
         writeTo = () => undefined;
@@ -479,7 +479,13 @@ export class TopologyRouter {
 
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
-    const meta = this.topology.get(payload.paneId);
+    // [LAW:no-ambient-temporal-coupling] A listing can resume an idle
+    // pane synchronously before its pending bytes have replayed. A reader
+    // with pending output stays in replay order until the queue drains.
+    const pending =
+      this.connection.phase === "live" &&
+      this.connection.hold.last.has(payload.paneId);
+    const meta = pending ? undefined : this.topology.get(payload.paneId);
     this.sinks.dispatch(payload, meta);
     // A pane topology does not know yet matched no window/session scope. Hold
     // the chunk for replay instead of losing it: output provoked from another

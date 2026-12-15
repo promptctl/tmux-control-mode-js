@@ -38,6 +38,7 @@ describe("createTextStreamSink", () => {
     const stop = router.attachBytesSink(
       {
         ...sink,
+        end: () => sink.end(),
         gap() {
           text.push("cancelled");
         },

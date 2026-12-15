@@ -1,16 +1,15 @@
 import type { BytesSink } from "../pane-output.js";
 
-// [LAW:effects-at-boundaries] Cancellation stops user callbacks. A decoder
-// still needs its private reset before end flushes the tail. Keep it with
-// the finalizer so a forwarding sink can copy or decorate the public gap.
+// [LAW:effects-at-boundaries] An explicit stop cancels user callbacks but
+// the decoder must still discard an interrupted tail before end. Keep the
+// reset on the sink itself so decorating gap or end leaves cleanup intact.
 const reset = Symbol("reset before flush");
-type Finalizer = BytesSink["end"] & { [reset]?: BytesSink["gap"] };
+type Decoder = BytesSink & { [reset]?: BytesSink["gap"] };
 
-export function decoderSink(sink: Required<BytesSink>): BytesSink {
-  Object.assign(sink.end, { [reset]: sink.gap });
-  return sink;
+export function decoderSink(sink: Required<BytesSink>): Decoder {
+  return { ...sink, [reset]: sink.gap };
 }
 
-export function resetBeforeFlush(end: Finalizer): BytesSink["gap"] {
-  return end[reset];
+export function resetBeforeFlush(sink: Decoder): BytesSink["gap"] {
+  return sink[reset];
 }
