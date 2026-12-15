@@ -835,6 +835,33 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(active).toEqual(["BEFORE", "POST"]);
   });
 
+  it.each([false, true])(
+    "a sibling disposing readers during a gap cancels callbacks without flushing the prefix (surviving reader: %s)",
+    (survives) => {
+      const router = newRouter();
+      const stopped: string[] = [];
+      const active: string[] = [];
+      router.attachBytesSink({
+        write() {},
+        gap() {
+          stop();
+          custom.stop();
+        },
+        end() {},
+      });
+      const custom = trace(router);
+      const stop = attachLineSink(router, ({ line }) => stopped.push(line));
+      if (survives) attachLineSink(router, ({ line }) => active.push(line));
+      write(router, 5, "PRE");
+      router.handleNotification({ type: "pause", paneId: 5 });
+      router.handleNotification({ type: "continue", paneId: 5 });
+      write(router, 5, "POST\n");
+      expect(custom.events).toEqual(["5:PRE", "end"]);
+      expect(stopped).toEqual([]);
+      expect(active).toEqual(survives ? ["POST"] : []);
+    },
+  );
+
   it.each(["explicit loss", "direct replacement"])(
     "isolates live and replayed line readers on %s",
     async (transition) => {

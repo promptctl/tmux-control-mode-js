@@ -27,6 +27,7 @@
 //   only. The shared `TextDecoder` instance is unreachable from the value the
 //   consumer holds, so a downstream cannot misdecode by reaching through.
 
+import { DecoderSink } from "./sinks/decoder.js";
 import {
   serverScope,
   type AttachOptions,
@@ -180,7 +181,7 @@ export function attachLineSink(
   const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
-  const byteSink: BytesSink = {
+  const byteSink = new DecoderSink({
     write(msg: ChunkPayload): void {
       let panes = registry.get(key);
       if (panes === undefined) {
@@ -208,10 +209,7 @@ export function attachLineSink(
         state.lines = parts.map(stripTrailingCR);
       }
 
-      // Record this consumer as admitting this pane on first sight. The set
-      // grows as broader-scope consumers receive their first chunk for new
-      // panes; topology changes can never shrink it implicitly — only an
-      // explicit disposer removes a consumer.
+      // Each consumer shares this prefix until its own gap or disposal.
       state.admittingConsumers.add(consumer);
 
       for (const line of state.lines) {
@@ -258,7 +256,7 @@ export function attachLineSink(
       }
       if (panes.size === 0) registry.delete(key);
     },
-  };
+  });
 
   return client.attachBytesSink(byteSink, options);
 }

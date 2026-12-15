@@ -33,6 +33,7 @@ import {
   type ChunkPayload,
   type PaneListEntry,
 } from "./pane-output.js";
+import { afterDetach } from "./sinks/decoder.js";
 import { IdlePaneSuppressor } from "./idle-pane-suppressor.js";
 import type { DeliveryQueue, Outcome } from "./delivery-queue.js";
 import { TmuxCommandError, TmuxReplyFormatError } from "./errors.js";
@@ -129,9 +130,6 @@ function topologyError(query: string, value: unknown): Error {
   }
   return new Error(`topology ${query} failed: ${detail}`, { cause: value });
 }
-
-// Where a detached sink's still-queued writes go: nowhere.
-const DETACHED: BytesSink = { write: () => undefined, end: () => undefined };
 
 // tmux's %error answer to `list-panes -t @W` / `-t %P` for a window or pane
 // that no longer exists. (`display-message -p -t %P` cannot say this: for a
@@ -432,12 +430,11 @@ export class TopologyRouter {
       write: (chunk) => this.delivery.post(write, chunk),
       gap: (paneId) => this.delivery.post(gap, paneId),
       end: () => {
-        target = DETACHED;
+        target = afterDetach(sink);
         const pending = this.deferred.get(posted);
         if (pending) {
           this.deferred.delete(posted);
-          for (const id of pending)
-            this.delivery.post((paneId) => sink.gap?.(paneId), id);
+          for (const id of pending) this.delivery.post(gap, id);
         }
         this.delivery.post(end, undefined);
       },

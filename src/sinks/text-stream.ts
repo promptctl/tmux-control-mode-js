@@ -17,6 +17,7 @@
 //   `TextDecoder` instance is unreachable from the value the consumer
 //   holds.
 
+import { DecoderSink } from "./decoder.js";
 import type { BytesSink } from "../pane-output.js";
 
 /**
@@ -50,7 +51,7 @@ export function createTextStreamSink(
   handler: (text: string) => void,
 ): BytesSink {
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  return {
+  return new DecoderSink({
     write(msg): void {
       handler(decoder.decode(msg.data, { stream: true }));
     },
@@ -62,5 +63,5 @@ export function createTextStreamSink(
     end(): void {
       handler(decoder.decode());
     },
-  };
+  });
 }
