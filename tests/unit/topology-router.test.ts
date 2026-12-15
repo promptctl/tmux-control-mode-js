@@ -757,6 +757,117 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.dispatchBytes(makeChunk(paneId, new TextEncoder().encode(text)));
   }
 
+  it.each(["arrival", "bootstrap"])(
+    "keeps a synchronous pause during locate at %s",
+    async (when) => {
+      const router = newRouter();
+      const session = trace(router, sessionScope(1));
+      router.onTransportReady(async (cmd) => {
+        if (!cmd.includes(" -t %5 ")) return makeOkResponse();
+        router.handleNotification({ type: "pause", paneId: 5 });
+        router.handleNotification({ type: "continue", paneId: 5 });
+        return makeOkResponse(["%5 @2 $1"]);
+      });
+      if (when === "arrival") await settle();
+      write(router, 5, "PRE");
+      await settle();
+      write(router, 5, "POST\n");
+      expect(session.events).toEqual(["5:PRE", "gap 5", "5:POST\n"]);
+    },
+  );
+
+  it.each(["pause", "overflow"])(
+    "a queued gap cannot consume a more recent %s",
+    async (loss) => {
+      const delivery = new DeliveryQueue();
+      const router = new TopologyRouter(delivery, () => {});
+      const { run, replies } = controlledRun();
+      const lines: string[] = [];
+      const stop = attachLineSink(router, ({ line }) => lines.push(line), {
+        scope: sessionScope(1),
+      });
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      write(router, 5, "OLD");
+      delivery.step(() => {
+        router.handleNotification({ type: "pause", paneId: 5 });
+        router.handleNotification({ type: "continue", paneId: 5 });
+        write(router, 5, "NEW");
+        router.handleNotification({ type: "window-add", windowId: 2 });
+        write(router, 5, "HELD");
+        if (loss === "pause")
+          router.handleNotification({ type: "pause", paneId: 5 });
+        else
+          router.dispatchBytes(makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT)));
+      });
+      stop();
+      expect(lines).toEqual([]);
+    },
+  );
+
+  it.each(["loss", "close"])(
+    "abandons only interrupted panes on transport %s",
+    async (reason) => {
+      const router = newRouter();
+      const { run, replies } = controlledRun();
+      const lines: string[] = [];
+      const session = trace(router, sessionScope(1));
+      const stop = attachLineSink(router, ({ line }) => lines.push(line), {
+        scope: sessionScope(1),
+      });
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%5 @2 $1", "%6 @3 $1"]));
+      await settle();
+      write(router, 5, "PRE");
+      write(router, 6, "KEPT");
+      router.handleNotification({ type: "window-add", windowId: 2 });
+      write(router, 5, "HELD");
+      if (reason === "loss") router.onTransportLost(run);
+      else router.onTransportClose();
+      stop();
+      session.stop();
+      expect(lines).toEqual(["KEPT"]);
+      expect(session.events).toEqual(["5:PRE", "6:KEPT", "gap 5", "end"]);
+    },
+  );
+
+  it("keeps an uninterrupted prefix when an empty write cannot be placed", async () => {
+    const router = newRouter();
+    const { run, replies, locates } = controlledRun();
+    const lines: string[] = [];
+    const stop = attachLineSink(router, ({ line }) => lines.push(line), {
+      scope: sessionScope(1),
+    });
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    write(router, 5, "PRE");
+    router.handleNotification({ type: "window-add", windowId: 2 });
+    write(router, 5, "");
+    replies[1].resolve(makeOkResponse());
+    await settle();
+    for (const query of locates) query.resolve(makeOkResponse());
+    await settle();
+    stop();
+    expect(lines).toEqual(["PRE"]);
+  });
+
+  it("limits the interruption to scoped readers present for the preceding bytes", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const session = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    write(router, 5, "PRE");
+    const late = trace(router, sessionScope(1));
+    router.handleNotification({ type: "window-add", windowId: 2 });
+    router.handleNotification({ type: "pause", paneId: 5 });
+    expect(session.events).toEqual(["5:PRE", "gap 5"]);
+    expect(late.events).toEqual([]);
+  });
+
   it("orders a pause after held output for each scope, before the resumed bytes", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();

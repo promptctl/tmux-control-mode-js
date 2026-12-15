@@ -33,7 +33,7 @@ import {
   type ChunkPayload,
   type PaneListEntry,
 } from "./pane-output.js";
-import { afterDetach } from "./sinks/decoder.js";
+import { resetBeforeFlush } from "./sinks/decoder.js";
 import { IdlePaneSuppressor } from "./idle-pane-suppressor.js";
 import type { DeliveryQueue, Outcome } from "./delivery-queue.js";
 import { TmuxCommandError, TmuxReplyFormatError } from "./errors.js";
@@ -67,6 +67,8 @@ interface HeldEvent {
 }
 interface Hold {
   events: HeldEvent[];
+  // [LAW:one-source-of-truth] Index the final retained event per pane for
+  // coalescing breaks without scanning the replay queue on each refusal.
   readonly last: Map<number, HeldEvent>;
   bytes: number;
   refusedBytes: number;
@@ -330,6 +332,7 @@ export class TopologyRouter {
     // [LAW:single-enforcer] The same identity rule as every query path: late
     //   evidence about an earlier connection says nothing about the current one.
     if (this.connection.phase !== "live" || this.connection.run !== run) return;
+    this.abandon(this.connection.hold);
     this.connection = {
       phase: "lost",
       attachedBy: this.sinks.attachSeq(),
@@ -362,6 +365,7 @@ export class TopologyRouter {
   }
 
   private readonly close = (): void => {
+    if (this.connection.phase === "live") this.abandon(this.connection.hold);
     this.connection = NO_CONNECTION;
     this.epoch.supersedeAll();
     // [LAW:no-ambient-temporal-coupling] There is no connection now, so the
@@ -385,7 +389,8 @@ export class TopologyRouter {
   attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
     return this.delivery.step(() => {
       const scope = options?.scope ?? serverScope;
-      const dispose = this.sinks.attach(this.posting(sink), scope);
+      const posted = this.posting(sink);
+      const dispose = this.sinks.attach(posted, scope);
       // [LAW:dataflow-not-control-flow] Bootstrap trigger is driven by the data
       //   of the scope value and the connection's phase — not by a flag.
       if (
@@ -400,6 +405,7 @@ export class TopologyRouter {
       this.interest?.recompute();
       return () =>
         this.delivery.step(() => {
+          posted.cancel();
           dispose();
           this.interest?.recompute();
         });
@@ -417,20 +423,28 @@ export class TopologyRouter {
   // [LAW:dataflow-not-control-flow] Ending swaps the sink the queued writes
   //   go to, so none reaches the consumer once its disposer or the
   //   connection's close has run; its end follows, exactly once.
-  private posting(sink: BytesSink): BytesSink {
-    let target = sink;
-    const write = (chunk: ChunkPayload): void => target.write(chunk);
-    const gap = (paneId?: number): void => {
-      if (paneId === undefined) this.deferred.delete(posted);
-      else this.deferred.get(posted)?.delete(paneId);
-      target.gap?.(paneId);
-    };
+  private posting(sink: BytesSink) {
+    let writeTo = (chunk: ChunkPayload): void => sink.write(chunk);
+    let reset = (paneId?: number): void => sink.gap?.(paneId);
+    const write = (chunk: ChunkPayload): void => writeTo(chunk);
+    const gap = (paneId?: number): void => reset(paneId);
     const end = (): void => sink.end();
-    const posted: BytesSink = {
+    const posted: BytesSink & { cancel(): void } = {
       write: (chunk) => this.delivery.post(write, chunk),
-      gap: (paneId) => this.delivery.post(gap, paneId),
+      gap: (paneId) => {
+        // [LAW:no-ambient-temporal-coupling] Retire this interruption at
+        // commit. By callback time a newer pause can already be pending.
+        if (paneId === undefined) this.deferred.delete(posted);
+        else this.deferred.get(posted)?.delete(paneId);
+        this.delivery.post(gap, paneId);
+      },
+      // [LAW:effects-at-boundaries] Only explicit cancellation silences
+      // user callbacks. Close still owes the reader its gap before end.
+      cancel: () => {
+        reset = resetBeforeFlush(sink.end) ?? (() => undefined);
+      },
       end: () => {
-        target = afterDetach(sink);
+        writeTo = () => undefined;
         const pending = this.deferred.get(posted);
         if (pending) {
           this.deferred.delete(posted);
@@ -472,15 +486,17 @@ export class TopologyRouter {
     // tmux client is not ordered with our command stream, so it can land
     // before the attach-triggered bootstrap does, and a new pane's can land
     // before its %window-add or %layout-change refresh is asked.
-    if (meta === undefined) {
-      this.locate(payload.paneId);
-      const conn = this.connection;
-      if (conn.phase === "live" && this.sinks.hasTopologyDependentSinks()) {
-        // A pane's one locate may already have run on this connection.
-        if (conn.inFlight.size > 0) this.hold(conn.hold, payload);
-        else this.sinks.scopedGap(payload.paneId);
-      }
+    if (meta !== undefined) return;
+    const conn = this.queryConnection();
+    if (!conn) return;
+    // [LAW:no-ambient-temporal-coupling] Asking can synchronously deliver
+    // more output, a pause, or a refusal. Commit the triggering bytes first.
+    if (payload.data.byteLength && this.sinks.hasTopologyDependentSinks()) {
+      if (conn.inFlight.size || !conn.located.has(payload.paneId))
+        this.hold(conn.hold, payload);
+      else this.sinks.scopedGap(payload.paneId);
     }
+    this.locate(payload.paneId);
   };
 
   // [LAW:no-silent-failure] A query can stall (tmux's command queue is serial:
@@ -499,7 +515,7 @@ export class TopologyRouter {
     // chunk outlives the step, so it is copied.
     const held = {
       paneId: payload.paneId,
-      data: payload.data.slice(),
+      data: new Uint8Array(payload.data),
       attachedBy: this.sinks.attachSeq(),
     };
     hold.events.push(held);
@@ -534,10 +550,7 @@ export class TopologyRouter {
   // any chunk dispatched after it.
   // [LAW:dataflow-not-control-flow] Called unconditionally on every settle;
   //   an empty hold makes it a no-op.
-  private releaseHeld(): void {
-    const conn = this.connection;
-    // Output held on an earlier connection went with it.
-    if (conn.phase !== "live") return;
+  private releaseHeld(conn: LiveConnection): void {
     const { hold } = conn;
     if (hold.refusedBytes > 0) {
       this.reportError(
@@ -564,18 +577,26 @@ export class TopologyRouter {
           attachedBy,
         });
     }
-    // Every unplaced pane is considered before deciding any chunk's fate.
-    for (const paneId of hold.last.keys()) this.locate(paneId);
-    if (conn.inFlight.size === 0) {
-      // [LAW:single-enforcer] A failed query can still be followed by
-      // successful replay. Only abandoning bytes proves a break.
-      for (const { paneId, attachedBy } of hold.last.values())
-        this.sinks.scopedGap(paneId, attachedBy);
-      hold.last.clear();
-      unplaced.length = 0;
-    }
+    // [LAW:no-ambient-temporal-coupling] Publish retained events before a
+    // synchronous locate can append to them or settle another query.
     hold.events = unplaced;
     hold.bytes = unplaced.reduce((n, h) => n + (h.data?.byteLength ?? 0), 0);
+    // [LAW:dataflow-not-control-flow] Give each remaining pane its lookup before abandoning the hold.
+    for (const paneId of hold.last.keys()) {
+      if (this.connection !== conn || conn.inFlight.size) return;
+      this.locate(paneId);
+    }
+    if (this.connection === conn && !conn.inFlight.size) this.abandon(hold);
+  }
+
+  // [LAW:single-enforcer] Exhausted lookups and a retiring transport
+  // both abandon unplaced bytes. Leave every continuous pane alone.
+  private abandon(hold: Hold): void {
+    for (const { paneId, attachedBy } of hold.last.values())
+      this.sinks.scopedGap(paneId, attachedBy);
+    hold.last.clear();
+    hold.events.length = 0;
+    hold.bytes = 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -599,8 +620,8 @@ export class TopologyRouter {
   private readonly routeNotification = (msg: TmuxMessage): void => {
     switch (msg.type) {
       case "pause":
-        // %continue resumes at the current position. The break belongs
-        // here even if the reader detaches before that notification.
+        // [LAW:no-ambient-temporal-coupling] Waiting for continue would
+        // flush an interrupted prefix if the reader detaches first.
         this.sinks.directGap(msg.paneId);
         this.interruptScoped(msg.paneId);
         break;
@@ -683,7 +704,7 @@ export class TopologyRouter {
           settle(reply);
         } finally {
           if (conn.inFlight.delete(query) && this.connection === conn)
-            this.releaseHeld();
+            this.releaseHeld(conn);
         }
       },
     );

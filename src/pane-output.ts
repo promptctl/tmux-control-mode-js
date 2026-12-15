@@ -350,6 +350,20 @@ interface Attachment {
 // Internal per-scope bucket of attachments, in attach order.
 type Bucket = Set<Attachment>;
 
+// [LAW:one-source-of-truth] A live bucket also includes readers that
+// joined after this pane's last write. Only earlier readers can lose it.
+interface Recipients {
+  readonly bucket: Bucket;
+  by: number;
+}
+
+function* readers({ bucket, by }: Recipients): Iterable<BytesSink> {
+  for (const { sink, seq } of bucket) {
+    if (seq > by) break;
+    yield sink;
+  }
+}
+
 /**
  * Which attachments a dispatch may write to.
  *
@@ -399,8 +413,8 @@ export class SinkRegistry {
   // [LAW:one-source-of-truth] A move only interrupts a reader if bytes
   // actually went elsewhere. Remember the last recipients, not a copy of
   // the topology, which may change several times between two chunks.
-  private readonly lastWindow = new Map<number, Bucket>();
-  private readonly lastSession = new Map<number, Bucket>();
+  private readonly lastWindow = new Map<number, Recipients>();
+  private readonly lastSession = new Map<number, Recipients>();
 
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
@@ -529,16 +543,21 @@ export class SinkRegistry {
   }
 
   private trackReaders(
-    last: Map<number, Bucket>,
+    last: Map<number, Recipients>,
     paneId: number,
     current: Bucket | undefined,
     by: number,
   ): void {
     const previous = last.get(paneId);
-    if (previous === current) return;
-    if (current) last.set(paneId, current);
+    const cutoff = Math.min(by, this.lastSeq);
+    if (previous && previous.bucket === current) {
+      previous.by = cutoff;
+      return;
+    }
+    if (current) last.set(paneId, { bucket: current, by: cutoff });
     else last.delete(paneId);
-    this.notifyGap(previous, paneId, by);
+    if (previous)
+      this.notifyGap(previous.bucket, paneId, Math.min(previous.by, by));
   }
 
   private notifyGap(
@@ -547,10 +566,7 @@ export class SinkRegistry {
     by: number,
   ): void {
     if (!bucket) return;
-    for (const { sink, seq } of bucket) {
-      if (seq > by) break;
-      sink.gap?.(paneId);
-    }
+    for (const sink of readers({ bucket, by })) sink.gap?.(paneId);
   }
 
   /** Pane and server readers always receive output immediately. */
@@ -563,12 +579,12 @@ export class SinkRegistry {
   /** Readers with an earlier prefix may end before a held gap replays. */
   *scopedReaders(paneId: number, by: number): Iterable<BytesSink> {
     for (const last of [this.lastWindow, this.lastSession]) {
-      const bucket = last.get(paneId);
-      if (!bucket) continue;
-      for (const { sink, seq } of bucket) {
-        if (seq > by) break;
-        yield sink;
-      }
+      const previous = last.get(paneId);
+      if (previous)
+        yield* readers({
+          bucket: previous.bucket,
+          by: Math.min(previous.by, by),
+        });
     }
   }
 

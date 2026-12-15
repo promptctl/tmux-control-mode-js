@@ -27,7 +27,7 @@
 //   only. The shared `TextDecoder` instance is unreachable from the value the
 //   consumer holds, so a downstream cannot misdecode by reaching through.
 
-import { DecoderSink } from "./sinks/decoder.js";
+import { decoderSink } from "./sinks/decoder.js";
 import {
   serverScope,
   type AttachOptions,
@@ -181,7 +181,7 @@ export function attachLineSink(
   const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
-  const byteSink = new DecoderSink({
+  const byteSink = decoderSink({
     write(msg: ChunkPayload): void {
       let panes = registry.get(key);
       if (panes === undefined) {

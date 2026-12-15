@@ -1,25 +1,16 @@
-// src/sinks/decoder.ts
 import type { BytesSink } from "../pane-output.js";
 
-// [LAW:effects-at-boundaries] A decoder's gap resets only private state.
-// When another callback disposes a reader during a delivery, queued user
-// callbacks must stop, but its end still needs that reset before flushing.
-export class DecoderSink implements BytesSink {
-  readonly write: BytesSink["write"];
-  readonly gap: Required<BytesSink>["gap"];
-  readonly end: BytesSink["end"];
+// [LAW:effects-at-boundaries] Cancellation stops user callbacks. A decoder
+// still needs its private reset before end flushes the tail. Keep it with
+// the finalizer so a forwarding sink can copy or decorate the public gap.
+const reset = Symbol("reset before flush");
+type Finalizer = BytesSink["end"] & { [reset]?: BytesSink["gap"] };
 
-  constructor({ write, gap, end }: Required<BytesSink>) {
-    this.write = write;
-    this.gap = gap;
-    this.end = end;
-  }
+export function decoderSink(sink: Required<BytesSink>): BytesSink {
+  Object.assign(sink.end, { [reset]: sink.gap });
+  return sink;
 }
 
-const detached: BytesSink = { write: () => undefined, end: () => undefined };
-
-export function afterDetach(sink: BytesSink): BytesSink {
-  return sink instanceof DecoderSink
-    ? { ...detached, gap: sink.gap }
-    : detached;
+export function resetBeforeFlush(end: Finalizer): BytesSink["gap"] {
+  return end[reset];
 }

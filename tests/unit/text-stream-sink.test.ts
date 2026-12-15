@@ -21,6 +21,34 @@ function msg(data: Uint8Array, paneId = 0): PaneOutputMessage {
 }
 
 describe("createTextStreamSink", () => {
+  it("resets a forwarded decoder before final flush without calling cancelled listeners", () => {
+    const router = new TopologyRouter(new DeliveryQueue(), () => {});
+    const text: string[] = [];
+    router.attachBytesSink(
+      {
+        write() {},
+        gap() {
+          stop();
+        },
+        end() {},
+      },
+      { scope: paneScope(0) },
+    );
+    const sink = createTextStreamSink((chunk) => text.push(chunk));
+    const stop = router.attachBytesSink(
+      {
+        ...sink,
+        gap() {
+          text.push("cancelled");
+        },
+      },
+      { scope: paneScope(0) },
+    );
+    router.dispatchBytes(msg(new Uint8Array([0xc3])));
+    router.handleNotification({ type: "pause", paneId: 0 });
+    expect(text).toEqual(["", ""]);
+  });
+
   it("decodes a multi-byte UTF-8 sequence split across chunks", () => {
     // 'é' is U+00E9 → UTF-8 [0xC3, 0xA9]. A non-streaming decoder per
     // chunk emits '�' for each half; the streaming decoder carries
