@@ -7,10 +7,21 @@
 // The transport layer (TmuxClient.execute) adds the newline.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
-import { paneIdOf, windowIdOf, sessionIdOf, paneTarget } from "./targets.js";
+import {
+  isResourceId,
+  paneIdOf,
+  windowIdOf,
+  sessionIdOf,
+  paneTarget,
+} from "./targets.js";
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
-import type { PaneAction } from "./types.js";
+import {
+  PaneAction,
+  type PauseMessage,
+  type ContinueMessage,
+} from "./types.js";
+import { parseUint } from "./uint.js";
 
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
 export interface SplitOptions {
@@ -167,6 +178,23 @@ export function refreshClientPaneAction(
   // [LAW:single-enforcer] tmux's command parser splits unquoted arguments on
   // ':' and rejects `%N:action`. Quote the entire pane:action token.
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
+}
+
+// [LAW:parse-dont-validate] Older tmux writes a flow notification inside
+// the action's reply. The same text in a capture or display is ordinary data.
+// Match both the pane and the action against the exact command we sent.
+export function paneActionReply(
+  command: string,
+  output: readonly string[],
+): PauseMessage | ContinueMessage | undefined {
+  if (output.length !== 1) return;
+  const match = /^%(pause|continue) %(.+)$/.exec(output[0]);
+  if (!match) return;
+  const paneId = parseUint(match[2]);
+  if (paneId === undefined || !isResourceId(paneId)) return;
+  const type = match[1] === "pause" ? PaneAction.Pause : PaneAction.Continue;
+  if (command === refreshClientPaneAction(paneId, type))
+    return { type, paneId };
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.

@@ -10,6 +10,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { setPaneAction, PaneAction } from "../../src/commands/index.js";
+import { attachLineSink } from "../../src/line-sink.js";
 import { TmuxClient } from "../../src/client.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
@@ -70,6 +72,29 @@ function createFakeTransport(): FakeTransport {
     },
   };
 }
+
+it("recognizes inline flow events only for the matching pane action", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  client.on("pause", ({ paneId }) => seen.push("pause " + paneId));
+  client.on("continue", ({ paneId }) => seen.push("continue " + paneId));
+  const stop = attachLineSink(client, ({ line }) => seen.push(line));
+  t.feed("%output %0 PRE\n");
+  const display = client.execute("display-message -p '%pause %0'");
+  t.feed(replyTo(lastSent(t), ["%pause %0"]) + "%output %0 FIX\\012\n");
+  expect((await display).output).toEqual(["%pause %0"]);
+  t.feed("%output %0 LOST\n");
+  const pause = setPaneAction(client, 0, PaneAction.Pause);
+  t.feed(replyTo(lastSent(t), ["%pause %0"]));
+  expect((await pause).output).toEqual(["%pause %0"]);
+  const resume = setPaneAction(client, 0, PaneAction.Continue);
+  t.feed(replyTo(lastSent(t), ["%continue %0"]) + "%output %0 POST\\012\n");
+  await resume;
+  stop();
+  expect(seen).toEqual(["PREFIX", "pause 0", "continue 0", "POST"]);
+});
 
 describe("TmuxClient.waitForStartup", () => {
   it("accepts a successful reply before or after the wait and releases the abort listener", async () => {
