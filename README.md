@@ -573,16 +573,19 @@ window.addEventListener("pagehide", stop, { once: true });
 ```
 
 Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
-If the connection changes between them, the reader drops the incomplete
-prefix and emits `"llo"`. For streaming UTF-8 without line splitting,
-attach one `createTextStreamSink(handler)` per `paneScope(id)`. It also
-discards any unfinished UTF-8 character on reconnect.
+If tmux pauses the pane or the connection changes between chunks, the
+reader drops the incomplete prefix and emits `"llo"`. This suffix may
+begin mid-line. Output printed during a pause is lost. For streaming
+UTF-8 without line splitting, attach one `createTextStreamSink(handler)`
+per `paneScope(id)`. It discards unfinished characters at the same breaks.
 
-A custom byte sink can implement `gap(paneId?)` to reset its parser.
-A pane ID means that pane produced output outside the subscribed scope.
-An omitted ID means the whole connection was replaced. A permanent close
-or disposal calls `end()` once. The last line reader in a scope flushes
-its trailing text on disposal.
+A custom byte sink can implement `gap(paneId?)` to reset its parser in
+write order, even when a pane listing delays delivery. With a pane ID,
+discard partial state for that pane alone. This happens on a tmux pause
+or when the pane prints outside the subscribed scope. An omitted ID means
+the whole connection was replaced. A permanent close or disposal calls
+`end()` once. The last line reader in a scope flushes only uninterrupted
+trailing text on disposal.
 
 ## Idle pane suppression (opt-in)
 

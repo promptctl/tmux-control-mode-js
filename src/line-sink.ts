@@ -159,7 +159,7 @@ function stripTrailingCR(s: string): string {
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
- * A reconnect discards partial lines and unfinished UTF-8 characters.
+ * A gap discards partial lines and unfinished UTF-8 characters for the affected panes.
  * Returns an idempotent disposer. On dispose, any partial line still in the
  * per-pane buffer is flushed through `onLine` exactly when this is the last
  * line consumer in this scope admitting that pane.
@@ -223,7 +223,17 @@ export function attachLineSink(
       // [LAW:one-source-of-truth] A scope can miss one pane's output
       // while its other panes remain continuous.
       if (paneId === undefined) registry.delete(key);
-      else registry.get(key)?.delete(paneId);
+      else {
+        // A departing reader can reach its gap before its peers replay
+        // the intervening bytes. Keep their shared prefix until they do.
+        const panes = registry.get(key);
+        const state = panes?.get(paneId);
+        if (
+          state?.admittingConsumers.delete(consumer) &&
+          state.admittingConsumers.size === 0
+        )
+          panes?.delete(paneId);
+      }
     },
 
     end(): void {

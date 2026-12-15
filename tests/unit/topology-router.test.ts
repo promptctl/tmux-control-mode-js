@@ -10,7 +10,11 @@ import { attachLineSink } from "../../src/line-sink.js";
 import { DeliveryQueue } from "../../src/delivery-queue.js";
 import { HELD_BYTES_LIMIT, TopologyRouter } from "../../src/topology-router.js";
 import type { TopologyRouterOptions } from "../../src/topology-router.js";
-import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
+import type {
+  BytesSink,
+  ChunkPayload,
+  PaneScope,
+} from "../../src/pane-output.js";
 import { windowScope, sessionScope, paneScope } from "../../src/pane-output.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import { TmuxCommandError } from "../../src/errors.js";
@@ -735,6 +739,101 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
   const settle = () => new Promise<void>((r) => setTimeout(r, 0));
   const paneIdsOf = (s: ReturnType<typeof makeSink>) =>
     s.chunks.map((c) => c.paneId);
+
+  function trace(router: TopologyRouter, scope?: PaneScope) {
+    const events: string[] = [];
+    const stop = router.attachBytesSink(
+      {
+        write: ({ paneId, data }) =>
+          events.push(paneId + ":" + new TextDecoder().decode(data)),
+        gap: (id) => events.push("gap " + id),
+        end: () => events.push("end"),
+      },
+      { scope },
+    );
+    return { events, stop };
+  }
+  function write(router: TopologyRouter, paneId: number, text: string) {
+    router.dispatchBytes(makeChunk(paneId, new TextEncoder().encode(text)));
+  }
+
+  it("orders a pause after held output for each scope, before the resumed bytes", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const pane = trace(router, paneScope(5));
+    const server = trace(router);
+    const session = trace(router, sessionScope(1));
+    const window = trace(router, windowScope(2));
+    const disposed = trace(router, windowScope(2));
+    const lines: string[] = [];
+    attachLineSink(router, ({ line }) => lines.push(line), {
+      scope: sessionScope(1),
+    });
+    router.onTransportReady(run);
+    write(router, 5, "PRE");
+    router.handleNotification({ type: "pause", paneId: 5 });
+    disposed.stop();
+    expect(pane.events).toEqual(["5:PRE", "gap 5"]);
+    router.handleNotification({ type: "continue", paneId: 5 });
+    write(router, 5, "POST\n");
+    const sequence = ["5:PRE", "gap 5", "5:POST\n"];
+    expect(pane.events).toEqual(sequence);
+    expect(server.events).toEqual(sequence);
+    expect(session.events).toEqual([]);
+    expect(window.events).toEqual([]);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(session.events).toEqual(sequence);
+    expect(window.events).toEqual(sequence);
+    expect(disposed.events).toEqual(["end"]);
+    expect(lines).toEqual(["POST"]);
+  });
+
+  it("discards a paused prefix even when disposed before continue", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const lines: string[] = [];
+    const stop = attachLineSink(router, ({ line }) => lines.push(line), {
+      scope: sessionScope(1),
+    });
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
+    await settle();
+    write(router, 5, "PRE");
+    write(router, 6, "other");
+    router.handleNotification({ type: "pause", paneId: 5 });
+    stop();
+    expect(lines).toEqual(["other"]);
+  });
+
+  it("ends an interrupted reader without losing a surviving reader's pre-pause line", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const stopped: string[] = [];
+    const active: string[] = [];
+    const options = { scope: sessionScope(1) };
+    const stop = attachLineSink(
+      router,
+      ({ line }) => stopped.push(line),
+      options,
+    );
+    attachLineSink(router, ({ line }) => active.push(line), options);
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    write(router, 5, "BE");
+    router.handleNotification({ type: "window-add", windowId: 2 });
+    write(router, 5, "FORE\nPRE");
+    router.handleNotification({ type: "pause", paneId: 5 });
+    stop();
+    expect(stopped).toEqual([]);
+    router.handleNotification({ type: "continue", paneId: 5 });
+    write(router, 5, "POST\n");
+    replies[1].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(stopped).toEqual([]);
+    expect(active).toEqual(["BEFORE", "POST"]);
+  });
 
   it.each(["explicit loss", "direct replacement"])(
     "isolates live and replayed line readers on %s",

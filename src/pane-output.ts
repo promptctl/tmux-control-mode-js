@@ -74,10 +74,10 @@ export interface ChunkPayload {
  *
  * - `write(msg)` MUST be synchronous and non-throwing.
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
- * - `gap()`, when provided, separates streams on a surviving attachment.
- *   It runs before replacement output. Discard partial parser state here.
- *   A pane ID means only that pane left this scope and produced output.
- *   With no ID, the whole connection was replaced.
+ * - `gap(paneId)` signals a break in that pane's stream, in write order.
+ *   A tmux pause or output outside the subscription interrupts continuity.
+ *   Discard partial parser state for that pane. The next bytes may begin
+ *   mid-line or mid-character. With no ID, the whole connection was replaced.
  *   Like write(), it must be synchronous and non-throwing.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
@@ -536,12 +536,45 @@ export class SinkRegistry {
     if (previous === current) return;
     if (current) last.set(paneId, current);
     else last.delete(paneId);
-    if (previous) {
-      for (const { sink, seq } of previous) {
+    this.notifyGap(previous, paneId, by);
+  }
+
+  private notifyGap(
+    bucket: Bucket | undefined,
+    paneId: number | undefined,
+    by: number,
+  ): void {
+    if (!bucket) return;
+    for (const { sink, seq } of bucket) {
+      if (seq > by) break;
+      sink.gap?.(paneId);
+    }
+  }
+
+  /** Pane and server readers always receive output immediately. */
+  directGap(paneId: number): void {
+    const by = this.lastSeq;
+    this.notifyGap(this.paneAttachments.get(paneId), paneId, by);
+    this.notifyGap(this.serverAttachments, paneId, by);
+  }
+
+  /** Readers with an earlier prefix may end before a held gap replays. */
+  *scopedReaders(paneId: number, by: number): Iterable<BytesSink> {
+    for (const last of [this.lastWindow, this.lastSession]) {
+      const bucket = last.get(paneId);
+      if (!bucket) continue;
+      for (const { sink, seq } of bucket) {
         if (seq > by) break;
-        sink.gap?.(paneId);
+        yield sink;
       }
     }
+  }
+
+  /** Only the last recipients can have a partial stream to invalidate.
+   * [LAW:single-enforcer] As on a move, forget them when interrupted. */
+  scopedGap(paneId: number, by = this.lastSeq): void {
+    this.trackReaders(this.lastWindow, paneId, undefined, by);
+    this.trackReaders(this.lastSession, paneId, undefined, by);
   }
 
   /**
@@ -601,10 +634,7 @@ export class SinkRegistry {
     // [LAW:no-ambient-temporal-coupling] The sequence excludes new
     // arrivals. Live Set iteration skips a sibling disposed mid-delivery.
     for (const bucket of this.buckets()) {
-      for (const { seq, sink } of bucket) {
-        if (seq > attachedBy) break;
-        sink.gap?.();
-      }
+      this.notifyGap(bucket, undefined, attachedBy);
     }
   }
 

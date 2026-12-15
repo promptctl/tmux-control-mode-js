@@ -57,8 +57,14 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 // that may place them is outstanding. Each chunk carries the attach seq at
 // arrival so replay never reaches a sink attached afterwards. `bytes` is
 // their total, capped at HELD_BYTES_LIMIT.
+interface HeldChunk {
+  readonly chunk: ChunkPayload;
+  readonly attachedBy: number;
+  gapAfter: boolean;
+}
 interface Hold {
-  chunks: { chunk: ChunkPayload; attachedBy: number }[];
+  chunks: HeldChunk[];
+  readonly last: Map<number, HeldChunk>;
   bytes: number;
 }
 
@@ -279,7 +285,7 @@ export class TopologyRouter {
         phase: "live",
         run: runCommand,
         located: new Set(),
-        hold: { chunks: [], bytes: 0 },
+        hold: { chunks: [], last: new Map(), bytes: 0 },
         inFlight: new Set(),
       };
     }
@@ -404,6 +410,11 @@ export class TopologyRouter {
     });
   }
 
+  // [LAW:no-ambient-temporal-coupling] A prior recipient that ends while
+  // replay is pending still needs the interruption before its final flush.
+  // Only those attachments and panes with a held break occupy space here.
+  private readonly deferred = new WeakMap<BytesSink, Set<number>>();
+
   // The sink the registry holds for a consumer's: its writes and its end are
   // posted, so they reach the consumer after the step that routed them. The
   // deliverers are bound once here, not per chunk.
@@ -413,16 +424,27 @@ export class TopologyRouter {
   private posting(sink: BytesSink): BytesSink {
     let target = sink;
     const write = (chunk: ChunkPayload): void => target.write(chunk);
-    const gap = (paneId?: number): void => sink.gap?.(paneId);
+    const gap = (paneId?: number): void => {
+      if (paneId === undefined) this.deferred.delete(posted);
+      else this.deferred.get(posted)?.delete(paneId);
+      target.gap?.(paneId);
+    };
     const end = (): void => sink.end();
-    return {
+    const posted: BytesSink = {
       write: (chunk) => this.delivery.post(write, chunk),
       gap: (paneId) => this.delivery.post(gap, paneId),
       end: () => {
         target = DETACHED;
+        const pending = this.deferred.get(posted);
+        if (pending) {
+          this.deferred.delete(posted);
+          for (const id of pending)
+            this.delivery.post((paneId) => sink.gap?.(paneId), id);
+        }
         this.delivery.post(end, undefined);
       },
     };
+    return posted;
   }
 
   private reportError(error: Error): void {
@@ -481,10 +503,29 @@ export class TopologyRouter {
     hold.bytes += size;
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
-    hold.chunks.push({
+    const held = {
       chunk: { ...payload, data: payload.data.slice() },
       attachedBy: this.sinks.attachSeq(),
-    });
+      gapAfter: false,
+    };
+    hold.chunks.push(held);
+    hold.last.set(payload.paneId, held);
+  }
+
+  // [LAW:no-ambient-temporal-coupling] An immediate reset would let a held
+  // prefix replay *after* its gap. Carry the break on the last accepted
+  // chunk instead, so consecutive losses cost no extra space.
+  private interruptScoped(paneId: number): void {
+    const conn = this.connection;
+    const last = conn.phase === "live" && conn.hold.last.get(paneId);
+    if (!last) return this.sinks.scopedGap(paneId);
+    if (last.gapAfter) return;
+    last.gapAfter = true;
+    for (const reader of this.sinks.scopedReaders(paneId, last.attachedBy)) {
+      const pending = this.deferred.get(reader) ?? new Set<number>();
+      pending.add(paneId);
+      this.deferred.set(reader, pending);
+    }
   }
 
   // Replay every held chunk whose pane topology now knows, in arrival order,
@@ -513,11 +554,14 @@ export class TopologyRouter {
     for (const h of conn.hold.chunks) {
       const meta = this.topology.get(h.chunk.paneId);
       if (meta === undefined) unplaced.push(h);
-      else
+      else {
         this.sinks.dispatch(h.chunk, meta, {
           kind: "replay",
           attachedBy: h.attachedBy,
         });
+        if (h.gapAfter) this.sinks.scopedGap(h.chunk.paneId, h.attachedBy);
+        conn.hold.last.delete(h.chunk.paneId);
+      }
     }
     // [LAW:dataflow-not-control-flow] Every unplaced pane is asked about
     //   before any chunk's fate is decided, so a pane's held output is kept
@@ -525,6 +569,7 @@ export class TopologyRouter {
     for (const h of unplaced) this.locate(h.chunk.paneId);
     // Already copied and counted once; keeping them cannot exceed the cap.
     const kept = conn.inFlight.size > 0 ? unplaced : [];
+    if (kept.length === 0) conn.hold.last.clear();
     conn.hold.chunks = kept;
     conn.hold.bytes = kept.reduce((n, h) => n + h.chunk.data.byteLength, 0);
   }
@@ -549,6 +594,12 @@ export class TopologyRouter {
 
   private readonly routeNotification = (msg: TmuxMessage): void => {
     switch (msg.type) {
+      case "pause":
+        // %continue resumes at the current position. The break belongs
+        // here even if the reader detaches before that notification.
+        this.sinks.directGap(msg.paneId);
+        this.interruptScoped(msg.paneId);
+        break;
       case "window-add":
       case "unlinked-window-add":
       case "window-close":
