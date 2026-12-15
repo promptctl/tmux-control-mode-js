@@ -1139,6 +1139,134 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(sink.chunks).toHaveLength(0);
   });
 
+  it.each(["abandoned", "replayed"])(
+    "breaks an existing scoped stream only when held bytes are lost (%s)",
+    async (fate) => {
+      const errors: string[] = [];
+      const router = new TopologyRouter(new DeliveryQueue(), (e) =>
+        errors.push(e.message),
+      );
+      const { run, replies, locates } = controlledRun();
+      const session = trace(router, sessionScope(1));
+      const window = trace(router, windowScope(2));
+      const retiring = trace(router, windowScope(2));
+      const direct: string[] = [];
+      const scoped: string[] = [];
+      const stopped: string[] = [];
+      attachLineSink(router, ({ line }) => direct.push(line), {
+        scope: paneScope(5),
+      });
+      attachLineSink(router, ({ line }) => scoped.push(line), {
+        scope: sessionScope(1),
+      });
+      const stop = attachLineSink(router, ({ line }) => stopped.push(line), {
+        scope: windowScope(2),
+      });
+      const rows = makeOkResponse(["%5 @2 $1", "%6 @3 $1"]);
+      router.onTransportReady(run);
+      replies[0].resolve(rows);
+      await settle();
+      write(router, 5, "PRE");
+      write(router, 6, "KEPT");
+      router.handleNotification({ type: "window-add", windowId: 2 });
+      write(router, 5, "LOST");
+      expect(replies[1].cmd).toContain(" -t @2 ");
+      replies[1].reject(new Error("window"));
+      await settle();
+      expect(replies[2].cmd).toContain(" -a ");
+      replies[2].reject(new Error("first fallback"));
+      await settle();
+      expect(locates[0].cmd).toContain(" -t %5 ");
+      locates[0].reject(new Error("pane"));
+      await settle();
+      expect(replies[3].cmd).toContain(" -a ");
+      expect(window.events).toEqual(["5:PRE"]);
+      const lost = fate === "abandoned";
+      if (lost) {
+        replies[3].reject(new Error("last fallback"));
+        await settle();
+        expect(errors).toEqual([
+          "topology refresh of @2 failed: window",
+          "topology bootstrap failed: first fallback",
+          "topology locate of %5 failed: pane",
+          "topology bootstrap failed: last fallback",
+        ]);
+        router.handleNotification({ type: "sessions-changed" });
+        retiring.stop();
+        retiring.stop();
+        stop();
+        expect(retiring.events).toEqual(["5:PRE", "gap 5", "end"]);
+        expect(stopped).toEqual([]);
+      }
+      replies.at(-1)!.resolve(rows);
+      await settle();
+      write(router, 5, "POST\n");
+      write(router, 6, "GOING\n");
+      const middle = lost ? "gap 5" : "5:LOST";
+      expect(window.events).toEqual(["5:PRE", middle, "5:POST\n"]);
+      expect(session.events).toEqual([
+        "5:PRE",
+        "6:KEPT",
+        middle,
+        "5:POST\n",
+        "6:GOING\n",
+      ]);
+      expect(scoped).toEqual([lost ? "POST" : "PRELOSTPOST", "KEPTGOING"]);
+      expect(direct).toEqual(["PRELOSTPOST"]);
+      expect(stopped).toEqual(lost ? [] : direct);
+      expect(locates).toHaveLength(1);
+      expect(replies).toHaveLength(lost ? 5 : 4);
+    },
+  );
+
+  it("signals skipped bytes when the pane has already used its locate", async () => {
+    const router = newRouter();
+    const { run, replies, locates } = controlledRun();
+    const reader = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse());
+    await settle();
+    write(router, 5, "PRE");
+    const rows = makeOkResponse(["%5 @2 $1"]);
+    locates[0].resolve(rows);
+    await settle();
+    router.handleNotification({ type: "sessions-changed" });
+    replies[1].resolve(makeOkResponse());
+    await settle();
+    expect(reader.events).toEqual(["5:PRE"]);
+    write(router, 5, "LOST");
+    write(router, 5, "MORE");
+    expect(locates).toHaveLength(1);
+    expect(reader.events).toEqual(["5:PRE", "gap 5"]);
+    router.handleNotification({ type: "sessions-changed" });
+    replies[2].resolve(rows);
+    await settle();
+    write(router, 5, "POST\n");
+    expect(reader.events).toEqual(["5:PRE", "gap 5", "5:POST\n"]);
+  });
+
+  it("ignores an old connection's late failure and refused byte count", async () => {
+    const errors: Error[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
+      errors.push(e),
+    );
+    const first = controlledRun();
+    const next = controlledRun();
+    const reader = trace(router, sessionScope(1));
+    router.onTransportReady(first.run);
+    write(router, 5, "OLD");
+    router.dispatchBytes(makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT)));
+    router.onTransportReady(next.run);
+    next.replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    write(router, 5, "NEW");
+    first.replies[0].reject(new Error("late"));
+    await settle();
+    write(router, 5, "END\n");
+    expect(reader.events).toEqual(["gap undefined", "5:NEW", "5:END\n"]);
+    expect(errors).toEqual([]);
+  });
+
   // A seeded router with nothing in flight, and a session sink for $1.
   async function seeded(onError: (e: Error) => void = () => undefined) {
     const router = new TopologyRouter(new DeliveryQueue(), onError);

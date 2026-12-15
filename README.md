@@ -595,6 +595,12 @@ prefix and any later bytes. Pane and server readers already received the
 whole stream. The `topology-error` event reports the total refused byte
 count when a query settles. Use `gap` for the position of a break.
 
+A failed listing can still be followed by successful replay, with no
+gap. If the client discards output it cannot place, the window and
+session readers that previously received that pane get a gap. They can
+stay attached. Once a later listing places the pane, delivery resumes
+with new bytes. Discarded text cannot reappear on recovery or disposal.
+
 ## Idle pane suppression (opt-in)
 
 By default tmux streams output for **every** pane to a control-mode client,

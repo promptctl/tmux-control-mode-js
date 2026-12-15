@@ -68,6 +68,7 @@ interface Hold {
   events: HeldEvent[];
   readonly last: Map<number, HeldEvent>;
   bytes: number;
+  refusedBytes: number;
 }
 
 // [LAW:types-are-the-program] The runner and whether it may still be queried
@@ -194,10 +195,6 @@ export class TopologyRouter {
   //   code never runs inside the router.
   private readonly delivery: DeliveryQueue;
 
-  // Bytes refused because holding them would exceed HELD_BYTES_LIMIT. The
-  // refusal is reported at the next settle.
-  private refusedBytes = 0;
-
   constructor(
     delivery: DeliveryQueue,
     reportTopologyError: ReportTopologyError,
@@ -287,7 +284,7 @@ export class TopologyRouter {
         phase: "live",
         run: runCommand,
         located: new Set(),
-        hold: { events: [], last: new Map(), bytes: 0 },
+        hold: { events: [], last: new Map(), bytes: 0, refusedBytes: 0 },
         inFlight: new Set(),
       };
     }
@@ -373,7 +370,6 @@ export class TopologyRouter {
     //   suppressor's continue actions drop at the sender — this clears local
     //   paused-pane state without writing to a dead transport.
     this.clearTopology();
-    this.refusedBytes = 0;
     this.sinks.endAll();
   };
 
@@ -482,12 +478,10 @@ export class TopologyRouter {
     if (meta === undefined) {
       this.locate(payload.paneId);
       const conn = this.connection;
-      if (
-        conn.phase === "live" &&
-        this.sinks.hasTopologyDependentSinks() &&
-        conn.inFlight.size > 0
-      ) {
-        this.hold(conn.hold, payload);
+      if (conn.phase === "live" && this.sinks.hasTopologyDependentSinks()) {
+        // A pane's one locate may already have run on this connection.
+        if (conn.inFlight.size > 0) this.hold(conn.hold, payload);
+        else this.sinks.scopedGap(payload.paneId);
       }
     }
   };
@@ -499,7 +493,7 @@ export class TopologyRouter {
   private hold(hold: Hold, payload: ChunkPayload): void {
     const size = payload.data.byteLength;
     if (hold.bytes + size > HELD_BYTES_LIMIT) {
-      this.refusedBytes += size;
+      hold.refusedBytes += size;
       this.interruptScoped(payload.paneId);
       return;
     }
@@ -544,19 +538,19 @@ export class TopologyRouter {
   // [LAW:dataflow-not-control-flow] Called unconditionally on every settle;
   //   an empty hold makes it a no-op.
   private releaseHeld(): void {
-    if (this.refusedBytes > 0) {
-      this.reportError(
-        new Error(
-          `topology hold overflow: ${this.refusedBytes} bytes of early output ` +
-            `for unplaced panes were not delivered to session/window sinks`,
-        ),
-      );
-      this.refusedBytes = 0;
-    }
     const conn = this.connection;
     // Output held on an earlier connection went with it.
     if (conn.phase !== "live") return;
     const { hold } = conn;
+    if (hold.refusedBytes > 0) {
+      this.reportError(
+        new Error(
+          `topology hold overflow: ${hold.refusedBytes} bytes of early output ` +
+            `for unplaced panes were not delivered to session/window sinks`,
+        ),
+      );
+      hold.refusedBytes = 0;
+    }
     const unplaced: HeldEvent[] = [];
     for (const event of hold.events) {
       const { paneId, data, attachedBy } = event;
@@ -576,6 +570,10 @@ export class TopologyRouter {
     // Every unplaced pane is considered before deciding any chunk's fate.
     for (const paneId of hold.last.keys()) this.locate(paneId);
     if (conn.inFlight.size === 0) {
+      // [LAW:single-enforcer] A failed query can still be followed by
+      // successful replay. Only abandoning bytes proves a break.
+      for (const { paneId, attachedBy } of hold.last.values())
+        this.sinks.scopedGap(paneId, attachedBy);
       hold.last.clear();
       unplaced.length = 0;
     }
