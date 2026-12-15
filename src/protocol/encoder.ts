@@ -474,3 +474,26 @@ export function displayMessageOwnClient(): string {
 export function detachClient(): string {
   return "\n";
 }
+
+export interface PaneLocation {
+  readonly sessionId: number;
+  readonly windowId: number;
+  readonly paneId: number;
+}
+
+// [LAW:no-ambient-temporal-coupling] tmux resolves a complete location
+// before changing focus. A linked window alone cannot name its session.
+export function switchClient(target: number | PaneLocation): string {
+  const at =
+    typeof target === "number"
+      ? sessionIdOf(target)
+      : `${sessionIdOf(target.sessionId)}:${windowIdOf(target.windowId)}.${paneIdOf(target.paneId)}`;
+  return `switch-client -E -t ${tmuxEscape(at)}`;
+}
+export function selectWindow(windowId: number, sessionId?: number): string {
+  const session = sessionId === undefined ? "" : sessionIdOf(sessionId) + ":";
+  return `select-window -t ${tmuxEscape(session + windowIdOf(windowId))}`;
+}
+export function selectPane(paneId: number): string {
+  return `select-pane -t ${tmuxEscape(paneIdOf(paneId))}`;
+}

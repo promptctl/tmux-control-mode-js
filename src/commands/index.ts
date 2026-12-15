@@ -27,6 +27,10 @@ import type {
   SplitOptions,
 } from "../protocol/encoder.js";
 import {
+  type PaneLocation,
+  switchClient,
+  selectWindow as encodeSelectWindow,
+  selectPane as encodeSelectPane,
   refreshClientPaneAction,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -506,4 +510,37 @@ export async function queryClipboard(
     QUERY_CLIPBOARD_MIN_VERSION,
   );
   return client.execute(refreshClientQueryClipboard());
+}
+
+type Executor = Pick<TmuxConnection, "execute">;
+export type { PaneLocation };
+
+/** Switch this client without copying its environment to the destination. */
+export async function selectSession(
+  client: Executor,
+  sessionId: number,
+): Promise<CommandResponse> {
+  return client.execute(switchClient(sessionId));
+}
+/** Select a window, specifying its session for an unambiguous link. */
+export async function selectWindow(
+  client: Executor,
+  windowId: number,
+  sessionId?: number,
+): Promise<CommandResponse> {
+  return client.execute(encodeSelectWindow(windowId, sessionId));
+}
+/** Change the active pane in its window without switching sessions. */
+export async function selectPane(
+  client: Executor,
+  paneId: number,
+): Promise<CommandResponse> {
+  return client.execute(encodeSelectPane(paneId));
+}
+/** Switch to an exact session, window and pane in one tmux command. */
+export async function focusPane(
+  client: Executor,
+  location: PaneLocation,
+): Promise<CommandResponse> {
+  return client.execute(switchClient(location));
 }

@@ -121,6 +121,11 @@ export {
 //   builders over `TmuxConnection` with no transport coupling — so the whole
 //   set ships on the browser surface, identical to the root entry's view.
 export {
+  type PaneLocation,
+  selectSession,
+  selectWindow,
+  selectPane,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,

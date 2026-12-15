@@ -178,6 +178,18 @@ Use the numeric IDs from listings, creation results or the server tree directly.
 
 Where both panes and windows are valid, `paneScope(3)` and `windowScope(3)` distinguish them. Explicit tmux strings such as `"%3"` still work for input and mounts, and `what` still accepts raw watch selectors.
 
+## Navigation
+
+Use the root or browser exports. A pane listing row carries the entire destination.
+
+```ts
+const panes = await listPanes(client);
+const hit = panes.find(p => p.paneId === wantedPane && p.sessionId === wantedSession);
+if (hit) await focusPane(client, hit);
+```
+
+One command resolves the whole location before switching. A stale or mismatched location rejects without a follow-up selection. A lost connection can leave the outcome unknown. For individual changes use `selectSession(client, sessionId)`, `selectWindow(client, windowId, sessionId)` (the session disambiguates a link) or `selectPane(client, paneId)`. Switching leaves the destination environment alone. Other clients on the same session see the window selection, and active pane selection belongs to the window across its links.
+
 ## Watching a format
 
 Pass your existing connection to either the root or browser export. This example follows the title of pane %3.

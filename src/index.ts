@@ -126,6 +126,11 @@ export {
 // [LAW:types-are-the-program] Free-function command surface — all tmux
 // commands are functions over TmuxConnection, not methods on TmuxClient.
 export {
+  type PaneLocation,
+  selectSession,
+  selectWindow,
+  selectPane,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,
