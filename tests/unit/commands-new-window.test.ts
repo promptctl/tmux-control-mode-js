@@ -10,7 +10,12 @@
 import { describe, it, expect } from "vitest";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
-import { newWindow, respawnPane } from "../../src/commands/index.js";
+import {
+  newWindow,
+  respawnPane,
+  WindowSetupError,
+  closeWindow,
+} from "../../src/commands/index.js";
 import type { PaneProcess } from "../../src/commands/index.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
 import { displayMessageVersion } from "../../src/protocol/encoder.js";
@@ -232,4 +237,34 @@ describe("respawnPane", () => {
       expect(sent).toEqual([]);
     },
   );
+});
+
+it("hands the allocated window to the caller when setup fails", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const cause = new Error("option refused");
+  const execute = client.execute;
+  const broken = {
+    ...client,
+    execute: (cmd: string) =>
+      cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd),
+  };
+  const error: unknown = await newWindow(broken, {
+    sessionId: 0,
+    keepOnFailure: true,
+    command: "run",
+  }).catch((e: unknown) => e);
+  if (!(error instanceof WindowSetupError))
+    throw new Error("missing setup error");
+  expect(error.cause).toBe(cause);
+  expect(error.created).toEqual({ windowId: 3, paneId: 7 });
+  await closeWindow(client, error.created.windowId);
+  expect(sent.at(-1)).toBe("kill-window -t @3");
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+it("validates retained launch input before allocating a resource", async () => {
+  const { client, sent } = fakeConnection([]);
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true, command: "" }),
+  ).rejects.toThrow(RangeError);
+  expect(sent).toHaveLength(0);
 });

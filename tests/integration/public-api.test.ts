@@ -6,9 +6,23 @@ import {
   selectSession,
   listPanes,
   sendKeys,
+  newWindow,
+  closeWindow,
+  queryTmuxVersion,
+  EMPTY_WINDOW_MIN_VERSION,
+  meetsTmuxVersion,
+  UnsupportedTmuxVersionError,
+  listWindows,
 } from "@promptctl/tmux-control-mode-js";
 import {
   focusPane,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  capturePane,
   readFormat,
   readFormats,
   watchFormat,
@@ -40,6 +54,93 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     afterEach(() => {
       client?.close();
       killTmuxServer(socketPath);
+    });
+
+    it("identifies concurrent splits and acts on them even after renaming and linking", async () => {
+      const [left, lower] = await Promise.all([
+        splitPane(client, {
+          paneId: 0,
+          orientation: "horizontal",
+          command: "printf left; sleep 60",
+        }),
+        splitPane(client, {
+          paneId: 0,
+          orientation: "vertical",
+          command: "printf lower; sleep 60",
+        }),
+      ]);
+      for (const [id, marker] of [
+        [left.paneId, "left"],
+        [lower.paneId, "lower"],
+      ] as const) {
+        await readUntil(
+          async () =>
+            new TextDecoder().decode((await capturePane(client, id)).bytes),
+          (text) => text.includes(marker),
+          marker,
+        );
+      }
+      expect(await current()).toBe("$0 @0 %0");
+      await resizeWindow(client, 0, { cols: 110, rows: 38 });
+      await resizePane(client, left.paneId, { cols: 32 });
+      await renameWindow(client, 0, "-it's #S");
+      await renameSession(client, 0, "team's space");
+      expect(await listWindows(client)).toMatchObject([
+        {
+          windowName: "-it's #S",
+          sessionName: "team's space",
+          width: 110,
+          height: 38,
+        },
+      ]);
+      expect(
+        (await listPanes(client)).find((p) => p.paneId === left.paneId)?.width,
+      ).toBe(32);
+      await closePane(client, lower.paneId);
+      expect(await listPanes(client)).toHaveLength(2);
+      const other = await newWindow(client, {
+        sessionId: 0,
+        command: "sleep 60",
+      });
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-d", "-s", "@" + other.windowId, "-t", "other:4");
+      const links = async () =>
+        (await listWindows(client)).filter(
+          (w) => w.windowId === other.windowId,
+        );
+      expect(await links()).toHaveLength(2);
+      await closeWindow(client, other.windowId);
+      expect(await links()).toHaveLength(0);
+    });
+
+    it("keeps a failing program's diagnostic or refuses before allocating", async () => {
+      const supported = meetsTmuxVersion(
+        await queryTmuxVersion(client),
+        EMPTY_WINDOW_MIN_VERSION,
+      );
+      const result = newWindow(client, {
+        sessionId: 0,
+        command: "echo failed-launch; exit 7",
+        keepOnFailure: true,
+      });
+      if (!supported) {
+        await expect(result).rejects.toBeInstanceOf(
+          UnsupportedTmuxVersionError,
+        );
+        expect(await listWindows(client)).toHaveLength(1);
+        return;
+      }
+      const { paneId, windowId } = await result;
+      await readUntil(
+        () => listPanes(client),
+        (ps) =>
+          ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
+        "dead pane",
+      );
+      expect(
+        new TextDecoder().decode((await capturePane(client, paneId)).bytes),
+      ).toContain("failed-launch");
+      await closeWindow(client, windowId);
     });
 
     it("reads and watches the same text and keeps named fields separate", async () => {

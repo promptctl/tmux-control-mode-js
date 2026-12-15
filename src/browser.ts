@@ -122,6 +122,17 @@ export {
 //   set ships on the browser surface, identical to the root entry's view.
 export {
   type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
   selectSession,
   selectWindow,
   selectPane,

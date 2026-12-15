@@ -127,6 +127,17 @@ export {
 // commands are functions over TmuxConnection, not methods on TmuxClient.
 export {
   type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
   selectSession,
   selectWindow,
   selectPane,

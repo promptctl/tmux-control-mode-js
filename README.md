@@ -100,19 +100,13 @@ resolves to that session or to nothing; a name can also match as a prefix, a
 pattern, another session's id or a client. `environment` is for the window's
 process alone: the session's environment is not changed.
 
-tmux does not refuse a command that cannot run: the window closes when the
-shell exits. To keep that pane and the shell's message on screen (tmux
-**3.8+**), open the window empty, set the option, then start the command, each
-its own call:
-
-```ts
-const { windowId, paneId } = await newEmptyWindow(client, { sessionId });
-await client.execute(`set-option -p -t %${paneId} remain-on-exit failed`);
-await respawnPane(client, paneId, { command, environment, cwd });
-```
-
-The window exists from the first call. If a later one rejects, finish it or
-remove it with `kill-window -t @${windowId}`.
+A successful launch confirms creation. The shell can still fail. Pass
+`keepOnFailure: true` to `newWindow` on tmux 3.8+ to keep an unsuccessful
+process's output visible. Read its state with `listPanes`. Older tmux versions
+reject the request before creation. If setup fails after creation,
+`WindowSetupError` carries `cause` and `created`. Use
+`closeWindow(client, error.created.windowId)` to remove that window.
+For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 
 While the pane has no process, tmux refuses an attach from a client that has
 no terminal and has `TMUX` in its environment, with `sessions should be nested
@@ -123,6 +117,25 @@ the window removed, so an empty window left behind keeps such a process from
 connecting again. A process that may connect in that interval passes
 `spawnTmux` an `env` without `TMUX` and names its socket (`socketPath`): with
 no `TMUX` and no socket, tmux looks for the default server.
+
+## Working with panes and windows
+
+```ts
+const split = await splitPane(client, {
+  paneId, orientation: "horizontal", command: "npm run dev",
+});
+await resizeWindow(client, split.windowId, { cols: 120, rows: 36 });
+await resizePane(client, split.paneId, { cols: 50 });
+await renameWindow(client, split.windowId, "Development");
+await closePane(client, split.paneId);
+```
+
+Horizontal splits go side by side and vertical splits stack. The original pane
+stays active unless you set `select: true`. The new pane ID comes from the
+split itself. Resize requests use cells and respect tmux layout constraints.
+Resizing a window sets manual sizing. Use `renameSession(client, sessionId, name)`
+for a session. Closing a window with `closeWindow(client, windowId)` removes it
+from **all** linked sessions. Closing its last pane also closes the window.
 
 ## Watching a whole server
 

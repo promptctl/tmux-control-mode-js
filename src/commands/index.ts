@@ -28,6 +28,14 @@ import type {
 } from "../protocol/encoder.js";
 import {
   type PaneLocation,
+  type CellSize,
+  type SplitPaneOptions,
+  splitPane as encodeSplitPane,
+  resize,
+  rename,
+  closeResource,
+  prepareRespawn,
+  retainFailure,
   switchClient,
   selectWindow as encodeSelectWindow,
   selectPane as encodeSelectPane,
@@ -150,14 +158,14 @@ export async function capturePane(
 // [LAW:no-silent-failure] A reply that is not exactly one `@N\t%N` line
 // throws rather than inventing ids. The error names the tmux command and
 // does not quote the line sent, which holds every -e value.
-async function createWindow(
-  client: TmuxConnection,
+async function createResource(
+  client: Executor,
   command: string,
 ): Promise<NewWindowResult> {
   const response = await client.execute(command);
   const result = parseNewWindowReply(response.output);
   if (result === null) {
-    throw new TmuxReplyFormatError("new-window", response.output);
+    throw new TmuxReplyFormatError(command.split(" ", 1)[0], response.output);
   }
   return result;
 }
@@ -192,9 +200,19 @@ async function createWindow(
  */
 export async function newWindow(
   client: TmuxConnection,
-  options: NewWindowPlacement & PaneProcess,
+  options: NewWindowOptions,
 ): Promise<NewWindowResult> {
-  return createWindow(client, encodeNewWindow(options, options));
+  if (!options.keepOnFailure)
+    return createResource(client, encodeNewWindow(options, options));
+  const start = prepareRespawn(options);
+  const created = await newEmptyWindow(client, options);
+  try {
+    await client.execute(retainFailure(created.paneId));
+    await client.execute(start(created.paneId));
+    return created;
+  } catch (cause) {
+    throw new WindowSetupError(created, cause);
+  }
 }
 
 /**
@@ -223,12 +241,13 @@ export async function newEmptyWindow(
   client: TmuxConnection,
   placement: NewWindowPlacement,
 ): Promise<NewWindowResult> {
+  const command = encodeNewEmptyWindow(placement);
   await requireTmuxVersion(
     client,
     "newEmptyWindow (new-window -E)",
     EMPTY_WINDOW_MIN_VERSION,
   );
-  return createWindow(client, encodeNewEmptyWindow(placement));
+  return createResource(client, command);
 }
 
 /**
@@ -513,7 +532,7 @@ export async function queryClipboard(
 }
 
 type Executor = Pick<TmuxConnection, "execute">;
-export type { PaneLocation };
+export type { PaneLocation, CellSize, SplitPaneOptions };
 
 /** Switch this client without copying its environment to the destination. */
 export async function selectSession(
@@ -543,4 +562,67 @@ export async function focusPane(
   location: PaneLocation,
 ): Promise<CommandResponse> {
   return client.execute(switchClient(location));
+}
+
+export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
+  /** Keep a failed process and its diagnostic visible (tmux 3.8+). */
+  readonly keepOnFailure?: boolean;
+}
+
+// [LAW:no-silent-failure] A failure after allocation still transfers
+// ownership. The caller needs the IDs even when the transport went away.
+export class WindowSetupError extends Error {
+  constructor(
+    readonly created: NewWindowResult,
+    cause: unknown,
+  ) {
+    super(
+      `Created window ${created.windowId}, but pane ${created.paneId} setup failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "WindowSetupError";
+  }
+}
+
+/** Return the window and pane IDs from the split itself. */
+export async function splitPane(
+  client: Executor,
+  options: SplitPaneOptions,
+): Promise<NewWindowResult> {
+  return createResource(client, encodeSplitPane(options));
+}
+export async function resizePane(
+  client: Executor,
+  paneId: number,
+  size: CellSize,
+) {
+  return client.execute(resize("pane", paneId, size));
+}
+export async function resizeWindow(
+  client: Executor,
+  windowId: number,
+  size: CellSize,
+) {
+  return client.execute(resize("window", windowId, size));
+}
+export async function renameWindow(
+  client: Executor,
+  windowId: number,
+  name: string,
+) {
+  return client.execute(rename("window", windowId, name));
+}
+export async function renameSession(
+  client: Executor,
+  sessionId: number,
+  name: string,
+) {
+  return client.execute(rename("session", sessionId, name));
+}
+export async function closePane(client: Executor, paneId: number) {
+  return client.execute(closeResource("pane", paneId));
+}
+/** Close the window across all of its links. */
+export async function closeWindow(client: Executor, windowId: number) {
+  return client.execute(closeResource("window", windowId));
 }

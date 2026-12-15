@@ -310,12 +310,11 @@ export const NEW_WINDOW_REPLY_FIELDS: readonly string[] = [
   "#{pane_id}",
 ];
 
+const createdIds = `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`;
+
 function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
   const detached = select === true ? "" : " -d";
-  return (
-    `new-window${detached} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ` +
-    `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`
-  );
+  return `new-window${detached} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ${createdIds}`;
 }
 
 export function newWindow(
@@ -333,10 +332,7 @@ export function newEmptyWindow(placement: NewWindowPlacement): string {
 // [LAW:one-source-of-truth] respawn-pane wire format lives here only. No -k:
 // a pane whose process is alive is refused by tmux, not killed.
 export function respawnPane(paneId: number, paneProcess: PaneProcess): string {
-  return (
-    `respawn-pane -t ${tmuxEscape(paneIdOf(paneId))}` +
-    paneProcessArgs(paneProcess)
-  );
+  return prepareRespawn(paneProcess)(paneId);
 }
 
 // [LAW:parse-dont-validate] tmux splits `-B name:what:format` at the first two
@@ -496,4 +492,66 @@ export function selectWindow(windowId: number, sessionId?: number): string {
 }
 export function selectPane(paneId: number): string {
   return `select-pane -t ${tmuxEscape(paneIdOf(paneId))}`;
+}
+
+// [LAW:no-ambient-temporal-coupling] Validate and freeze the process before
+// creating an empty window. Only its new pane ID is unknown at that point.
+export function prepareRespawn(process: PaneProcess) {
+  const args = paneProcessArgs(process);
+  return (id: number) => `respawn-pane -t ${tmuxEscape(paneIdOf(id))}${args}`;
+}
+
+export function retainFailure(paneId: number): string {
+  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit failed`;
+}
+
+export interface SplitPaneOptions extends PaneProcess {
+  readonly paneId: number;
+  /** Horizontal places the panes side by side. Vertical stacks them. */
+  readonly orientation: "horizontal" | "vertical";
+  /** Select the new pane. By default the old pane stays active. */
+  readonly select?: boolean;
+}
+
+export function splitPane(options: SplitPaneOptions): string {
+  const { paneId, orientation, select } = options;
+  const split = splitWindow({
+    target: paneId,
+    vertical: orientation === "vertical",
+  });
+  return `${split}${select ? "" : " -d"} ${createdIds}${paneProcessArgs(options)}`;
+}
+
+// [LAW:types-are-the-program] At least one axis must be intentional.
+export type CellSize =
+  | { readonly cols: number; readonly rows?: number }
+  | { readonly rows: number; readonly cols?: number };
+export function resize(
+  kind: "pane" | "window",
+  id: number,
+  { cols, rows }: CellSize,
+): string {
+  const at = kind === "pane" ? paneIdOf(id) : windowIdOf(id);
+  const side = (flag: string, n: number | undefined) => {
+    if (n === undefined) return "";
+    if (!Number.isSafeInteger(n) || n < 1)
+      throw new RangeError("Cell counts must be positive integers");
+    return ` ${flag} ${n}`;
+  };
+  const dimensions = side("-x", cols) + side("-y", rows);
+  if (!dimensions) throw new RangeError("Specify cols or rows");
+  return `resize-${kind} -t ${at}${dimensions}`;
+}
+
+export function rename(
+  kind: "window" | "session",
+  id: number,
+  name: string,
+): string {
+  const at = kind === "window" ? windowIdOf(id) : sessionIdOf(id);
+  return `rename-${kind} -t ${tmuxEscape(at)} -- ${tmuxFormatLiteral(nonEmpty("name", name))}`;
+}
+
+export function closeResource(kind: "pane" | "window", id: number): string {
+  return `kill-${kind} -t ${kind === "pane" ? paneIdOf(id) : windowIdOf(id)}`;
 }
