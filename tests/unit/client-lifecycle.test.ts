@@ -110,6 +110,30 @@ it("recognizes multiple requested flow events in a CRLF reply in wire order", as
   expect(paused).toEqual([1, 0]);
 });
 
+it("separates pane output across actions with individual response blocks", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, ({ line }) => seen.push(line));
+  t.feed("%output %0 PRE\n%output %1 OLD\n");
+  for (const action of ["pause", "continue"]) {
+    const pending = client.execute(
+      `refresh-client -A '%0:${action}' ; refresh-client -A '%1:${action}'`,
+    );
+    const rows = [`%${action} %0`, `%${action} %1`];
+    t.feed(
+      block(1, "end", [rows[0]]) +
+        block(2, "end", [rows[1]]) +
+        sentinelBlock(3, lineNumberOf(lastSent(t))),
+    );
+    expect((await pending).output).toEqual(rows);
+  }
+  t.feed("%output %0 POST\\012\n%output %1 NEW\\012\n");
+  stop();
+  expect(seen).toEqual(["POST", "NEW"]);
+});
+
 describe("TmuxClient.waitForStartup", () => {
   it("accepts a successful reply before or after the wait and releases the abort listener", async () => {
     const t = createFakeTransport();

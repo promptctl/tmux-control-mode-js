@@ -187,18 +187,24 @@ export function paneActionReplies(
   command: string,
 ): ReadonlyMap<string, PauseMessage | ContinueMessage> | undefined {
   if (!command.trimStart().startsWith("refresh-client")) return;
-  const words = command.trim().split(/\s+/);
-  if (words[0] !== "refresh-client" || words[1] !== "-A") return;
   const replies = new Map<string, PauseMessage | ContinueMessage>();
-  for (let i = 1; i < words.length; i += 2) {
-    if (words[i] !== "-A") return;
-    const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(words[i + 1]);
-    if (!arg) return;
-    const paneId = parseUint(arg[2]);
-    if (paneId === undefined || !isResourceId(paneId)) return;
-    const action = arg[3];
-    if (action === PaneAction.Pause || action === PaneAction.Continue)
-      replies.set(`%${action} %${paneId}`, { type: action, paneId });
+  // [LAW:no-silent-failure] A line can yield a block per command (§5.6).
+  // The pane-argument grammar below excludes embedded separators.
+  for (const part of command.split(";")) {
+    const words = part.trim().split(/\s+/);
+    if (words[0] !== "refresh-client" || words.length === 1) return;
+    for (let i = 1; i < words.length; i += 2) {
+      if (words[i] !== "-A") return;
+      const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(
+        words[i + 1],
+      );
+      if (!arg) return;
+      const paneId = parseUint(arg[2]);
+      if (paneId === undefined || !isResourceId(paneId)) return;
+      const action = arg[3];
+      if (action === PaneAction.Pause || action === PaneAction.Continue)
+        replies.set(`%${action} %${paneId}`, { type: action, paneId });
+    }
   }
   return replies;
 }

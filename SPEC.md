@@ -296,9 +296,11 @@ reason naming the lines, and every waiting caller rejects.
 Notifications are asynchronous messages sent by the server when events occur.
 Notifications normally arrive outside response blocks. In tmux 3.6 and
 3.7b, explicit pane actions can put `%pause` and `%continue` inside the
-`refresh-client -A` reply. The client recognizes matching actions in that
-reply and preserves the returned lines. Identical text in ordinary command
-output remains data.
+`refresh-client -A` reply. For a line made up entirely of these pane
+actions, the client recognizes matching notifications in each reply block
+and preserves the returned lines. Mixed command lists and arbitrary scripts
+can print identical text, so their replies remain data. Use `setPaneAction`
+when a reader depends on receiving these notifications.
 
 All notifications are a single line beginning with `%`.
 
