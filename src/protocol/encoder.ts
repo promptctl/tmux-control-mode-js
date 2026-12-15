@@ -88,11 +88,11 @@ export function refreshClientWindowSize(
   width: number,
   height: number,
 ): string {
-  return `refresh-client -C ${windowIdOf(windowId)}:${width}x${height}`;
+  return `refresh-client -C @${windowId}:${width}x${height}`;
 }
 
 export function refreshClientClearWindowSize(windowId: number): string {
-  return `refresh-client -C ${windowIdOf(windowId)}:`;
+  return `refresh-client -C @${windowId}:`;
 }
 
 // [LAW:one-source-of-truth] The fixed `-F` record formats behind the public
@@ -516,7 +516,7 @@ export interface SplitPaneOptions extends PaneProcess {
 export function splitPane(options: SplitPaneOptions): string {
   const { paneId, orientation, select } = options;
   const split = splitWindow({
-    target: paneId,
+    target: paneIdOf(paneId),
     vertical: orientation === "vertical",
   });
   return `${split}${select ? "" : " -d"} ${createdIds}${paneProcessArgs(options)}`;

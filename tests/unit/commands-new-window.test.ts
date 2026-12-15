@@ -12,6 +12,7 @@ import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   newWindow,
+  splitPane,
   respawnPane,
   WindowSetupError,
   closeWindow,
@@ -42,6 +43,17 @@ function fakeConnection(output: readonly string[]): {
   };
   return { client: client as TmuxConnection, sent };
 }
+
+it("never splits the active pane when the required numeric ID is absent or raw", async () => {
+  const { client, sent } = fakeConnection([]);
+  for (const paneId of [undefined, "0"]) {
+    // @ts-expect-error exercise JavaScript callers
+    await expect(
+      splitPane(client, { paneId, orientation: "horizontal" }),
+    ).rejects.toThrow(RangeError);
+  }
+  expect(sent).toEqual([]);
+});
 
 const NEW_WINDOW = "new-window -d -t '$4:' -P -F '#{window_id}\t#{pane_id}\t'";
 

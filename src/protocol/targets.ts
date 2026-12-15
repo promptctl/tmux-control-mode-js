@@ -1,11 +1,15 @@
 // [LAW:single-enforcer] Only raw string targets opt into tmux's target
 // language. A number always names one resource, including ID zero.
+// tmux stores resource IDs as unsigned ints. Larger subscription IDs wrap to zero.
+export function isResourceId(id: number): boolean {
+  return Number.isInteger(id) && id >= 0 && id <= 0xffffffff;
+}
+
 export function resourceId(
   kind: "pane" | "window" | "session",
   id: number,
 ): number {
-  if (!Number.isSafeInteger(id) || id < 0)
-    throw new RangeError(`Invalid ${kind} id`);
+  if (!isResourceId(id)) throw new RangeError(`Invalid ${kind} id`);
   return id;
 }
 

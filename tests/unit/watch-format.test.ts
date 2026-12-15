@@ -142,7 +142,7 @@ it("keeps pane and window zero distinct across input and subscriptions", async (
 
 it("refuses invalid ids before issuing a command", () => {
   const client = new FakeTmuxClient();
-  for (const id of [-1, NaN, 1.5, 2 ** 53]) {
+  for (const id of [-1, NaN, 1.5, 2 ** 32, 2 ** 53]) {
     expect(() => paneScope(id)).toThrow(RangeError);
     expect(() => sendKeys(client, id, "text")).toThrow(RangeError);
     expect(() => windowScope(id)).toThrow(RangeError);

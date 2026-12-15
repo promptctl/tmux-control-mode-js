@@ -67,8 +67,10 @@ import type { BridgeErrorCode } from "./errors.js";
 // [LAW:one-way-deps] Older bridge hosts accept string targets only.
 type WireSplit = SplitOptions & { readonly target?: string };
 export function wireSplit(options: SplitOptions): WireSplit {
-  const { target, ...rest } = options;
-  return target === undefined ? rest : { ...rest, target: paneTarget(target) };
+  // Preserve all other inputs for parseRpcRequest, including malformed JS calls.
+  return typeof options?.target === "number"
+    ? { ...options, target: paneTarget(options.target) }
+    : (options as WireSplit);
 }
 interface RpcSpec {
   readonly execute: {
