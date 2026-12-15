@@ -5,6 +5,14 @@ import { displayMessageFormat } from "./protocol/encoder.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 
+// [LAW:single-enforcer] Mount options and one-shot captures reject
+// unrepresentable line counts before acquiring any resources.
+export function historyCount(n: number): number {
+  if (!Number.isSafeInteger(n) || n < 0)
+    throw new RangeError("history must be a non-negative safe integer");
+  return n;
+}
+
 export interface Grid {
   readonly cols: number;
   readonly rows: number;
@@ -35,8 +43,7 @@ export function screenCommand(
 ): string {
   if (!Number.isSafeInteger(paneId) || paneId < 0)
     throw new RangeError("Invalid pane id");
-  if (history !== "all" && (!Number.isSafeInteger(history) || history < 0))
-    throw new RangeError("History must be 'all' or a non-negative integer");
+  if (history !== "all") historyCount(history);
   const start =
     history === 0 ? "" : history === "all" ? " -S -" : ` -S -${history}`;
   const target = `%${paneId}`;

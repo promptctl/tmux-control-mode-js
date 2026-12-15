@@ -93,7 +93,7 @@ export class SubscriptionLedger {
       );
     }
     const existing = this.subscriptions.get(name);
-    if (existing !== undefined) {
+    if (existing !== undefined && existing.owners.size > 0) {
       if (existing.what !== what || existing.format !== format) {
         throw new BridgeError(
           "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
@@ -153,31 +153,40 @@ export class SubscriptionLedger {
         "unsubscribe called for a peer that is not registered",
       );
     }
-    if (!owned.has(name)) {
+    const record = this.subscriptions.get(name);
+    if (!owned.has(name) || !record) {
       throw new BridgeError(
         "BRIDGE_UNKNOWN_SUBSCRIPTION",
         `peer does not own subscription "${name}" (this prevents one ` +
           `connection from tearing down another's subscriptions)`,
       );
     }
-    const record = this.subscriptions.get(name);
-    if (record?.inflight) {
-      try {
-        await record.inflight;
-      } catch {
-        // A refused registration was already rolled back.
-        return emptyKeysResponse();
-      }
-      if (this.subscriptions.get(name) !== record || !owned.has(name)) {
-        return emptyKeysResponse();
-      }
-    }
+    // [LAW:no-ambient-temporal-coupling] Commit the release on arrival,
+    // before a new claim by this peer. tmux executes commands in send order.
     owned.delete(name);
-    const lastOwner = this.releaseName(name, peer);
-    if (lastOwner) {
-      return this.deps.client.execute(refreshClientUnsubscribe(name));
+    record.owners.delete(peer);
+    if (record.owners.size > 0) return emptyKeysResponse();
+    // [LAW:one-source-of-truth] Keep identity until the removal settles.
+    // A new claim replaces an empty record. A refused removal leaves the
+    // original peer able to retry unless its registration was superseded.
+    try {
+      const reply = await this.deps.client.execute(
+        refreshClientUnsubscribe(name),
+      );
+      if (this.subscriptions.get(name) === record)
+        this.subscriptions.delete(name);
+      return reply;
+    } catch (error) {
+      if (this.subscriptions.get(name) === record) {
+        if (this.ownedByPeer.get(peer) === owned) {
+          owned.add(name);
+          record.owners.add(peer);
+        } else {
+          this.subscriptions.delete(name);
+        }
+      }
+      throw error;
     }
-    return emptyKeysResponse();
   }
 
   /**

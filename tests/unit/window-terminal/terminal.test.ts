@@ -769,18 +769,63 @@ describe("one pane through the public mount", () => {
     vi.useRealTimers();
   });
 
-  function viewer(connection: FakeTmuxClient) {
+  function viewer(connection: FakeTmuxClient, letterSpacing = 0) {
     const box = document.createElement("div");
     document.body.appendChild(box);
     const errors: unknown[] = [];
     const terminal = mountPaneTerminal(box, {
       connection,
       pane: "%0",
+      xterm: { letterSpacing },
       onError: (e) => errors.push(e),
     });
     const drawn = terminals.at(-1)!;
     return { terminal, errors, drawn, box };
   }
+  it("keeps writing and reports a fitting error for a zero-width font", async () => {
+    const client = scriptedTmux(world());
+    client.setConnectionState({ status: "ready" });
+    const { drawn, errors, terminal } = viewer(client, -8);
+    await vi.runAllTimersAsync();
+    expect(errors[0]).toBeInstanceOf(Error);
+    const bytes = new TextEncoder().encode("live");
+    client.injectOutput(0, bytes);
+    expect(drawn.write).toHaveBeenCalledWith(bytes);
+    terminal.dispose();
+  });
+
+  it("remeasures the pane after a webfont loads at the same size", async () => {
+    const client = scriptedTmux(world());
+    client.setConnectionState({ status: "ready" });
+    const { drawn, terminal } = viewer(client);
+    await vi.runAllTimersAsync();
+    const before = drawn.options.fontSize;
+    let px = before;
+    const writes: unknown[] = [];
+    Object.defineProperty(drawn.options, "fontSize", {
+      get: () => px,
+      set: (v) => {
+        writes.push(v);
+        px = v;
+      },
+    });
+    document.fonts.dispatchEvent(new Event("loadingdone"));
+    expect(writes.length).toBeGreaterThan(0);
+    expect(px).toEqual(before);
+    terminal.dispose();
+  });
+  it("reports remote release errors even after local teardown", async () => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const { terminal, errors } = viewer(client);
+    const refusal = new Error("refused");
+    client.setExecuteFailure(() => refusal);
+    terminal.dispose();
+    await vi.runAllTimersAsync();
+    expect(errors).toEqual([refusal]);
+    expect(client.held().listeners).toEqual([]);
+  });
+
   it("shows the snapshot plus only the selected pane's later output, even during attach", async () => {
     const client = new FakeTmuxClient();
     client.setConnectionState({ status: "ready" });
@@ -839,6 +884,10 @@ describe("one pane through the public mount", () => {
     expect(second.drawn.resize).toHaveBeenCalledWith(80, 24);
     expect(second.drawn.resize).toHaveBeenLastCalledWith(40, 24);
     expect(second.errors).toEqual([]);
+    const beforeRepeat = client.commands().length;
+    client.injectLayoutChange(1, TWO_PANES, TWO_PANES, "");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.commands()).toHaveLength(beforeRepeat);
     second.terminal.dispose();
     expect(client.held()).toEqual(before);
     expect(client.connectionState.status).toBe("ready");

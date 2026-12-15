@@ -61,7 +61,10 @@ export function readListing(value: string): Listing | undefined {
   const rows = fields && listingRows(fields);
   if (!rows) return undefined;
   const sessions = new Map<number, ListedSession>();
-  const windows = new Map<number, ListedWindow>();
+  const windows = new Map<
+    number,
+    Omit<ListedWindow, "sessionIds"> & { sessionIds: number[] }
+  >();
   const panes = new Map<number, number>();
   for (const session of rows) {
     const current = session.windows.find((w) => w.active);
@@ -78,10 +81,7 @@ export function readListing(value: string): Listing | undefined {
     for (const window of session.windows) {
       const prior = windows.get(window.id);
       if (prior) {
-        windows.set(window.id, {
-          ...prior,
-          sessionIds: [...prior.sessionIds, session.id],
-        });
+        prior.sessionIds.push(session.id);
         continue;
       }
       const active = window.panes.find((p) => p.active);

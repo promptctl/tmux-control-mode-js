@@ -1044,6 +1044,9 @@ class Connection<Identity> {
       return;
     }
 
+    // [LAW:single-enforcer] Authorization consumes the same bounded
+    // request slot and deadline as dispatch. An expired call cannot run.
+    const current = this.callPump.track(frame.id);
     // [LAW:no-ambient-temporal-coupling] A slow authorization must not
     // let disposal overtake registration. Only order admission for one
     // peer/name. Replies and unrelated calls remain independent.
@@ -1061,7 +1064,7 @@ class Connection<Identity> {
     const authResult = await admission;
     if (typeof name === "string" && this.admissions.get(name) === admission)
       this.admissions.delete(name);
-    if (this.state !== state) return;
+    if (this.state !== state || !current()) return;
     this.emit({
       kind: "call",
       identity: this.identity,
@@ -1071,6 +1074,7 @@ class Connection<Identity> {
       denyReason: authResult.allow ? undefined : authResult.reason,
     });
     if (!authResult.allow) {
+      this.callPump.complete(frame.id);
       this.replyError(frame.id, "BRIDGE_COMMAND_DENIED", authResult.reason);
       return;
     }
@@ -1086,18 +1090,12 @@ class Connection<Identity> {
       req = parseRpcRequest({ method: frame.method, args });
     } catch (e: unknown) {
       if (e instanceof RpcError) {
+        this.callPump.complete(frame.id);
         this.replyError(frame.id, mapRpcCode(e.code), e.message);
         return;
       }
       throw e;
     }
-
-    // [LAW:no-ambient-temporal-coupling] Track the call before dispatch;
-    // CallPump owns the timeout race. If dispatch completes first, complete()
-    // returns timing and clears the timer. If the timer fires first, it
-    // replies and deletes the id; complete() then returns undefined and we
-    // skip the double-reply.
-    this.callPump.track(frame.id);
 
     // [LAW:single-enforcer] dispatchBridgeRequest owns the subscribe/unsubscribe
     // interception + the tmux/bridge/internal classification, shared with the

@@ -233,37 +233,20 @@ describe("SubscriptionLedger (isolation)", () => {
     expect(unsubscribes(runner.sent)).toHaveLength(2);
   });
 
-  it("unsubscribe drains a still-in-flight subscribe before evaluating last-owner", async () => {
-    const sent: string[] = [];
-    const deferrals: (() => void)[] = [];
-    const deps: SubscriptionLedgerDeps = {
-      client: {
-        execute(command: string): Promise<CommandResponse> {
-          sent.push(command);
-          return new Promise<CommandResponse>((resolve) => {
-            deferrals.push(() => resolve(okResponse()));
-          });
-        },
-      },
-    };
-    const ledger = new SubscriptionLedger(deps);
-    const a = { id: 1 };
-    ledger.register(a);
-
-    const aSub = ledger.subscribe(a, "win", "%*", "#{window_name}"); // subscribe #1, inflight pending
-    const aUnsub = ledger.unsubscribe(a, "win"); // parks on the inflight subscribe
-    // Parked: no unsubscribe command until the subscribe settles.
-    expect(unsubscribes(sent)).toHaveLength(0);
-
-    deferrals[0](); // resolve subscribe #1
-    await aSub;
-    await Promise.resolve();
-    await Promise.resolve();
-    for (const settle of deferrals.slice(1)) settle(); // resolve last-owner unsubscribe #2
-    await aUnsub;
-
-    // Drain completed, then a genuine last-owner unsubscribe fired.
-    expect(unsubscribes(sent)).toHaveLength(1);
+  it("preserves a later claim by the same peer before the first reply", async () => {
+    const runner = createFakeRunner();
+    const ledger = new SubscriptionLedger(runner.deps);
+    const peer = { id: 1 };
+    ledger.register(peer);
+    const claim = () => ledger.subscribe(peer, "win", "%*", "#{window_name}");
+    const release = () => ledger.unsubscribe(peer, "win");
+    await Promise.all([claim(), release(), claim()]);
+    await release();
+    const pair = [
+      refreshClientSubscribe("win", "%*", "#{window_name}"),
+      refreshClientUnsubscribe("win"),
+    ];
+    expect(runner.sent).toEqual([...pair, ...pair]);
   });
 
   it("register throws loudly on double-registration instead of silently overwriting", () => {
@@ -289,4 +272,16 @@ describe("SubscriptionLedger (isolation)", () => {
     await Promise.resolve();
     expect(unsubscribes(runner.sent)).toHaveLength(1);
   });
+});
+
+it("keeps a refused removal owned for a later retry", async () => {
+  const runner = createFakeRunner();
+  const ledger = new SubscriptionLedger(runner.deps);
+  const peer = { id: 1 };
+  ledger.register(peer);
+  await ledger.subscribe(peer, "win", "%*", "#{window_name}");
+  runner.nextResult = { kind: "error", err: new Error("refused") };
+  await expect(ledger.unsubscribe(peer, "win")).rejects.toThrow("refused");
+  await ledger.unsubscribe(peer, "win");
+  expect(unsubscribes(runner.sent)).toHaveLength(2);
 });

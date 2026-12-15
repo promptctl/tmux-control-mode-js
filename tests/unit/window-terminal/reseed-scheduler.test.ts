@@ -6,6 +6,7 @@
 // 7 measures the same code from a timing angle; this file pins the order.
 
 import { describe, it, expect } from "vitest";
+import { deferred } from "../../helpers/deferred.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import {
   ReseedScheduler,
@@ -148,4 +149,34 @@ describe("ReseedScheduler — reconnect wiring", () => {
     expect(client.held().listeners).toEqual(["reconnected"]);
     sched.unregister(a);
   });
+});
+
+it("a reconnect during a later pane's capture revisits the earlier pane", async () => {
+  const client = new FakeTmuxClient();
+  const scheduler = getScheduler(client);
+  const gate = deferred<undefined>(),
+    second = deferred<undefined>(),
+    revisited = deferred<undefined>();
+  let calls = 0;
+  scheduler.register({
+    priority: () => 0,
+    async reseed() {
+      if (++calls === 2) revisited.resolve(undefined);
+    },
+  });
+  scheduler.register({
+    priority: () => 0,
+    reseed() {
+      second.resolve(undefined);
+      return gate.promise;
+    },
+  });
+  const first = scheduler.runReseed();
+  await second.promise;
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  client.setConnectionState({ status: "ready" });
+  gate.resolve(undefined);
+  await first;
+  await revisited.promise;
+  expect(calls).toBe(2);
 });

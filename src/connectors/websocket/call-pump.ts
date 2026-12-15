@@ -29,7 +29,7 @@ export class CallPump {
   }
 
   // Begin tracking a call and arm its timeout.
-  track(id: string): void {
+  track(id: string): () => boolean {
     const startedAt = Date.now();
     const timer = setTimeout(() => {
       if (!this.inflight.has(id)) return;
@@ -37,7 +37,9 @@ export class CallPump {
       this.handlers.onTimeout(id, startedAt);
     }, this.requestTimeoutMs);
     timer.unref?.();
-    this.inflight.set(id, { timer, startedAt });
+    const entry = { timer, startedAt };
+    this.inflight.set(id, entry);
+    return () => this.inflight.get(id) === entry;
   }
 
   // Acknowledge completion. Returns `{startedAt}` if the call was still

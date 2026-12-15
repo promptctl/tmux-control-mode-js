@@ -193,8 +193,10 @@ export class BridgePaneStreamClient
     return this.bridge.execute(command);
   }
 
-  // The demo's own bridge server keeps no per-peer subscription ledger, so a
-  // subscription here is the plain `refresh-client -B` command.
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
+  }
+
   subscribeRaw(
     name: string,
     what: string,

@@ -336,6 +336,10 @@ export class TmuxClientProxy
     return this.invoke({ method: "setPaneAction", args: [paneId, action] });
   }
 
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
+  }
+
   subscribeRaw(
     name: string,
     what: string,

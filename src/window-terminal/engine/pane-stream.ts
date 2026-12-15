@@ -35,7 +35,7 @@ import {
   type SeedState,
 } from "./seed-builder.js";
 import { uniqueToken } from "../../token.js";
-import { rethrowUnlessUnsubscribed } from "./teardown.js";
+import { isAlreadyUnsubscribed } from "../../browser.js";
 // [LAW:one-way-deps] The window-terminal engine runs in the browser; it imports
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`
 // (which pulls the Node-only transport and breaks browser bundlers).
@@ -69,9 +69,8 @@ import { recordFields, recordFormat } from "../../protocol/record.js";
  * the order tmux wrote them, and a command's reply resolves after its `begin`
  * event. A reply that outruns its `begin` fails the seed (`lastError`).
  */
-export type TerminalConnection = TmuxConnection &
-  SubscriptionSurface &
-  ClientSizeSurface;
+export type PaneConnection = TmuxConnection & SubscriptionSurface;
+export type TerminalConnection = PaneConnection & ClientSizeSurface;
 import {
   getScheduler,
   type ReseedPriority,
@@ -141,7 +140,7 @@ export interface PaneStreamError {
 // priority. There is no stream-side `Visibility` type or setter.
 
 export interface PaneStreamOptions {
-  readonly client: TerminalConnection;
+  readonly client: PaneConnection;
   readonly paneId: number;
   /**
    * Lines of scrollback to include in the seed (`capture-pane -S -<N>`).
@@ -265,7 +264,7 @@ interface CaptureReply {
 export class PaneStream implements ReseedTarget {
   readonly paneId: number;
 
-  private readonly client: TerminalConnection;
+  private readonly client: PaneConnection;
   private readonly historyLines: number;
   private readonly activityThrottleMs: number;
   private readonly subscriptionName: string;
@@ -621,7 +620,11 @@ export class PaneStream implements ReseedTarget {
     };
   }
 
-  dispose(): void {
+  dispose(
+    onCleanupError: (cause: unknown) => void = (cause) => {
+      throw cause;
+    },
+  ): void {
     if (this.currentState === "disposed") return;
     this.setState("disposed");
 
@@ -638,11 +641,13 @@ export class PaneStream implements ReseedTarget {
     this.client.off("pause", this.onPause);
     this.client.off("continue", this.onContinue);
     this.client.off("begin", this.onBegin);
-    // Any failure but an already-absent subscription has nobody left to
-    // report to here, so it surfaces as an unhandled rejection.
+    // [LAW:no-silent-failure] A public mount retains its error callback
+    // after the stream's listeners detach.
     void this.client
       .unsubscribe(this.subscriptionName)
-      .catch(rethrowUnlessUnsubscribed);
+      .catch((error: unknown) => {
+        if (!isAlreadyUnsubscribed(error)) onCleanupError(error);
+      });
 
     if (this.flushTimerId !== null) {
       clearTimeout(this.flushTimerId);

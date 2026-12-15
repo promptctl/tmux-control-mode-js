@@ -6,7 +6,9 @@ import { escapeFreeTextField, readFreeText } from "./protocol/free-text.js";
 import { listingFormat, listingRows, numericId } from "./protocol/listing.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
-import { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+import { deliver } from "./deliver.js";
+import { dimension } from "./pane-screen.js";
+import { watchReports, type FormatState, type Watch } from "./watch-format.js";
 
 export interface PaneInfo {
   readonly id: number;
@@ -73,8 +75,8 @@ function tree(value: string): ServerState | undefined {
       const panes: PaneInfo[] = [];
       for (const { id, active, extra } of link.panes) {
         const index = parseUint(extra[0]),
-          width = parseUint(extra[1]),
-          height = parseUint(extra[2]);
+          width = dimension(extra[1]),
+          height = dimension(extra[2]);
         const title = readFreeText(extra[3]);
         if (
           index === undefined ||
@@ -92,7 +94,7 @@ function tree(value: string): ServerState | undefined {
         name,
         active: link.active,
         zoomed,
-        panes,
+        panes: panes.sort((a, b) => a.index - b.index),
       });
     }
     if (!windows.some((w) => w.active)) return undefined;
@@ -100,7 +102,7 @@ function tree(value: string): ServerState | undefined {
       id: session.id,
       name: session.name,
       attached: attached > 0,
-      windows,
+      windows: windows.sort((a, b) => a.index - b.index),
     });
   }
   return { status: "current", sessionId, sessions };
@@ -124,11 +126,10 @@ const changes = [
 /** Follow a complete server tree over the caller's connection, without owning it. */
 export function watchServer(
   client: TmuxConnection & SubscriptionSurface,
-  listener: (state: ServerState) => void,
+  observe: (state: ServerState) => void,
 ): Watch {
   let revision = 0;
-  let queued = false;
-  let disposed = false;
+  const listener = (state: ServerState) => deliver([observe], state);
 
   function publish(output: readonly string[]) {
     const state = output.length === 1 ? tree(output[0]) : undefined;
@@ -154,50 +155,28 @@ export function watchServer(
     if (start === revision) publish(output);
   }
 
-  function observe(state: FormatState) {
-    if (disposed || queued) return;
-    revision++;
-    switch (state.status) {
-      case "ready":
-        void seed(revision);
-        break;
-      case "value":
-        publish([state.report.value]);
-        break;
-      default:
-        listener(state);
-    }
-  }
-  function open() {
-    return watchFormat(client, { what: "", format }, observe);
-  }
-
-  // A change-only subscription that last reported A cannot correct a fast
-  // read of B if tmux returns to A before the next tick. Give each fast
-  // read a fresh registration, as the demand-driven watcher does.
-  function invalidate() {
-    if (disposed || queued || client.connectionState.status !== "ready") return;
-    queued = true;
-    revision++;
-    queueMicrotask(() => {
-      if (disposed) return;
-      queued = false;
-      void watch.dispose().catch((error: unknown) => {
-        if (!disposed) listener({ status: "error", error: asError(error) });
-      });
-      watch = open();
-    });
-  }
-
-  for (const event of changes) client.on(event, invalidate);
-  if (client.connectionState.status === "ready")
-    listener({ status: "loading" });
-  let watch = open();
+  const watch = watchReports(
+    client,
+    "",
+    format,
+    (state) => {
+      revision++;
+      switch (state.status) {
+        case "ready":
+          void seed(revision);
+          break;
+        case "value":
+          publish([state.report.value]);
+          break;
+        default:
+          listener(state);
+      }
+    },
+    changes,
+  );
   return {
     dispose() {
-      disposed = true;
       revision++;
-      for (const event of changes) client.off(event, invalidate);
       return watch.dispose();
     },
   };

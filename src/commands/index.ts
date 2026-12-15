@@ -8,10 +8,10 @@
 // [LAW:one-source-of-truth] Command string construction delegates entirely to
 // src/protocol/encoder.ts. This module is pure dispatch: typed params in,
 // CommandResponse out.
-// [LAW:single-enforcer] execute() is the sole dispatch path; these functions
-// are thin wrappers, not an alternate escape hatch.
+// [LAW:single-enforcer] Shared connections expose their peer-aware
+// subscription owner. Only a direct connection issues raw commands here.
 
-import type { TmuxConnection, SubscriptionSurface } from "../client.js";
+import type { TmuxConnection } from "../client.js";
 import type {
   CommandResponse,
   NewWindowResult,
@@ -85,7 +85,7 @@ export type { NewWindowPlacement, PaneProcess, SplitOptions };
 // CommandResponse for the caller to parse — that parsing is exactly what
 // cc-tmux-lifeboat's founding doc forbids downstream.
 async function listRecords<T>(
-  client: TmuxConnection,
+  client: Pick<TmuxConnection, "execute">,
   command: string,
   parseLine: (line: string) => T | null,
 ): Promise<readonly T[]> {
@@ -100,7 +100,7 @@ export function listWindows(
 }
 
 export function listPanes(
-  client: TmuxConnection,
+  client: Pick<TmuxConnection, "execute">,
 ): Promise<readonly PaneRecord[]> {
   return listRecords(client, listPanesCommand(), parsePaneRecordLine);
 }
@@ -331,20 +331,22 @@ export function setPaneAction(
 }
 
 export async function subscribeRaw(
-  client: TmuxConnection & Partial<SubscriptionSurface>,
+  client: TmuxConnection,
   name: string,
   what: string,
   format: string,
 ): Promise<CommandResponse> {
-  if (client.subscribeRaw) return client.subscribeRaw(name, what, format);
+  if (client.subscriptionOwner)
+    return client.subscriptionOwner.subscribeRaw(name, what, format);
   return client.execute(refreshClientSubscribe(name, what, format));
 }
 
 export async function unsubscribe(
-  client: TmuxConnection & Partial<SubscriptionSurface>,
+  client: TmuxConnection,
   name: string,
 ): Promise<CommandResponse> {
-  if (client.unsubscribe) return client.unsubscribe(name);
+  if (client.subscriptionOwner)
+    return client.subscriptionOwner.unsubscribe(name);
   return client.execute(refreshClientUnsubscribe(name));
 }
 

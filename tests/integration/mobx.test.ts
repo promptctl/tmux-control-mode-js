@@ -177,7 +177,7 @@ describe.skipIf(!RUN_INTEGRATION)(
      * client attaches while it starts.
      */
     const attachTerminal = async (session: string, after = 0) => {
-      const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t =${session}`;
+      const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t '=${session}'`;
       const made = ["-P", "-F", "#{pane_id} #{pane_tty}", attach];
       const [pane, tty] = (
         outer === undefined

@@ -572,7 +572,7 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     const { store, rig } = subscribedStore();
     store.refresh();
     expect(rig.subscribeRaw.mock.calls).toEqual([
-      [rig.name(), "", DEFAULT_FORMAT],
+      [rig.name(), "", expect.stringContaining(DEFAULT_FORMAT)],
     ]);
     const active = rig.name();
     store.setPlaygroundTarget({ kind: "explicit", target: "%5" });
@@ -580,13 +580,13 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     expect(rig.subscribeRaw).toHaveBeenLastCalledWith(
       explicit,
       "%5",
-      DEFAULT_FORMAT,
+      expect.stringContaining(DEFAULT_FORMAT),
     );
     store.setPlaygroundFormat("#{pane_pid}");
     expect(rig.subscribeRaw).toHaveBeenLastCalledWith(
       rig.name(),
       "%5",
-      "#{pane_pid}",
+      expect.stringContaining("#{pane_pid}"),
     );
     expect(rig.unsubscribe.mock.calls).toEqual([[active], [explicit]]);
   });

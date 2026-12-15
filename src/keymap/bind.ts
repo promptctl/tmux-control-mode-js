@@ -3,6 +3,7 @@
 // [LAW:single-enforcer] This file is the SOLE place where Action → tmux
 // command translation happens. No dispatcher logic lives elsewhere.
 
+import { deliver } from "../deliver.js";
 import type { Action } from "./actions.js";
 import type { KeyEvent } from "./key-event.js";
 import type { Keymap, KeymapState } from "./engine.js";
@@ -14,7 +15,7 @@ import { INITIAL_STATE, handleKey } from "./engine.js";
 // with a fake. TmuxClient and any thin WebSocket bridge client satisfy
 // this structurally — just `execute` for every named tmux command and
 // `detach` for the LF-on-stdin signal.
-export interface TmuxCommander<R = unknown, D = void> {
+export interface TmuxCommander<R = unknown, D = unknown> {
   execute(command: string): R;
   detach(): D;
 }
@@ -23,7 +24,7 @@ type CommandAction = Exclude<Action, { type: "detach" }>;
 
 // [LAW:types-are-the-program] Detach sends a newline with no tmux reply.
 // Preserve both return types, even for commanders with synchronous methods.
-export type ActionResult<R = unknown, D = void> =
+export type ActionResult<R = unknown, D = unknown> =
   | {
       readonly kind: "command";
       readonly action: CommandAction;
@@ -40,7 +41,7 @@ export type ActionResult<R = unknown, D = void> =
       readonly error: unknown;
     };
 
-export interface KeymapBinding<R = unknown, D = void> {
+export interface KeymapBinding<R = unknown, D = unknown> {
   /** Observe each dispatched action as it settles, in completion order. */
   onResult(listener: (result: ActionResult<R, D>) => void): () => void;
 
@@ -104,13 +105,13 @@ export function bindKeymap<R, D>(
       // reference changed — equal-by-reference is enough because the engine
       // returns the shared INITIAL_STATE singleton for root transitions.
       if (state !== prev) {
-        for (const l of listeners) l(state);
+        deliver(listeners, state);
       }
       // [LAW:no-ambient-temporal-coupling] Only the handling decision
       // belongs to this keystroke. Commands can complete in any order.
       for (const action of result.actions) {
         void dispatchAction(client, action).then((outcome) => {
-          for (const listener of results) listener(outcome);
+          deliver(results, outcome);
         });
       }
       return result.handled;

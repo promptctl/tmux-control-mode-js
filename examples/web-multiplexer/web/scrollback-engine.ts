@@ -202,11 +202,8 @@ export function seededPaint(
  *   seamlessly at t=0 by construction). [LAW:one-source-of-truth]
  * - `live`: the seeded reconstruction with the forward delta `bytesUpTo(t)`.
  *
- * KNOWN LIMITATION: `capture-pane` emits one logical row per line; a row that
- * was exactly `cols` wide and soft-wrapped is rejoined here with an explicit
- * CR/LF, which the sink double-counts as a wrap + a newline. Faithful for the
- * overwhelmingly common sub-width row; a showcase-acceptable seam for full-width
- * wrapped scrollback.
+ * The seed contains physical rows. CR/LF preserves their boundaries,
+ * but tmux does not tell us which breaks were soft wraps.
  */
 export function momentBytes(moment: Moment, tl: Timeline): Uint8Array {
   if (moment.kind === "history") {

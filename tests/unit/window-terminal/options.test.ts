@@ -67,7 +67,7 @@ describe("parseHistory", () => {
   it("accepts 0", () => {
     expect(parseHistory(0)).toBe(0);
   });
-  it.each([-1, 1.5, NaN])("throws RangeError for %s", (n) => {
+  it.each([-1, 1.5, NaN, 2 ** 53])("throws RangeError for %s", (n) => {
     expect(() => parseHistory(n)).toThrow(RangeError);
   });
 });

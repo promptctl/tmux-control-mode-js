@@ -24,7 +24,12 @@ export class FittedXtermSink extends XtermSink {
   private sizing: ResolvedSizing;
   private grid: { cols: number; rows: number } | null = null;
 
-  constructor(opts: XtermSinkOptions) {
+  constructor(
+    opts: XtermSinkOptions,
+    private readonly onError: (error: unknown) => void = (error) => {
+      throw error;
+    },
+  ) {
     const sizing = fit(opts.fontSize ?? DEFAULT_FONT_MAX);
     const win = opts.container.ownerDocument.defaultView;
     if (win === null) throw new RangeError("container must be in a window");
@@ -32,7 +37,10 @@ export class FittedXtermSink extends XtermSink {
     this.box = opts.container;
     this.sizing = sizing;
     this.measure = createCellMeasure(win);
-    this.offMetrics = this.measure.onChange(() => this.refit());
+    this.offMetrics = this.measure.onChange(() => {
+      this.remeasure();
+      this.refit();
+    });
     this.onRendererChange(() => this.refit());
     this.observer = new ResizeObserver(() => this.refit());
     this.observer.observe(opts.container);
@@ -58,12 +66,18 @@ export class FittedXtermSink extends XtermSink {
 
   private refit(): void {
     if (this.grid === null) return;
-    const solution = solve(
-      this.sizing,
-      { width: this.box.clientWidth, height: this.box.clientHeight },
-      this.measure.cellAt(cellFontOf(this.terminal.options), this.renderer),
-      this.grid,
-    );
-    super.setFont(solution.font);
+    // [LAW:no-silent-failure] A failed fit must not interrupt seeding
+    // or stop output. Keep xterm's current font until metrics change.
+    try {
+      const solution = solve(
+        this.sizing,
+        { width: this.box.clientWidth, height: this.box.clientHeight },
+        this.measure.cellAt(cellFontOf(this.terminal.options), this.renderer),
+        this.grid,
+      );
+      super.setFont(solution.font);
+    } catch (error) {
+      this.onError(error);
+    }
   }
 }

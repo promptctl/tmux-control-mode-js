@@ -4,6 +4,7 @@ import {
   type ServerState,
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import { deferred } from "../helpers/deferred.js";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 
 const row = (...fields: (string | number)[]) => fields.join("\t") + "\t";
@@ -126,4 +127,50 @@ it("rejects a partial listing and accepts a complete later report", async () => 
   await vi.runAllTimersAsync();
   await done;
   expect(client.held().subscriptions).toEqual([]);
+});
+
+it("invalidates immediately and carries a retired cleanup failure only to disposal", async () => {
+  vi.useFakeTimers();
+  const client = new Connection();
+  client.setConnectionState({ status: "ready" });
+  const removed = deferred<CommandResponse>();
+  vi.spyOn(client, "unsubscribe").mockReturnValueOnce(removed.promise);
+  const states: ServerState[] = [];
+  const watch = watchServer(client, (s) => states.push(s));
+  await vi.runAllTimersAsync();
+  client.seeds[0](ok(listing("A")));
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)?.status).toBe("current");
+  client.injectNotification({ type: "window-renamed", windowId: 5, name: "B" });
+  expect(states.at(-1)?.status).toBe("loading");
+  await vi.runAllTimersAsync();
+  client.seeds[1](ok(listing("B")));
+  await vi.runAllTimersAsync();
+  const view = states.at(-1);
+  expect(view?.status).toBe("current");
+  const settled = vi.fn();
+  const done = watch.dispose().then(settled);
+  await vi.runAllTimersAsync();
+  expect(settled).not.toHaveBeenCalled();
+  removed.reject(new Error("refused"));
+  await expect(done).rejects.toThrow("refused");
+  expect(states.at(-1)).toBe(view);
+});
+
+it("does not hide connection loss or register twice when reconnect overtakes a queued read", async () => {
+  vi.useFakeTimers();
+  const client = new Connection();
+  client.setConnectionState({ status: "ready" });
+  const states: string[] = [];
+  const watch = watchServer(client, (s) => states.push(s.status));
+  client.injectNotification({ type: "window-renamed", windowId: 5, name: "B" });
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  client.setConnectionState({ status: "ready" });
+  await vi.runAllTimersAsync();
+  expect(states.slice(-2)).toEqual(["waiting", "loading"]);
+  expect(client.commands().filter((c) => c.includes("':'"))).toHaveLength(2);
+  expect(client.seeds).toHaveLength(1);
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
 });

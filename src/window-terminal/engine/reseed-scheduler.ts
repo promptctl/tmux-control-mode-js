@@ -63,7 +63,10 @@ export class ReseedScheduler {
   //   unchanged. Uses ambient Promise only (no queueMicrotask, which the
   //   env-agnostic core tsconfig does not type).
   private readonly onReconnected = (): void => {
-    void Promise.resolve().then(() => this.runReseed());
+    // [LAW:no-ambient-temporal-coupling] An earlier pass may already have
+    // visited some panes. Only a pass begun after this reconnect covers all.
+    const previous = this.currentRun;
+    void Promise.resolve(previous).then(() => this.runReseed());
   };
 
   constructor(client: TmuxConnection) {

@@ -85,6 +85,10 @@ export interface TmuxClientOptions extends TopologyRouterOptions {
 // ---------------------------------------------------------------------------
 
 export interface TmuxConnection {
+  /** A peer-aware dispatch path for both raw helpers on a shared transport.
+   * [LAW:composability] Explicit so an adapter may implement its public
+   * subscription methods in terms of the free helpers without recursion. */
+  readonly subscriptionOwner?: SubscriptionSurface;
   execute(command: string): Promise<CommandResponse>;
   on<K extends keyof TmuxEventMap>(
     event: K,

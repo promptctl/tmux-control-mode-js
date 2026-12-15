@@ -6,6 +6,7 @@
 // `reconnected`.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { paneRow } from "./test-utils.ts";
 import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
 import { SearchStore, type SearchConnection } from "./search-store.ts";
 import { fakeSinkRegistry } from "./fake-sink-registry.ts";
@@ -95,7 +96,7 @@ function historyConnection(history: string[]): {
     execute: (command) => {
       commands.push(command);
       const output = command.startsWith("list-panes")
-        ? ["%7"]
+        ? [paneRow("%7"), paneRow("%7")]
         : [...history, "", "80\t1\t" + history.length + "\t"];
       return Promise.resolve({ ...OK, output });
     },
@@ -126,7 +127,7 @@ describe("SearchStore backfill", () => {
 
     await store.ensureBackfilled();
     expect(commands).toEqual([
-      "list-panes -a -F '#{pane_id}'",
+      expect.stringContaining("list-panes -a"),
       expect.stringContaining("capture-pane -pqN -S - -t %7"),
     ]);
 

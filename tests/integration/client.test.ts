@@ -1387,6 +1387,31 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     expect(received()).toContain("cmd-test-marker");
   }, 15000);
 
+  it("delivers multiline format values as a single change", async () => {
+    sessionName = uniqueName("format");
+    client = await attachSession(socketName, sessionName);
+    const value = "first\\literal\nsecond\tthird";
+    tmux(socketName, ["set-option", "-g", "@watch", value]);
+    const values: string[] = [];
+    const watch = watchFormat(
+      client,
+      { what: "", format: "value: #{@watch}" },
+      (state) => {
+        if (state.status === "value") values.push(state.value);
+      },
+    );
+    try {
+      await readUntil(
+        () => values,
+        (seen) => seen.length > 0,
+        "multiline format",
+      );
+      expect(values).toEqual(["value: " + value]);
+    } finally {
+      await watch.dispose();
+    }
+  }, 12000);
+
   it("watches the attached session and title using only a borrowed connection", async () => {
     sessionName = uniqueName("tree");
     client = await attachSession(socketName, sessionName);

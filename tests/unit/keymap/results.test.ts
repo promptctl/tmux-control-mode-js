@@ -1,12 +1,24 @@
-import { it, expect } from "vitest";
+import { it, expect, vi } from "vitest";
 import {
   bindKeymap,
+  type KeymapBinding,
   defaultTmuxKeymap,
   dispatchAction,
   parseChord,
 } from "@promptctl/tmux-control-mode-js/keymap";
 import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
-import { deferred } from "../../../examples/web-multiplexer/web/test-utils.js";
+import { deferred } from "../../helpers/deferred.js";
+
+it("accepts an unparameterized binding with a transport detach receipt", () => {
+  const binding: KeymapBinding = bindKeymap(
+    {
+      execute: () => Promise.resolve(response),
+      detach: () => ({ sent: true }),
+    },
+    defaultTmuxKeymap(),
+  );
+  expect(binding.state).toBeDefined();
+});
 
 const response = {
   success: true,
@@ -83,4 +95,26 @@ it("keeps detach receipts distinct from command replies and catches synchronous 
     kind: "error",
     error: refusal,
   });
+});
+
+it("isolates a throwing result observer and still delivers the command", async () => {
+  const errors: (() => void)[] = [];
+  vi.stubGlobal("queueMicrotask", (cb: () => void) => errors.push(cb));
+  try {
+    const seen = deferred<unknown>();
+    const binding = bindKeymap(
+      { execute: () => response, detach() {} },
+      defaultTmuxKeymap(),
+    );
+    binding.onResult(() => {
+      throw new Error("host");
+    });
+    binding.onResult(seen.resolve);
+    binding.handleKey(parseChord("C-b"));
+    binding.handleKey(parseChord("c"));
+    expect(await seen.promise).toEqual({ kind: "command", action, response });
+    expect(errors[0]).toThrow("host");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
