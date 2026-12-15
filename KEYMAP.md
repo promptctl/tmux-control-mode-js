@@ -175,7 +175,7 @@ Unbound keys *in prefix mode* are swallowed silently — same as tmux's own beha
 The convenience layer. Creates a closure with the state machine and an `Action` → tmux-command dispatcher.
 
 ```ts
-interface KeymapBinding<R = unknown, D = void> {
+interface KeymapBinding<R = unknown, D = unknown> {
   onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;
@@ -217,14 +217,14 @@ if (outcome.kind === "error") console.error(outcome.error);
 stop();
 ```
 
-An error carries the original thrown value, including a `TmuxCommandError` with its response or a transport rejection. A resolved command carries the value returned by your commander. Detach has no tmux reply. Its result on a `TmuxClient` is a send receipt, so check `result.ok` for local refusal. A void commander supplies no receipt.
+An error carries the original thrown value, including a `TmuxCommandError` with its response or a transport rejection. A resolved command carries the value returned by your commander. Detach has no tmux reply. Its result on a `TmuxClient` is a send receipt, so check `result.ok` for local refusal. A commander returning void supplies no receipt. Explicitly typed bindings default to unknown results. Let TypeScript infer the binding to keep the exact response and detach types.
 
 ### `TmuxCommander`
 
 The minimal interface the dispatcher needs:
 
 ```ts
-interface TmuxCommander<R = unknown, D = void> {
+interface TmuxCommander<R = unknown, D = unknown> {
   execute(command: string): R;   // send a raw tmux command
   detach(): D;                      // detach this client from tmux
 }
@@ -232,6 +232,14 @@ interface TmuxCommander<R = unknown, D = void> {
 
 `TmuxClient`, the demo's [`LibraryBridge`](examples/web-multiplexer/web/library-bridge.ts),
 and any test fake with those two methods satisfy this interface structurally.
+A WebSocket client shares a host connection. To make detach close only this page's connection, bind the page's own close operation.
+
+~~~ts
+const keys = bindKeymap({
+  execute: (command) => socket.execute(command),
+  detach: () => socket.close(),
+}, defaultTmuxKeymap());
+~~~
 
 ---
 
@@ -669,12 +677,12 @@ interface HandleResult {
   readonly handled: boolean;
 }
 
-interface TmuxCommander<R = unknown, D = void> {
+interface TmuxCommander<R = unknown, D = unknown> {
   execute(command: string): R;
   detach(): D;
 }
 
-interface KeymapBinding<R = unknown, D = void> {
+interface KeymapBinding<R = unknown, D = unknown> {
   onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;

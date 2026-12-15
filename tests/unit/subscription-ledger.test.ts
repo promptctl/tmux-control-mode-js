@@ -246,7 +246,7 @@ describe("SubscriptionLedger (isolation)", () => {
       refreshClientSubscribe("win", "%*", "#{window_name}"),
       refreshClientUnsubscribe("win"),
     ];
-    expect(runner.sent).toEqual([...pair, ...pair]);
+    expect(runner.sent).toEqual(pair);
   });
 
   it("register throws loudly on double-registration instead of silently overwriting", () => {

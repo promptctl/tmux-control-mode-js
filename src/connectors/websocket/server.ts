@@ -502,7 +502,10 @@ class Connection<Identity> {
   private readonly rateLimiter: RateLimiter;
   private readonly heartbeat: Heartbeat;
   private readonly callPump: CallPump;
-  private readonly admissions = new Map<string, Promise<AuthorizeResult>>();
+  private readonly admissions = new Map<
+    string,
+    Promise<AuthorizeResult | undefined>
+  >();
   private readonly handshake: Handshake<Identity>;
 
   private closed!: () => void;
@@ -1046,7 +1049,7 @@ class Connection<Identity> {
 
     // [LAW:single-enforcer] Authorization consumes the same bounded
     // request slot and deadline as dispatch. An expired call cannot run.
-    const current = this.callPump.track(frame.id);
+    const expired = this.callPump.track(frame.id);
     // [LAW:no-ambient-temporal-coupling] A slow authorization must not
     // let disposal overtake registration. Only order admission for one
     // peer/name. Replies and unrelated calls remain independent.
@@ -1057,14 +1060,15 @@ class Connection<Identity> {
     const approval = this.safeAuthorize(frame, state.ctx.identity);
     const prior =
       typeof name === "string" ? this.admissions.get(name) : undefined;
-    const admission = prior
+    const ordered = prior
       ? Promise.all([prior, approval]).then(([, result]) => result)
       : approval;
+    const admission = Promise.race([ordered, expired]);
     if (typeof name === "string") this.admissions.set(name, admission);
     const authResult = await admission;
     if (typeof name === "string" && this.admissions.get(name) === admission)
       this.admissions.delete(name);
-    if (this.state !== state || !current()) return;
+    if (this.state !== state || authResult === undefined) return;
     this.emit({
       kind: "call",
       identity: this.identity,

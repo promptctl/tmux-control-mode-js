@@ -13,6 +13,7 @@
 // server-side API: enough surface to satisfy ServerWebSocketLike, plus a
 // test hook to set bufferedAmount for the watermark probes.
 
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
@@ -269,6 +270,54 @@ function readJsonFrames(ws: FakeWs): ServerFrame[] {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
+  it("expires a stalled approval without blocking the next registration of that name", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t.transport);
+      t.feed(STARTUP_GREETING);
+      let allow!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        allow = resolve;
+      });
+      const bridge = createWebSocketBridge({
+        createClient: () => client,
+        requestTimeoutMs: 100,
+        authorize: async ({ args }) => {
+          if (args[2] === "old") await gate;
+          return { allow: true };
+        },
+      });
+      const ws = createFakeWs();
+      void bridge.handleConnection(ws);
+      ws.feedClient({ k: "hello" });
+      await flush();
+      const register = (value: string) =>
+        ws.feedClient({
+          k: "call",
+          id: value,
+          method: "subscribeRaw",
+          args: ["title", "", value],
+        });
+      register("old");
+      await vi.advanceTimersByTimeAsync(100);
+      register("new");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.sent).toHaveLength(1);
+      expect(t.sent[0]).toContain("new");
+      allow();
+      t.feed(replyTo(t.sent[0], [], "end", 1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.sent).toHaveLength(1);
+      expect(readJsonFrames(ws)).toContainEqual(
+        expect.objectContaining({ id: "new", ok: true }),
+      );
+      ws.fireClose(1000, "done");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts pending authorization against maxInflight", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -1368,9 +1417,8 @@ describe("WebSocket bridge — cross-session layout coverage", () => {
       method: "enableCrossSessionLayoutChange",
       args: [],
     });
-    // The peer's coverage queue adds hops after dispatch.
-    await flush();
-    await flush();
+    // Drain authorization and coverage delivery without counting promise hops.
+    await nextTurn();
     const enabled = readJsonFrames(wsOn).find(
       (f): f is ResultOkFrame => f.k === "result" && f.id === "en",
     );

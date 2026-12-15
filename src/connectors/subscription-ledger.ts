@@ -93,17 +93,20 @@ export class SubscriptionLedger {
       );
     }
     const existing = this.subscriptions.get(name);
-    if (existing !== undefined && existing.owners.size > 0) {
-      if (existing.what !== what || existing.format !== format) {
+    if (existing) {
+      const matches = existing.what === what && existing.format === format;
+      if (existing.owners.size > 0 && !matches) {
         throw new BridgeError(
           "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
           `subscription "${name}" is already held with a different ` +
             `(what, format) pair; unsubscribe first if you need to update it`,
         );
       }
-      owned.add(name);
-      existing.owners.add(peer);
-      return existing.inflight ?? emptyKeysResponse();
+      if (matches && (existing.owners.size > 0 || existing.inflight)) {
+        owned.add(name);
+        existing.owners.add(peer);
+        return existing.inflight ?? emptyKeysResponse();
+      }
     }
 
     const inflight = this.deps.client.execute(
@@ -166,6 +169,17 @@ export class SubscriptionLedger {
     owned.delete(name);
     record.owners.delete(peer);
     if (record.owners.size > 0) return emptyKeysResponse();
+    // A failed install has nothing to remove. A matching new owner may
+    // join the pending install before its reply, including this same peer.
+    if (record.inflight) {
+      try {
+        await record.inflight;
+      } catch {
+        return emptyKeysResponse();
+      }
+      if (this.subscriptions.get(name) !== record || record.owners.size > 0)
+        return emptyKeysResponse();
+    }
     // [LAW:one-source-of-truth] Keep identity until the removal settles.
     // A new claim replaces an empty record. A refused removal leaves the
     // original peer able to retry unless its registration was superseded.
