@@ -164,3 +164,10 @@ export {
 } from "./pane-screen.js";
 
 export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+export {
+  watchServer,
+  type ServerState,
+  type PaneInfo,
+  type WindowInfo,
+  type SessionInfo,
+} from "./server-tree.js";

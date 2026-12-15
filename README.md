@@ -192,6 +192,28 @@ Each watch owns a fresh name on each ready connection. A waiting state carries t
 
 For explicit wire names, subscribeRaw and unsubscribe work as methods or free functions. On a shared bridge the name belongs to each requesting peer once. Matching requests share a registration until the last peer releases it or leaves. A different selector or format conflicts. A bare command connection without subscription methods can only send the raw command. Use the managed watcher for independently disposable consumers on the same connection.
 
+## A server tree on an existing connection
+
+Use the root or browser export for a complete snapshot over a connection you already own. No MobX or process launcher is required.
+
+~~~ts
+import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+
+const server = watchServer(client, (state) => {
+  if (state.status === "error") console.error(state.error);
+  if (state.status !== "current") return;
+  for (const session of state.sessions) {
+    for (const window of session.windows) {
+      console.log(session.name, window.index, window.name, window.panes);
+    }
+  }
+});
+
+await server.dispose();
+~~~
+
+A current tree includes the connection's own session ID and an attached flag for each session with any clients. A linked window appears under each session with that session's index and active flag. Its window and pane IDs identify the same resources across links. The watcher reads immediately on registration, follows tmux notifications and receives format changes on tmux's subscription timer. Loading and waiting states have no current tree. A disconnect retires the old view. On reconnect the watcher registers and reads again. Disposal releases the watch and leaves the connection open.
+
 ## A server as MobX observables
 
 `./mobx` models a tmux server as [MobX](https://mobx.js.org) observables, over

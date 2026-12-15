@@ -1,50 +1,16 @@
-// examples/web-multiplexer/web/store.ts
-//
-// DemoStore — reactive tmux model driven entirely by tmux subscriptions
-// (SPEC §14: refresh-client -B). No polling. No explicit refresh calls.
-//
-// Design:
-//   - On bridge ready, we install three format subscriptions:
-//       "sessions" → one record per session
-//       "windows"  → one record per (session × window)
-//       "panes"    → one record per (session × window × pane)
-//     Each uses tmux's nested loop syntax (`#{S:...}`, `#{W:...}`, `#{P:...}`)
-//     so a single subscription emits the full collection of that entity.
-//
-//   - tmux pushes %subscription-changed events whenever the data changes,
-//     rate-limited to once per second per subscription. RefreshPolicy handles
-//     each event by re-parsing the delivered value and replacing the
-//     corresponding observable collection. MobX observers re-render.
-//
-//   - Pane output is unrelated to subscriptions; it reaches each pane's
-//     terminal through a pane-scoped sink on `paneStreamClient`.
-//
-// This is the canonical reactive pattern for a tmux control-mode consumer:
-// zero polling, zero explicit queries after startup, the UI is a pure
-// function of tmux's pushed state.
-//
-// DemoStore itself is a thin composition root: it wires the bridge to its
-// collaborators exactly once and exposes their state through delegating
-// getters so the public API (and every component that reads it) is unchanged.
-// The real work lives in the parts it composes:
-//   - snapshot-codec       — pure wire↔tree translation
-//   - TmuxModel            — the reactive tree + derived active pointers
-//   - LogStore             — error ring buffer
-//   - ConnectionController — connection state + subscription install
-//   - RefreshPolicy        — event routing + fast-path refreshes
-//   - SelectionController  — optimistic session/window/pane selection
-//   - KeymapController     — keymap engine + destructive-action confirmation
-
+// One server watch per page. The UI owns selection, labels, and error display.
 import { makeAutoObservable, runInAction } from "mobx";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import {
+  watchServer,
+  type ConnectionState,
+} from "@promptctl/tmux-control-mode-js/browser";
 import type { TmuxBridge } from "./bridge.ts";
 import type { KeyEvent } from "@promptctl/tmux-control-mode-js/keymap";
 import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
-import type { PaneInfo, SessionInfo, WindowInfo } from "./snapshot-codec.ts";
+import type { PaneInfo, SessionInfo, WindowInfo } from "./tmux-model.ts";
 import { TmuxModel } from "./tmux-model.ts";
 import { LogStore } from "./log-store.ts";
 import { ConnectionController } from "./connection-controller.ts";
-import { RefreshPolicy } from "./refresh-policy.ts";
 import { SelectionController } from "./selection-controller.ts";
 import {
   KeymapController,
@@ -55,7 +21,7 @@ import {
 // Re-exported so the many components importing these from "./store.ts" keep
 // working while the definitions live with the parts that own them.
 // [LAW:one-source-of-truth]
-export type { PaneInfo, SessionInfo, WindowInfo } from "./snapshot-codec.ts";
+export type { PaneInfo, SessionInfo, WindowInfo } from "./tmux-model.ts";
 export type { PendingConfirm } from "./keymap-controller.ts";
 export type { KeymapHooks as DemoStoreHooks } from "./keymap-controller.ts";
 
@@ -67,7 +33,6 @@ export class DemoStore {
   private readonly model: TmuxModel;
   private readonly log: LogStore;
   private readonly connection: ConnectionController;
-  private readonly refresh: RefreshPolicy;
   private readonly selection: SelectionController;
   private readonly keymap: KeymapController;
 
@@ -79,21 +44,19 @@ export class DemoStore {
     // effectful controllers (which drive them) last. [LAW:one-way-deps]
     this.model = new TmuxModel();
     this.log = new LogStore();
-    this.connection = new ConnectionController(client, this.model, this.log);
-    this.refresh = new RefreshPolicy(client, this.model);
-    this.selection = new SelectionController(client, this.model, this.refresh);
+    this.connection = new ConnectionController(client);
+    this.selection = new SelectionController(client, this.model);
     this.keymap = new KeymapController(client, this.log, hooks);
 
     makeAutoObservable<
       this,
-      "model" | "log" | "connection" | "refresh" | "selection" | "keymap"
+      "model" | "log" | "connection" | "selection" | "keymap"
     >(this, {
       client: false,
       paneStreamClient: false,
       model: false,
       log: false,
       connection: false,
-      refresh: false,
       selection: false,
       keymap: false,
     });
@@ -112,8 +75,17 @@ export class DemoStore {
     this.paneStreamClient.on("topology-error", ({ error }) =>
       runInAction(() => this.log.pushError(`topology: ${error.message}`)),
     );
-    this.client.onEvent((ev) =>
-      runInAction(() => this.refresh.handleEvent(ev)),
+    watchServer(this.paneStreamClient, (state) =>
+      runInAction(() => {
+        if (state.status === "current") {
+          this.model.sessions = state.sessions;
+          this.model.setClientSession(state.sessionId);
+        } else if (state.status === "waiting") {
+          this.model.clearTopology();
+        } else if (state.status === "error") {
+          this.log.pushError(state.error.message);
+        }
+      }),
     );
   }
 
@@ -153,8 +125,6 @@ export class DemoStore {
 
   /**
    * TEST ONLY — stage a session tree directly, bypassing the snapshot pipeline.
-   * Production model state flows exclusively through TmuxModel.applySnapshot /
-   * mergeSession off tmux subscriptions; nothing in the app writes the tree.
    * Named (not a `set sessions` setter) so an accidental production write is a
    * visibly-wrong call at review, not a legitimate-looking assignment.
    * [LAW:one-source-of-truth]

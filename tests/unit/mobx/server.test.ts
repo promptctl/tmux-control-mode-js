@@ -153,7 +153,22 @@ const fields = (...values: (string | number)[]): string =>
   values.map((value) => `${value}\t`).join("");
 
 // Session $0 "main", window @0 with panes %0 (active) and %1.
-const LISTING_RECORDS = ["S", 0, "main", "W", 0, 0, 1, "P", 0, 1, "P", 1, 0];
+const firstWindow = (active: 0 | 1) => [
+  "S",
+  0,
+  "main",
+  "W",
+  0,
+  0,
+  active,
+  "P",
+  0,
+  1,
+  "P",
+  1,
+  0,
+];
+const LISTING_RECORDS = firstWindow(1);
 const LISTING = fields(...LISTING_RECORDS);
 // A client's record in the clients report: pid, name, tty, flags, session,
 // window, width, height and the view's offset.
@@ -601,7 +616,7 @@ describe("the model's values", () => {
     // tmux's listing once window @1, holding %2, is made and current, and
     // its client, which now shows it.
     const made = new Map([
-      [read, fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1)],
+      [read, fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1)],
       [CLIENTS_READ, fields(...OWN, ...terminal(1))],
     ]);
     const { server, tmux, report } = await model({
@@ -635,7 +650,7 @@ describe("the model's values", () => {
 
   it("writes no read over a report tmux sent after it, which tmux's next report replaces", async () => {
     const read = LISTING_READ;
-    const made = fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1);
+    const made = fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1);
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
         command === read ? { kind: "ok", output: [made] } : undefined,

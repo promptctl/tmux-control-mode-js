@@ -15,7 +15,12 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import {
+  capturePaneScreen,
+  watchServer,
+  type ServerState,
+  watchFormat,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
@@ -1380,6 +1385,56 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
 
     dispose();
     expect(received()).toContain("cmd-test-marker");
+  }, 15000);
+
+  it("watches the attached session and title using only a borrowed connection", async () => {
+    sessionName = uniqueName("tree");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    let current: ServerState | undefined;
+    const server = watchServer(client, (s) => {
+      current = s;
+    });
+    const titles: string[] = [];
+    const title = watchFormat(
+      client,
+      { what: "%" + paneId, format: "#{pane_title}" },
+      (s) => {
+        if (s.status === "value") titles.push(s.value);
+      },
+    );
+    const view = () => {
+      if (current?.status === "error") throw current.error;
+      if (current?.status === "current") {
+        const { sessions, sessionId } = current;
+        return sessions.find((s) => s.id === sessionId);
+      }
+      return undefined;
+    };
+    try {
+      await readUntil(view, (s) => s?.name === sessionName, "initial tree");
+      await client.execute("rename-window 'one|two'");
+      await client.execute("select-pane -T 'title|one'");
+      const updated = await readUntil(
+        view,
+        (s) =>
+          s?.windows.some(
+            (w) =>
+              w.name === "one|two" &&
+              w.panes.some((p) => p.id === paneId && p.title === "title|one"),
+          ) === true,
+        "renamed window and title",
+      );
+      expect(updated?.attached).toBe(true);
+      await readUntil(
+        () => titles,
+        (t) => t.includes("title|one"),
+        "title report",
+      );
+    } finally {
+      await Promise.all([server.dispose(), title.dispose()]);
+    }
+    expect(await listPanes(client)).toHaveLength(1);
   }, 15000);
 
   it("captures a styled screen at its physical width, with optional history", async () => {
