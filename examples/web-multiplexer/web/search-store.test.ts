@@ -54,6 +54,31 @@ describe("SearchStore live feed", () => {
     store.dispose();
   });
 
+  it("keeps another pane's partial search result across a pause", () => {
+    const { registry, attached } = fakeSinkRegistry();
+    const store = new SearchStore({
+      ...registry,
+      execute: () => Promise.reject(new Error("unexpected command")),
+      on() {},
+      off() {},
+    });
+    const { sink } = attached[0];
+    const write = (paneId: number, text: string) =>
+      sink.write({ paneId, data: new TextEncoder().encode(text) });
+    write(5, "LOST");
+    write(6, "KEPT");
+    sink.gap?.(5);
+    write(5, "GOING\n");
+    write(6, "GOING\n");
+    vi.advanceTimersByTime(200);
+    store.setQuery("GOING");
+    expect(store.results.map((hit) => hit.text).sort()).toEqual([
+      "GOING",
+      "KEPTGOING",
+    ]);
+    store.dispose();
+  });
+
   it("indexes the lines a pane's server-scope sink receives, and detaches on dispose", () => {
     const { registry, attached } = fakeSinkRegistry();
     const store = new SearchStore({
