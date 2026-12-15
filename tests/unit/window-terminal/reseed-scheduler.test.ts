@@ -5,7 +5,7 @@
 // one reconnect handler, sequential dispatch in priority order. Bench gate
 // 7 measures the same code from a timing angle; this file pins the order.
 
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import {
   ReseedScheduler,
@@ -132,27 +132,20 @@ describe("ReseedScheduler — dispatch order", () => {
 });
 
 describe("ReseedScheduler — reconnect wiring", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it("subscribes to 'reconnected' exactly once per client", () => {
+  it("shares the reconnect listener while targets need it and releases it on last disposal", () => {
     const client = new FakeTmuxClient();
-    const spy = vi.spyOn(client, "on");
-    new ReseedScheduler(client);
-    new ReseedScheduler(client); // separate scheduler, separate handler
-    // ReseedScheduler only ever calls client.on once (for "reconnected").
-    // Two constructions → two on() calls. Sharing is via getScheduler, not
-    // by skipping the subscription in the constructor.
-    expect(spy.mock.calls).toHaveLength(2);
-  });
-
-  it("getScheduler() across many calls only adds one reconnect handler", () => {
-    const client = new FakeTmuxClient();
-    const spy = vi.spyOn(client, "on");
-    getScheduler(client);
-    getScheduler(client);
-    getScheduler(client);
-    // getScheduler is idempotent: only the first call creates a scheduler
-    // (and its single on("reconnected") subscription).
-    expect(spy.mock.calls).toHaveLength(1);
+    const sched = getScheduler(client);
+    const a = new FakeTarget("a", 0, []);
+    const b = new FakeTarget("b", 0, []);
+    sched.register(a);
+    sched.register(b);
+    expect(client.held().listeners).toEqual(["reconnected"]);
+    sched.unregister(a);
+    expect(client.held().listeners).toEqual(["reconnected"]);
+    sched.unregister(b);
+    expect(client.held().listeners).toEqual([]);
+    sched.register(a);
+    expect(client.held().listeners).toEqual(["reconnected"]);
+    sched.unregister(a);
   });
 });

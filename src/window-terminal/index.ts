@@ -42,3 +42,8 @@ export function mountWindowTerminal(
     now: () => Date.now(),
   });
 }
+export {
+  mountPaneTerminal,
+  type PaneTerminal,
+  type PaneTerminalOptions,
+} from "./render/pane-terminal.js";

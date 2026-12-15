@@ -258,6 +258,25 @@ as tmux exits, even before the transport closes.
   reports its own socket.
 - `topology-error` is each client's own: it reports that client's pane table.
 
+## One live pane in the browser
+
+With `@xterm/xterm` installed and its CSS loaded, mount a pane in the ready control client's attached session.
+
+```ts
+import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
+
+const preview = mountPaneTerminal(element, {
+  connection: client,
+  pane: "%3",
+  onError: (cause) => console.error("Preview failed", cause),
+});
+
+preview.setFont(16);
+preview.dispose(); // the connection and other viewers stay live
+```
+
+tmux owns the grid. The font shrinks to fit, up to the maximum you set. The mount captures up to 2,000 rows of history by default, follows pane output and size changes, and captures again on reconnect. Set `history: 0` for the viewport alone. Input stays local unless you set `input: "forward"`. Mounting leaves the selected pane and window size alone. A one-off snapshot can reach other sessions, but live output and size reports require the pane to be in the attached session.
+
 ## A window in the browser
 
 `./window-terminal` draws one tmux window, every pane in tmux's layout, into

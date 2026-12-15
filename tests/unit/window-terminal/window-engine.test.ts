@@ -642,10 +642,7 @@ describe("WindowEngine — the connection", () => {
   });
 });
 
-// What an engine leaves on its connection once disposed: nothing but the
-// connection's reseed scheduler, which listens for as long as the connection
-// lives once any pane stream has run on it.
-const RELEASED = { listeners: ["reconnected"], sinks: 0, subscriptions: [] };
+const RELEASED = { listeners: [], sinks: 0, subscriptions: [] };
 
 describe("WindowEngine — disposed by a listener it calls", () => {
   it("on a layout error while live, it reports it, opens no pane and leaves nothing on the connection", async () => {
