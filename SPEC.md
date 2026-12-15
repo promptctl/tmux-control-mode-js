@@ -294,7 +294,11 @@ reason naming the lines, and every waiting caller rejects.
 ## 6. Notifications
 
 Notifications are asynchronous messages sent by the server when events occur.
-A notification will **never** occur inside a response block.
+Notifications normally arrive outside response blocks. In tmux 3.6 and
+3.7b, explicit pane actions can put `%pause` and `%continue` inside the
+`refresh-client -A` reply. The client recognizes matching actions in that
+reply and preserves the returned lines. Identical text in ordinary command
+output remains data.
 
 All notifications are a single line beginning with `%`.
 

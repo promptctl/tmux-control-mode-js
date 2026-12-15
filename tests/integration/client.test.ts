@@ -35,7 +35,7 @@ import {
 } from "../helpers/integration.js";
 import { TmuxClient } from "../../src/client.js";
 import { WIRE_MESSAGE_TYPES } from "../../src/protocol/parser.js";
-import type { PaneRecord } from "../../src/protocol/types.js";
+import { PaneAction, type PaneRecord } from "../../src/protocol/types.js";
 import {
   listWindows,
   listPanes,
@@ -282,7 +282,6 @@ describe.skipIf(!RUN_INTEGRATION)("refresh-client surface", () => {
     const match = list.output.join("\n").match(/%(\d+)/);
     expect(match).not.toBeNull();
     const paneId = parseInt(match![1], 10);
-    const { PaneAction } = await import("../../src/protocol/types.js");
     const r = await setPaneAction(client, paneId, PaneAction.On);
     expect(r.success).toBe(true);
   }, 15000);
@@ -895,6 +894,34 @@ const COVERAGE: Readonly<Record<string, Coverage>> = {
     },
   },
 
+  pause: {
+    kind: "observed",
+    probe: async ({ client }) => {
+      const [{ paneId }] = await listPanes(client);
+      const paused = waitForEvent(
+        client,
+        "pause",
+        (event) => event.paneId === paneId,
+      );
+      await setPaneAction(client, paneId, PaneAction.Pause);
+      await paused;
+    },
+  },
+  continue: {
+    kind: "observed",
+    probe: async ({ client }) => {
+      const [{ paneId }] = await listPanes(client);
+      await setPaneAction(client, paneId, PaneAction.Pause);
+      const resumed = waitForEvent(
+        client,
+        "continue",
+        (event) => event.paneId === paneId,
+      );
+      await setPaneAction(client, paneId, PaneAction.Continue);
+      await resumed;
+    },
+  },
+
   // ---- Exemptions: not deterministically provokable from this harness ----
   // [LAW:no-silent-failure] Each records precisely WHY, so a green run never
   // overstates what was verified.
@@ -903,20 +930,10 @@ const COVERAGE: Readonly<Record<string, Coverage>> = {
     reason:
       "Runtime `source-file` of a bad config emits %config-error only on newer tmux (observed on 3.6a, silent on the 3.4 baseline the CI/publish path runs). Startup config-load errors do fire on 3.4, but before a control client can attach — and a notification arriving inside the attach greeting's %begin/%end block is captured as greeting output, not dispatched. So it is not deterministically observable across the supported range (floor 3.2).",
   },
-  pause: {
-    kind: "exempt",
-    reason:
-      "Server→client %pause fires only when tmux measures THIS control client's output as more than `pause-after` seconds behind (backpressure). A promptly-draining transport never falls behind; forcing it requires artificially stalling reads, which is timing-dependent and flaky. The client→server pause/continue commands this responds to are covered by tests/integration/idle-pane-suppression.test.ts.",
-  },
-  continue: {
-    kind: "exempt",
-    reason:
-      "Emitted only to resume a pane previously %pause'd by backpressure; unreachable without first provoking %pause (see the %pause exemption).",
-  },
   "extended-output": {
     kind: "exempt",
     reason:
-      "Emitted in place of %output only for a flow-controlled pane draining its backlog after a %pause; unreachable without first provoking %pause (see the %pause exemption).",
+      "The public client routes %extended-output through byte sinks. The event emitter does not expose raw pane output.",
   },
 };
 

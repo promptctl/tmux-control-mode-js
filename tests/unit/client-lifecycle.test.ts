@@ -96,6 +96,20 @@ it("recognizes inline flow events only for the matching pane action", async () =
   expect(seen).toEqual(["PREFIX", "pause 0", "continue 0", "POST"]);
 });
 
+it("recognizes multiple requested flow events in a CRLF reply in wire order", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const paused: number[] = [];
+  client.on("pause", ({ paneId }) => paused.push(paneId));
+  const pending = client.execute(`refresh-client  -A '%0:pause' -A "%1:pause"`);
+  t.feed(
+    replyTo(lastSent(t), ["%pause %1", "%pause %0"]).replaceAll("\n", "\r\n"),
+  );
+  expect((await pending).output).toEqual(["%pause %1\r", "%pause %0\r"]);
+  expect(paused).toEqual([1, 0]);
+});
+
 describe("TmuxClient.waitForStartup", () => {
   it("accepts a successful reply before or after the wait and releases the abort listener", async () => {
     const t = createFakeTransport();

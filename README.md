@@ -691,12 +691,10 @@ stating why it cannot be provoked deterministically from the test harness. The
 that partition — a structural test reconciles it against the SPEC §23 catalogue
 and the parser's own message types, so the doc, the parser, and the tests
 cannot drift apart, and the gate reddens if any §23 event is left unaccounted.
-At present 24 of the 28 events are observed live on tmux 3.4+; on older tmux,
-an event whose `COVERAGE` row carries a `minVersion` above it is skipped. The exemptions each carry
-their own reason in the `COVERAGE` table: `%config-error`, whose runtime
-provocation is silent on the tmux 3.4 baseline, and the flow-control trio
-(`%pause`, `%continue`, `%extended-output`), which fire only under read
-backpressure the harness cannot create deterministically.
+At present 26 of the 28 events are observed live. Each probe specifies its
+minimum tmux version. The two exemptions are `%config-error`, which older
+versions may omit at runtime, and `%extended-output`, delivered through byte
+sinks. The flow-control probes pause and resume a pane explicitly.
 
 ## Demo
 

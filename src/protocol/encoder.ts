@@ -180,21 +180,27 @@ export function refreshClientPaneAction(
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
-// [LAW:parse-dont-validate] Older tmux writes a flow notification inside
-// the action's reply. The same text in a capture or display is ordinary data.
-// Match both the pane and the action against the exact command we sent.
-export function paneActionReply(
+// [LAW:parse-dont-validate] Older tmux writes flow events in the reply.
+// Only a line consisting entirely of pane actions can opt into decoding
+// them. A captured row or display-message may contain identical text.
+export function paneActionReplies(
   command: string,
-  output: readonly string[],
-): PauseMessage | ContinueMessage | undefined {
-  if (output.length !== 1) return;
-  const match = /^%(pause|continue) %(.+)$/.exec(output[0]);
-  if (!match) return;
-  const paneId = parseUint(match[2]);
-  if (paneId === undefined || !isResourceId(paneId)) return;
-  const type = match[1] === "pause" ? PaneAction.Pause : PaneAction.Continue;
-  if (command === refreshClientPaneAction(paneId, type))
-    return { type, paneId };
+): ReadonlyMap<string, PauseMessage | ContinueMessage> | undefined {
+  if (!command.trimStart().startsWith("refresh-client")) return;
+  const words = command.trim().split(/\s+/);
+  if (words[0] !== "refresh-client" || words[1] !== "-A") return;
+  const replies = new Map<string, PauseMessage | ContinueMessage>();
+  for (let i = 1; i < words.length; i += 2) {
+    if (words[i] !== "-A") return;
+    const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(words[i + 1]);
+    if (!arg) return;
+    const paneId = parseUint(arg[2]);
+    if (paneId === undefined || !isResourceId(paneId)) return;
+    const action = arg[3];
+    if (action === PaneAction.Pause || action === PaneAction.Continue)
+      replies.set(`%${action} %${paneId}`, { type: action, paneId });
+  }
+  return replies;
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
