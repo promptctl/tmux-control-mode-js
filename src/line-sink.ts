@@ -27,6 +27,7 @@
 //   only. The shared `TextDecoder` instance is unreachable from the value the
 //   consumer holds, so a downstream cannot misdecode by reaching through.
 
+import { decoderSink } from "./sinks/decoder.js";
 import {
   serverScope,
   type AttachOptions,
@@ -159,7 +160,7 @@ function stripTrailingCR(s: string): string {
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
- * A reconnect discards partial lines and unfinished UTF-8 characters.
+ * A gap discards partial lines and unfinished UTF-8 characters for the affected panes.
  * Returns an idempotent disposer. On dispose, any partial line still in the
  * per-pane buffer is flushed through `onLine` exactly when this is the last
  * line consumer in this scope admitting that pane.
@@ -180,7 +181,7 @@ export function attachLineSink(
   const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
-  const byteSink: BytesSink = {
+  const byteSink = decoderSink({
     write(msg: ChunkPayload): void {
       let panes = registry.get(key);
       if (panes === undefined) {
@@ -208,10 +209,7 @@ export function attachLineSink(
         state.lines = parts.map(stripTrailingCR);
       }
 
-      // Record this consumer as admitting this pane on first sight. The set
-      // grows as broader-scope consumers receive their first chunk for new
-      // panes; topology changes can never shrink it implicitly — only an
-      // explicit disposer removes a consumer.
+      // Each consumer shares this prefix until its own gap or disposal.
       state.admittingConsumers.add(consumer);
 
       for (const line of state.lines) {
@@ -223,7 +221,17 @@ export function attachLineSink(
       // [LAW:one-source-of-truth] A scope can miss one pane's output
       // while its other panes remain continuous.
       if (paneId === undefined) registry.delete(key);
-      else registry.get(key)?.delete(paneId);
+      else {
+        // A departing reader can reach its gap before its peers replay
+        // the intervening bytes. Keep their shared prefix until they do.
+        const panes = registry.get(key);
+        const state = panes?.get(paneId);
+        if (
+          state?.admittingConsumers.delete(consumer) &&
+          state.admittingConsumers.size === 0
+        )
+          panes?.delete(paneId);
+      }
     },
 
     end(): void {
@@ -248,7 +256,7 @@ export function attachLineSink(
       }
       if (panes.size === 0) registry.delete(key);
     },
-  };
+  });
 
   return client.attachBytesSink(byteSink, options);
 }

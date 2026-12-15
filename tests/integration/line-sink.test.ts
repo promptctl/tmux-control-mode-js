@@ -26,6 +26,7 @@ import {
   paneScope,
   parsePaneListLine,
 } from "../../src/pane-output.js";
+import { PaneAction, setPaneAction } from "../../src/index.js";
 import { attachLineSink } from "../../src/line-sink.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
@@ -96,6 +97,71 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
     if (socketName !== "") killTmuxServer(socketName);
     socketName = "";
   });
+
+  it("drops the unfinished line only on the pane tmux paused", async () => {
+    const rawCat = "stty raw -echo && printf READY && exec cat";
+    const c = (client = await attachSession(socketName, uniqueName("gap"), {
+      newSessionFlags: [rawCat],
+    }));
+    const [{ paneId, sessionId }] = await listAllPanes(c);
+    const { output } = await c.execute(
+      "split-window -d -P -F '#{pane_id} #{window_id} #{session_id}' '" +
+        rawCat +
+        "'",
+    );
+    const other = parsePaneListLine(output[0])!.paneId;
+    await waitForPaneText(c, paneId, "READY");
+    await waitForPaneText(c, other, "READY");
+
+    const lines: { paneId: number; line: string }[] = [];
+    const stop = attachLineSink(c, (line) => lines.push(line), {
+      scope: sessionScope(sessionId),
+    });
+    const bytes: (string | number)[] = [];
+    let ends = 0;
+    const detach = c.attachBytesSink(
+      {
+        write: ({ data }) => bytes.push(new TextDecoder().decode(data)),
+        gap: (id) => bytes.push(id ?? -1),
+        end: () => ends++,
+      },
+      { scope: paneScope(paneId) },
+    );
+    const events: string[] = [];
+    c.on("pause", (e) => events.push("pause " + e.paneId));
+    c.on("continue", (e) => events.push("continue " + e.paneId));
+    await c.execute("send-keys -t %" + other + " KEPT");
+    await waitForPaneText(c, other, "KEPT");
+    await c.execute("send-keys -t %" + paneId + " PRE");
+    await readUntil(
+      () => bytes.join(""),
+      (text) => text === "PRE",
+      "no PRE before pause",
+    );
+    await setPaneAction(c, paneId, PaneAction.Pause);
+    await c.execute("send-keys -t %" + paneId + " LOST");
+    await waitForPaneText(c, paneId, "PRELOST");
+    await setPaneAction(c, paneId, PaneAction.Continue);
+    await c.execute("send-keys -t %" + paneId + " POST C-j");
+    await c.execute("send-keys -t %" + other + " GOING C-j");
+    await readUntil(
+      () => lines,
+      (list) => list.length >= 2,
+      "missing line after resume",
+    );
+    stop();
+    detach();
+    detach();
+    expect(ends).toBe(1);
+    expect(events).toEqual(["pause " + paneId, "continue " + paneId]);
+    expect(bytes.filter((x) => typeof x === "number")).toEqual([paneId]);
+    expect(bytes.slice(0, bytes.indexOf(paneId)).join("")).toBe("PRE");
+    expect(bytes.slice(bytes.indexOf(paneId) + 1).join("")).toBe("POST\n");
+    expect(lines).toHaveLength(2);
+    expect(lines).toContainEqual({ paneId, line: "POST" });
+    expect(lines).toContainEqual({ paneId: other, line: "KEPTGOING" });
+    await waitForPaneText(c, paneId, "PRELOSTPOST");
+  }, 60000);
 
   // ── LINE-10/15: paneScope + serverScope + paneId carried through ─────────
 

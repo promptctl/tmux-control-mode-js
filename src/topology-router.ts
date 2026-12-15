@@ -33,6 +33,7 @@ import {
   type ChunkPayload,
   type PaneListEntry,
 } from "./pane-output.js";
+import { resetBeforeFlush } from "./sinks/decoder.js";
 import { IdlePaneSuppressor } from "./idle-pane-suppressor.js";
 import type { DeliveryQueue, Outcome } from "./delivery-queue.js";
 import { TmuxCommandError, TmuxReplyFormatError } from "./errors.js";
@@ -57,9 +58,20 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 // that may place them is outstanding. Each chunk carries the attach seq at
 // arrival so replay never reaches a sink attached afterwards. `bytes` is
 // their total, capped at HELD_BYTES_LIMIT.
+interface HeldEvent {
+  readonly paneId: number;
+  readonly attachedBy: number;
+  // [LAW:types-are-the-program] A gap has no data, distinct from a
+  // zero-length write. At most one gap per retained chunk.
+  readonly data: Uint8Array | null;
+}
 interface Hold {
-  chunks: { chunk: ChunkPayload; attachedBy: number }[];
+  events: HeldEvent[];
+  // [LAW:one-source-of-truth] Index the final retained event per pane for
+  // coalescing breaks without scanning the replay queue on each refusal.
+  readonly last: Map<number, HeldEvent>;
   bytes: number;
+  refusedBytes: number;
 }
 
 // [LAW:types-are-the-program] The runner and whether it may still be queried
@@ -120,9 +132,6 @@ function topologyError(query: string, value: unknown): Error {
   }
   return new Error(`topology ${query} failed: ${detail}`, { cause: value });
 }
-
-// Where a detached sink's still-queued writes go: nowhere.
-const DETACHED: BytesSink = { write: () => undefined, end: () => undefined };
 
 // tmux's %error answer to `list-panes -t @W` / `-t %P` for a window or pane
 // that no longer exists. (`display-message -p -t %P` cannot say this: for a
@@ -185,10 +194,6 @@ export class TopologyRouter {
   //   router's public methods and query replies run as its steps. Consumer
   //   code never runs inside the router.
   private readonly delivery: DeliveryQueue;
-
-  // Bytes refused because holding them would exceed HELD_BYTES_LIMIT. The
-  // refusal is reported at the next settle.
-  private refusedBytes = 0;
 
   constructor(
     delivery: DeliveryQueue,
@@ -279,7 +284,7 @@ export class TopologyRouter {
         phase: "live",
         run: runCommand,
         located: new Set(),
-        hold: { chunks: [], bytes: 0 },
+        hold: { events: [], last: new Map(), bytes: 0, refusedBytes: 0 },
         inFlight: new Set(),
       };
     }
@@ -327,6 +332,7 @@ export class TopologyRouter {
     // [LAW:single-enforcer] The same identity rule as every query path: late
     //   evidence about an earlier connection says nothing about the current one.
     if (this.connection.phase !== "live" || this.connection.run !== run) return;
+    this.abandon(this.connection.hold);
     this.connection = {
       phase: "lost",
       attachedBy: this.sinks.attachSeq(),
@@ -359,13 +365,13 @@ export class TopologyRouter {
   }
 
   private readonly close = (): void => {
+    if (this.connection.phase === "live") this.abandon(this.connection.hold);
     this.connection = NO_CONNECTION;
     this.epoch.supersedeAll();
     // [LAW:no-ambient-temporal-coupling] There is no connection now, so the
     //   suppressor's continue actions drop at the sender — this clears local
     //   paused-pane state without writing to a dead transport.
     this.clearTopology();
-    this.refusedBytes = 0;
     this.sinks.endAll();
   };
 
@@ -383,7 +389,8 @@ export class TopologyRouter {
   attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
     return this.delivery.step(() => {
       const scope = options?.scope ?? serverScope;
-      const dispose = this.sinks.attach(this.posting(sink), scope);
+      const posted = this.posting(sink);
+      const dispose = this.sinks.attach(posted, scope);
       // [LAW:dataflow-not-control-flow] Bootstrap trigger is driven by the data
       //   of the scope value and the connection's phase — not by a flag.
       if (
@@ -398,11 +405,17 @@ export class TopologyRouter {
       this.interest?.recompute();
       return () =>
         this.delivery.step(() => {
+          posted.cancel();
           dispose();
           this.interest?.recompute();
         });
     });
   }
+
+  // [LAW:no-ambient-temporal-coupling] A prior recipient that ends while
+  // replay is pending still needs the interruption before its final flush.
+  // Only those attachments and panes with a held break occupy space here.
+  private readonly deferred = new WeakMap<BytesSink, Set<number>>();
 
   // The sink the registry holds for a consumer's: its writes and its end are
   // posted, so they reach the consumer after the step that routed them. The
@@ -410,19 +423,37 @@ export class TopologyRouter {
   // [LAW:dataflow-not-control-flow] Ending swaps the sink the queued writes
   //   go to, so none reaches the consumer once its disposer or the
   //   connection's close has run; its end follows, exactly once.
-  private posting(sink: BytesSink): BytesSink {
-    let target = sink;
-    const write = (chunk: ChunkPayload): void => target.write(chunk);
-    const gap = (paneId?: number): void => sink.gap?.(paneId);
+  private posting(sink: BytesSink) {
+    let writeTo = (chunk: ChunkPayload): void => sink.write(chunk);
+    let reset = (paneId?: number): void => sink.gap?.(paneId);
+    const write = (chunk: ChunkPayload): void => writeTo(chunk);
+    const gap = (paneId?: number): void => reset(paneId);
     const end = (): void => sink.end();
-    return {
+    const posted: BytesSink & { cancel(): void } = {
       write: (chunk) => this.delivery.post(write, chunk),
-      gap: (paneId) => this.delivery.post(gap, paneId),
+      gap: (paneId) => {
+        // [LAW:no-ambient-temporal-coupling] Retire this interruption at
+        // commit. By callback time a newer pause can already be pending.
+        if (paneId === undefined) this.deferred.delete(posted);
+        else this.deferred.get(posted)?.delete(paneId);
+        this.delivery.post(gap, paneId);
+      },
+      // [LAW:effects-at-boundaries] Only explicit cancellation silences
+      // user callbacks. Close still owes the reader its gap before end.
+      cancel: () => {
+        reset = resetBeforeFlush(sink) ?? (() => undefined);
+      },
       end: () => {
-        target = DETACHED;
+        writeTo = () => undefined;
+        const pending = this.deferred.get(posted);
+        if (pending) {
+          this.deferred.delete(posted);
+          for (const id of pending) this.delivery.post(gap, id);
+        }
         this.delivery.post(end, undefined);
       },
     };
+    return posted;
   }
 
   private reportError(error: Error): void {
@@ -448,24 +479,30 @@ export class TopologyRouter {
 
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
-    const meta = this.topology.get(payload.paneId);
+    // [LAW:no-ambient-temporal-coupling] A listing can resume an idle
+    // pane synchronously before its pending bytes have replayed. A reader
+    // with pending output stays in replay order until the queue drains.
+    const pending =
+      this.connection.phase === "live" &&
+      this.connection.hold.last.has(payload.paneId);
+    const meta = pending ? undefined : this.topology.get(payload.paneId);
     this.sinks.dispatch(payload, meta);
     // A pane topology does not know yet matched no window/session scope. Hold
     // the chunk for replay instead of losing it: output provoked from another
     // tmux client is not ordered with our command stream, so it can land
     // before the attach-triggered bootstrap does, and a new pane's can land
     // before its %window-add or %layout-change refresh is asked.
-    if (meta === undefined) {
-      this.locate(payload.paneId);
-      const conn = this.connection;
-      if (
-        conn.phase === "live" &&
-        this.sinks.hasTopologyDependentSinks() &&
-        conn.inFlight.size > 0
-      ) {
+    if (meta !== undefined) return;
+    const conn = this.queryConnection();
+    if (!conn) return;
+    // [LAW:no-ambient-temporal-coupling] Asking can synchronously deliver
+    // more output, a pause, or a refusal. Commit the triggering bytes first.
+    if (payload.data.byteLength && this.sinks.hasTopologyDependentSinks()) {
+      if (conn.inFlight.size || !conn.located.has(payload.paneId))
         this.hold(conn.hold, payload);
-      }
+      else this.sinks.scopedGap(payload.paneId);
     }
+    this.locate(payload.paneId);
   };
 
   // [LAW:no-silent-failure] A query can stall (tmux's command queue is serial:
@@ -475,16 +512,39 @@ export class TopologyRouter {
   private hold(hold: Hold, payload: ChunkPayload): void {
     const size = payload.data.byteLength;
     if (hold.bytes + size > HELD_BYTES_LIMIT) {
-      this.refusedBytes += size;
+      hold.refusedBytes += size;
+      this.interruptScoped(payload.paneId);
       return;
     }
     hold.bytes += size;
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
-    hold.chunks.push({
-      chunk: { ...payload, data: payload.data.slice() },
+    const held = {
+      paneId: payload.paneId,
+      data: new Uint8Array(payload.data),
       attachedBy: this.sinks.attachSeq(),
-    });
+    };
+    hold.events.push(held);
+    hold.last.set(payload.paneId, held);
+  }
+
+  // [LAW:no-ambient-temporal-coupling] An immediate reset would let a held
+  // prefix replay *after* its gap. Keep the break in arrival order but
+  // only if that pane has retained bytes since the previous break.
+  private interruptScoped(paneId: number): void {
+    const conn = this.connection;
+    const hold = conn.phase === "live" ? conn.hold : undefined;
+    const last = hold?.last.get(paneId);
+    if (!hold || !last) return this.sinks.scopedGap(paneId);
+    if (last.data === null) return;
+    const gap = { paneId, data: null, attachedBy: last.attachedBy };
+    hold.events.push(gap);
+    hold.last.set(paneId, gap);
+    for (const reader of this.sinks.scopedReaders(paneId, last.attachedBy)) {
+      const pending = this.deferred.get(reader) ?? new Set<number>();
+      pending.add(paneId);
+      this.deferred.set(reader, pending);
+    }
   }
 
   // Replay every held chunk whose pane topology now knows, in arrival order,
@@ -496,37 +556,53 @@ export class TopologyRouter {
   // any chunk dispatched after it.
   // [LAW:dataflow-not-control-flow] Called unconditionally on every settle;
   //   an empty hold makes it a no-op.
-  private releaseHeld(): void {
-    if (this.refusedBytes > 0) {
+  private releaseHeld(conn: LiveConnection): void {
+    const { hold } = conn;
+    if (hold.refusedBytes > 0) {
       this.reportError(
         new Error(
-          `topology hold overflow: ${this.refusedBytes} bytes of early output ` +
+          `topology hold overflow: ${hold.refusedBytes} bytes of early output ` +
             `for unplaced panes were not delivered to session/window sinks`,
         ),
       );
-      this.refusedBytes = 0;
+      hold.refusedBytes = 0;
     }
-    const conn = this.connection;
-    // Output held on an earlier connection went with it.
-    if (conn.phase !== "live") return;
-    const unplaced: Hold["chunks"] = [];
-    for (const h of conn.hold.chunks) {
-      const meta = this.topology.get(h.chunk.paneId);
-      if (meta === undefined) unplaced.push(h);
+    const unplaced: HeldEvent[] = [];
+    for (const event of hold.events) {
+      const { paneId, data, attachedBy } = event;
+      const meta = this.topology.get(paneId);
+      if (meta === undefined) {
+        unplaced.push(event);
+        continue;
+      }
+      hold.last.delete(paneId);
+      if (data === null) this.sinks.scopedGap(paneId, attachedBy);
       else
-        this.sinks.dispatch(h.chunk, meta, {
+        this.sinks.dispatch({ paneId, data }, meta, {
           kind: "replay",
-          attachedBy: h.attachedBy,
+          attachedBy,
         });
     }
-    // [LAW:dataflow-not-control-flow] Every unplaced pane is asked about
-    //   before any chunk's fate is decided, so a pane's held output is kept
-    //   or dropped whole, never with a gap.
-    for (const h of unplaced) this.locate(h.chunk.paneId);
-    // Already copied and counted once; keeping them cannot exceed the cap.
-    const kept = conn.inFlight.size > 0 ? unplaced : [];
-    conn.hold.chunks = kept;
-    conn.hold.bytes = kept.reduce((n, h) => n + h.chunk.data.byteLength, 0);
+    // [LAW:no-ambient-temporal-coupling] Publish retained events before a
+    // synchronous locate can append to them or settle another query.
+    hold.events = unplaced;
+    hold.bytes = unplaced.reduce((n, h) => n + (h.data?.byteLength ?? 0), 0);
+    // [LAW:dataflow-not-control-flow] Give each remaining pane its lookup before abandoning the hold.
+    for (const paneId of hold.last.keys()) {
+      if (this.connection !== conn || conn.inFlight.size) return;
+      this.locate(paneId);
+    }
+    if (this.connection === conn && !conn.inFlight.size) this.abandon(hold);
+  }
+
+  // [LAW:single-enforcer] Exhausted lookups and a retiring transport
+  // both abandon unplaced bytes. Leave every continuous pane alone.
+  private abandon(hold: Hold): void {
+    for (const { paneId, attachedBy } of hold.last.values())
+      this.sinks.scopedGap(paneId, attachedBy);
+    hold.last.clear();
+    hold.events.length = 0;
+    hold.bytes = 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -549,6 +625,12 @@ export class TopologyRouter {
 
   private readonly routeNotification = (msg: TmuxMessage): void => {
     switch (msg.type) {
+      case "pause":
+        // [LAW:no-ambient-temporal-coupling] Waiting for continue would
+        // flush an interrupted prefix if the reader detaches first.
+        this.sinks.directGap(msg.paneId);
+        this.interruptScoped(msg.paneId);
+        break;
       case "window-add":
       case "unlinked-window-add":
       case "window-close":
@@ -628,7 +710,7 @@ export class TopologyRouter {
           settle(reply);
         } finally {
           if (conn.inFlight.delete(query) && this.connection === conn)
-            this.releaseHeld();
+            this.releaseHeld(conn);
         }
       },
     );

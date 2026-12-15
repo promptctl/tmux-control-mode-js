@@ -10,6 +10,9 @@
 
 import { describe, expect, it } from "vitest";
 
+import { TopologyRouter } from "../../src/topology-router.js";
+import { DeliveryQueue } from "../../src/delivery-queue.js";
+import { paneScope } from "../../src/pane-output.js";
 import { createTextStreamSink } from "../../src/sinks/text-stream.js";
 import type { PaneOutputMessage } from "../../src/protocol/types.js";
 
@@ -18,6 +21,35 @@ function msg(data: Uint8Array, paneId = 0): PaneOutputMessage {
 }
 
 describe("createTextStreamSink", () => {
+  it("resets a forwarded decoder before final flush without calling cancelled listeners", () => {
+    const router = new TopologyRouter(new DeliveryQueue(), () => {});
+    const text: string[] = [];
+    router.attachBytesSink(
+      {
+        write() {},
+        gap() {
+          stop();
+        },
+        end() {},
+      },
+      { scope: paneScope(0) },
+    );
+    const sink = createTextStreamSink((chunk) => text.push(chunk));
+    const stop = router.attachBytesSink(
+      {
+        ...sink,
+        end: () => sink.end(),
+        gap() {
+          text.push("cancelled");
+        },
+      },
+      { scope: paneScope(0) },
+    );
+    router.dispatchBytes(msg(new Uint8Array([0xc3])));
+    router.handleNotification({ type: "pause", paneId: 0 });
+    expect(text).toEqual(["", ""]);
+  });
+
   it("decodes a multi-byte UTF-8 sequence split across chunks", () => {
     // 'é' is U+00E9 → UTF-8 [0xC3, 0xA9]. A non-streaming decoder per
     // chunk emits '�' for each half; the streaming decoder carries
@@ -29,6 +61,26 @@ describe("createTextStreamSink", () => {
     sink.write(msg(new Uint8Array([0xa9])));
 
     expect(emissions).toEqual(["", "é"]);
+  });
+
+  it("cannot finish a UTF-8 character across a pause, while another pane can", () => {
+    const router = new TopologyRouter(new DeliveryQueue(), () => {});
+    const seen = [[], []] as string[][];
+    for (const [id, texts] of seen.entries()) {
+      router.attachBytesSink(
+        createTextStreamSink((text) => texts.push(text)),
+        { scope: paneScope(id) },
+      );
+      router.dispatchBytes(msg(Uint8Array.of(0xc3), id));
+    }
+    router.handleNotification({ type: "pause", paneId: 0 });
+    router.handleNotification({ type: "continue", paneId: 0 });
+    for (const id of seen.keys())
+      router.dispatchBytes(msg(Uint8Array.of(0xa9), id));
+    expect(seen).toEqual([
+      ["", "�"],
+      ["", "é"],
+    ]);
   });
 
   it("treats each factory call as an independent decoder", () => {

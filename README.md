@@ -573,16 +573,33 @@ window.addEventListener("pagehide", stop, { once: true });
 ```
 
 Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
-If the connection changes between them, the reader drops the incomplete
-prefix and emits `"llo"`. For streaming UTF-8 without line splitting,
-attach one `createTextStreamSink(handler)` per `paneScope(id)`. It also
-discards any unfinished UTF-8 character on reconnect.
+If tmux pauses the pane or the connection changes between chunks, the
+reader drops the incomplete prefix and emits `"llo"`. This suffix may
+begin mid-line. Output printed during a pause is lost. For streaming
+UTF-8 without line splitting, attach one `createTextStreamSink(handler)`
+per `paneScope(id)`. It discards unfinished characters at the same breaks.
 
-A custom byte sink can implement `gap(paneId?)` to reset its parser.
-A pane ID means that pane produced output outside the subscribed scope.
-An omitted ID means the whole connection was replaced. A permanent close
-or disposal calls `end()` once. The last line reader in a scope flushes
-its trailing text on disposal.
+A custom byte sink can implement `gap(paneId?)` to reset its parser in
+write order, even when a pane listing delays delivery. With a pane ID,
+discard partial state for that pane alone. This happens on a tmux pause
+or when the pane prints outside the subscribed scope. An omitted ID means
+the whole connection was replaced. A permanent close or disposal calls
+`end()` once. The last line reader in a scope flushes only uninterrupted
+trailing text on disposal.
+
+Window and session readers may have to wait for tmux to identify a
+pane. The client holds up to 4 MiB of output across unplaced panes.
+A chunk that will not fit is dropped for those readers. Smaller chunks
+can still fit. The affected readers get a pane gap between the retained
+prefix and any later bytes. Pane and server readers already received the
+whole stream. The `topology-error` event reports the total refused byte
+count when a query settles. Use `gap` for the position of a break.
+
+A failed listing can still be followed by successful replay, with no
+gap. If the client discards output it cannot place, the window and
+session readers that previously received that pane get a gap. They can
+stay attached. Once a later listing places the pane, delivery resumes
+with new bytes. Discarded text cannot reappear on recovery or disposal.
 
 ## Idle pane suppression (opt-in)
 
@@ -674,12 +691,10 @@ stating why it cannot be provoked deterministically from the test harness. The
 that partition — a structural test reconciles it against the SPEC §23 catalogue
 and the parser's own message types, so the doc, the parser, and the tests
 cannot drift apart, and the gate reddens if any §23 event is left unaccounted.
-At present 24 of the 28 events are observed live on tmux 3.4+; on older tmux,
-an event whose `COVERAGE` row carries a `minVersion` above it is skipped. The exemptions each carry
-their own reason in the `COVERAGE` table: `%config-error`, whose runtime
-provocation is silent on the tmux 3.4 baseline, and the flow-control trio
-(`%pause`, `%continue`, `%extended-output`), which fire only under read
-backpressure the harness cannot create deterministically.
+At present 26 of the 28 events are observed live. Each probe specifies its
+minimum tmux version. The two exemptions are `%config-error`, which older
+versions may omit at runtime, and `%extended-output`, delivered through byte
+sinks. The flow-control probes pause and resume a pane explicitly.
 
 ## Demo
 

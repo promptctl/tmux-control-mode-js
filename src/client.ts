@@ -17,6 +17,7 @@ import { DeliveryQueue } from "./delivery-queue.js";
 import { TmuxParser } from "./protocol/parser.js";
 import {
   commandLine,
+  paneActionReplies,
   detachClient,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -135,6 +136,7 @@ export interface SubscriptionSurface {
 // transport's refusal to send at all, or the transport dying before tmux ever
 // replied.
 interface PendingEntry {
+  readonly flowReplies: ReturnType<typeof paneActionReplies>;
   // Which command line this client wrote it is: its sentinel names it.
   readonly lineNumber: number;
   readonly resolve: (response: CommandResponse) => void;
@@ -478,6 +480,7 @@ export class TmuxClient
       // Enqueue BEFORE send: a synchronous transport (the mock's trampoline)
       // may deliver %begin within send() and must find this entry in the FIFO.
       const entry: PendingEntry = {
+        flowReplies: paneActionReplies(command),
         lineNumber: ++this.linesWritten,
         resolve,
         reject,
@@ -823,7 +826,17 @@ export class TmuxClient
     }
     const reply = blockReply(block, terminator);
     if (reply instanceof Error) line.failure ??= reply;
-    else line.responses.push(reply);
+    else {
+      line.responses.push(reply);
+      // [LAW:single-enforcer] Normalize the inline notification before the
+      // next wire message. Keep execute()'s original response intact.
+      const { flowReplies } = line.caller;
+      if (flowReplies)
+        for (const row of reply.output) {
+          const event = flowReplies.get(row.replace(/\r+$/, ""));
+          if (event) this.handleMessage(event);
+        }
+    }
   }
 
   // [LAW:no-silent-failure] tmux's replies no longer follow the lines this

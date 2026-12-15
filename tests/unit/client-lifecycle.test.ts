@@ -10,6 +10,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { setPaneAction, PaneAction } from "../../src/commands/index.js";
+import { attachLineSink } from "../../src/line-sink.js";
 import { TmuxClient } from "../../src/client.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
@@ -70,6 +72,67 @@ function createFakeTransport(): FakeTransport {
     },
   };
 }
+
+it("recognizes inline flow events only for the matching pane action", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  client.on("pause", ({ paneId }) => seen.push("pause " + paneId));
+  client.on("continue", ({ paneId }) => seen.push("continue " + paneId));
+  const stop = attachLineSink(client, ({ line }) => seen.push(line));
+  t.feed("%output %0 PRE\n");
+  const display = client.execute("display-message -p '%pause %0'");
+  t.feed(replyTo(lastSent(t), ["%pause %0"]) + "%output %0 FIX\\012\n");
+  expect((await display).output).toEqual(["%pause %0"]);
+  t.feed("%output %0 LOST\n");
+  const pause = setPaneAction(client, 0, PaneAction.Pause);
+  t.feed(replyTo(lastSent(t), ["%pause %0"]));
+  expect((await pause).output).toEqual(["%pause %0"]);
+  const resume = setPaneAction(client, 0, PaneAction.Continue);
+  t.feed(replyTo(lastSent(t), ["%continue %0"]) + "%output %0 POST\\012\n");
+  await resume;
+  stop();
+  expect(seen).toEqual(["PREFIX", "pause 0", "continue 0", "POST"]);
+});
+
+it("recognizes multiple requested flow events in a CRLF reply in wire order", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const paused: number[] = [];
+  client.on("pause", ({ paneId }) => paused.push(paneId));
+  const pending = client.execute(`refresh-client  -A '%0:pause' -A "%1:pause"`);
+  t.feed(
+    replyTo(lastSent(t), ["%pause %1", "%pause %0"]).replaceAll("\n", "\r\n"),
+  );
+  expect((await pending).output).toEqual(["%pause %1\r", "%pause %0\r"]);
+  expect(paused).toEqual([1, 0]);
+});
+
+it("separates pane output across actions with individual response blocks", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, ({ line }) => seen.push(line));
+  t.feed("%output %0 PRE\n%output %1 OLD\n");
+  for (const action of ["pause", "continue"]) {
+    const pending = client.execute(
+      `refresh-client -A '%0:${action}' ; refresh-client -A '%1:${action}'`,
+    );
+    const rows = [`%${action} %0`, `%${action} %1`];
+    t.feed(
+      block(1, "end", [rows[0]]) +
+        block(2, "end", [rows[1]]) +
+        sentinelBlock(3, lineNumberOf(lastSent(t))),
+    );
+    expect((await pending).output).toEqual(rows);
+  }
+  t.feed("%output %0 POST\\012\n%output %1 NEW\\012\n");
+  stop();
+  expect(seen).toEqual(["POST", "NEW"]);
+});
 
 describe("TmuxClient.waitForStartup", () => {
   it("accepts a successful reply before or after the wait and releases the abort listener", async () => {

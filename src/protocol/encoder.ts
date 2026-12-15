@@ -7,10 +7,21 @@
 // The transport layer (TmuxClient.execute) adds the newline.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
-import { paneIdOf, windowIdOf, sessionIdOf, paneTarget } from "./targets.js";
+import {
+  isResourceId,
+  paneIdOf,
+  windowIdOf,
+  sessionIdOf,
+  paneTarget,
+} from "./targets.js";
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
-import type { PaneAction } from "./types.js";
+import {
+  PaneAction,
+  type PauseMessage,
+  type ContinueMessage,
+} from "./types.js";
+import { parseUint } from "./uint.js";
 
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
 export interface SplitOptions {
@@ -167,6 +178,35 @@ export function refreshClientPaneAction(
   // [LAW:single-enforcer] tmux's command parser splits unquoted arguments on
   // ':' and rejects `%N:action`. Quote the entire pane:action token.
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
+}
+
+// [LAW:parse-dont-validate] Older tmux writes flow events in the reply.
+// Only a line consisting entirely of pane actions can opt into decoding
+// them. A captured row or display-message may contain identical text.
+export function paneActionReplies(
+  command: string,
+): ReadonlyMap<string, PauseMessage | ContinueMessage> | undefined {
+  if (!command.trimStart().startsWith("refresh-client")) return;
+  const replies = new Map<string, PauseMessage | ContinueMessage>();
+  // [LAW:no-silent-failure] A line can yield a block per command (§5.6).
+  // The pane-argument grammar below excludes embedded separators.
+  for (const part of command.split(";")) {
+    const words = part.trim().split(/\s+/);
+    if (words[0] !== "refresh-client" || words.length === 1) return;
+    for (let i = 1; i < words.length; i += 2) {
+      if (words[i] !== "-A") return;
+      const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(
+        words[i + 1],
+      );
+      if (!arg) return;
+      const paneId = parseUint(arg[2]);
+      if (paneId === undefined || !isResourceId(paneId)) return;
+      const action = arg[3];
+      if (action === PaneAction.Pause || action === PaneAction.Continue)
+        replies.set(`%${action} %${paneId}`, { type: action, paneId });
+    }
+  }
+  return replies;
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
