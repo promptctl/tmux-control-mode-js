@@ -113,10 +113,10 @@ export async function readFormats<K extends string>(
   );
   const { output } = successfulReply(await client.execute(command));
   const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (at !== undefined && (output.length === 0 || (row && row[0] !== at)))
+    throw new Error(`tmux could not resolve format target ${at}`);
   if (!row || row.length !== names.length + 1)
     throw new TmuxReplyFormatError(command, output);
-  if (at !== undefined && row[0] !== at)
-    throw new Error(`tmux could not resolve format target ${at}`);
   return Object.fromEntries(
     names.map((name, i) => {
       const value = readFreeText(row[i + 1]);

@@ -457,15 +457,19 @@ export function displayMessageFormat(format: string, target?: string): string {
 }
 
 // [LAW:one-source-of-truth] Like subscriptions, list-panes expands a
-// format without display-message's extra strftime pass over '%' literals.
+// format without display-message's extra strftime pass. Filter inside
+// the attached session. A bare -t %N or @N can pick another session's link.
 export function listFormat(format: string, target?: string): string {
-  const at = target === undefined ? "" : " -t " + tmuxEscape(target);
-  const filter = target?.startsWith("%")
-    ? "#{==:#{pane_id}," + target + "}"
-    : "#{pane_active}";
+  const scope = target === undefined ? "" : " -s";
+  const filter =
+    target === undefined
+      ? "#{pane_active}"
+      : target.startsWith("%")
+        ? "#{==:#{pane_id}," + target + "}"
+        : "#{&&:#{pane_active},#{==:#{window_id}," + target + "}}";
   return (
     "list-panes" +
-    at +
+    scope +
     " -f " +
     tmuxEscape(filter) +
     " -F " +

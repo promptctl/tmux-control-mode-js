@@ -233,7 +233,7 @@ const title = watchFormat(client, query, (state) => {
 await title.dispose();
 ~~~
 
-Omit `target` for the current context. A one-time read returns UTF-8 text, including empty strings. Named fields come from one reply. A missing explicit target rejects. Live pane and window subscriptions report changes in the attached session.
+Omit `target` for the current context. A one-time read returns UTF-8 text, including empty strings. Named fields come from one reply. Reads and watches use the attached session, including when another session shares the window. A read rejects if its explicit target is missing there.
 
 Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration starts in loading and produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The report carries tmux IDs and the byte-preserving value with wire escaping removed, including any embedded newlines. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
 

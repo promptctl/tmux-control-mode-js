@@ -467,13 +467,13 @@ describe("ConsoleStore — Playground one-shot", () => {
     });
   });
 
-  it("targets an explicit pane with -t and omits it for the active pane", () => {
+  it("uses the selected pane until the user returns to the active pane", () => {
     const { store, rig } = oneShotStore();
 
     store.setPlaygroundTarget({ kind: "explicit", target: "%3" });
-    expect(rig.execCalls.at(-1)?.command).toContain("-t '%3'");
+    expect(rig.execCalls.at(-1)?.command).toContain("%3");
     store.setPlaygroundTarget({ kind: "active" });
-    expect(rig.execCalls.at(-1)?.command).not.toContain("-t ");
+    expect(rig.execCalls.at(-1)?.command).not.toContain("%3");
   });
 
   it("routes a tmux %error (success:false) → error variant carrying the diagnostic", async () => {

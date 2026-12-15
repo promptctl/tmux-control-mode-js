@@ -192,6 +192,37 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       ).rejects.toThrow(/%88/);
     }, 10000);
 
+    it("evaluates linked window and pane queries in the watching session", async () => {
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-s", "@0", "-t", "other:4");
+      const peer = await connect({ socketPath, targetSession: "other" });
+      try {
+        await Promise.all(
+          [paneScope(0), windowScope(0)].map(async (target) => {
+            const query = { target, format: "#{session_name}:#{window_index}" };
+            const values: string[] = [];
+            const live = watchFormat(client, query, (state) => {
+              if (state.status === "value") values.push(state.value);
+            });
+            try {
+              expect(await readFormat(peer, query)).toBe("other:4");
+              expect(await readFormat(client, query)).toBe("work:0");
+              await readUntil(
+                () => values,
+                (seen) => seen.includes("work:0"),
+                "attached link",
+                3500,
+              );
+            } finally {
+              await live.dispose();
+            }
+          }),
+        );
+      } finally {
+        peer.close();
+      }
+    });
+
     it("uses an exact destination, never a session prefix, and returns ready", async () => {
       await expect(
         connectWatcher({ socketPath, targetSession: "wor" }),
