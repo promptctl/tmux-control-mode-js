@@ -172,14 +172,20 @@ has no name yet, such as one about to call `listSessions`.
 Events in other sessions that tmux does not send to a control client are relayed
 separately (`cross-session-layout-change`).
 
+## Resource IDs
+
+Use the numeric IDs from listings, creation results or the server tree directly. For example, `sendKeys(client, pane.id, text)`, `capturePaneScreen(client, pane.id)` and `paneScope(pane.id)` use the same identity, including zero. Both terminal mounts and window terminal focus accept IDs too. An index is a position and can change. Keep IDs within the server that issued them.
+
+Where both panes and windows are valid, `paneScope(3)` and `windowScope(3)` distinguish them. Explicit tmux strings such as `"%3"` still work for input and mounts, and `what` still accepts raw watch selectors.
+
 ## Watching a format
 
 Pass your existing connection to either the root or browser export. This example follows the title of pane %3.
 
 ~~~ts
-import { watchFormat } from "@promptctl/tmux-control-mode-js/browser";
+import { paneScope, watchFormat } from "@promptctl/tmux-control-mode-js/browser";
 
-const title = watchFormat(client, { what: "%3", format: "#{pane_title}" }, (state) => {
+const title = watchFormat(client, { target: paneScope(3), format: "#{pane_title}" }, (state) => {
   if (state.status === "value") console.log(state.value);
   if (state.status === "error") console.error(state.error);
 });
@@ -309,7 +315,7 @@ import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-termin
 
 const preview = mountPaneTerminal(element, {
   connection: client,
-  pane: "%3",
+  pane: 3,
   onError: (cause) => console.error("Preview failed", cause),
 });
 

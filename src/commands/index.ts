@@ -300,7 +300,7 @@ function executeKeys(
 
 export function sendKeys(
   client: TmuxConnection,
-  target: string,
+  target: string | number,
   keys: string,
 ): Promise<CommandResponse> {
   return executeKeys(client, encodeSendKeys(target, keys));
@@ -309,7 +309,7 @@ export function sendKeys(
 /** Send raw bytes to the pane's pty, e.g. a mouse report's binary coordinates. */
 export function sendKeyBytes(
   client: TmuxConnection,
-  target: string,
+  target: string | number,
   bytes: Uint8Array,
 ): Promise<CommandResponse> {
   return executeKeys(client, encodeSendKeyBytes(target, bytes));

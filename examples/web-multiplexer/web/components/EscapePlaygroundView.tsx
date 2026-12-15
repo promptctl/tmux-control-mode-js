@@ -540,7 +540,7 @@ const PlaygroundTerminal = observer(function PlaygroundTerminal({
     if (container === null) return;
     const terminal = mountPaneTerminal(container, {
       connection: client,
-      pane: `%${paneId}`,
+      pane: paneId,
       input: "forward",
       xterm: { fontFamily: FONT_FAMILY },
       fontSize: initialFontSize.current,

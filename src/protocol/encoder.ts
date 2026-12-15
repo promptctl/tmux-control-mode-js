@@ -7,6 +7,7 @@
 // The transport layer (TmuxClient.execute) adds the newline.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
+import { paneIdOf, windowIdOf, sessionIdOf, paneTarget } from "./targets.js";
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
 import type { PaneAction } from "./types.js";
@@ -14,7 +15,7 @@ import type { PaneAction } from "./types.js";
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
 export interface SplitOptions {
   readonly vertical?: boolean;
-  readonly target?: string;
+  readonly target?: string | number;
 }
 
 /**
@@ -87,11 +88,11 @@ export function refreshClientWindowSize(
   width: number,
   height: number,
 ): string {
-  return `refresh-client -C @${windowId}:${width}x${height}`;
+  return `refresh-client -C ${windowIdOf(windowId)}:${width}x${height}`;
 }
 
 export function refreshClientClearWindowSize(windowId: number): string {
-  return `refresh-client -C @${windowId}:`;
+  return `refresh-client -C ${windowIdOf(windowId)}:`;
 }
 
 // [LAW:one-source-of-truth] The fixed `-F` record formats behind the public
@@ -165,7 +166,7 @@ export function refreshClientPaneAction(
 ): string {
   // [LAW:single-enforcer] tmux's command parser splits unquoted arguments on
   // ':' and rejects `%N:action`. Quote the entire pane:action token.
-  return `refresh-client -A ${tmuxEscape(`%${paneId}:${action}`)}`;
+  return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
@@ -174,7 +175,7 @@ export function refreshClientPaneAction(
 // one logical line. -S -: start from the beginning of history, not just the
 // visible screen.
 export function capturePane(paneId: number): string {
-  return `capture-pane -p -e -J -S - -t ${tmuxEscape(`%${paneId}`)}`;
+  return `capture-pane -p -e -J -S - -t ${tmuxEscape(paneIdOf(paneId))}`;
 }
 
 // [LAW:one-source-of-truth] tmux reads a command line up to its first newline
@@ -312,7 +313,7 @@ export const NEW_WINDOW_REPLY_FIELDS: readonly string[] = [
 function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
   const detached = select === true ? "" : " -d";
   return (
-    `new-window${detached} -t ${tmuxEscape(`$${sessionId}:`)} ` +
+    `new-window${detached} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ` +
     `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`
   );
 }
@@ -333,7 +334,8 @@ export function newEmptyWindow(placement: NewWindowPlacement): string {
 // a pane whose process is alive is refused by tmux, not killed.
 export function respawnPane(paneId: number, paneProcess: PaneProcess): string {
   return (
-    `respawn-pane -t ${tmuxEscape(`%${paneId}`)}` + paneProcessArgs(paneProcess)
+    `respawn-pane -t ${tmuxEscape(paneIdOf(paneId))}` +
+    paneProcessArgs(paneProcess)
   );
 }
 
@@ -376,14 +378,18 @@ const utf8Encoder = new TextEncoder();
 // Returns null for empty input — no valid wire form exists for zero keys.
 // [LAW:types-are-the-program] string | null carries the command/no-command
 // variability; callers handle the null case by structure.
-export function sendKeyBytes(target: string, bytes: Uint8Array): string | null {
+export function sendKeyBytes(
+  target: string | number,
+  bytes: Uint8Array,
+): string | null {
+  const at = paneTarget(target);
   if (bytes.length === 0) return null;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
-  return `send-keys -H -t ${tmuxEscape(target)} ${hex.join(" ")}`;
+  return `send-keys -H -t ${tmuxEscape(at)} ${hex.join(" ")}`;
 }
 
 // Text keys are their UTF-8 bytes.
-export function sendKeys(target: string, keys: string): string | null {
+export function sendKeys(target: string | number, keys: string): string | null {
   return sendKeyBytes(target, utf8Encoder.encode(keys));
 }
 
@@ -391,7 +397,9 @@ export function sendKeys(target: string, keys: string): string | null {
 export function splitWindow(options: SplitOptions = {}): string {
   const dirFlag = options.vertical === true ? "-v" : "-h";
   const targetPart =
-    options.target !== undefined ? ` -t ${tmuxEscape(options.target)}` : "";
+    options.target !== undefined
+      ? ` -t ${tmuxEscape(paneTarget(options.target))}`
+      : "";
   return `split-window ${dirFlag}${targetPart}`;
 }
 
@@ -406,7 +414,7 @@ export function refreshClientClearFlags(flags: readonly string[]): string {
 
 // [LAW:one-source-of-truth] refresh-client -r wire format lives here only.
 export function refreshClientReport(paneId: number, report: string): string {
-  return `refresh-client -r ${tmuxEscape(`%${paneId}:${report}`)}`;
+  return `refresh-client -r ${tmuxEscape(`${paneIdOf(paneId)}:${report}`)}`;
 }
 
 // [LAW:one-source-of-truth] refresh-client -l wire format lives here only.
@@ -440,7 +448,7 @@ export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
 export function displayMessagePaneCwd(paneId: number): string {
   return displayMessageFormat(
     recordFormat(PANE_CWD_REPLY_FIELDS),
-    `%${paneId}`,
+    paneIdOf(paneId),
   );
 }
 

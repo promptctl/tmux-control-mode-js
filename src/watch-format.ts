@@ -12,6 +12,8 @@ import {
   escapeFreeTextField,
   unescapeFreeTextField,
 } from "./protocol/free-text.js";
+import type { PaneScope } from "./pane-output.js";
+import { paneIdOf, windowIdOf } from "./protocol/targets.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
@@ -39,14 +41,38 @@ export interface Watch {
   dispose(): Promise<void>;
 }
 
+// [LAW:types-are-the-program] A selector is either explicit tmux syntax
+// or one concrete resource. Omitting both follows the active context.
+export type FormatTarget = Extract<PaneScope, { kind: "pane" | "window" }>;
+export interface FormatQuery {
+  readonly target?: FormatTarget;
+  readonly format: string;
+  readonly what?: never;
+}
+type RawQuery = {
+  readonly what: string;
+  readonly format: string;
+  readonly target?: never;
+};
+
+export function formatTarget(target: FormatTarget): string {
+  return target.kind === "pane"
+    ? paneIdOf(target.paneId)
+    : windowIdOf(target.windowId);
+}
+
 /** Observe a tmux format across ready lifetimes of a borrowed connection. */
 export function watchFormat(
   client: TmuxConnection & SubscriptionSurface,
-  { what, format }: { readonly what: string; readonly format: string },
+  query: FormatQuery | RawQuery,
   listener: (state: FormatState) => void,
 ): Watch {
   // [LAW:parse-dont-validate] Keep expanded newlines inside one notification.
   // An empty literal makes even constant text an expression for tmux's s///.
+  const { format } = query;
+  const what =
+    query.what ??
+    (query.target === undefined ? "" : formatTarget(query.target));
   return watchReports(
     client,
     what,

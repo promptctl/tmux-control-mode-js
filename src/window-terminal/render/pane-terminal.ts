@@ -6,14 +6,14 @@ import {
   layoutPanes,
   type PaneRect,
 } from "../engine/window-model.js";
-import { paneNumber, parsePaneId, type PaneId } from "../ids.js";
+import { paneNumber, terminalPane, type PaneId } from "../ids.js";
 import { parseHistory } from "../options.js";
 import { FittedXtermSink } from "./fitted-xterm-sink.js";
 import { parseXtermOptions, type XtermOptions } from "./xterm-options.js";
 
 export interface PaneTerminalOptions {
   readonly connection: PaneConnection;
-  readonly pane: PaneId;
+  readonly pane: PaneId | number;
   readonly history?: number;
   /** Maximum font size in pixels. The grid belongs to tmux. */
   readonly fontSize?: number;
@@ -35,7 +35,7 @@ export function mountPaneTerminal(
 ): PaneTerminal {
   const { connection } = options;
   const onError = (cause: unknown) => deliver([options.onError], cause);
-  const pane = parsePaneId(options.pane);
+  const pane = terminalPane(options.pane);
   const history = parseHistory(options.history);
   if (connection.connectionState.status !== "ready")
     throw new Error("Mount a pane on a ready tmux connection");

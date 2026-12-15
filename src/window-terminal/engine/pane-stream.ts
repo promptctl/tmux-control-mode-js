@@ -609,7 +609,7 @@ export class PaneStream implements ReseedTarget {
    * Convenience wrapper so consumers don't need to format pane targets.
    */
   sendKeyBytes(bytes: Uint8Array): Promise<CommandResponse> {
-    return sendKeyBytes(this.client, `%${this.paneId}`, bytes);
+    return sendKeyBytes(this.client, this.paneId, bytes);
   }
 
   on<E extends EventName>(event: E, handler: Listener<E>): Unsubscribe {

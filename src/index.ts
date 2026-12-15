@@ -163,7 +163,13 @@ export {
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
 
-export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+export {
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
 export {
   watchServer,
   type ServerState,

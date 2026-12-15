@@ -1,5 +1,10 @@
 import { it, expect, vi, afterEach } from "vitest";
 import {
+  paneScope,
+  windowScope,
+  sendKeyBytes,
+  sendKeys,
+  splitWindow,
   TransportSendError,
   watchFormat,
   subscribeRaw,
@@ -97,4 +102,50 @@ it("rejects disposal when a live transport refuses removal", async () => {
   const refusal = new TransportSendError("not sent");
   client.setExecuteFailure(() => refusal);
   await expect(watch.dispose()).rejects.toBe(refusal);
+});
+
+it("keeps pane and window zero distinct across input and subscriptions", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  await sendKeys(client, 0, "a");
+  await sendKeyBytes(client, "%0", new Uint8Array([0xff]));
+  await splitWindow(client, { target: 0 });
+  expect(client.commands()).toEqual([
+    "send-keys -H -t '%0' 61",
+    "send-keys -H -t '%0' ff",
+    "split-window -h -t '%0'",
+  ]);
+  const values: string[] = [];
+  const watch = (
+    target: ReturnType<typeof paneScope> | ReturnType<typeof windowScope>,
+  ) =>
+    watchFormat(client, { target, format: "#{pane_title}" }, (state) => {
+      if (state.status === "value")
+        values.push(target.kind + " " + state.value);
+    });
+  const pane = watch(paneScope(0));
+  const win = watch(windowScope(0));
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed("@0"),
+    1,
+    "active",
+    { windowId: 0 },
+  );
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed("%0"),
+    0,
+    "original",
+  );
+  expect(values).toEqual(["window active", "pane original"]);
+  await Promise.all([win.dispose(), pane.dispose()]);
+});
+
+it("refuses invalid ids before issuing a command", () => {
+  const client = new FakeTmuxClient();
+  for (const id of [-1, NaN, 1.5, 2 ** 53]) {
+    expect(() => paneScope(id)).toThrow(RangeError);
+    expect(() => sendKeys(client, id, "text")).toThrow(RangeError);
+    expect(() => windowScope(id)).toThrow(RangeError);
+  }
+  expect(client.commands()).toEqual([]);
 });

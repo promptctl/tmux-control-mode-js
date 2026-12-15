@@ -76,6 +76,7 @@ export type {
   TmuxConnection,
   SubscriptionSurface,
   ClientSizeSurface,
+  SplitOptions,
 } from "./client.js";
 
 // [LAW:one-source-of-truth] The tmux version-compatibility contract is pure
@@ -153,7 +154,13 @@ export {
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
 
-export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+export {
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
 export {
   watchServer,
   type ServerState,
