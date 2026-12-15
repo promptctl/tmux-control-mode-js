@@ -6,7 +6,7 @@
 // who paints first.
 //
 // [LAW:one-source-of-truth] One scheduler per client (module-scope WeakMap),
-//   so the reconnect handler is registered exactly once per `TmuxClient` and
+//   so the reconnect handler is shared by the client's active streams and
 //   the priority decision lives in one place.
 // [LAW:single-enforcer] All reconnect-triggered re-seeds flow through
 //   `runReseed()`. Streams cannot self-dispatch on `'reconnected'`.
@@ -49,10 +49,6 @@ export class ReseedScheduler {
   private currentRun: Promise<void> | null = null;
   private readonly client: TmuxConnection;
 
-  // Pre-bound reconnect handler — created once at construction so the
-  // scheduler can `off()` itself if a future API ever needs to (e.g. when
-  // the WeakMap entry is replaced under a re-keyed client during testing).
-  //
   // [LAW:no-ambient-temporal-coupling] Dispatch on the next microtask, not
   //   synchronously inside the 'reconnected' fan-out. This scheduler's handler
   //   is interleaved among the PaneStreams' own 'reconnected' handlers — it
@@ -67,22 +63,27 @@ export class ReseedScheduler {
   //   unchanged. Uses ambient Promise only (no queueMicrotask, which the
   //   env-agnostic core tsconfig does not type).
   private readonly onReconnected = (): void => {
-    void Promise.resolve().then(() => this.runReseed());
+    // [LAW:no-ambient-temporal-coupling] An earlier pass may already have
+    // visited some panes. Only a pass begun after this reconnect covers all.
+    const previous = this.currentRun;
+    void Promise.resolve(previous).then(() => this.runReseed());
   };
 
   constructor(client: TmuxConnection) {
     this.client = client;
-    // O6: subscribe ONCE per client. PaneStreams register themselves with
-    // *us*; the client doesn't see N handlers for one event.
-    client.on("reconnected", this.onReconnected);
   }
 
+  // [LAW:no-ambient-temporal-coupling] Only live viewers need a reconnect
+  // listener. The borrowed connection can outlive all of them.
   register(target: ReseedTarget): void {
+    if (this.registered.size === 0)
+      this.client.on("reconnected", this.onReconnected);
     this.registered.add(target);
   }
 
   unregister(target: ReseedTarget): void {
-    this.registered.delete(target);
+    if (this.registered.delete(target) && this.registered.size === 0)
+      this.client.off("reconnected", this.onReconnected);
   }
 
   /** Registered-target count, exposed so a consumer can assert register/unregister bookkeeping. */
@@ -131,9 +132,7 @@ export class ReseedScheduler {
 // ---------------------------------------------------------------------------
 
 // [LAW:one-source-of-truth] Module-scope WeakMap keyed by client. A second
-// `getScheduler(sameClient)` always returns the same scheduler — the
-// reconnect handler is therefore registered exactly once per client over
-// the client's lifetime.
+// `getScheduler(sameClient)` always returns the same scheduler.
 const SCHEDULERS = new WeakMap<TmuxConnection, ReseedScheduler>();
 
 export function getScheduler(client: TmuxConnection): ReseedScheduler {

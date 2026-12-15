@@ -196,85 +196,57 @@ describe("SubscriptionLedger (isolation)", () => {
     expect(unsubscribes(runner.sent)).toHaveLength(1);
   });
 
-  it("releasePeer during a pending inflight does not strand a queued joiner with a phantom", async () => {
-    // The race: peer A's subscribe is still in flight when peer B queues on the
-    // same record, then A is torn down (last-owner releasePeer deletes the
-    // record + fires unsubscribe) BEFORE the inflight settles. When it settles,
-    // B must NOT claim ownership on the detached record — it must re-subscribe.
-    //
-    // Controllable runner: each execute() parks; the test resolves calls in
-    // order so it can interleave releasePeer with the pending inflight.
-    const sent: string[] = [];
-    const deferrals: (() => void)[] = [];
-    const deps: SubscriptionLedgerDeps = {
-      client: {
-        execute(command: string): Promise<CommandResponse> {
-          sent.push(command);
-          return new Promise<CommandResponse>((resolve) => {
-            deferrals.push(() => resolve(okResponse()));
-          });
-        },
-      },
-    };
-    const ledger = new SubscriptionLedger(deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
-
-    const aSub = ledger.subscribe(a, "win", "%*", "#{window_name}"); // subscribe #1
-    const bSub = ledger.subscribe(b, "win", "%*", "#{window_name}"); // queues on #1
-    ledger.releasePeer(a); // last owner (B not yet claimed) → delete record + unsubscribe #2
-
-    deferrals[0](); // resolve the original subscribe #1
-    await aSub; // A settles; B's continuation sees the superseded record and retries
-    await Promise.resolve(); // let B's retry issue a fresh subscribe #3
-    for (const settle of deferrals.slice(1)) settle(); // unsubscribe #2 + subscribe #3
-    await expect(bSub).resolves.toBeDefined(); // B settles cleanly, not rejected
-
-    // B is a REAL owner, not a phantom: unsubscribing fires a genuine last-owner
-    // tmux unsubscribe. A phantom (name in ownedByPeer with no record) would
-    // instead return a synthesized OK with no command sent.
-    const before = unsubscribes(sent).length;
-    void ledger.unsubscribe(b, "win"); // fires the unsubscribe synchronously
-    expect(unsubscribes(sent).length).toBe(before + 1);
+  it("keeps only surviving owners while a shared subscribe is pending", async () => {
+    for (const firstLeaves of [true, false]) {
+      const runner = createFakeRunner();
+      const ledger = new SubscriptionLedger(runner.deps);
+      const a = { id: 1 },
+        b = { id: 2 };
+      ledger.register(a);
+      ledger.register(b);
+      const first = ledger.subscribe(a, "win", "%*", "#{window_name}");
+      const joined = ledger.subscribe(b, "win", "%*", "#{window_name}");
+      ledger.releasePeer(firstLeaves ? a : b);
+      await Promise.all([first, joined]);
+      expect(subscribes(runner.sent)).toHaveLength(1);
+      expect(unsubscribes(runner.sent)).toHaveLength(0);
+      await ledger.unsubscribe(firstLeaves ? b : a, "win");
+      expect(unsubscribes(runner.sent)).toHaveLength(1);
+    }
   });
 
-  it("unsubscribe drains a still-in-flight subscribe before evaluating last-owner", async () => {
-    // The first subscriber owns the name while its subscribe is still in flight
-    // (ownership is claimed before the await). Unsubscribing in that window must
-    // park on `rec.inflight` + yield a microtask (so any queued joiners settle)
-    // BEFORE last-owner is evaluated — exercising the explicit inflight-drain.
-    const sent: string[] = [];
-    const deferrals: (() => void)[] = [];
-    const deps: SubscriptionLedgerDeps = {
-      client: {
-        execute(command: string): Promise<CommandResponse> {
-          sent.push(command);
-          return new Promise<CommandResponse>((resolve) => {
-            deferrals.push(() => resolve(okResponse()));
-          });
-        },
-      },
-    };
-    const ledger = new SubscriptionLedger(deps);
-    const a = { id: 1 };
+  it("a retired failure cannot erase a replacement with the same name", async () => {
+    const runner = createFakeRunner();
+    const ledger = new SubscriptionLedger(runner.deps);
+    const a = { id: 1 },
+      b = { id: 2 };
     ledger.register(a);
+    ledger.register(b);
+    runner.nextResult = { kind: "error", err: new Error("retired") };
+    const old = ledger.subscribe(a, "win", "%*", "old");
+    runner.nextResult = { kind: "ok" };
+    ledger.releasePeer(a);
+    const next = ledger.subscribe(b, "win", "%*", "new");
+    await expect(old).rejects.toThrow("retired");
+    await next;
+    await ledger.unsubscribe(b, "win");
+    expect(unsubscribes(runner.sent)).toHaveLength(2);
+  });
 
-    const aSub = ledger.subscribe(a, "win", "%*", "#{window_name}"); // subscribe #1, inflight pending
-    const aUnsub = ledger.unsubscribe(a, "win"); // parks on the inflight subscribe
-    // Parked: no unsubscribe command until the subscribe settles.
-    expect(unsubscribes(sent)).toHaveLength(0);
-
-    deferrals[0](); // resolve subscribe #1
-    await aSub;
-    await Promise.resolve();
-    await Promise.resolve();
-    for (const settle of deferrals.slice(1)) settle(); // resolve last-owner unsubscribe #2
-    await aUnsub;
-
-    // Drain completed, then a genuine last-owner unsubscribe fired.
-    expect(unsubscribes(sent)).toHaveLength(1);
+  it("preserves a later claim by the same peer before the first reply", async () => {
+    const runner = createFakeRunner();
+    const ledger = new SubscriptionLedger(runner.deps);
+    const peer = { id: 1 };
+    ledger.register(peer);
+    const claim = () => ledger.subscribe(peer, "win", "%*", "#{window_name}");
+    const release = () => ledger.unsubscribe(peer, "win");
+    await Promise.all([claim(), release(), claim()]);
+    await release();
+    const pair = [
+      refreshClientSubscribe("win", "%*", "#{window_name}"),
+      refreshClientUnsubscribe("win"),
+    ];
+    expect(runner.sent).toEqual(pair);
   });
 
   it("register throws loudly on double-registration instead of silently overwriting", () => {
@@ -300,4 +272,16 @@ describe("SubscriptionLedger (isolation)", () => {
     await Promise.resolve();
     expect(unsubscribes(runner.sent)).toHaveLength(1);
   });
+});
+
+it("keeps a refused removal owned for a later retry", async () => {
+  const runner = createFakeRunner();
+  const ledger = new SubscriptionLedger(runner.deps);
+  const peer = { id: 1 };
+  ledger.register(peer);
+  await ledger.subscribe(peer, "win", "%*", "#{window_name}");
+  runner.nextResult = { kind: "error", err: new Error("refused") };
+  await expect(ledger.unsubscribe(peer, "win")).rejects.toThrow("refused");
+  await ledger.unsubscribe(peer, "win");
+  expect(unsubscribes(runner.sent)).toHaveLength(2);
 });

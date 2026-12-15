@@ -13,7 +13,11 @@ export interface CallPumpHandlers {
 export class CallPump {
   private readonly inflight = new Map<
     string,
-    { timer: ReturnType<typeof setTimeout>; startedAt: number }
+    {
+      timer: ReturnType<typeof setTimeout>;
+      startedAt: number;
+      expire: () => void;
+    }
   >();
 
   // [LAW:parse-dont-validate] Both bounds arrive stamped by limits.ts: a cap
@@ -28,16 +32,24 @@ export class CallPump {
     return this.inflight.size >= this.maxInflight;
   }
 
-  // Begin tracking a call and arm its timeout.
-  track(id: string): void {
+  // [LAW:no-ambient-temporal-coupling] Expiration frees any call waiting
+  // on this one's authorization even if the host hook never returns.
+  track(id: string): Promise<undefined> {
+    let expire!: () => void;
+    const expired = new Promise<undefined>((resolve) => {
+      expire = () => resolve(undefined);
+    });
     const startedAt = Date.now();
     const timer = setTimeout(() => {
-      if (!this.inflight.has(id)) return;
+      if (this.inflight.get(id) !== entry) return;
+      expire();
       this.inflight.delete(id);
       this.handlers.onTimeout(id, startedAt);
     }, this.requestTimeoutMs);
     timer.unref?.();
-    this.inflight.set(id, { timer, startedAt });
+    const entry = { timer, startedAt, expire };
+    this.inflight.set(id, entry);
+    return expired;
   }
 
   // Acknowledge completion. Returns `{startedAt}` if the call was still
@@ -57,6 +69,7 @@ export class CallPump {
   drain(onReject: (id: string) => void): void {
     for (const [id, pending] of this.inflight) {
       clearTimeout(pending.timer);
+      pending.expire();
       onReject(id);
     }
     this.inflight.clear();

@@ -86,9 +86,8 @@ describe("BridgeConnection — inflight subscribe/unsubscribe race", () => {
     await flush();
 
     // Immediately unsubscribe before the subscribe round-trip completes.
-    // The unsubscribe path now awaits inflight before evaluating last-owner;
-    // the queue order at TmuxClient guarantees subscribe lands before
-    // unsubscribe on the wire.
+    // The peer drops its claim now. Only a successful registration
+    // with no intervening owner needs a removal on the wire.
     const unsubPromise = bridge.unsubscribeForPeer(a, "focus");
     await flush();
 
@@ -136,8 +135,7 @@ describe("BridgeConnection — inflight subscribe/unsubscribe race", () => {
     // B joins the same name+(what,format) — must await A's inflight.
     const bSub = bridge.subscribeForPeer(b, "focus", "", "#{pane_id}");
     await flush();
-    // A unsubscribes while still inflight. The fix awaits inflight + yields
-    // a microtask before evaluating last-owner, so B claims ownership first.
+    // B already owns the pending registration when A leaves.
     const aUnsub = bridge.unsubscribeForPeer(a, "focus");
     await flush();
 

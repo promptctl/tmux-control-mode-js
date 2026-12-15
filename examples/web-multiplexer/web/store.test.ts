@@ -14,6 +14,7 @@ import { describe, it, expect } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
 import { DemoStore } from "./store.ts";
+import { parseChord } from "@promptctl/tmux-control-mode-js/keymap";
 import type { TmuxBridge } from "./bridge.ts";
 import { deferred, tick, type Deferred } from "./test-utils.ts";
 import { fakeBridge } from "./fake-bridge.ts";
@@ -231,4 +232,21 @@ describe("DemoStore.jumpToPane — command sequencing (tmux-optimistic-ui-7ue)",
     expect(calls.some((c) => c.command.includes("select-pane"))).toBe(false);
     expect(store.activeSessionId).toBe(11);
   });
+});
+
+it("shows a refused keymap action in the demo error log", async () => {
+  const { bridge, calls } = executeBridge();
+  const store = new DemoStore(bridge);
+  store.handleKeyEvent(parseChord("C-b"));
+  store.handleKeyEvent(parseChord("c"));
+  findCall(calls, "new-window").d.reject(
+    new TmuxCommandError({
+      output: ["no space"],
+      success: false,
+      commandNumber: 1,
+      timestamp: 1,
+    }),
+  );
+  await tick();
+  expect(store.errors).toEqual([expect.stringContaining("no space")]);
 });

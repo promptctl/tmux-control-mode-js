@@ -49,6 +49,12 @@ class FakeConnection implements BridgeConnection {
   private readonly listeners = new Set<(ev: EmitterMessage) => void>();
   sink: BytesSink | null = null;
 
+  subscribeRaw(name: string) {
+    return this.execute("subscribe " + name);
+  }
+  unsubscribe(name: string) {
+    return this.execute("unsubscribe " + name);
+  }
   execute(command: string): Promise<CommandResponse> {
     const reply = deferred<CommandResponse>();
     this.calls.push({ command, reply });

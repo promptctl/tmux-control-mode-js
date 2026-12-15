@@ -172,6 +172,48 @@ has no name yet, such as one about to call `listSessions`.
 Events in other sessions that tmux does not send to a control client are relayed
 separately (`cross-session-layout-change`).
 
+## Watching a format
+
+Pass your existing connection to either the root or browser export. This example follows the title of pane %3.
+
+~~~ts
+import { watchFormat } from "@promptctl/tmux-control-mode-js/browser";
+
+const title = watchFormat(client, { what: "%3", format: "#{pane_title}" }, (state) => {
+  if (state.status === "value") console.log(state.value);
+  if (state.status === "error") console.error(state.error);
+});
+
+// When the view closes
+await title.dispose();
+~~~
+
+Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration starts in loading and produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The report carries tmux IDs and the byte-preserving value with wire escaping removed, including any embedded newlines. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
+
+For explicit wire names, subscribeRaw and unsubscribe work as methods or free functions. On a shared bridge the name belongs to each requesting peer once. Matching requests share a registration until the last peer releases it or leaves. A different selector or format conflicts. A custom shared adapter exposes both operations via its subscriptionOwner property. Without that property free helpers send raw commands directly. Use the managed watcher for independently disposable consumers on the same connection.
+
+## A server tree on an existing connection
+
+Use the root or browser export for a complete snapshot over a connection you already own. No MobX or process launcher is required.
+
+~~~ts
+import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+
+const server = watchServer(client, (state) => {
+  if (state.status === "error") console.error(state.error);
+  if (state.status !== "current") return;
+  for (const session of state.sessions) {
+    for (const window of session.windows) {
+      console.log(session.name, window.index, window.name, window.panes);
+    }
+  }
+});
+
+await server.dispose();
+~~~
+
+A current tree includes the connection's own session ID and an attached flag for each session with any clients. A linked window appears under each session with that session's index and active flag. Its window and pane IDs identify the same resources across links. The watcher reads immediately on registration, follows tmux notifications and receives format changes on tmux's subscription timer. Loading and waiting states have no current tree. A disconnect retires the old view. On reconnect the watcher registers and reads again. Disposal releases the watch and leaves the connection open.
+
 ## A server as MobX observables
 
 `./mobx` models a tmux server as [MobX](https://mobx.js.org) observables, over
@@ -257,6 +299,25 @@ as tmux exits, even before the transport closes.
   An Electron renderer mirrors the main process's; a `WebSocketTmuxClient`
   reports its own socket.
 - `topology-error` is each client's own: it reports that client's pane table.
+
+## One live pane in the browser
+
+With `@xterm/xterm` installed and its CSS loaded, mount a pane in the ready control client's attached session.
+
+```ts
+import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
+
+const preview = mountPaneTerminal(element, {
+  connection: client,
+  pane: "%3",
+  onError: (cause) => console.error("Preview failed", cause),
+});
+
+preview.setFont(16);
+preview.dispose(); // the connection and other viewers stay live
+```
+
+tmux owns the grid. The font shrinks to fit, up to the maximum you set. The mount captures up to 2,000 rows of history by default, follows pane output and size changes, and captures again on reconnect. Set `history: 0` for the viewport alone. Input stays local unless you set `input: "forward"`. Mounting leaves the selected pane and window size alone. A one-off snapshot can reach other sessions, but live output and size reports require the pane to be in the attached session.
 
 ## A window in the browser
 
@@ -392,6 +453,25 @@ Things to know:
 - With `pane-border-status` set, a pane's cell is taller than its terminal;
   the terminal sits at the top of its cell.
 - Floating panes (tmux 3.8) are not shown.
+
+## Capturing a pane screen
+
+`capturePane(client, paneId)` returns styled text with soft wraps joined across the full history. To reproduce the physical rows, use `capturePaneScreen` from the root or browser entry point.
+
+```ts
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+
+const screen = await capturePaneScreen(client, paneId);
+const { cols, rows } = screen.geometry;
+const transcript = await capturePaneScreen(client, paneId, {
+  history: "all",
+  format: "plain",
+});
+```
+
+The default includes the visible rows with ANSI formatting. Each line is a byte array without a newline. A nonnegative history count requests up to that many preceding rows. The last `rows` lines form the viewport. A physical snapshot preserves row boundaries but carries no soft-wrap markers or cursor state.
+
+tmux answers the capture and its dimensions on one command line. A subsequent resize requires a new snapshot. Blank rows remain present. Refused commands and unreadable replies reject the promise.
 
 ## Reading pane output across reconnects
 

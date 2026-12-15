@@ -7,5 +7,6 @@
     "rootDir": ".",
     "types": []
   },
+  "references": [{ "path": ".." }],
   "include": ["./**/*.ts"]
 }

@@ -23,8 +23,8 @@ import {
   type Keymap,
   type KeymapState,
 } from "@promptctl/tmux-control-mode-js/keymap";
-import type { TmuxModel } from "./tmux-model.ts";
-import type { RefreshPolicy } from "./refresh-policy.ts";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import type { LogStore } from "./log-store.ts";
 
 export interface PendingConfirm {
   readonly action: Action;
@@ -57,20 +57,18 @@ export class KeymapController {
 
   constructor(
     private readonly client: TmuxBridge,
-    private readonly model: TmuxModel,
-    private readonly refresh: RefreshPolicy,
+    private readonly log: LogStore,
     private readonly hooks: KeymapHooks,
   ) {
-    makeAutoObservable<
+    makeAutoObservable<this, "client" | "log" | "hooks" | "keymapConfig">(
       this,
-      "client" | "model" | "refresh" | "hooks" | "keymapConfig"
-    >(this, {
-      client: false,
-      model: false,
-      refresh: false,
-      hooks: false,
-      keymapConfig: false,
-    });
+      {
+        client: false,
+        log: false,
+        hooks: false,
+        keymapConfig: false,
+      },
+    );
   }
 
   // [LAW:one-source-of-truth] Derived, not mirrored: computed straight from the
@@ -113,32 +111,26 @@ export class KeymapController {
       this.hooks.onChooseSession?.();
       return;
     }
-    this.dispatchAndRefresh(action);
+    this.dispatch(action);
   }
 
-  /**
-   * Dispatch an action to tmux and then fast-path a targeted refresh of the
-   * current session's windows/panes. Subscriptions will catch up within ~1s
-   * on their own; this just makes the UI feel snappy after a user keystroke.
-   *
-   * [LAW:single-enforcer] This is the ONE place that pairs an action dispatch
-   * with a refresh. Event handlers don't write active state; the refresh call
-   * here is what pulls the post-action truth from tmux.
-   */
-  private dispatchAndRefresh(action: Action): void {
-    // The bridge is the keymap's commander: its `detach` is what this
-    // transport can do (./library-bridge.ts `Detach`).
-    dispatchAction(this.client, action);
-    // A detach leaves no session to refresh.
-    if (action.type === "detach") return;
-    const sid = this.model.activeSessionId;
-    if (sid !== null) void this.refresh.refreshSession(sid);
+  private dispatch(action: Action): void {
+    // [LAW:single-enforcer] LibraryBridge reports transport failures through
+    // onError. A tmux refusal is a reply, visible here to the action's caller.
+    void dispatchAction(this.client, action).then((outcome) => {
+      if (
+        outcome.kind === "error" &&
+        outcome.error instanceof TmuxCommandError
+      ) {
+        this.log.pushError(outcome.error.message);
+      }
+    });
   }
 
   confirmPendingAction(): void {
     const pending = this.pendingConfirm;
     this.pendingConfirm = null;
-    if (pending !== null) this.dispatchAndRefresh(pending.action);
+    if (pending !== null) this.dispatch(pending.action);
   }
 
   cancelPendingAction(): void {

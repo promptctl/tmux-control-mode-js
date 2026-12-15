@@ -410,6 +410,10 @@ export class WebSocketTmuxClient
     return this.call("setPaneAction", [paneId, action]);
   }
 
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
+  }
+
   subscribeRaw(
     name: string,
     what: string,

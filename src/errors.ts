@@ -335,7 +335,8 @@ export const isConnectionGone = (err: unknown): boolean =>
  * answers an absent name with success.
  */
 export const isAlreadyUnsubscribed = (err: unknown): boolean =>
-  isConnectionGone(err) ||
+  // A non-closing transport may refuse a send while still owning the name.
+  (isConnectionGone(err) && !(err instanceof TransportSendError)) ||
   (err instanceof BridgeError && err.code === "BRIDGE_UNKNOWN_SUBSCRIPTION");
 
 /** A rejection or a throw as an Error: itself when it is one. */

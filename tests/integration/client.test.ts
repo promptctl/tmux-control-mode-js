@@ -15,6 +15,12 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  capturePaneScreen,
+  watchServer,
+  type ServerState,
+  watchFormat,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
@@ -1380,6 +1386,115 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     dispose();
     expect(received()).toContain("cmd-test-marker");
   }, 15000);
+
+  it("delivers multiline format values as a single change", async () => {
+    sessionName = uniqueName("format");
+    client = await attachSession(socketName, sessionName);
+    const value = "first\\literal\nsecond\tthird";
+    tmux(socketName, ["set-option", "-g", "@watch", value]);
+    const values: string[] = [];
+    const watch = watchFormat(
+      client,
+      { what: "", format: "value: #{@watch}" },
+      (state) => {
+        if (state.status === "value") values.push(state.value);
+      },
+    );
+    try {
+      await readUntil(
+        () => values,
+        (seen) => seen.length > 0,
+        "multiline format",
+      );
+      expect(values).toEqual(["value: " + value]);
+    } finally {
+      await watch.dispose();
+    }
+  }, 12000);
+
+  it("watches the attached session and title using only a borrowed connection", async () => {
+    sessionName = uniqueName("tree");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    let current: ServerState | undefined;
+    const server = watchServer(client, (s) => {
+      current = s;
+    });
+    const titles: string[] = [];
+    const title = watchFormat(
+      client,
+      { what: "%" + paneId, format: "#{pane_title}" },
+      (s) => {
+        if (s.status === "value") titles.push(s.value);
+      },
+    );
+    const view = () => {
+      if (current?.status === "error") throw current.error;
+      if (current?.status === "current") {
+        const { sessions, sessionId } = current;
+        return sessions.find((s) => s.id === sessionId);
+      }
+      return undefined;
+    };
+    try {
+      await readUntil(view, (s) => s?.name === sessionName, "initial tree");
+      await client.execute("rename-window 'one|two'");
+      await client.execute("select-pane -T 'title|one'");
+      const updated = await readUntil(
+        view,
+        (s) =>
+          s?.windows.some(
+            (w) =>
+              w.name === "one|two" &&
+              w.panes.some((p) => p.id === paneId && p.title === "title|one"),
+          ) === true,
+        "renamed window and title",
+      );
+      expect(updated?.attached).toBe(true);
+      await readUntil(
+        () => titles,
+        (t) => t.includes("title|one"),
+        "title report",
+      );
+    } finally {
+      await Promise.all([server.dispose(), title.dispose()]);
+    }
+    expect(await listPanes(client)).toHaveLength(1);
+  }, 15000);
+
+  it("captures a styled screen at its physical width, with optional history", async () => {
+    sessionName = uniqueName("screen");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    const target = "%" + paneId;
+    await client.execute("resize-window -t " + target + " -x 10 -y 3");
+    tmux(socketName, [
+      "respawn-pane",
+      "-k",
+      "-t",
+      target,
+      "sh",
+      "-c",
+      "printf '\\033[2J\\033[Hold\\n\\033[31mabcdefghijk\\033[0m\\ndone'; exec cat",
+    ]);
+    await waitForPaneText(client, paneId, "done");
+    const screen = await capturePaneScreen(client, paneId, { format: "plain" });
+    const text = (row: Uint8Array) => new TextDecoder().decode(row).trimEnd();
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+    expect(screen.lines.map(text)).toEqual(["abcdefghij", "k", "done"]);
+    const history = await capturePaneScreen(client, paneId, { history: "all" });
+    expect(history.lines.map(text).at(-4)).toContain("old");
+    expect(history.lines.map(text).at(-3)).toContain("\x1b[");
+    expect(text((await capturePane(client, paneId)).bytes)).toContain(
+      "abcdefghijk",
+    );
+    await client.execute("resize-window -t " + target + " -x 14 -y 4");
+    expect((await capturePaneScreen(client, paneId)).geometry).toEqual({
+      cols: 14,
+      rows: 4,
+    });
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+  });
 
   it("CMD-04: capturePane() returns the pane's full history as byte-faithful bytes with a matching line count", async () => {
     sessionName = uniqueName("cmd-cap");

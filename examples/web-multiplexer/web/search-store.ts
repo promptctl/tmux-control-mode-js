@@ -30,9 +30,13 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
-import { asCommandResponse } from "../shared/command-response.ts";
+import { listPaneIds } from "./list-pane-ids.ts";
 import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/browser";
-import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
+import {
+  serverScope,
+  capturePaneScreen,
+  TmuxCommandError,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { LineAssembler } from "./ansi-text.ts";
 import { TrigramIndex } from "./trigram-index.ts";
 
@@ -188,30 +192,33 @@ export class SearchStore {
     try {
       // [LAW:no-silent-failure] A failed enumeration rejects into the catch
       // below, never read as "zero panes".
-      const listed = await this.conn.execute("list-panes -a -F '#{pane_id}'");
-      const paneIds = listed.output.flatMap((line) => {
-        const m = /^%(\d+)/.exec(line.trim());
-        return m !== null ? [Number(m[1])] : [];
-      });
-
+      const paneIds = await listPaneIds(this.conn);
       const captures = await Promise.all(
-        paneIds.map((paneId) =>
-          this.conn
-            .execute(`capture-pane -p -S - -E - -t %${paneId}`)
-            .catch(asCommandResponse)
-            .then((resp) => ({ paneId, resp })),
-        ),
+        paneIds.map(async (paneId) => {
+          try {
+            return await capturePaneScreen(this.conn, paneId, {
+              format: "plain",
+              history: "all",
+            });
+          } catch (err) {
+            // [LAW:no-silent-failure] A pane can close after enumeration.
+            // Leave the entire backfill retryable on a transport failure.
+            if (!(err instanceof TmuxCommandError)) throw err;
+            console.warn(
+              "[search] capture failed for pane",
+              paneId,
+              err.response.output,
+            );
+            return null;
+          }
+        }),
       );
 
       runInAction(() => {
-        for (const { paneId, resp } of captures) {
-          // A pane that closed between list and capture fails its capture, so
-          // a failed capture leaves its pane out of the index, said aloud.
-          if (!resp.success) {
-            console.warn(`[search] capture of %${paneId} failed`, resp.output);
-            continue;
-          }
-          for (const text of resp.output) this.appendLine(paneId, text);
+        for (const screen of captures) {
+          if (screen)
+            for (const row of screen.lines)
+              this.appendLine(screen.paneId, bytesToLatin1(row));
         }
         this.backfilled = true;
         this.version++;

@@ -1,9 +1,7 @@
 // examples/web-multiplexer/web/selection-controller.ts
 //
 // SelectionController — the demo's imperative session/window/pane selection
-// commands. Each only dispatches a tmux command and nudges a fast-path
-// refresh; the subscription-fed tree stays the source of truth for what is
-// active. The cross-session jump and plain session switch are optimistic:
+// commands. The cross-session jump and plain session switch are optimistic:
 // they adopt the target immediately and roll back through TmuxModel's
 // token-guarded protocol if tmux never actually switched. [LAW:decomposition]
 //
@@ -14,18 +12,16 @@
 
 import type { TmuxBridge } from "./bridge.ts";
 import type { PaneInfo, TmuxModel } from "./tmux-model.ts";
-import type { RefreshPolicy } from "./refresh-policy.ts";
 
 export class SelectionController {
   constructor(
     private readonly client: TmuxBridge,
     private readonly model: TmuxModel,
-    private readonly refresh: RefreshPolicy,
   ) {}
 
   selectSession(id: number): void {
     // Optimistic: adopt the id we just told tmux to switch to. The
-    // %client-session-changed event will confirm it shortly.
+    // server watcher will confirm it shortly.
     const token = this.model.beginSelect(id);
     // [LAW:no-silent-failure] If the switch doesn't land — a transport
     // rejection or a tmux %error — the confirming event never arrives, so
@@ -47,7 +43,6 @@ export class SelectionController {
       if (!this.model.isCurrentSelect(token)) return;
       if (!switched) this.model.revertSelectIfCurrent(token);
     })();
-    void this.refresh.refreshSession(id);
   }
 
   selectWindow(id: number): void {
@@ -59,7 +54,6 @@ export class SelectionController {
         .catch((err: unknown) =>
           console.warn("[selection] selectWindow failed", err),
         );
-      void this.refresh.refreshSession(s.id);
     }
   }
 
@@ -72,7 +66,6 @@ export class SelectionController {
         .catch((err: unknown) =>
           console.warn("[selection] selectPane failed", err),
         );
-      void this.refresh.refreshSession(s.id);
     }
   }
 
@@ -126,6 +119,5 @@ export class SelectionController {
           console.warn("[selection] jumpToPane select-pane failed", err),
         );
     })();
-    void this.refresh.refreshSession(sessionId);
   }
 }

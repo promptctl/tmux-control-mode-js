@@ -47,7 +47,7 @@ import {
 import { renderPlan } from "./render/render-plan.js";
 import { WindowRenderer } from "./render/window-renderer.js";
 import type { CellMeasure } from "./sizing/cell-metrics.js";
-import { deliver, type Listener } from "./engine/deliver.js";
+import { deliver, type Listener } from "../deliver.js";
 import { ClientSizeDeclarer } from "./sizing/client-size.js";
 import { solve, type Box } from "./sizing/solve.js";
 
