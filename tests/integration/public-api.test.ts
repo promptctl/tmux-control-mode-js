@@ -1,0 +1,271 @@
+import { beforeEach, afterEach, describe, it, expect } from "vitest";
+import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import {
+  connect,
+  connectWatcher,
+  selectSession,
+  listPanes,
+  sendKeys,
+  newWindow,
+  closeWindow,
+  queryTmuxVersion,
+  EMPTY_WINDOW_MIN_VERSION,
+  meetsTmuxVersion,
+  UnsupportedTmuxVersionError,
+  listWindows,
+} from "@promptctl/tmux-control-mode-js";
+import {
+  focusPane,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  capturePane,
+  readFormat,
+  readFormats,
+  watchFormat,
+  paneScope,
+  windowScope,
+  selectWindow,
+  selectPane,
+} from "@promptctl/tmux-control-mode-js/browser";
+import { uniqueSocket, tmux, readUntil } from "../helpers/integration.js";
+import { killTmuxServer } from "../helpers/reap-test-sockets.js";
+
+describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
+  "public API on a private server",
+  () => {
+    let socketPath: string;
+    let client: TmuxClient;
+    const run = (...args: string[]) => tmux(socketPath, args);
+    const current = async () =>
+      (
+        await client.execute(
+          "display-message -p '#{session_id} #{window_id} #{pane_id}'",
+        )
+      ).output[0];
+    beforeEach(async () => {
+      socketPath = uniqueSocket("public");
+      run("new-session", "-d", "-s", "work", "sleep 60");
+      client = await connect({ socketPath, targetSession: "work" });
+    });
+    afterEach(() => {
+      client?.close();
+      killTmuxServer(socketPath);
+    });
+
+    it("identifies concurrent splits and acts on them even after renaming and linking", async () => {
+      const [left, lower] = await Promise.all([
+        splitPane(client, {
+          paneId: 0,
+          orientation: "horizontal",
+          command: "printf left; sleep 60",
+        }),
+        splitPane(client, {
+          paneId: 0,
+          orientation: "vertical",
+          command: "printf lower; sleep 60",
+        }),
+      ]);
+      for (const [id, marker] of [
+        [left.paneId, "left"],
+        [lower.paneId, "lower"],
+      ] as const) {
+        await readUntil(
+          async () =>
+            new TextDecoder().decode((await capturePane(client, id)).bytes),
+          (text) => text.includes(marker),
+          marker,
+        );
+      }
+      expect(await current()).toBe("$0 @0 %0");
+      await resizeWindow(client, 0, { cols: 110, rows: 38 });
+      await resizePane(client, left.paneId, { cols: 32 });
+      await renameWindow(client, 0, "-it's #S");
+      await renameSession(client, 0, "team's space");
+      expect(await listWindows(client)).toMatchObject([
+        {
+          windowName: "-it's #S",
+          sessionName: "team's space",
+          width: 110,
+          height: 38,
+        },
+      ]);
+      expect(
+        (await listPanes(client)).find((p) => p.paneId === left.paneId)?.width,
+      ).toBe(32);
+      await closePane(client, lower.paneId);
+      expect(await listPanes(client)).toHaveLength(2);
+      const other = await newWindow(client, {
+        sessionId: 0,
+        command: "sleep 60",
+      });
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-d", "-s", "@" + other.windowId, "-t", "other:4");
+      const links = async () =>
+        (await listWindows(client)).filter(
+          (w) => w.windowId === other.windowId,
+        );
+      expect(await links()).toHaveLength(2);
+      await closeWindow(client, other.windowId);
+      expect(await links()).toHaveLength(0);
+    });
+
+    it("keeps a failing program's diagnostic or refuses before allocating", async () => {
+      const supported = meetsTmuxVersion(
+        await queryTmuxVersion(client),
+        EMPTY_WINDOW_MIN_VERSION,
+      );
+      const result = newWindow(client, {
+        sessionId: 0,
+        command: "echo failed-launch; exit 7",
+        keepOnFailure: true,
+      });
+      if (!supported) {
+        await expect(result).rejects.toBeInstanceOf(
+          UnsupportedTmuxVersionError,
+        );
+        expect(await listWindows(client)).toHaveLength(1);
+        return;
+      }
+      const { paneId, windowId } = await result;
+      await readUntil(
+        () => listPanes(client),
+        (ps) =>
+          ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
+        "dead pane",
+      );
+      expect(
+        new TextDecoder().decode((await capturePane(client, paneId)).bytes),
+      ).toContain("failed-launch");
+      await closeWindow(client, windowId);
+    });
+
+    it("reads and watches the same text and keeps named fields separate", async () => {
+      run("split-window", "-d", "-t", "%0", "sleep 60");
+      const text = "café's \\ \trow\nnext\r";
+      run("set-option", "-p", "-t", "%1", "@label", text);
+      const target = paneScope(1);
+      const query = {
+        target,
+        format: "25% off %Y #{pane_id} } it's #{@label}",
+      };
+      const seen: string[] = [];
+      const live = watchFormat(client, query, (s) => {
+        if (s.status === "value") seen.push(s.value);
+      });
+      try {
+        const value = await readFormat(client, query);
+        expect(value).toBe("25% off %Y %1 } it's " + text);
+        const named = await readFormats(client, {
+          target,
+          fields: { label: "#{@label}", id: "#{pane_id}", blank: "#{@none}" },
+        });
+        expect(named).toEqual({ label: text, id: "%1", blank: "" });
+        expect(await readFormat(client, { format: "#{pane_id}" })).toBe("%0");
+        expect(
+          await readFormat(client, {
+            target: windowScope(0),
+            format: "#{window_id}",
+          }),
+        ).toBe("@0");
+        await readUntil(
+          () => seen,
+          (values) => values.includes(value),
+          "initial value",
+          3500,
+        );
+        run("set-option", "-p", "-t", "%1", "@label", "changed");
+        await readUntil(
+          () => seen,
+          (values) => values.includes("25% off %Y %1 } it's changed"),
+          "changed value",
+          3500,
+        );
+      } finally {
+        await live.dispose();
+      }
+      await expect(
+        readFormat(client, { target: paneScope(88), format: "#{pane_id}" }),
+      ).rejects.toThrow(/%88/);
+    }, 10000);
+
+    it("evaluates linked window and pane queries in the watching session", async () => {
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-s", "@0", "-t", "other:4");
+      const peer = await connect({ socketPath, targetSession: "other" });
+      try {
+        await Promise.all(
+          [paneScope(0), windowScope(0)].map(async (target) => {
+            const query = { target, format: "#{session_name}:#{window_index}" };
+            const values: string[] = [];
+            const live = watchFormat(client, query, (state) => {
+              if (state.status === "value") values.push(state.value);
+            });
+            try {
+              expect(await readFormat(peer, query)).toBe("other:4");
+              expect(await readFormat(client, query)).toBe("work:0");
+              await readUntil(
+                () => values,
+                (seen) => seen.includes("work:0"),
+                "attached link",
+                3500,
+              );
+            } finally {
+              await live.dispose();
+            }
+          }),
+        );
+      } finally {
+        peer.close();
+      }
+    });
+
+    it("uses an exact destination, never a session prefix, and returns ready", async () => {
+      await expect(
+        connectWatcher({ socketPath, targetSession: "wor" }),
+      ).rejects.toThrow(/session|wor/);
+      for (const targetSession of ["work:0", "work.0", "$0"]) {
+        await expect(connect({ socketPath, targetSession })).rejects.toThrow(
+          /numeric session ID/,
+        );
+      }
+      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
+      try {
+        expect((await listPanes(watcher))[0].sessionId).toBe(0);
+      } finally {
+        watcher.close();
+      }
+      await expect(
+        connect({ socketPath: uniqueSocket("missing") }),
+      ).rejects.toThrow(/server|connect/);
+    });
+
+    it("follows a link after rename and renumber, without partially switching on a stale hit", async () => {
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("new-window", "-d", "-t", "work", "sleep 60");
+      run("split-window", "-d", "-t", "@2", "sleep 60");
+      run("link-window", "-d", "-s", "@2", "-t", "other:4");
+      const hit = (await listPanes(client)).find(
+        (p) => p.sessionId === 1 && p.paneId === 3,
+      )!;
+      run("rename-session", "-t", "other", "renamed");
+      run("move-window", "-s", "renamed:4", "-t", "renamed:7");
+      await focusPane(client, hit);
+      expect(await current()).toBe("$1 @2 %3");
+      await expect(
+        focusPane(client, { sessionId: 0, windowId: 2, paneId: 0 }),
+      ).rejects.toThrow();
+      expect(await current()).toBe("$1 @2 %3");
+      await selectPane(client, 2);
+      expect(await current()).toBe("$1 @2 %2");
+      await selectSession(client, 0);
+      expect(await current()).toBe("$0 @0 %0");
+      await selectWindow(client, 2, 0);
+      expect(await current()).toBe("$0 @2 %2");
+      await expect(sendKeys(client, 9999, "ignored")).rejects.toThrow();
+    });
+  },
+);

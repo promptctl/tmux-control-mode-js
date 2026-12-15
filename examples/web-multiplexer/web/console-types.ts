@@ -59,7 +59,7 @@ export type PlaygroundMode = "one-shot" | "subscribed";
 /**
  * Format-evaluation target. `active` is a synthetic entry resolved at
  * request time (whatever pane is current); `explicit` carries a concrete
- * tmux target token (e.g. `%3`, `@2`, `$0`). Only the token is persisted —
+ * pane or window token. Only the token is persisted —
  * the human label is derived from `demoStore` at render time so it stays
  * one-source-of-truth and survives sessions/windows/panes coming and going.
  */
@@ -162,7 +162,12 @@ function parseTarget(raw: unknown): PlaygroundTarget {
   if (typeof raw !== "object" || raw === null) return DEFAULT_TARGET;
   const bag = raw as Record<string, unknown>;
   if (bag.kind === "active") return { kind: "active" };
-  if (bag.kind === "explicit" && typeof bag.target === "string") {
+  if (
+    bag.kind === "explicit" &&
+    typeof bag.target === "string" &&
+    /^[@%](0|[1-9][0-9]*)$/.test(bag.target) &&
+    Number.isSafeInteger(Number(bag.target.slice(1)))
+  ) {
     return { kind: "explicit", target: bag.target };
   }
   return DEFAULT_TARGET;

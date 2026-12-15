@@ -76,6 +76,7 @@ export type {
   TmuxConnection,
   SubscriptionSurface,
   ClientSizeSurface,
+  SplitOptions,
 } from "./client.js";
 
 // [LAW:one-source-of-truth] The tmux version-compatibility contract is pure
@@ -120,6 +121,22 @@ export {
 //   builders over `TmuxConnection` with no transport coupling — so the whole
 //   set ships on the browser surface, identical to the root entry's view.
 export {
+  type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
+  selectSession,
+  selectWindow,
+  selectPane,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,
@@ -153,7 +170,15 @@ export {
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
 
-export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+export {
+  readFormat,
+  readFormats,
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
 export {
   watchServer,
   type ServerState,

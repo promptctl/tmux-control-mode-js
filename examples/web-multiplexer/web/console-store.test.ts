@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import type { EmitterTmuxMessage } from "@promptctl/tmux-control-mode-js/browser";
 import { UiStore } from "./ui-store.ts";
-import { ConsoleStore, quoteTmuxArg } from "./console-store.ts";
+import { ConsoleStore } from "./console-store.ts";
 import {
   CONSOLE_HISTORY_CAP,
   DEFAULT_FORMAT,
@@ -129,7 +129,7 @@ function subEvent(name: string, value: string): EmitterTmuxMessage {
     windowId: -1,
     windowIndex: -1,
     paneId: -1,
-    value,
+    value: value + "\t",
   };
 }
 
@@ -443,22 +443,6 @@ describe("ConsoleStore — recall", () => {
   });
 });
 
-describe("quoteTmuxArg", () => {
-  it("wraps a plain string in single quotes", () => {
-    expect(quoteTmuxArg("#{pane_pid}")).toBe("'#{pane_pid}'");
-  });
-
-  it("round-trips an embedded single quote via the '\\'' sequence", () => {
-    // The fixture from the design doc. Verified against tmux 3.6a control mode:
-    // this exact encoding makes `it's` survive display-message / refresh-client.
-    expect(quoteTmuxArg("it's")).toBe("'it'\\''s'");
-  });
-
-  it("escapes every embedded quote, not just the first", () => {
-    expect(quoteTmuxArg("a'b'c")).toBe("'a'\\''b'\\''c'");
-  });
-});
-
 describe("ConsoleStore — Playground one-shot", () => {
   function oneShotStore(): {
     store: ConsoleStore;
@@ -469,16 +453,12 @@ describe("ConsoleStore — Playground one-shot", () => {
     return { store, rig };
   }
 
-  it("issues display-message -p with the quoted format and routes ok → value", async () => {
+  it("shows a successful one-time format read", async () => {
     const { store, rig } = oneShotStore();
     store.setPlaygroundFormat("#{session_name}");
 
     expect(rig.execCalls).toHaveLength(1);
-    expect(rig.execCalls[0].command).toBe(
-      "display-message -p '#{session_name}'",
-    );
-
-    rig.execCalls[0].d.resolve(ok(["demo"]));
+    rig.execCalls[0].d.resolve(ok(["%0\tdemo\t"]));
     await tick();
     expect(store.playgroundResult).toEqual({
       status: "value",
@@ -487,29 +467,24 @@ describe("ConsoleStore — Playground one-shot", () => {
     });
   });
 
-  it("targets an explicit pane with -t and omits it for the active pane", () => {
+  it("uses the selected pane until the user returns to the active pane", () => {
     const { store, rig } = oneShotStore();
 
     store.setPlaygroundTarget({ kind: "explicit", target: "%3" });
-    expect(rig.execCalls.at(-1)?.command).toBe(
-      "display-message -p -t %3 '#{session_name}: #{window_name}'",
-    );
-
+    expect(rig.execCalls.at(-1)?.command).toContain("%3");
     store.setPlaygroundTarget({ kind: "active" });
-    expect(rig.execCalls.at(-1)?.command).toBe(
-      "display-message -p '#{session_name}: #{window_name}'",
-    );
+    expect(rig.execCalls.at(-1)?.command).not.toContain("%3");
   });
 
   it("routes a tmux %error (success:false) → error variant carrying the diagnostic", async () => {
     const { store, rig } = oneShotStore();
     store.setPlaygroundFormat("#{bogus");
 
-    rig.execCalls[0].d.resolve(errResp(["invalid format"]));
+    rig.execCalls[0].d.resolve(errResp(["cafÃ©", "invalid format"]));
     await tick();
     expect(store.playgroundResult).toEqual({
       status: "error",
-      message: "invalid format",
+      message: "café\ninvalid format",
     });
   });
 
@@ -529,7 +504,7 @@ describe("ConsoleStore — Playground one-shot", () => {
     const { store, rig } = oneShotStore();
     store.setPlaygroundFormat("#{pane_title}");
 
-    rig.execCalls[0].d.resolve(ok(["cafÃ©"]));
+    rig.execCalls[0].d.resolve(ok(["%0\tcafÃ©\t"]));
     await tick();
     expect(store.playgroundResult).toEqual({
       status: "value",
@@ -544,9 +519,9 @@ describe("ConsoleStore — Playground one-shot", () => {
     store.setPlaygroundFormat("second");
 
     // Resolve the SECOND (newest) first, then the stale first.
-    rig.execCalls[1].d.resolve(ok(["second-value"]));
+    rig.execCalls[1].d.resolve(ok(["%0\tsecond-value\t"]));
     await tick();
-    rig.execCalls[0].d.resolve(ok(["first-value"]));
+    rig.execCalls[0].d.resolve(ok(["%0\tfirst-value\t"]));
     await tick();
 
     expect(store.playgroundResult).toEqual({
@@ -595,7 +570,7 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     const { store, rig } = subscribedStore();
     store.setPlaygroundMode("one-shot");
     expect(rig.unsubscribe).toHaveBeenCalledWith(rig.name());
-    expect(rig.execCalls[0].command).toContain("display-message");
+    expect(rig.execCalls[0].command).toContain("list-panes");
     rig.emit(subEvent(rig.name(), "late"));
     expect(store.playgroundResult.status).not.toBe("value");
   });

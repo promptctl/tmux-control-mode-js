@@ -5,7 +5,9 @@
 // exercise the same code from a measurement angle; this file asserts the
 // behavioural contract directly.
 
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { layoutString } from "../../helpers/layout.js";
+import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import { drawnSeed } from "../../helpers/drawn-terminal.js";
 import {
@@ -21,6 +23,7 @@ import type {
 } from "../../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../../src/window-terminal/engine/terminal-sink.js";
 import {
+  sendKeyBytes,
   TmuxCommandError,
   TmuxProtocolError,
   TmuxReplyFormatError,
@@ -643,13 +646,14 @@ describe("PaneStream — state machine", () => {
     await reseed;
     expect(stream.lastError).toBeNull();
   });
-
+});
+describe("sendKeyBytes", () => {
   it("sendKeyBytes(no bytes) is a no-op: resolves success without issuing a command", async () => {
     // Zero keys has no valid wire form (send-keys -H with no bytes errors).
     // The empty send must short-circuit to the synthetic no-op response
     // (commandNumber -1) rather than building a malformed command.
-    const { stream } = makeStream();
-    const res = await stream.sendKeyBytes(new Uint8Array());
+    const client = new FakeTmuxClient();
+    const res = await sendKeyBytes(client, PANE_ID, new Uint8Array());
     expect(res.success).toBe(true);
     expect(res.commandNumber).toBe(-1);
   });
@@ -662,13 +666,13 @@ describe("PaneStream — state machine", () => {
     // i.e. byte 0x04 (Ctrl-D). Every keystroke's last byte was corrupted into a
     // stray control code; against a shell that exits on EOF this killed the
     // session outright. Assert the exact, untruncated wire reaches execute().
-    const { client, stream } = makeStream();
+    const client = new FakeTmuxClient();
     const seen: string[] = [];
     client.setExecuteResponse((cmd) => {
       seen.push(cmd);
       return cmd.startsWith("display-message") ? seedStateLine() : "";
     });
-    await stream.sendKeyBytes(new Uint8Array([0x41]));
+    await sendKeyBytes(client, PANE_ID, new Uint8Array([0x41]));
     expect(seen.find((c) => c.startsWith("send-keys"))).toBe(
       `send-keys -H -t '%${PANE_ID}' 41`,
     );
@@ -1596,5 +1600,196 @@ describe("PaneStream — event listeners", () => {
     expect(kept).toEqual(["seeding", "live"]);
     expect(dropped).toEqual([]);
     stream.dispose();
+  });
+});
+
+describe("public watchPane", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  it("keeps borrowed bytes in order through reentrant renderer callbacks", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const shared = new Uint8Array([1]);
+    const emit = (n: number) => {
+      shared[0] = n;
+      client.injectOutput(PANE_ID, shared);
+      shared[0] = 0;
+    };
+    sink.resize = () => emit(2);
+    const seed = sink.seed.bind(sink);
+    sink.seed = (snapshot, trailing) => {
+      seed(snapshot, trailing);
+      emit(3);
+    };
+    const watch = watchPane(client, PANE_ID, { sink, onError: vi.fn() });
+    printAfterNextBegin(client, shared);
+    await vi.runAllTimersAsync();
+    client.injectOutput(PANE_ID, new Uint8Array([4]));
+    expect(sink.writes.map((bytes) => bytes[0])).toEqual([1, 2, 3, 4]);
+    watch.dispose();
+  });
+
+  it("stops painting the old screen as soon as a new connection is ready", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const watch = watchPane(client, PANE_ID, { sink, onError: vi.fn() });
+    await vi.runAllTimersAsync();
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+    client.injectOutput(PANE_ID, new Uint8Array([1]));
+    await vi.runAllTimersAsync();
+    expect(sink.seeds).toHaveLength(2);
+    expect(sink.writes).toHaveLength(0);
+    watch.dispose();
+  });
+  function readyClient() {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    client.setExecuteResponse((c) =>
+      c.startsWith("display-message") ? seedStateLine({ cursor_x: 3 }) : "abc",
+    );
+    return client;
+  }
+  it("cuts the capture at its own reply and restores cursor before live output", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const onError = vi.fn();
+    const watch = watchPane(client, PANE_ID, { sink, onError });
+    client.injectOutput(PANE_ID, new Uint8Array([97]));
+    printAfterNextBegin(client, new Uint8Array([255]));
+    await vi.runAllTimersAsync();
+    client.injectOutput(PANE_ID, new Uint8Array([128]));
+    expect(sink.events[0]).toBe("resize(80x24)");
+    expect(sink.seeds).toHaveLength(1);
+    vi.useRealTimers();
+    const screen = await drawnSeed(sink.seeds[0], { cols: 80, rows: 24 });
+    expect(screen.cursor).toEqual({ row: 0, col: 3 });
+    expect(screen.rows[0]).toBe("abc");
+    expect(sink.writes).toEqual([new Uint8Array([255]), new Uint8Array([128])]);
+    expect(onError).not.toHaveBeenCalled();
+    watch.dispose();
+  });
+
+  it("replaces a stale capture, resizes and recovers after dropped output", async () => {
+    const client = readyClient();
+    const sink = new RecordingSink();
+    const onError = vi.fn();
+    let count = 0;
+    client.setExecuteResponse((c) =>
+      c.startsWith("display-message")
+        ? seedStateLine({ pane_width: count <= 2 ? 80 : 90 })
+        : c.startsWith("capture-pane")
+          ? `picture-${++count}`
+          : "",
+    );
+    const watch = watchPane(client, PANE_ID, { sink, onError });
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(sink.seedTexts).toHaveLength(1);
+    expect(sink.seedTexts[0]).toContain("picture-2");
+    client.injectLayoutChange(
+      1,
+      layoutString("90x24,0,0,7"),
+      layoutString("90x24,0,0,7"),
+      "",
+    );
+    await vi.runAllTimersAsync();
+    expect(sink.events[2]).toBe("resize(90x24)");
+    client.injectNotification({ type: "pause", paneId: PANE_ID });
+    client.injectNotification({ type: "continue", paneId: PANE_ID });
+    await vi.runAllTimersAsync();
+    expect(sink.seedTexts.at(-1)).toContain("picture-4");
+    expect(onError).not.toHaveBeenCalled();
+    watch.dispose();
+  });
+
+  it.each(["resize", "seed"] as const)(
+    "can dispose inside %s without continuing the handoff",
+    async (phase) => {
+      const client = readyClient();
+      const first = new RecordingSink();
+      const second = new RecordingSink();
+      const onError = vi.fn();
+      const watch = watchPane(client, PANE_ID, { sink: first, onError });
+      first[phase] = () => watch.dispose();
+      const peer = watchPane(client, PANE_ID, { sink: second, onError });
+      client.injectLayoutChange(
+        1,
+        layoutString("90x24,0,0,7"),
+        layoutString("90x24,0,0,7"),
+        "",
+      );
+      await vi.runAllTimersAsync();
+      client.injectOutput(PANE_ID, new Uint8Array([3]));
+      expect(first.seeds).toHaveLength(0);
+      expect(first.writes).toHaveLength(0);
+      expect(second.writes).toHaveLength(1);
+      expect(client.held().sinks).toBe(1);
+      expect(onError).not.toHaveBeenCalled();
+      peer.dispose();
+      watch.dispose();
+      await vi.runAllTimersAsync();
+      expect(client.held()).toEqual({
+        listeners: [],
+        subscriptions: [],
+        sinks: 0,
+      });
+    },
+  );
+  it("reports a synchronous adapter refusal and still releases the watch", async () => {
+    const client = readyClient();
+    const error = new Error("subscription unavailable");
+    client.subscribeRaw = () => {
+      throw error;
+    };
+    const onError = vi.fn();
+    const watch = watchPane(client, PANE_ID, {
+      sink: new RecordingSink(),
+      onError,
+    });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledWith(error, "subscribe");
+    watch.dispose();
+    expect(client.held().sinks).toBe(0);
+  });
+  it("stops a broken renderer and reports that the failure is terminal", async () => {
+    const client = readyClient();
+    const error = new Error("render failed");
+    const sink = new RecordingSink();
+    sink.seed = () => {
+      throw error;
+    };
+    const onError = vi.fn();
+    const watch = watchPane(client, PANE_ID, { sink, onError });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledWith(error, "renderer");
+    expect(client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
+    watch.dispose();
+  });
+  it("reports registration and capture failures independently", async () => {
+    const client = readyClient();
+    const onError = vi.fn();
+    const sub = new Error("subscription refused");
+    const capture = new Error("capture refused");
+    client.setExecuteFailure((c) =>
+      isSubscribe(c) ? sub : c.startsWith("capture-pane") ? capture : null,
+    );
+    const watch = watchPane(client, PANE_ID, {
+      sink: new RecordingSink(),
+      onError,
+    });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledWith(sub, "subscribe");
+    expect(onError).toHaveBeenCalledWith(capture, "seed");
+    watch.dispose();
   });
 });

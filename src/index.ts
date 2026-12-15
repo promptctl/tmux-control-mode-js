@@ -126,6 +126,22 @@ export {
 // [LAW:types-are-the-program] Free-function command surface — all tmux
 // commands are functions over TmuxConnection, not methods on TmuxClient.
 export {
+  type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
+  selectSession,
+  selectWindow,
+  selectPane,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,
@@ -155,7 +171,13 @@ export type {
   TmuxVersionCheck,
   PaneProcess,
 } from "./commands/index.js";
-export { watchServerArgs, watchServerOptions } from "./watch-server.js";
+export {
+  connect,
+  connectWatcher,
+  type ConnectOptions,
+  watchServerArgs,
+  watchServerOptions,
+} from "./watch-server.js";
 
 export {
   capturePaneScreen,
@@ -163,7 +185,15 @@ export {
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
 
-export { watchFormat, type FormatState, type Watch } from "./watch-format.js";
+export {
+  readFormat,
+  readFormats,
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
 export {
   watchServer,
   type ServerState,

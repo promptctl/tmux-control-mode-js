@@ -798,7 +798,7 @@ describe("Electron IPC bridge — method dispatch", () => {
     expect(response.output).toEqual(["@0 zsh 1 -"]);
   });
 
-  it("sendKeys passes target and keys verbatim", async () => {
+  it.each(["%0", 0])("sendKeys targets pane zero with %j", async (target) => {
     const hub = createIpcHub();
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -808,7 +808,7 @@ describe("Electron IPC bridge — method dispatch", () => {
     const renderer = hub.createRenderer();
     const proxy = createRendererBridge(renderer.ipcRenderer);
 
-    const pending = proxy.sendKeys("%0", "hello");
+    const pending = proxy.sendKeys(target, "hello");
     await hub.settled();
     expect(t.sent[0]).toContain("send-keys");
     expect(t.sent[0]).toContain("%0");
@@ -819,25 +819,28 @@ describe("Electron IPC bridge — method dispatch", () => {
     await pending;
   });
 
-  it("splitWindow forwards the options object", async () => {
-    const hub = createIpcHub();
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    createMainBridge(client, hub.ipcMain);
+  it.each(["%0", 0])(
+    "splitWindow targets pane zero with %j",
+    async (target) => {
+      const hub = createIpcHub();
+      const t = createFakeTransport();
+      const client = new TmuxClient(t.transport);
+      t.feed(STARTUP_GREETING);
+      createMainBridge(client, hub.ipcMain);
 
-    const renderer = hub.createRenderer();
-    const proxy = createRendererBridge(renderer.ipcRenderer);
+      const renderer = hub.createRenderer();
+      const proxy = createRendererBridge(renderer.ipcRenderer);
 
-    const pending = proxy.splitWindow({ vertical: true, target: "%0" });
-    await hub.settled();
-    expect(t.sent[0]).toContain("split-window");
-    expect(t.sent[0]).toContain("-v");
-    expect(t.sent[0]).toContain("%0");
+      const pending = proxy.splitWindow({ vertical: true, target });
+      await hub.settled();
+      expect(t.sent[0]).toContain("split-window");
+      expect(t.sent[0]).toContain("-v");
+      expect(t.sent[0]).toContain("%0");
 
-    t.answer();
-    await pending;
-  });
+      t.answer();
+      await pending;
+    },
+  );
 
   it("setFlags forwards a readonly string array", async () => {
     const hub = createIpcHub();
@@ -2836,7 +2839,6 @@ describe("Electron IPC bridge — each proxy on a page is its own peer", () => {
       write: () => undefined,
       resize: () => undefined,
       isVisible: () => true,
-      dispose: () => undefined,
     });
     await vi.waitFor(() => expect(stream.state).toBe("live"));
     expect(seeds).toHaveLength(1);

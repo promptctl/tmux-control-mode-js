@@ -1,17 +1,27 @@
-import type { SubscriptionSurface, TmuxConnection } from "./client.js";
+import type {
+  Executor,
+  SubscriptionSurface,
+  TmuxConnection,
+} from "./client.js";
 import type { ConnectionState } from "./connection-state.js";
 import { deliver } from "./deliver.js";
 import type { TmuxEventMap } from "./emitter.js";
 import {
   asError,
+  successfulReply,
   isAlreadyUnsubscribed,
   TmuxReplyFormatError,
 } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
 import {
   escapeFreeTextField,
+  readFreeText,
   unescapeFreeTextField,
 } from "./protocol/free-text.js";
+import type { PaneScope } from "./pane-output.js";
+import { paneIdOf, windowIdOf } from "./protocol/targets.js";
+import { listFormat } from "./protocol/encoder.js";
+import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
@@ -39,21 +49,116 @@ export interface Watch {
   dispose(): Promise<void>;
 }
 
+// [LAW:types-are-the-program] A selector is either explicit tmux syntax
+// or one concrete resource. Omitting both follows the active context.
+export type FormatTarget = Extract<PaneScope, { kind: "pane" | "window" }>;
+export interface FormatQuery {
+  readonly target?: FormatTarget;
+  readonly format: string;
+  readonly what?: never;
+}
+interface RawQuery {
+  readonly what: string;
+  readonly format: string;
+  readonly target?: never;
+}
+
+function formatTarget(target: FormatTarget): string {
+  return target.kind === "pane"
+    ? paneIdOf(target.paneId)
+    : windowIdOf(target.windowId);
+}
+
+// [LAW:one-source-of-truth] Use the same text encoding for one reply and
+// a live subscription. The empty literal makes even constant text an expression.
+function textField(format: string) {
+  // A literal closing brace outside a format becomes a delimiter when
+  // nested in the escaping expression. Keep tmux's own #} and ## escapes.
+  let depth = 0;
+  const nested = format.replace(/#[#{}]|}/g, (token) => {
+    if (token === "#{") depth++;
+    if (token === "}") {
+      if (!depth) return "#}";
+      depth--;
+    }
+    return token;
+  });
+  return escapeFreeTextField("#{l:}" + nested);
+}
+
+/** Read several named expressions together. Names stay in JavaScript. */
+export async function readFormats<K extends string>(
+  client: Executor,
+  {
+    target,
+    fields,
+    what,
+  }: {
+    readonly target?: FormatTarget;
+    readonly fields: Readonly<Record<K, string>>;
+    readonly what?: never;
+  },
+): Promise<Record<K, string>> {
+  if (what !== undefined)
+    throw new TypeError(
+      "Use target for one-time reads. Raw what selectors are subscription-only.",
+    );
+  const at = target === undefined ? undefined : formatTarget(target);
+  const names = Object.keys(fields) as K[];
+  // [LAW:parse-dont-validate] Check identity in this reply, never in a separate lookup.
+  const identity = target?.kind === "window" ? "#{window_id}" : "#{pane_id}";
+  const command = listFormat(
+    recordFormat([identity, ...names.map((k) => textField(fields[k]))]),
+    at,
+  );
+  const { output } = successfulReply(await client.execute(command));
+  const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (at !== undefined && (output.length === 0 || (row && row[0] !== at)))
+    throw new Error(`tmux could not resolve format target ${at}`);
+  if (!row || row.length !== names.length + 1)
+    throw new TmuxReplyFormatError(command, output);
+  return Object.fromEntries(
+    names.map((name, i) => {
+      const value = readFreeText(row[i + 1]);
+      if (value === undefined) throw new TmuxReplyFormatError(command, output);
+      return [name, value];
+    }),
+  ) as Record<K, string>;
+}
+
+/** Evaluate the same query accepted by watchFormat once. */
+export async function readFormat(
+  client: Executor,
+  query: FormatQuery,
+): Promise<string> {
+  return (
+    await readFormats(client, {
+      target: query.target,
+      what: query.what,
+      fields: { value: query.format },
+    })
+  ).value;
+}
+
 /** Observe a tmux format across ready lifetimes of a borrowed connection. */
 export function watchFormat(
   client: TmuxConnection & SubscriptionSurface,
-  { what, format }: { readonly what: string; readonly format: string },
+  query: FormatQuery | RawQuery,
   listener: (state: FormatState) => void,
 ): Watch {
-  // [LAW:parse-dont-validate] Keep expanded newlines inside one notification.
-  // An empty literal makes even constant text an expression for tmux's s///.
+  const { format } = query;
+  const what =
+    query.what ??
+    (query.target === undefined ? "" : formatTarget(query.target));
   return watchReports(
     client,
     what,
-    escapeFreeTextField("#{l:}" + format),
+    recordFormat([textField(format)]),
     (state) => {
       if (state.status !== "value") return listener(state);
-      const value = unescapeFreeTextField(state.report.value);
+      const row = recordFields(state.report.value);
+      const value =
+        row?.length === 1 ? unescapeFreeTextField(row[0]) : undefined;
       if (value === undefined)
         return listener({
           status: "error",

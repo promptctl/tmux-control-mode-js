@@ -3,6 +3,7 @@ import { TmuxReplyFormatError } from "./errors.js";
 import { latin1ToBytes } from "./protocol/byte-codec.js";
 import { displayMessageFormat } from "./protocol/encoder.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
+import { paneIdOf } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 
 // [LAW:single-enforcer] Mount options and one-shot captures reject
@@ -41,12 +42,10 @@ export function screenCommand(
   format: "plain" | "ansi",
   state: string,
 ): string {
-  if (!Number.isSafeInteger(paneId) || paneId < 0)
-    throw new RangeError("Invalid pane id");
   if (history !== "all") historyCount(history);
   const start =
     history === 0 ? "" : history === "all" ? " -S -" : ` -S -${history}`;
-  const target = `%${paneId}`;
+  const target = paneIdOf(paneId);
   return `capture-pane -p${format === "ansi" ? "e" : ""}qN${start} -t ${target} ; ${displayMessageFormat(state, target)}`;
 }
 

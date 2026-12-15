@@ -154,7 +154,7 @@ function mount(
   };
   const terminal = createWindowTerminal(
     host,
-    { connection: client, window: "@1", history: 10, sizing, ...given },
+    { connection: client, window: 1, history: 10, sizing, ...given },
     ports,
   );
   const errors: WindowTerminalError[] = [];
@@ -675,7 +675,7 @@ describe("window terminal — where keys go", () => {
 
   it("focus(pane) puts the keyboard in that pane", async () => {
     const { pane, terminal } = await live();
-    terminal.focus("%0");
+    terminal.focus(0);
     expect(pane("%0")?.contains(document.activeElement)).toBe(true);
     const state = terminal.state;
     expect(state.phase === "live" && state.window.focus).toBe("%0");
@@ -775,7 +775,7 @@ describe("one pane through the public mount", () => {
     const errors: unknown[] = [];
     const terminal = mountPaneTerminal(box, {
       connection,
-      pane: "%0",
+      pane: 0,
       xterm: { letterSpacing },
       onError: (e) => errors.push(e),
     });

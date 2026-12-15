@@ -10,7 +10,13 @@
 import { describe, it, expect } from "vitest";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
-import { newWindow, respawnPane } from "../../src/commands/index.js";
+import {
+  newWindow,
+  splitPane,
+  respawnPane,
+  WindowSetupError,
+  closeWindow,
+} from "../../src/commands/index.js";
 import type { PaneProcess } from "../../src/commands/index.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
 import { displayMessageVersion } from "../../src/protocol/encoder.js";
@@ -37,6 +43,17 @@ function fakeConnection(output: readonly string[]): {
   };
   return { client: client as TmuxConnection, sent };
 }
+
+it("never splits the active pane when the required numeric ID is absent or raw", async () => {
+  const { client, sent } = fakeConnection([]);
+  for (const paneId of [undefined, "0"]) {
+    await expect(
+      // @ts-expect-error exercise JavaScript callers
+      splitPane(client, { paneId, orientation: "horizontal" }),
+    ).rejects.toThrow(RangeError);
+  }
+  expect(sent).toEqual([]);
+});
 
 const NEW_WINDOW = "new-window -d -t '$4:' -P -F '#{window_id}\t#{pane_id}\t'";
 
@@ -232,4 +249,52 @@ describe("respawnPane", () => {
       expect(sent).toEqual([]);
     },
   );
+});
+
+it("hands the allocated window to the caller when setup fails", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const cause = new Error("option refused");
+  const execute = client.execute;
+  const broken = {
+    ...client,
+    execute: (cmd: string) =>
+      cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd),
+  };
+  const error: unknown = await newWindow(broken, {
+    sessionId: 0,
+    keepOnFailure: true,
+    command: "run",
+  }).catch((e: unknown) => e);
+  if (!(error instanceof WindowSetupError))
+    throw new Error("missing setup error");
+  expect(error.cause).toBe(cause);
+  expect(error.created).toEqual({ windowId: 3, paneId: 7 });
+  await closeWindow(client, error.created.windowId);
+  expect(sent.at(-1)).toBe("kill-window -t @3");
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+it("stops before launching if the adapter returns a refused option as data", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const execute = client.execute;
+  client.execute = async (command) => {
+    const reply = await execute(command);
+    return command.startsWith("set-option")
+      ? { ...reply, success: false, output: ["refused"] }
+      : reply;
+  };
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true }),
+  ).rejects.toMatchObject({
+    created: { windowId: 3, paneId: 7 },
+    cause: { message: "refused" },
+  });
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+
+it("validates retained launch input before allocating a resource", async () => {
+  const { client, sent } = fakeConnection([]);
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true, command: "" }),
+  ).rejects.toThrow(RangeError);
+  expect(sent).toHaveLength(0);
 });

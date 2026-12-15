@@ -20,6 +20,7 @@ import {
 import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
 import { recordFields as readRecordFields } from "./protocol/record.js";
+import { resourceId } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
 
@@ -119,18 +120,24 @@ export const serverScope: PaneScope = Object.freeze({
 } as const);
 
 /** Subscribe to all panes in the given session, including future panes. */
-export function sessionScope(sessionId: number): PaneScope {
-  return { kind: "session", sessionId };
+export function sessionScope(
+  sessionId: number,
+): Extract<PaneScope, { kind: "session" }> {
+  return { kind: "session", sessionId: resourceId("session", sessionId) };
 }
 
 /** Subscribe to all panes in the given window, including future panes. */
-export function windowScope(windowId: number): PaneScope {
-  return { kind: "window", windowId };
+export function windowScope(
+  windowId: number,
+): Extract<PaneScope, { kind: "window" }> {
+  return { kind: "window", windowId: resourceId("window", windowId) };
 }
 
 /** Subscribe to exactly one pane. */
-export function paneScope(paneId: number): PaneScope {
-  return { kind: "pane", paneId };
+export function paneScope(
+  paneId: number,
+): Extract<PaneScope, { kind: "pane" }> {
+  return { kind: "pane", paneId: resourceId("pane", paneId) };
 }
 
 // ---------------------------------------------------------------------------

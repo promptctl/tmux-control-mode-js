@@ -50,7 +50,6 @@ import type {
 import {
   paneScope,
   isConnectionGone,
-  sendKeyBytes,
   TmuxReplyFormatError,
 } from "../../browser.js";
 import { screenCommand } from "../../pane-screen.js";
@@ -69,6 +68,10 @@ import { recordFields, recordFormat } from "../../protocol/record.js";
  * the order tmux wrote them, and a command's reply resolves after its `begin`
  * event. A reply that outruns its `begin` fails the seed (`lastError`).
  */
+// [LAW:composability] Only rendering belongs to the stream. The caller
+// owns the sink, and a headless sink has no visibility to measure.
+export type PaneSink = Pick<TerminalSink, "resize" | "seed" | "write"> &
+  Partial<Pick<TerminalSink, "isVisible">>;
 export type PaneConnection = TmuxConnection & SubscriptionSurface;
 export type TerminalConnection = PaneConnection & ClientSizeSurface;
 import {
@@ -196,8 +199,8 @@ type Unsubscribe = () => void;
  *   its resolution does with it (see {@link CaptureThen}).
  *
  * [LAW:types-are-the-program] Everything a capture needs lives on its
- *   `capturing` value and dies with it: no staleness, buffer or `%begin` mark
- *   exists without a capture in flight, and a new capture starts with none.
+ *   `capturing` value and dies with it. Only the delivery queue exists
+ *   during `presenting`, when renderer callbacks may synchronously emit bytes.
  *   [LAW:single-enforcer] `markSeedStale` and `resized` are the only `then`
  *   writes.
  *
@@ -205,7 +208,19 @@ type Unsubscribe = () => void;
  * picture a re-attach replays) and `ReseedScheduler.currentRun` (the
  * cross-stream sweep guard, one per client). Neither is a capture *phase*.
  */
-type SeedCycle = { readonly phase: "idle" } | Capturing;
+type SeedCycle = { readonly phase: "idle" } | Capturing | Presenting;
+interface Presenting {
+  readonly phase: "presenting";
+  readonly buffer: Uint8Array[];
+  then: CaptureThen;
+}
+
+// [LAW:composability] A bytes sink borrows its input only during write.
+// Snapshot delivery retains it, including for adapters that reuse a Buffer.
+// Ordinary live writes pass it straight through without copying.
+function bufferChunk(cycle: Capturing | Presenting, data: Uint8Array): void {
+  cycle.buffer.push(new Uint8Array(data));
+}
 
 /**
  * What a capture's resolution does with it.
@@ -270,7 +285,7 @@ export class PaneStream implements ReseedTarget {
   private readonly subscriptionName: string;
 
   private currentState: PaneStreamState = "idle";
-  private sink: TerminalSink | null = null;
+  private sink: PaneSink | null = null;
   // The pane's picture as of a capture nothing has followed — kept so a
   // re-attach can hand the new sink that picture WITHOUT a fresh capture-pane
   // round-trip (re-mount churn on an idle pane → exactly one capture). Set
@@ -373,6 +388,9 @@ export class PaneStream implements ReseedTarget {
       // ReseedScheduler's upcoming reseed() (or the next attach()) captures
       // afresh.
       this.markSeedStale();
+      // [LAW:no-ambient-temporal-coupling] The scheduler visits one pane
+      // at a time. Stop writing to the old screen as soon as we reconnect.
+      if (this.sink) this.setState("seeding");
       // A reconnect can be a new control client (a browser re-joining a
       // bridge is a new peer), which holds none of the old one's
       // subscriptions; re-issuing under the same name replaces, so this is
@@ -467,13 +485,15 @@ export class PaneStream implements ReseedTarget {
   //   seam (classifying connection-gone as the quiet, reconnect-re-driven
   //   case).
   private subscribeSize(): void {
-    void this.client
-      .subscribeRaw(
+    // A borrowed adapter may throw before returning its promise. Route
+    // both failures through the same asynchronous listener delivery.
+    const register = async () =>
+      this.client.subscribeRaw(
         this.subscriptionName,
         `%${this.paneId}`,
         PANE_REPORT_FORMAT,
-      )
-      .catch((err: unknown) => this.reportError("subscribe", err));
+      );
+    void register().catch((err: unknown) => this.reportError("subscribe", err));
   }
 
   // -------------------------------------------------------------------------
@@ -553,7 +573,7 @@ export class PaneStream implements ReseedTarget {
    *   respawn.
    * - **Capture in flight** — waits for it; its resolution seeds this sink.
    */
-  attach(sink: TerminalSink): void {
+  attach(sink: PaneSink): void {
     if (this.currentState === "disposed") return;
     if (this.sink !== null) {
       // Already attached. Treat as no-op rather than silently swap, which
@@ -581,8 +601,7 @@ export class PaneStream implements ReseedTarget {
       // payload and flip straight to live. No capture-pane is issued, and no
       // byte has arrived since the capture (any byte clears the cache), so
       // `trailing` is empty — the cached snapshot is the whole picture.
-      draw(sink, this.lastSeed, []);
-      this.setState("live");
+      this.present(sink, this.lastSeed, [], false);
       return;
     }
 
@@ -601,15 +620,9 @@ export class PaneStream implements ReseedTarget {
     if (this.currentState === "disposed") return;
     if (this.sink === null && this.currentState === "detached") return;
     this.sink = null;
+    if (this.seedCycle.phase === "presenting")
+      this.seedCycle = { phase: "idle" };
     this.setState("detached");
-  }
-
-  /**
-   * Send input bytes to the underlying pane via tmux `send-keys`.
-   * Convenience wrapper so consumers don't need to format pane targets.
-   */
-  sendKeyBytes(bytes: Uint8Array): Promise<CommandResponse> {
-    return sendKeyBytes(this.client, `%${this.paneId}`, bytes);
   }
 
   on<E extends EventName>(event: E, handler: Listener<E>): Unsubscribe {
@@ -627,6 +640,7 @@ export class PaneStream implements ReseedTarget {
   ): void {
     if (this.currentState === "disposed") return;
     this.setState("disposed");
+    this.seedCycle = { phase: "idle" };
 
     // [LAW:single-enforcer] One disposer per attachment. The library's
     //   `attachBytesSink` returned function is idempotent and fires
@@ -643,11 +657,10 @@ export class PaneStream implements ReseedTarget {
     this.client.off("begin", this.onBegin);
     // [LAW:no-silent-failure] A public mount retains its error callback
     // after the stream's listeners detach.
-    void this.client
-      .unsubscribe(this.subscriptionName)
-      .catch((error: unknown) => {
-        if (!isAlreadyUnsubscribed(error)) onCleanupError(error);
-      });
+    const release = async () => this.client.unsubscribe(this.subscriptionName);
+    void release().catch((error: unknown) => {
+      if (!isAlreadyUnsubscribed(error)) onCleanupError(error);
+    });
 
     if (this.flushTimerId !== null) {
       clearTimeout(this.flushTimerId);
@@ -671,7 +684,7 @@ export class PaneStream implements ReseedTarget {
     if (this.sink === null) return 2;
     // O6: visibility is owned by the sink. Visible-attached comes first;
     // attached-but-hidden is second. The scheduler skips priority>=2.
-    return this.sink.isVisible() ? 0 : 1;
+    return this.sink.isVisible?.() === false ? 1 : 0;
   }
 
   async reseed(): Promise<void> {
@@ -730,29 +743,28 @@ export class PaneStream implements ReseedTarget {
     // single property write, allocation-free, so the [HOT-PATH] rule holds.
     this.lastSeed = null;
 
-    // A live sink draws the byte (sink.write must be allocation-free per O3).
-    // Detached, nobody will be handed the capture in flight with the byte
-    // behind it, so it is marked stale rather than made to keep the pane's
-    // output (an in-place write). Seeding, the capture's buffer takes it
-    // (Array.push doesn't allocate unless the backing store grows; bounded by
-    // seed time).
-    if (this.currentState === "live") {
-      // sink is non-null in 'live' by construction (attach assigns it
-      // before transitioning). Trust the state machine.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      this.sink!.write(data);
-    } else if (this.currentState === "detached") {
-      this.markSeedStale();
-    } else if (this.seedCycle.phase === "capturing") {
-      this.seedCycle.buffer.push(data);
-    }
-
-    // Schedule the activity-changed flush at most once per window.
+    // [LAW:no-ambient-temporal-coupling] Arm the throttled flush before
+    // writing so a sink that disposes during write can cancel it.
     if (this.flushTimerId === null) {
       this.flushTimerId = setTimeout(
         this.boundFlushActivity,
         this.activityThrottleMs,
       );
+    }
+
+    // A live sink draws the byte (sink.write must be allocation-free per O3).
+    // Detached, nobody will be handed the capture in flight with the byte
+    // behind it, so it is marked stale rather than made to keep the pane's
+    // output. Only the transient snapshot handoff retains chunks.
+    if (this.currentState === "live") {
+      // sink is non-null in 'live' by construction (attach assigns it
+      // before transitioning). Trust the state machine.
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      this.sink!.write(data);
+    } else if (this.sink === null) {
+      this.markSeedStale();
+    } else if (this.seedCycle.phase !== "idle") {
+      bufferChunk(this.seedCycle, data);
     }
   }
 
@@ -815,6 +827,8 @@ export class PaneStream implements ReseedTarget {
     this.lastSeed = null;
     if (this.seedCycle.phase === "capturing") {
       this.seedCycle.then = "drop";
+    } else if (this.seedCycle.phase === "presenting") {
+      this.seedCycle = { phase: "idle" };
     }
   }
 
@@ -873,8 +887,8 @@ export class PaneStream implements ReseedTarget {
     }
 
     // [LAW:single-enforcer] The whole seeding→live transition lives below.
-    // No `await` from here to the state flip — nothing can push to the buffer
-    // between reading it as `trailing` and handing it to the sink.
+    // The capture buffer ends here. Bytes arriving in renderer callbacks
+    // belong to the presentation queue.
     //
     // The pure capture-grid reconstruction (flag→escape selection, blank-row
     // padding, Latin-1→bytes) lives in `buildSeed`; PaneStream owns only the
@@ -911,17 +925,41 @@ export class PaneStream implements ReseedTarget {
     const liveSink = this.sink;
     if (liveSink === null) return;
 
-    // Hand the snapshot and the bytes behind it over as one ordered value, at
-    // the size it was captured at. A failed capture is no picture and took no
-    // size: the sink keeps the one it has, and the failure reaches `error`.
+    this.present(
+      liveSink,
+      picture,
+      trailing,
+      cycle.then === "draw-then-retake",
+    );
+  }
+
+  // [LAW:no-ambient-temporal-coupling] A renderer may detach or dispose
+  // synchronously from any callback. Only the same attachment can finish.
+  private present(
+    sink: PaneSink,
+    picture: Seed | null,
+    trailing: readonly Uint8Array[],
+    retake: boolean,
+  ): void {
+    const delivery: Presenting = {
+      phase: "presenting",
+      then: retake ? "draw-then-retake" : "draw",
+      buffer: picture ? [] : trailing.slice(),
+    };
+    this.seedCycle = delivery;
     if (picture !== null) {
-      draw(liveSink, picture, trailing);
-    } else {
-      for (const chunk of trailing) liveSink.write(chunk);
+      sink.resize(picture.size.cols, picture.size.rows);
+      if (this.seedCycle !== delivery) return;
+      sink.seed(picture.captured, trailing);
     }
-    // A retake owed keeps the pane seeding: the next capture's buffer takes
-    // the bytes, and the host is not told the pane is live for an instant.
-    if (cycle.then === "draw-then-retake") void this.startSeedCycle();
+    // Array iteration includes any chunks appended by a synchronous write.
+    for (const chunk of delivery.buffer) {
+      if (this.seedCycle !== delivery) return;
+      sink.write(chunk);
+    }
+    if (this.seedCycle !== delivery) return;
+    this.seedCycle = { phase: "idle" };
+    if (delivery.then === "draw-then-retake") void this.reseed();
     else this.setState("live");
   }
 
@@ -1089,10 +1127,4 @@ function showsPane(picture: Picture | null, report: Picture): boolean {
     picture.size.rows === report.size.rows &&
     picture.pid === report.pid
   );
-}
-
-// [LAW:single-enforcer] A seed is drawn at the size it was captured at.
-function draw(sink: TerminalSink, seed: Seed, trailing: readonly Uint8Array[]) {
-  sink.resize(seed.size.cols, seed.size.rows);
-  sink.seed(seed.captured, trailing);
 }

@@ -1,3 +1,5 @@
+import { paneTarget } from "../../protocol/targets.js";
+import { wireSplit } from "../rpc.js";
 // src/connectors/websocket/client.ts
 // WebSocket bridge — browser side.
 //
@@ -382,12 +384,12 @@ export class WebSocketTmuxClient
     return this.call("listSessions", []);
   }
 
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
-    return this.call("sendKeys", [target, keys]);
+  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
+    return this.call("sendKeys", [paneTarget(target), keys]);
   }
 
   splitWindow(options: SplitOptions = {}): Promise<CommandResponse> {
-    return this.call("splitWindow", [options]);
+    return this.call("splitWindow", [wireSplit(options)]);
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {

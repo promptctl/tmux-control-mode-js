@@ -247,6 +247,23 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
     await client.close();
   }, 10_000);
 
+  it("passes numeric pane zero through the string-target bridge", async () => {
+    const { client } = createWsBackedClient(fx.url);
+    await waitForStatus(client, "ready");
+    try {
+      await client.splitWindow({ target: 0 });
+      await client.sendKeys(0, "tmux-pane-zero");
+      await readUntil(
+        async () =>
+          (await client.execute("capture-pane -p -t %0")).output.join(""),
+        (screen) => screen.includes("tmux-pane-zero"),
+        "input never reached pane zero",
+      );
+    } finally {
+      await client.close();
+    }
+  }, 10_000);
+
   it("%output rides a binary frame and arrives decoded as Uint8Array", async () => {
     const { client } = createWsBackedClient(fx.url);
     await waitForStatus(client, "ready");

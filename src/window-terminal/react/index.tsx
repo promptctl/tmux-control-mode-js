@@ -15,7 +15,6 @@ import { forwardRef, useEffect, useRef, type ForwardedRef } from "react";
 import {
   mountWindowTerminal,
   type Sizing,
-  type WindowId,
   type WindowTerminal as Terminal,
   type WindowTerminalError,
   type WindowTerminalOptions,
@@ -27,7 +26,7 @@ import { DEFAULT_SIZING } from "../options.js";
 
 export interface WindowTerminalProps {
   readonly connection: WindowTerminalOptions["connection"];
-  readonly window: WindowId;
+  readonly window: WindowTerminalOptions["window"];
   readonly history?: number;
   readonly sizing?: Sizing;
   readonly xterm?: XtermOptions;

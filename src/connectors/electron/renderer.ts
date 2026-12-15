@@ -1,3 +1,5 @@
+import { paneTarget } from "../../protocol/targets.js";
+import { wireSplit } from "../rpc.js";
 // src/connectors/electron/renderer.ts
 // Electron renderer-process bridge: exposes a TmuxClient-shaped proxy that
 // forwards method calls and receives events via ipcRenderer.
@@ -305,12 +307,18 @@ export class TmuxClientProxy
     return this.invoke({ method: "listSessions", args: [] });
   }
 
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
-    return this.invoke({ method: "sendKeys", args: [target, keys] });
+  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
+    return this.invoke({
+      method: "sendKeys",
+      args: [paneTarget(target), keys],
+    });
   }
 
   splitWindow(options?: SplitOptions): Promise<CommandResponse> {
-    return this.invoke({ method: "splitWindow", args: [options] });
+    return this.invoke({
+      method: "splitWindow",
+      args: [options && wireSplit(options)],
+    });
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {

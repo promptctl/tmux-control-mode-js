@@ -7,6 +7,7 @@
 // The transport layer (TmuxClient.execute) adds the newline.
 // [LAW:single-enforcer] All user-argument escaping goes through tmuxEscape.
 
+import { paneIdOf, windowIdOf, sessionIdOf, paneTarget } from "./targets.js";
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
 import type { PaneAction } from "./types.js";
@@ -14,7 +15,7 @@ import type { PaneAction } from "./types.js";
 // [LAW:one-source-of-truth] Encoder owns the option shapes its commands render.
 export interface SplitOptions {
   readonly vertical?: boolean;
-  readonly target?: string;
+  readonly target?: string | number;
 }
 
 /**
@@ -165,7 +166,7 @@ export function refreshClientPaneAction(
 ): string {
   // [LAW:single-enforcer] tmux's command parser splits unquoted arguments on
   // ':' and rejects `%N:action`. Quote the entire pane:action token.
-  return `refresh-client -A ${tmuxEscape(`%${paneId}:${action}`)}`;
+  return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
@@ -174,7 +175,7 @@ export function refreshClientPaneAction(
 // one logical line. -S -: start from the beginning of history, not just the
 // visible screen.
 export function capturePane(paneId: number): string {
-  return `capture-pane -p -e -J -S - -t ${tmuxEscape(`%${paneId}`)}`;
+  return `capture-pane -p -e -J -S - -t ${tmuxEscape(paneIdOf(paneId))}`;
 }
 
 // [LAW:one-source-of-truth] tmux reads a command line up to its first newline
@@ -309,12 +310,11 @@ export const NEW_WINDOW_REPLY_FIELDS: readonly string[] = [
   "#{pane_id}",
 ];
 
+const createdIds = `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`;
+
 function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
   const detached = select === true ? "" : " -d";
-  return (
-    `new-window${detached} -t ${tmuxEscape(`$${sessionId}:`)} ` +
-    `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`
-  );
+  return `new-window${detached} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ${createdIds}`;
 }
 
 export function newWindow(
@@ -332,9 +332,7 @@ export function newEmptyWindow(placement: NewWindowPlacement): string {
 // [LAW:one-source-of-truth] respawn-pane wire format lives here only. No -k:
 // a pane whose process is alive is refused by tmux, not killed.
 export function respawnPane(paneId: number, paneProcess: PaneProcess): string {
-  return (
-    `respawn-pane -t ${tmuxEscape(`%${paneId}`)}` + paneProcessArgs(paneProcess)
-  );
+  return prepareRespawn(paneProcess)(paneId);
 }
 
 // [LAW:parse-dont-validate] tmux splits `-B name:what:format` at the first two
@@ -376,14 +374,18 @@ const utf8Encoder = new TextEncoder();
 // Returns null for empty input — no valid wire form exists for zero keys.
 // [LAW:types-are-the-program] string | null carries the command/no-command
 // variability; callers handle the null case by structure.
-export function sendKeyBytes(target: string, bytes: Uint8Array): string | null {
+export function sendKeyBytes(
+  target: string | number,
+  bytes: Uint8Array,
+): string | null {
+  const at = paneTarget(target);
   if (bytes.length === 0) return null;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
-  return `send-keys -H -t ${tmuxEscape(target)} ${hex.join(" ")}`;
+  return `send-keys -H -t ${tmuxEscape(at)} ${hex.join(" ")}`;
 }
 
 // Text keys are their UTF-8 bytes.
-export function sendKeys(target: string, keys: string): string | null {
+export function sendKeys(target: string | number, keys: string): string | null {
   return sendKeyBytes(target, utf8Encoder.encode(keys));
 }
 
@@ -391,7 +393,9 @@ export function sendKeys(target: string, keys: string): string | null {
 export function splitWindow(options: SplitOptions = {}): string {
   const dirFlag = options.vertical === true ? "-v" : "-h";
   const targetPart =
-    options.target !== undefined ? ` -t ${tmuxEscape(options.target)}` : "";
+    options.target !== undefined
+      ? ` -t ${tmuxEscape(paneTarget(options.target))}`
+      : "";
   return `split-window ${dirFlag}${targetPart}`;
 }
 
@@ -406,7 +410,7 @@ export function refreshClientClearFlags(flags: readonly string[]): string {
 
 // [LAW:one-source-of-truth] refresh-client -r wire format lives here only.
 export function refreshClientReport(paneId: number, report: string): string {
-  return `refresh-client -r ${tmuxEscape(`%${paneId}:${report}`)}`;
+  return `refresh-client -r ${tmuxEscape(`${paneIdOf(paneId)}:${report}`)}`;
 }
 
 // [LAW:one-source-of-truth] refresh-client -l wire format lives here only.
@@ -440,7 +444,7 @@ export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
 export function displayMessagePaneCwd(paneId: number): string {
   return displayMessageFormat(
     recordFormat(PANE_CWD_REPLY_FIELDS),
-    `%${paneId}`,
+    paneIdOf(paneId),
   );
 }
 
@@ -450,6 +454,27 @@ export function displayMessagePaneCwd(paneId: number): string {
 export function displayMessageFormat(format: string, target?: string): string {
   const at = target === undefined ? "" : ` -t ${tmuxEscape(target)}`;
   return `display-message -p${at} ${tmuxEscape(format)}`;
+}
+
+// [LAW:one-source-of-truth] Like subscriptions, list-panes expands a
+// format without display-message's extra strftime pass. Filter inside
+// the attached session. A bare -t %N or @N can pick another session's link.
+export function listFormat(format: string, target?: string): string {
+  const scope = target === undefined ? "" : " -s";
+  const filter =
+    target === undefined
+      ? "#{pane_active}"
+      : target.startsWith("%")
+        ? "#{==:#{pane_id}," + target + "}"
+        : "#{&&:#{pane_active},#{==:#{window_id}," + target + "}}";
+  return (
+    "list-panes" +
+    scope +
+    " -f " +
+    tmuxEscape(filter) +
+    " -F " +
+    tmuxEscape(format)
+  );
 }
 
 // [LAW:one-source-of-truth] The own-client probe wire format lives here only;
@@ -465,4 +490,92 @@ export function displayMessageOwnClient(): string {
 // This is NOT a command and does NOT go through execute().
 export function detachClient(): string {
   return "\n";
+}
+
+export interface PaneLocation {
+  readonly sessionId: number;
+  readonly windowId: number;
+  readonly paneId: number;
+}
+
+// [LAW:no-ambient-temporal-coupling] tmux resolves a complete location
+// before changing focus. A linked window alone cannot name its session.
+export function switchClient(sessionId: number, target?: PaneLocation): string {
+  const session = sessionIdOf(sessionId);
+  const at =
+    target === undefined
+      ? session
+      : `${session}:${windowIdOf(target.windowId)}.${paneIdOf(target.paneId)}`;
+  return `switch-client -E -t ${tmuxEscape(at)}`;
+}
+export function selectWindow(windowId: number, sessionId?: number): string {
+  const session = sessionId === undefined ? "" : sessionIdOf(sessionId) + ":";
+  return `select-window -t ${tmuxEscape(session + windowIdOf(windowId))}`;
+}
+export function selectPane(paneId: number): string {
+  return `select-pane -t ${tmuxEscape(paneIdOf(paneId))}`;
+}
+
+// [LAW:no-ambient-temporal-coupling] Validate and freeze the process before
+// creating an empty window. Only its new pane ID is unknown at that point.
+export function prepareRespawn(process: PaneProcess) {
+  const args = paneProcessArgs(process);
+  return (id: number) => `respawn-pane -t ${tmuxEscape(paneIdOf(id))}${args}`;
+}
+
+export function retainFailure(paneId: number): string {
+  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit failed`;
+}
+
+export interface SplitPaneOptions extends PaneProcess {
+  readonly paneId: number;
+  /** Horizontal places the panes side by side. Vertical stacks them. */
+  readonly orientation: "horizontal" | "vertical";
+  /** Select the new pane. By default the old pane stays active. */
+  readonly select?: boolean;
+}
+
+export function splitPane(options: SplitPaneOptions): string {
+  const { paneId, orientation, select } = options;
+  if (orientation !== "horizontal" && orientation !== "vertical")
+    throw new RangeError("Expected horizontal or vertical orientation");
+  const split = splitWindow({
+    target: paneIdOf(paneId),
+    vertical: orientation === "vertical",
+  });
+  return `${split}${select ? "" : " -d"} ${createdIds}${paneProcessArgs(options)}`;
+}
+
+// [LAW:types-are-the-program] At least one axis must be intentional.
+export type CellSize =
+  | { readonly cols: number; readonly rows?: number }
+  | { readonly rows: number; readonly cols?: number };
+export function resize(
+  kind: "pane" | "window",
+  id: number,
+  { cols, rows }: CellSize,
+): string {
+  const at = kind === "pane" ? paneIdOf(id) : windowIdOf(id);
+  const side = (flag: string, n: number | undefined) => {
+    if (n === undefined) return "";
+    if (!Number.isSafeInteger(n) || n < 1)
+      throw new RangeError("Cell counts must be positive integers");
+    return ` ${flag} ${n}`;
+  };
+  const dimensions = side("-x", cols) + side("-y", rows);
+  if (!dimensions) throw new RangeError("Specify cols or rows");
+  return `resize-${kind} -t ${at}${dimensions}`;
+}
+
+export function rename(
+  kind: "window" | "session",
+  id: number,
+  name: string,
+): string {
+  const at = kind === "window" ? windowIdOf(id) : sessionIdOf(id);
+  return `rename-${kind} -t ${tmuxEscape(at)} -- ${tmuxFormatLiteral(nonEmpty("name", name))}`;
+}
+
+export function closeResource(kind: "pane" | "window", id: number): string {
+  return `kill-${kind} -t ${kind === "pane" ? paneIdOf(id) : windowIdOf(id)}`;
 }
