@@ -424,6 +424,34 @@ export function sendKeyBytes(
   return `send-keys -H -t ${tmuxEscape(at)} ${hex.join(" ")}`;
 }
 
+// [LAW:parse-dont-validate] Only these names can enter tmux key lookup.
+// An unknown key would otherwise be typed literally.
+const keyNames = {
+  Enter: "Enter",
+  Escape: "Escape",
+  Tab: "Tab",
+  Backspace: "BSpace",
+  Delete: "DC",
+  Up: "Up",
+  Down: "Down",
+  Left: "Left",
+  Right: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "PPage",
+  PageDown: "NPage",
+  "Ctrl+C": "C-c",
+  "Ctrl+D": "C-d",
+  "Ctrl+Z": "C-z",
+} as const;
+export type NamedKey = keyof typeof keyNames;
+
+export function pressKey(paneId: number, key: NamedKey): string {
+  if (typeof key !== "string" || !Object.hasOwn(keyNames, key))
+    throw new TypeError("Unsupported terminal key");
+  return "send-keys -t " + tmuxEscape(paneIdOf(paneId)) + " " + keyNames[key];
+}
+
 // Text keys are their UTF-8 bytes.
 export function sendKeys(target: string | number, keys: string): string | null {
   return sendKeyBytes(target, utf8Encoder.encode(keys));

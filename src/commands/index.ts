@@ -52,6 +52,8 @@ import {
   listWindowsCommand,
   listPanesCommand,
   listSessionsCommand,
+  pressKey as encodePressKey,
+  type NamedKey,
   sendKeys as encodeSendKeys,
   sendKeyBytes as encodeSendKeyBytes,
   splitWindow as encodeSplitWindow,
@@ -351,6 +353,15 @@ function executeKeys(
   return cmd === null
     ? Promise.resolve(emptyKeysResponse())
     : client.execute(cmd);
+}
+
+export type { NamedKey };
+export async function pressKey(
+  client: Executor,
+  paneId: number,
+  key: NamedKey,
+): Promise<CommandResponse> {
+  return successfulReply(await client.execute(encodePressKey(paneId, key)));
 }
 
 export function sendKeys(

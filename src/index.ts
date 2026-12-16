@@ -148,6 +148,8 @@ export {
   listWindows,
   listPanes,
   listSessions,
+  pressKey,
+  type NamedKey,
   sendKeys,
   sendKeyBytes,
   splitWindow,

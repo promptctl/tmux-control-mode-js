@@ -3,6 +3,7 @@ import {
   paneScope,
   windowScope,
   sendKeyBytes,
+  pressKey,
   sendKeys,
   splitWindow,
   TransportSendError,
@@ -109,10 +110,12 @@ it("rejects disposal when a live transport refuses removal", async () => {
 it("keeps pane and window zero distinct across input and subscriptions", async () => {
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
+  await pressKey(client, 0, "Escape");
   await sendKeys(client, 0, "a");
   await sendKeyBytes(client, "%0", new Uint8Array([0xff]));
   await splitWindow(client, { target: 0 });
   expect(client.commands()).toEqual([
+    "send-keys -t '%0' Escape",
     "send-keys -H -t '%0' 61",
     "send-keys -H -t '%0' ff",
     "split-window -h -t '%0'",

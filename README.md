@@ -207,6 +207,15 @@ separately (`cross-session-layout-change`).
 
 ## Resource IDs
 
+Use sendKeys for literal text, sendKeyBytes for bytes and pressKey for Enter, Escape, Tab, Backspace, Delete, arrow names (Up, Down, Left, Right), Home, End, PageUp, PageDown, Ctrl+C, Ctrl+D or Ctrl+Z. Acknowledgement means tmux accepted input. Observe the program's output separately to tell what it did.
+
+~~~ts
+const stop = attachLineSink(client, ({ line }) => console.log(line), { scope: paneScope(paneId) });
+await sendKeys(client, paneId, "Enter"); // five letters
+await pressKey(client, paneId, "Enter"); // submit to the chosen prompt
+// Call stop() when finished observing.
+~~~
+
 Use the numeric IDs from listings, creation results or the server tree directly. For example, `sendKeys(client, pane.id, text)`, `capturePaneScreen(client, pane.id)` and `paneScope(pane.id)` use the same identity, including zero. Both terminal mounts and window terminal focus accept IDs too. An index is a position and can change. Keep IDs within the server that issued them.
 
 Where both panes and windows are valid, `paneScope(3)` and `windowScope(3)` distinguish them. Explicit tmux strings such as `"%3"` still work for input and mounts, and `what` still accepts raw watch selectors.

@@ -11,6 +11,7 @@ import {
   connectWatcher,
   selectSession,
   listPanes,
+  pressKey,
   sendKeys,
   newWindow,
   closeWindow,
@@ -22,6 +23,7 @@ import {
 } from "@promptctl/tmux-control-mode-js";
 import {
   readServer as browserRead,
+  pressKey as browserKey,
   focusPane,
   splitPane,
   resizePane,
@@ -63,6 +65,37 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       killTmuxServer(socketPath);
     });
 
+    it("sends literal input and named keys without changing selection", async () => {
+      run("new-window", "-d", "stty raw -echo; printf READY; exec cat");
+      await readUntil(
+        () => readPaneText(client, 1),
+        (s) => s.includes("READY"),
+        "receiver ready",
+      );
+      const bytes: Buffer[] = [];
+      const stop = client.attachBytesSink(
+        { write: (e) => bytes.push(Buffer.from(e.data)), end() {} },
+        { scope: paneScope(1) },
+      );
+      try {
+        await sendKeys(client, 1, "Enter");
+        await browserKey(client, 1, "Enter");
+        await pressKey(client, 1, "Ctrl+C");
+        await pressKey(client, 1, "Up");
+        await expect(pressKey(client, 1, "Unknown" as "Up")).rejects.toThrow();
+        await expect(pressKey(client, 99, "Escape")).rejects.toThrow();
+        await readUntil(
+          () => Buffer.concat(bytes).toString(),
+          (s) => s.endsWith("\x1b[A"),
+          "navigation key",
+        );
+        expect(Buffer.concat(bytes).toString()).toBe("Enter\r\x03\x1b[A");
+        expect(await current()).toBe("$0 @0 %0");
+        expect((await readPaneText(client, 0)).trim()).toBe("");
+      } finally {
+        stop();
+      }
+    });
     it("searches wrapped text in a different session without changing selection", async () => {
       run(
         "new-session",
