@@ -133,6 +133,11 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         const stop = attachLineSink(c, (line) => lines.push(line), {
           scope: sessionScope(sessionId),
         });
+        const matches: string[] = [];
+        const stopMatching = attachLineSink(c, (e) => matches.push(e.line), {
+          scope: paneScope(paneId),
+          completeOnly: true,
+        });
         const bytes: (string | number)[] = [];
         let ends = 0;
         const detach = c.attachBytesSink(
@@ -187,6 +192,14 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         expect(bytes.filter((x) => typeof x === "number")).toEqual([paneId]);
         expect(bytes.slice(0, bytes.indexOf(paneId)).join("")).toBe("PRE");
         expect(bytes.slice(bytes.indexOf(paneId) + 1).join("")).toBe("POST\n");
+        await c.execute("send-keys -t %" + paneId + " READY C-j");
+        await readUntil(
+          () => matches,
+          (ms) => ms.length > 0,
+          "complete marker",
+        );
+        stopMatching();
+        expect(matches).toEqual(["READY"]);
         expect(lines).toHaveLength(2);
         expect(lines).toContainEqual({ paneId, line: "POST" });
         expect(lines).toContainEqual({

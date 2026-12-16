@@ -149,6 +149,11 @@ function stripTrailingCR(s: string): string {
 // attachLineSink — public entry
 // ---------------------------------------------------------------------------
 
+export interface LineSinkOptions extends AttachOptions {
+  /** Require a preceding LF and a terminating LF observed by this reader without a gap. */
+  readonly completeOnly?: boolean;
+}
+
 /**
  * Attach a UTF-8 line consumer to pane output matching the given scope.
  *
@@ -175,8 +180,11 @@ function stripTrailingCR(s: string): string {
 export function attachLineSink(
   client: AttachBytes,
   onLine: LineHandler,
-  options?: AttachOptions,
+  options?: LineSinkOptions,
 ): () => void {
+  // [LAW:one-source-of-truth] A shared decoder knows the text, only this
+  // reader knows which pane boundaries it has observed.
+  const known = options?.completeOnly ? new Set<number>() : undefined;
   const registry = getOrCreateRegistry(client);
   const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
@@ -213,11 +221,17 @@ export function attachLineSink(
       state.admittingConsumers.add(consumer);
 
       for (const line of state.lines) {
+        if (known && !known.has(msg.paneId)) {
+          known.add(msg.paneId);
+          continue;
+        }
         onLine({ line, paneId: msg.paneId });
       }
     },
 
     gap(paneId): void {
+      if (paneId === undefined) known?.clear();
+      else known?.delete(paneId);
       // [LAW:one-source-of-truth] A scope can miss one pane's output
       // while its other panes remain continuous.
       if (paneId === undefined) registry.delete(key);
@@ -250,7 +264,7 @@ export function attachLineSink(
         const tail = state.decoder.decode();
         const final = stripTrailingCR(state.buffer + tail);
         panes.delete(paneId);
-        if (final.length > 0) {
+        if (!known && final.length > 0) {
           onLine({ line: final, paneId });
         }
       }

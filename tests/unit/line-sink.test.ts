@@ -45,6 +45,9 @@ class FakeClient {
     };
   }
 
+  gap(id?: number) {
+    for (const a of this.attached) a.sink.gap?.(id);
+  }
   /** Dispatch a chunk to every admitting sink. Mirrors SinkRegistry order. */
   deliver(msg: PaneOutputMessage): void {
     const snap = Array.from(this.attached);
@@ -81,6 +84,38 @@ function out(paneId: number, bytes: number[] | Uint8Array): PaneOutputMessage {
 // ---------------------------------------------------------------------------
 
 describe("attachLineSink (unit)", () => {
+  it("requires each reader to see both boundaries for this pane", () => {
+    const c = new FakeClient();
+    const log: string[] = [],
+      strict: string[] = [];
+    const write = (id: number, s: string) => c.deliver(out(id, Buffer.from(s)));
+    const logger = attachLineSink(c, (e) => log.push(e.line));
+    write(1, "REA");
+    const stop = attachLineSink(c, (e) => strict.push(e.line), {
+      completeOnly: true,
+    });
+    write(1, "DY\nint");
+    write(2, "suffix\nother");
+    write(1, "act\r\nprefix");
+    c.gap(1);
+    write(1, "READY\nfresh\n");
+    write(2, " pane\n");
+    c.gap();
+    write(2, "unknown\nok\ntail");
+    logger();
+    stop();
+    expect(strict).toEqual(["intact", "fresh", "other pane", "ok"]);
+    expect(log).toEqual([
+      "READY",
+      "suffix",
+      "intact",
+      "READY",
+      "fresh",
+      "other pane",
+      "unknown",
+      "ok",
+    ]);
+  });
   it("LINE-10: emits one event per LF-terminated line, no trailing newline", () => {
     const client = new FakeClient();
     const events: { line: string; paneId: number }[] = [];

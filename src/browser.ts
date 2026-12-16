@@ -19,6 +19,7 @@ export {
   attachLineSink,
   type LineEvent,
   type LineHandler,
+  type LineSinkOptions,
 } from "./line-sink.js";
 export { createTextStreamSink } from "./sinks/text-stream.js";
 

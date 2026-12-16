@@ -618,6 +618,14 @@ begin mid-line. Output printed during a pause is lost. For streaming
 UTF-8 without line splitting, attach one `createTextStreamSink(handler)`
 per `paneScope(id)`. It discards unfinished characters at the same breaks.
 
+For automation that must ignore fragments, set completeOnly. Each pane's first LF after attachment or a gap establishes a boundary, so the reader skips that first line even when it looks complete. It never emits an unterminated tail on disposal. A complete line only establishes what the terminal printed. Echoed input can also look like a response.
+
+~~~ts
+const stopMatching = attachLineSink(client, ({ line }) => {
+  if (line === "READY") onReady();
+}, { scope: paneScope(paneId), completeOnly: true });
+~~~
+
 A successful setPaneAction with PaneAction.Off interrupts that pane. Setting the no-output flag with setFlags interrupts every pane on that control client, including readers on a shared bridge. The break is delivered before subsequent bytes, even if a listener stops before output resumes. A rejected command leaves the stream intact.
 
 A custom byte sink can implement `gap(paneId?)` to reset its parser in
