@@ -113,7 +113,7 @@ describe("WindowEngine — arrival", () => {
     expect(s.created).toEqual(["%0", "%1"]);
     const captures = client
       .commands()
-      .filter((c) => c.startsWith("capture-pane"))
+      .filter((c) => c.includes("capture-pane"))
       .map((line) => line.split(" ; ")[0]);
     expect(captures).toEqual([
       "capture-pane -peqN -S -50 -t %0",
@@ -340,7 +340,7 @@ describe("WindowEngine — following the window", () => {
     const captures = (pane: string): number =>
       client
         .commands()
-        .filter((c) => c.startsWith("capture-pane") && c.includes(`-t ${pane}`))
+        .filter((c) => c.includes("capture-pane") && c.includes(`-t ${pane}`))
         .length;
     expect([captures("%0"), captures("%1")]).toEqual([1, 1]);
 
@@ -583,7 +583,7 @@ describe("WindowEngine — the connection", () => {
     const captures = (pane: string): number =>
       client
         .commands()
-        .filter((c) => c.startsWith("capture-pane") && c.includes(`-t ${pane}`))
+        .filter((c) => c.includes("capture-pane") && c.includes(`-t ${pane}`))
         .length;
     client.setConnectionState({ status: "reconnecting", attempt: 1 });
     client.setConnectionState({ status: "ready" });

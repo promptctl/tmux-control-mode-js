@@ -51,27 +51,23 @@ export interface TerminalSink {
    * Seed the view with a snapshot captured from tmux, followed by `trailing` —
    * the live bytes tmux wrote after it took that snapshot, in order. (Bytes
    * that reached the client during the capture but were written before it are
-   * inside the snapshot, and are not repeated here.) See the lifecycle above
-   * for when it is called.
+   * covered by the capture boundary.) See the lifecycle above for when it is
+   * called.
    *
    * `captured` is RAW BYTES: the `capture-pane` rows as tmux produced them,
    * wrapped in escapes the library synthesizes from the `display-message`
    * state (`buildSeed` lays them out). A sink owes those escapes what xterm.js
    * gives them, among them: CSI s and CSI u save and restore the cursor with
    * its pen's colours and attributes and its character set, and under origin
-   * mode a CUP addresses rows within the scroll region. The grid is the pane's
-   * history above its screen, and the seed's erase acts on the screen buffer
-   * it draws into. Every seed replaces the main buffer's history once. A
-   * seed taken on the alternate screen paints the saved main viewport first,
-   * then enters and paints the alternate buffer with only its visible rows.
-   * A live pane gets a fresh normal seed after tmux reports the return to
-   * main, where tmux may have reflowed the saved grid. Each element of
-   * `trailing` is the same raw byte stream `write()` carries, so the renderer
-   * is the single decoding authority.
+   * mode a CUP addresses rows within the scroll region. A main-screen seed
+   * replaces its viewport and scrollback with tmux's. An alternate seed
+   * replaces only the alternate viewport, preserving the renderer's main
+   * buffer for the program's live exit. Each element of `trailing` is the
+   * same raw byte stream `write()` carries, so the renderer is the single
+   * decoding authority; the library never interprets the captured grid bytes.
    *
-   * `captured` is the pane's whole picture as of the capture: every byte the
-   * sink was given before this call is already inside it, so nothing the sink
-   * received earlier needs to be applied after it.
+   * `captured` is the active screen as of the capture. Earlier output may
+   * have changed the inactive main buffer. Keep its state across seed writes.
    *
    * `trailing` makes the seed-before-live ordering a property of THIS value:
    * the snapshot and the bytes that immediately follow it cross the seam as one

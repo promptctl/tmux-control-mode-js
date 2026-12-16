@@ -27,17 +27,13 @@
 
 import type { Grid, TerminalSink } from "./terminal-sink.js";
 import {
-  ALTERNATE_ON_FORMAT,
   buildSeed,
   parseGrid,
   parseSeedState,
-  readSeedCapture,
   seedCaptureCommand,
   type Seed,
-  type SeedCapture,
+  type SeedState,
 } from "./seed-builder.js";
-import { uniqueToken } from "../../token.js";
-import { isAlreadyUnsubscribed } from "../../browser.js";
 // [LAW:one-way-deps] The window-terminal engine runs in the browser; it imports
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`
 // (which pulls the Node-only transport and breaks browser bundlers).
@@ -52,9 +48,10 @@ import type {
 import {
   paneScope,
   isConnectionGone,
+  TransportSendError,
   TmuxReplyFormatError,
 } from "../../browser.js";
-import { watchReports, type Watch } from "../../watch-format.js";
+import { watchReports, type ReportWatch } from "../../watch-format.js";
 import type { CommandResponse } from "../../protocol/index.js";
 import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
@@ -88,7 +85,6 @@ import {
 // (tsconfig.core.json — no DOM, no @types/node) still compiles.
 declare const setTimeout: (handler: () => void, ms?: number) => unknown;
 declare const clearTimeout: (id: unknown) => void;
-declare const queueMicrotask: (handler: () => void) => void;
 declare const Date: { now(): number };
 
 // ---------------------------------------------------------------------------
@@ -111,12 +107,11 @@ export interface PaneActivity {
  * Which effect seam failed. `PaneStream` performs exactly two tmux effects
  * whose failure would otherwise go unseen:
  *
- * - `"subscribe"` — the per-pane size subscription (`refresh-client -B`) issued
- *   at construction. Without it tmux never reports this pane's geometry, so
- *   the sink keeps the size of the newest seed while the pane moves on.
- * - `"seed"` — taking or restoring the pane's picture. A failed capture
- *   can leave the pane blank or stale. A failed alternate-screen exit watch
- *   leaves the main picture as captured before tmux reflowed it on exit.
+ * - `"subscribe"` — observing changes tmux reports about this pane. A
+ *   refusal leaves its last picture visible while tmux can move on.
+ * - `"seed"` — the `capture-pane` + `display-message` snapshot at attach. A
+ *   failed seed leaves the consumer unable to tell "seed failed" from "the pane
+ *   is genuinely blank."
  */
 export type PaneStreamErrorPhase = "subscribe" | "seed";
 
@@ -268,12 +263,20 @@ interface Begin {
 
 /** A capture's reply, parsed, with where its `%begin` fell. */
 interface CaptureReply {
-  readonly capture: SeedCapture;
+  readonly output: readonly string[];
+  readonly state: SeedState;
   readonly begunAt: number;
   // tmux resumed the pane after the capture ran: the capture misses what
   // tmux dropped while the pane was paused.
   readonly resumedAfter: boolean;
 }
+
+// [LAW:types-are-the-program] Only a main picture delivered to this
+// attachment can stand in for a fresh capture on return from alternate.
+// An outstanding format report can be consumed before a capture runs.
+type MainScreen =
+  | { readonly kind: "unknown" | "waiting" | "reported" }
+  | { readonly kind: "drawn"; readonly picture: Picture };
 
 // ---------------------------------------------------------------------------
 // PaneStream
@@ -285,14 +288,11 @@ export class PaneStream implements ReseedTarget {
   private readonly client: PaneConnection;
   private readonly historyLines: number;
   private readonly activityThrottleMs: number;
-  private readonly subscriptionName: string;
+  private readonly paneReports: ReportWatch;
+  private mainScreen: MainScreen = { kind: "unknown" };
 
   private currentState: PaneStreamState = "idle";
   private sink: PaneSink | null = null;
-  private mainScreenWatch: Watch | null = null;
-  // A refused release can arrive after the stream's listeners have detached.
-  private reportWatchCleanup = (cause: unknown): void =>
-    this.reportError("seed", cause);
   // The pane's picture as of a capture nothing has followed — kept so a
   // re-attach can hand the new sink that picture WITHOUT a fresh capture-pane
   // round-trip (re-mount churn on an idle pane → exactly one capture). Set
@@ -362,9 +362,6 @@ export class PaneStream implements ReseedTarget {
   // also allocated once (in the constructor's `paneSink` literal below).
   private readonly onReconnected: (ev: TmuxEventMap["reconnected"]) => void;
   private readonly boundFlushActivity: () => void;
-  private readonly onSubscriptionChanged: (
-    ev: TmuxEventMap["subscription-changed"],
-  ) => void;
   private readonly onPause: (ev: TmuxEventMap["pause"]) => void;
   private readonly onContinue: (ev: TmuxEventMap["continue"]) => void;
   private readonly onBegin: (ev: TmuxEventMap["begin"]) => void;
@@ -381,11 +378,6 @@ export class PaneStream implements ReseedTarget {
     this.paneId = opts.paneId;
     this.historyLines = opts.historyLines ?? 2000;
     this.activityThrottleMs = opts.activityThrottleMs ?? 100;
-    // [LAW:one-source-of-truth] One name per stream instance: tmux keys
-    //   subscriptions by name per control client, so a name shared by two
-    //   streams of one pane (two views, or two pages through one bridge) let
-    //   the first dispose end the other's subscription.
-    this.subscriptionName = `wt-${uniqueToken()}-size-%${opts.paneId}`;
 
     this.onReconnected = () => {
       // A pause belonged to the connection that carried it.
@@ -398,11 +390,6 @@ export class PaneStream implements ReseedTarget {
       // [LAW:no-ambient-temporal-coupling] The scheduler visits one pane
       // at a time. Stop writing to the old screen as soon as we reconnect.
       if (this.sink) this.setState("seeding");
-      // A reconnect can be a new control client (a browser re-joining a
-      // bridge is a new peer), which holds none of the old one's
-      // subscriptions; re-issuing under the same name replaces, so this is
-      // right whether or not the old one survived.
-      this.subscribeSize();
       // ReseedScheduler owns dispatch; we just notify our own listeners
       // so consumers (e.g. status badges) can react.
       for (const h of this.listeners.reconnected) h();
@@ -438,12 +425,19 @@ export class PaneStream implements ReseedTarget {
 
     this.client.on("reconnected", this.onReconnected);
 
-    // [LAW:dataflow-not-control-flow] The subscription path always runs; it
-    // goes through the connection's own subscription methods (see
-    // `TerminalConnection`) so a bridge owns its lifetime.
-    this.onSubscriptionChanged = (ev) => this.handleSubscriptionChanged(ev);
-    this.client.on("subscription-changed", this.onSubscriptionChanged);
-    this.subscribeSize();
+    this.paneReports = watchReports(
+      this.client,
+      `%${this.paneId}`,
+      PANE_REPORT_FORMAT,
+      (notice) => {
+        if (notice.status === "value") this.handlePaneReport(notice.report);
+        else if (notice.status === "error") {
+          if (this.mainScreen.kind === "waiting")
+            this.mainScreen = { kind: "reported" };
+          this.reportError("subscribe", notice.error);
+        }
+      },
+    );
 
     // A flood: something (a bridge's backpressure, `pause-after`) paused this
     // pane's output. tmux drops what the pane writes while paused, so the
@@ -479,28 +473,6 @@ export class PaneStream implements ReseedTarget {
     // first reconnect dispatch — even if the consumer hasn't called
     // attach() yet (priority() will tag it 'detached', so dispatch skips it).
     getScheduler(this.client).register(this);
-  }
-
-  // Per-pane width;height in one subscription (single message,
-  // semicolon-separated) so tmux performs the layout walk for us.
-  // tmux sends the subscription's first value at its next check (up to a
-  // second away), then each change, but only for a pane whose window is in
-  // the control client's session; for any other pane it sends nothing, and
-  // each seed's size is all the sink gets.
-  // [LAW:no-silent-failure] A failed subscribe means tmux will never report
-  //   this pane's geometry. `reportError` lifts the failure to the 'error'
-  //   seam (classifying connection-gone as the quiet, reconnect-re-driven
-  //   case).
-  private subscribeSize(): void {
-    // A borrowed adapter may throw before returning its promise. Route
-    // both failures through the same asynchronous listener delivery.
-    const register = async () =>
-      this.client.subscribeRaw(
-        this.subscriptionName,
-        `%${this.paneId}`,
-        PANE_REPORT_FORMAT,
-      );
-    void register().catch((err: unknown) => this.reportError("subscribe", err));
   }
 
   // -------------------------------------------------------------------------
@@ -648,7 +620,7 @@ export class PaneStream implements ReseedTarget {
     if (this.currentState === "disposed") return;
     if (this.sink === null && this.currentState === "detached") return;
     this.sink = null;
-    this.stopMainScreenWatch();
+    this.forgetDrawnMain();
     if (this.seedCycle.phase === "presenting")
       this.seedCycle = { phase: "idle" };
     this.setState("detached");
@@ -668,10 +640,8 @@ export class PaneStream implements ReseedTarget {
     },
   ): void {
     if (this.currentState === "disposed") return;
-    this.reportWatchCleanup = onCleanupError;
     this.setState("disposed");
     this.seedCycle = { phase: "idle" };
-    this.stopMainScreenWatch();
 
     // [LAW:single-enforcer] One disposer per attachment. The library's
     //   `attachBytesSink` returned function is idempotent and fires
@@ -682,16 +652,12 @@ export class PaneStream implements ReseedTarget {
     this.paneSinkDisposer = null;
     this.client.off("reconnected", this.onReconnected);
 
-    this.client.off("subscription-changed", this.onSubscriptionChanged);
     this.client.off("pause", this.onPause);
     this.client.off("continue", this.onContinue);
     this.client.off("begin", this.onBegin);
     // [LAW:no-silent-failure] A public mount retains its error callback
     // after the stream's listeners detach.
-    const release = async () => this.client.unsubscribe(this.subscriptionName);
-    void release().catch((error: unknown) => {
-      if (!isAlreadyUnsubscribed(error)) onCleanupError(error);
-    });
+    void this.paneReports.dispose().catch(onCleanupError);
 
     if (this.flushTimerId !== null) {
       clearTimeout(this.flushTimerId);
@@ -742,6 +708,7 @@ export class PaneStream implements ReseedTarget {
    */
   private resumed(): void {
     this.lastSeed = null;
+    this.forgetDrawnMain();
     if (this.seedCycle.phase === "capturing") this.seedCycle.continues += 1;
     else void this.reseed();
   }
@@ -866,6 +833,7 @@ export class PaneStream implements ReseedTarget {
    */
   private markSeedStale(): void {
     this.lastSeed = null;
+    this.forgetDrawnMain();
     if (this.seedCycle.phase === "capturing") {
       this.seedCycle.then = "drop";
     } else if (this.seedCycle.phase === "presenting") {
@@ -930,12 +898,16 @@ export class PaneStream implements ReseedTarget {
     // padding, Latin-1→bytes) lives in `buildSeed`; PaneStream owns only the
     // effects around it — the RPCs that produced these inputs, the cache, and
     // the sink handoff below.
-    const picture = reply && buildSeed(reply.capture);
+    const picture =
+      reply === null
+        ? null
+        : buildSeed(reply.output, reply.state, this.historyLines);
     // The buffered bytes tmux wrote before the capture's `%begin` are in the
     // snapshot; `trailing` is the rest. A failed capture holds none of them.
     const trailing = cycle.buffer.slice(reply === null ? 0 : reply.begunAt);
 
     if (!picture && (this.boundary || this.captured)) {
+      this.forgetDrawnMain();
       this.captured = null;
       this.boundary ??= "refresh";
       return;
@@ -958,6 +930,9 @@ export class PaneStream implements ReseedTarget {
     // the sink then holds bytes of no known size: any report differs from
     // null and takes the pane again.
     this.captured = picture && { size: picture.size, pid: picture.pid };
+    // Bytes before the cutoff were skipped in favor of captured rows. An
+    // alternate capture cannot vouch for any changes those bytes made to main.
+    if (reply && reply.begunAt > 0) this.forgetDrawnMain();
     // The seed seam just succeeded (past the stale-drop guard above), so any
     // outstanding seed failure is moot — clear it so lastError stops
     // reporting a recovered transient failure.
@@ -996,7 +971,7 @@ export class PaneStream implements ReseedTarget {
       if (this.seedCycle !== delivery) return;
       sink.seed(picture.captured, trailing);
       if (this.seedCycle !== delivery) return;
-      this.trackMainScreen(picture, delivery);
+      this.followMainScreen(picture);
     }
     // Array iteration includes any chunks appended by a synchronous write.
     for (const chunk of delivery.buffer) {
@@ -1009,59 +984,28 @@ export class PaneStream implements ReseedTarget {
     else this.setState("live");
   }
 
-  // [LAW:no-ambient-temporal-coupling] A fresh subscription gets a first
-  // sample even if the whole alternate visit fell between tmux's checks.
-  // Only a new capture after exit can include tmux's main-screen reflow.
-  private trackMainScreen(picture: Seed, delivery: Presenting): void {
-    if (!picture.alternateScreen) {
-      this.stopMainScreenWatch();
+  private forgetDrawnMain(): void {
+    if (this.mainScreen.kind === "drawn") this.mainScreen = { kind: "unknown" };
+  }
+
+  private followMainScreen(picture: Seed): void {
+    const previous = this.mainScreen;
+    if (!picture.alternateScreen || picture.dead) {
+      this.mainScreen = picture.alternateScreen
+        ? { kind: "unknown" }
+        : { kind: "drawn", picture: { size: picture.size, pid: picture.pid } };
+      if (previous.kind === "waiting" || previous.kind === "reported")
+        this.paneReports.rearm(`%${this.paneId}`);
       return;
     }
-    if (this.mainScreenWatch) return;
-    const watch = watchReports(
-      this.client,
-      `%${this.paneId}`,
-      ALTERNATE_ON_FORMAT,
-      (notice) => {
-        if (notice.status !== "value" && notice.status !== "error") return;
-        // A connection may report in subscribeRaw itself. Arm the watch
-        // before accepting its first report.
-        queueMicrotask(() => {
-          if (this.mainScreenWatch !== watch) return;
-          if (notice.status === "error") {
-            this.stopMainScreenWatch();
-            this.reportError("seed", notice.error);
-            return;
-          }
-          if (notice.report.paneId !== this.paneId) return;
-          const alternate = readFlag(notice.report.value);
-          if (alternate === true) return;
-          this.stopMainScreenWatch();
-          if (alternate === false) this.retake();
-          else
-            this.reportError(
-              "seed",
-              new TmuxReplyFormatError(ALTERNATE_ON_FORMAT, [
-                notice.report.value,
-              ]),
-            );
-        });
-      },
-    );
-    if (this.seedCycle === delivery) this.mainScreenWatch = watch;
-    else this.releaseMainScreenWatch(watch);
-  }
-
-  private stopMainScreenWatch(): void {
-    const watch = this.mainScreenWatch;
-    this.mainScreenWatch = null;
-    if (watch) this.releaseMainScreenWatch(watch);
-  }
-
-  private releaseMainScreenWatch(watch: Watch): void {
-    void watch
-      .dispose()
-      .catch((cause: unknown) => this.reportWatchCleanup(cause));
+    if (previous.kind === "waiting") return;
+    if (previous.kind === "drawn" && showsPane(previous.picture, picture))
+      return;
+    // [LAW:no-ambient-temporal-coupling] A fresh name sees a return even
+    // when tmux never sampled the preceding visit to alternate. Use %*
+    // because newer tmux skips dead panes in single-pane subscriptions.
+    this.mainScreen = { kind: "waiting" };
+    this.paneReports.rearm("%*");
   }
 
   /**
@@ -1105,23 +1049,19 @@ export class PaneStream implements ReseedTarget {
     // The state reply is the reply's last line: display-message prints one.
     const stateLine = output.slice(-1);
     const state = parseSeedState(stateLine.join(""));
-    const capture =
-      state && readSeedCapture(output.slice(0, -1), state, this.historyLines);
-    if (capture === null) {
+    if (state === null) {
       this.reportError("seed", new TmuxReplyFormatError(command, stateLine));
       return null;
     }
     return {
-      capture,
+      output: output.slice(0, -1),
+      state,
       begunAt: begin.at,
       resumedAfter: begin.continues < cycle.continues,
     };
   }
 
-  private handleSubscriptionChanged(
-    ev: TmuxEventMap["subscription-changed"],
-  ): void {
-    if (ev.name !== this.subscriptionName) return;
+  private handlePaneReport(ev: TmuxEventMap["subscription-changed"]): void {
     if (ev.paneId !== this.paneId) return;
     if (this.currentState === "disposed") return;
     const report = parsePaneReport(ev.value);
@@ -1144,7 +1084,11 @@ export class PaneStream implements ReseedTarget {
     // too, since neither prints anything that would. A stream with no
     // picture of known size takes it again too. tmux sends a report only
     // when its value changes, so a late one costs one capture at most.
-    if (!showsPane(this.captured, report)) this.retake();
+    const finished =
+      this.mainScreen.kind === "waiting" &&
+      (!report.alternateScreen || report.dead);
+    if (finished) this.mainScreen = { kind: "reported" };
+    if (finished || !showsPane(this.captured, report)) this.retake();
   }
 
   private setState(next: PaneStreamState): void {
@@ -1159,16 +1103,15 @@ export class PaneStream implements ReseedTarget {
   //   failure routes through here, so classification lives in exactly one place.
   //
   // [LAW:no-silent-failure] Classify by error CLASS, never tmux English.
-  //   Connection-gone is the one genuinely-moot case: the whole connection is
-  //   tearing down and `reconnected` re-drives the seed / subscription, so
-  //   surfacing a pane-level error would be noise. Everything else — tmux
-  //   replied %error, or the guard terminator was corrupted, or an unexpected
-  //   throw — means tmux was ALIVE and the blank pane is a real failure the
-  //   consumer must be able to see. No String(err) fallthrough (the kwv.1
-  //   lesson): `cause` is passed through untouched for the consumer to inspect.
+  //   When the connection is down, reconnect re-drives observation and
+  //   capture. A ready connection can refuse a write without closing.
+  //   Pass the cause through for consumers to inspect.
   private reportError(phase: PaneStreamErrorPhase, cause: unknown): void {
     if (this.currentState === "disposed") return;
-    if (isConnectionGone(cause)) return;
+    const refusedWhileReady =
+      cause instanceof TransportSendError &&
+      this.client.connectionState.status === "ready";
+    if (isConnectionGone(cause) && !refusedWhileReady) return;
     const error: PaneStreamError = { phase, paneId: this.paneId, cause };
     // Delete-then-set so a re-reported phase moves to the end of the Map's
     // insertion order — keeps `lastError` recency-correct across both seams.
@@ -1201,20 +1144,34 @@ interface Picture {
   readonly pid: number | null;
 }
 
+interface PaneReport extends Picture {
+  readonly alternateScreen: boolean;
+  readonly dead: boolean;
+}
+
 // [LAW:one-source-of-truth] The report PaneStream subscribes to and the
 //   grammar `parsePaneReport` reads.
 const PANE_REPORT_FORMAT = recordFormat([
   "#{pane_width}",
   "#{pane_height}",
   "#{pane_pid}",
+  "#{alternate_on}",
+  "#{pane_dead}",
 ]);
 
-function parsePaneReport(value: string): Picture | null {
+function parsePaneReport(value: string): PaneReport | null {
   const fields = recordFields(value);
-  if (fields?.length !== 3) return null;
+  if (fields?.length !== 5) return null;
   const size = parseGrid(fields[0], fields[1]);
   const pid = readPanePid(fields[2]);
-  return size === null || pid === undefined ? null : { size, pid };
+  const alternateScreen = readFlag(fields[3]);
+  const dead = readFlag(fields[4]);
+  return size === null ||
+    pid === undefined ||
+    alternateScreen === undefined ||
+    dead === undefined
+    ? null
+    : { size, pid, alternateScreen, dead };
 }
 
 // Whether a picture shows the pane a report describes. With no picture of

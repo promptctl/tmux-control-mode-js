@@ -751,7 +751,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const find = (text: string) => () =>
         model.pane(id)?.content?.screen.find(text);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane"));
+        sent.filter((command) => command.includes("capture-pane"));
       hold(find("EARLY-1"));
       await until(
         find("EARLY-1"),
@@ -797,7 +797,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
       const model = watch(a);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane")).length;
+        sent.filter((command) => command.includes("capture-pane")).length;
       const geometry = () => model.pane(id)?.geometry;
       const asTmux = (pane: number) => {
         const [x, y, width, height] = run(
@@ -862,7 +862,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const id = paneIdOf(a);
       const model = watch(a);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane"));
+        sent.filter((command) => command.includes("capture-pane"));
       const find = (text: string) => () =>
         model.pane(id)?.content?.screen.find(text);
       const stop = autorun(() => void find("PIECE-7")());

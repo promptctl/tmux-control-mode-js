@@ -50,6 +50,11 @@ export interface Watch {
   dispose(): Promise<void>;
 }
 
+export interface ReportWatch extends Watch {
+  /** Request a first sample from a fresh registration. */
+  rearm(what: string): void;
+}
+
 // [LAW:types-are-the-program] A selector is either explicit tmux syntax
 // or one concrete resource. Omitting both follows the active context.
 export type FormatTarget = Extract<PaneScope, { kind: "pane" | "window" }>;
@@ -241,7 +246,7 @@ export function watchReports(
     state: Registration | { readonly status: "value"; readonly report: Report },
   ) => void,
   changes: readonly (keyof TmuxEventMap)[] = [],
-): Watch {
+): ReportWatch {
   // A name identifies one registration, even before its acknowledgement.
   let active: string | undefined;
   let reported = false;
@@ -255,9 +260,12 @@ export function watchReports(
     reported = true;
     publish({ status: "value", report: event });
   };
+  // A borrowed adapter can throw before returning a promise.
+  const subscribe = async (name: string) =>
+    successfulReply(await client.subscribeRaw(name, what, format));
   async function register(name: string) {
     try {
-      await client.subscribeRaw(name, what, format);
+      await subscribe(name);
     } catch (error) {
       if (active === name) publish({ status: "error", error: asError(error) });
       return;
@@ -285,13 +293,17 @@ export function watchReports(
   // [LAW:no-silent-failure] Retired cleanup belongs to disposal. A late
   // refusal must not replace the next registration's current value.
   const pending = new Set<Promise<void>>();
-  let failure: Error | undefined;
+  const refused = new Map<string, Error>();
   async function release(name: string) {
     try {
       await client.unsubscribe(name);
     } catch (error) {
-      if (!isAlreadyUnsubscribed(error)) failure ??= asError(error);
+      if (!isAlreadyUnsubscribed(error)) {
+        refused.set(name, asError(error));
+        return;
+      }
     }
+    refused.delete(name);
   }
   function retire() {
     const name = active;
@@ -322,15 +334,27 @@ export function watchReports(
   for (const event of changes) client.on(event, invalidate);
   transition({ type: "connection-state", state: client.connectionState });
   return {
+    rearm(target) {
+      if (disposed) return;
+      what = target;
+      invalidate();
+    },
     async dispose() {
       disposed = true;
       queued = false;
       client.off("connection-state", transition);
       client.off("subscription-changed", report);
       for (const event of changes) client.off(event, invalidate);
+      const last = active;
       retire();
       await Promise.all(pending);
-      if (failure) throw failure;
+      // A refused retirement can leave the name owned on a live connection.
+      // Dispose is the final opportunity to release older registrations.
+      await Promise.all(
+        [...refused.keys()].filter((name) => name !== last).map(release),
+      );
+      const remaining = refused.values().next();
+      if (!remaining.done) throw remaining.value;
     },
   };
 }

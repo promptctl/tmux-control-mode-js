@@ -837,7 +837,7 @@ describe("one pane through the public mount", () => {
       client.injectOutput(id, new TextEncoder().encode(text));
     output(0, "snapshot");
     client.on("begin", (ev) => {
-      if (client.commandNumbered(ev.commandNumber).startsWith("capture-pane")) {
+      if (client.commandNumbered(ev.commandNumber).includes("capture-pane")) {
         output(0, "during");
         output(1, "other");
       }
@@ -868,7 +868,7 @@ describe("one pane through the public mount", () => {
     client.on("begin", restore);
     function restore(ev: { commandNumber: number }) {
       if (
-        !client.commandNumbered(ev.commandNumber).startsWith("capture-pane") ||
+        !client.commandNumbered(ev.commandNumber).includes("capture-pane") ||
         !client.held().sinks
       )
         return;

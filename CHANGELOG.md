@@ -8,11 +8,10 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
-- `./window-terminal` and `./pane-stream`: attaching to or refreshing a pane
-  in a full-screen program draws its alternate screen and keeps the shell's
-  main screen and scrollback available. When tmux reports that the program
-  returned to the main screen, the pane refreshes the history, viewport and
-  cursor at the current size.
+- `./window-terminal` and `./pane-stream`: an alternate-screen refresh draws
+  only the program's viewport. A view opened during the program restores the
+  main screen, cursor and bounded scrollback when tmux reports the return.
+  Views that already have a usable main buffer can restore it in place.
 
 ### Added
 

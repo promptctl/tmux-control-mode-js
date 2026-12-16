@@ -5,11 +5,11 @@
 
 import { describe, it, expect } from "vitest";
 import { WebGLGridSink } from "./webgl-grid-sink.ts";
-import { parseSeedState } from "../../../src/window-terminal/engine/seed-builder.ts";
 import {
-  seedFromCapture,
-  seedStateLine,
-} from "../../../tests/helpers/seed-state.ts";
+  buildSeed,
+  parseSeedState,
+} from "../../../src/window-terminal/engine/seed-builder.ts";
+import { seedStateLine } from "../../../tests/helpers/seed-state.ts";
 
 const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
 
@@ -31,10 +31,7 @@ describe("WebGLGridSink", () => {
       seedStateLine({ pane_width: 10, pane_height: 5, cursor_y: 4 }),
     );
     if (state === null) throw new Error("state line rejected");
-    sink.seed(
-      seedFromCapture(["a", "b", "c", "d", "e"], state, 0).captured,
-      [],
-    );
+    sink.seed(buildSeed(["a", "b", "c", "d", "e"], state, 0).captured, []);
     expect([0, 1, 2, 3, 4].map((r) => row(sink, r))).toEqual([
       "a",
       "b",
@@ -61,7 +58,7 @@ describe("WebGLGridSink", () => {
       }),
     );
     if (state === null) throw new Error("state line rejected");
-    sink.seed(seedFromCapture(["a", "0123456789", "c"], state, 0).captured, [
+    sink.seed(buildSeed(["a", "0123456789", "c"], state, 0).captured, [
       bytes("X"),
     ]);
     expect([0, 1, 2].map((r) => row(sink, r))).toEqual([

@@ -11,7 +11,7 @@ import type { CommandResponse } from "../protocol/types.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
 import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
 
-/** One subscription held open on the server, and the ids it reads. */
+/** One subscription held open on the server and its explicitly named ids. */
 export interface HeldSubscription {
   readonly name: string;
   readonly ids: readonly number[];
@@ -87,15 +87,15 @@ export class Seam implements TerminalConnection {
     };
   }
 
-  /** @throws RangeError for a target that is not one pane. */
+  /** Observe one pane or the attached session's panes. A wildcard has no fixed ids. */
   subscribeRaw(
     name: string,
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    const paneId = paneNumber(parsePaneId(what));
+    const ids = what === "%*" ? [] : [paneNumber(parsePaneId(what))];
     return this.client.subscribeRaw(name, what, format).then((response) => {
-      runInAction(() => this.held.set(name, [paneId]));
+      runInAction(() => this.held.set(name, ids));
       return response;
     });
   }

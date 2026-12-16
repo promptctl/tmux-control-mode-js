@@ -14,16 +14,13 @@ import { describe, it, expect } from "vitest";
 import { Terminal } from "@xterm/headless";
 import { recordFormat } from "../../../src/protocol/record.js";
 import {
+  buildSeed,
   parseSeedState,
-  readSeedCapture,
   type SeedState,
   type SeedStateField,
 } from "../../../src/window-terminal/engine/seed-builder.js";
 import { draw, drawnSeed, rowsOf } from "../../helpers/drawn-terminal.js";
-import {
-  seedFromCapture as buildSeed,
-  seedStateLine,
-} from "../../helpers/seed-state.js";
+import { seedStateLine } from "../../helpers/seed-state.js";
 
 const ESC = "\x1b";
 // Seed bytes are raw (same kind as live write()); decode them to inspect the
@@ -33,8 +30,8 @@ const text = (bytes: Uint8Array): string =>
 
 // A state reply as tmux writes it, from its fields separated by `;` here for
 // reading.
-const reply = (fields: string, saved = "4294967295;4294967295"): string =>
-  recordFormat(`${fields};${saved}`.split(";"));
+const reply = (fields: string): string =>
+  recordFormat(`${fields};0`.split(";"));
 
 const parsed = (line: string): SeedState => {
   const state = parseSeedState(line);
@@ -48,14 +45,14 @@ const paneState = (fields: Fields): SeedState => parsed(seedStateLine(fields));
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {
     expect(
-      parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242", "7;9")),
+      parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")),
     ).toEqual({
       cursor: { kind: "cell", col: 3, row: 5 },
       size: { cols: 80, rows: 24 },
       pid: 4242,
       historySize: 100,
       alternateScreen: true,
-      savedCursor: { kind: "cell", col: 7, row: 9 },
+      dead: false,
       cursorVisible: false,
       insertMode: true,
       applicationCursorKeys: true,
@@ -216,46 +213,9 @@ describe("buildSeed: terminal modes", () => {
   it("draws an alternate-screen pane into the alternate buffer", async () => {
     const t = term();
     const state = paneState({ pane_height: 3, alternate_on: 1 });
-    expect(state.savedCursor).toBeNull();
-    await draw(
-      t,
-      buildSeed(["hi", "", "", "hi", "", "", "saved", "", ""], state, 0)
-        .captured,
-    );
+    await draw(t, buildSeed(["hi"], state, 0).captured);
     expect(t.buffer.active.type).toBe("alternate");
     expect(rowsOf(t)[0]).toBe("hi");
-  });
-
-  it("restores the saved main cursor and history immediately on alternate exit", async () => {
-    const t = term();
-    const state = paneState({
-      alternate_on: 1,
-      alternate_saved_x: 4,
-      alternate_saved_y: 1,
-      cursor_x: 1,
-      cursor_y: 2,
-      history_size: 1,
-      pane_height: 3,
-      pane_width: 20,
-    });
-    const alt = ["", "ALT", ""];
-    const seed = buildSeed(
-      [`${ESC}[31mhistory\x0eq`, ...alt, ...alt, "q-main", "", "prompt"],
-      state,
-      1,
-    );
-    await draw(t, seed.captured);
-    await draw(t, seed.captured);
-    expect(rowsOf(t)).toEqual(alt);
-    await draw(t, `${ESC}[?1049l`);
-    expect(rowsOf(t)).toEqual(["history─", "q-main", "", "prompt"]);
-    expect([t.buffer.active.cursorX, t.buffer.active.cursorY]).toEqual([4, 1]);
-    expect(t.buffer.active.getLine(1)?.getCell(0)?.isFgDefault()).toBe(true);
-  });
-
-  it("rejects an alternate capture with no saved viewport", () => {
-    const state = paneState({ alternate_on: 1, pane_height: 2 });
-    expect(readSeedCapture(["alt", "", "alt", ""], state, 0)).toBeNull();
   });
 
   // Each case starts from a terminal the live stream left in the other modes.
