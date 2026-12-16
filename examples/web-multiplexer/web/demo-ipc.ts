@@ -14,11 +14,7 @@ import type { HostConnection } from "../shared/demo-ipc-channels.ts";
 export type { HostConnection } from "../shared/demo-ipc-channels.ts";
 
 export interface DemoIpc {
-  /**
-   * Names in /tmp/tmux-$UID/, minus the currently-attached socket. `default`
-   * is included when present. Trusted directly: pruning runs at app launch
-   * (and any other policy-defined moment) so callers never re-probe liveness.
-   */
+  /** Live tmux servers other than the one currently attached. */
   listSockets(): Promise<readonly string[]>;
 
   /**
