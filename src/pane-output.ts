@@ -161,6 +161,8 @@ export interface AttachOptions {
  * belongs to.
  */
 export interface PaneMeta {
+  /** All linked sessions for a shared window. Otherwise sessionId is the only link. */
+  readonly sessionIds?: readonly number[];
   readonly sessionId: number;
   readonly windowId: number;
 }
@@ -225,6 +227,26 @@ export class PaneTopologyManager {
     return this.table.keys();
   }
 
+  // [LAW:one-source-of-truth] Group a listing before publishing placements.
+  // Old links must not survive a refresh of the same window.
+  private place(entries: readonly PaneListEntry[]) {
+    const groups = new Map<number, Set<number>>();
+    for (const { windowId, sessionId } of entries) {
+      const ids = groups.get(windowId) ?? new Set<number>();
+      ids.add(sessionId);
+      groups.set(windowId, ids);
+    }
+    for (const { paneId, windowId, sessionId, floating } of entries) {
+      const ids = groups.get(windowId)!;
+      this.table.set(
+        paneId,
+        ids.size === 1
+          ? { sessionId, windowId, floating }
+          : { sessionId, windowId, floating, sessionIds: [...ids] },
+      );
+    }
+  }
+
   /**
    * Wholesale replace the topology table from a full pane listing.
    * Called on bootstrap (list-panes -a) and on sessions-changed.
@@ -232,8 +254,8 @@ export class PaneTopologyManager {
   seed(entries: readonly PaneListEntry[]): void {
     this.table.clear();
     this.windowIndex.clear();
-    for (const { paneId, windowId, sessionId, floating } of entries) {
-      this.table.set(paneId, { sessionId, windowId, floating });
+    this.place(entries);
+    for (const { paneId, windowId } of entries) {
       let set = this.windowIndex.get(windowId);
       if (set === undefined) {
         set = new Set();
@@ -270,9 +292,7 @@ export class PaneTopologyManager {
     }
 
     // Add / update entries
-    for (const { paneId, sessionId, floating } of entries) {
-      this.table.set(paneId, { sessionId, windowId, floating });
-    }
+    this.place(entries.map((e) => ({ ...e, windowId })));
 
     if (next.size === 0) {
       this.windowIndex.delete(windowId);
@@ -413,8 +433,7 @@ export class SinkRegistry {
   // [LAW:one-source-of-truth] A move only interrupts a reader if bytes
   // actually went elsewhere. Remember the last recipients, not a copy of
   // the topology, which may change several times between two chunks.
-  private readonly lastWindow = new Map<number, Recipients>();
-  private readonly lastSession = new Map<number, Recipients>();
+  private readonly lastScoped = new Map<number, Recipients[]>();
 
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
@@ -520,10 +539,17 @@ export class SinkRegistry {
     const paneSnap = everyScope
       ? snapshotBucket(this.paneAttachments.get(msg.paneId))
       : undefined;
-    const window = meta && this.windowAttachments.get(meta.windowId);
-    const session = meta && this.sessionAttachments.get(meta.sessionId);
-    const windowSnap = snapshotBucket(window);
-    const sessionSnap = snapshotBucket(session);
+    const scoped: Bucket[] = [];
+    if (meta) {
+      const window = this.windowAttachments.get(meta.windowId);
+      if (window) scoped.push(window);
+      if (this.sessionAttachments.size)
+        for (const id of meta.sessionIds ?? [meta.sessionId]) {
+          const session = this.sessionAttachments.get(id);
+          if (session) scoped.push(session);
+        }
+    }
+    const snapshots = scoped.map(snapshotBucket);
     const serverSnap = everyScope
       ? snapshotBucket(this.serverAttachments)
       : undefined;
@@ -533,31 +559,30 @@ export class SinkRegistry {
         ? Number.POSITIVE_INFINITY
         : admission.attachedBy;
     if (meta !== undefined && this.hasTopologyDependentSinks()) {
-      this.trackReaders(this.lastWindow, msg.paneId, window, by);
-      this.trackReaders(this.lastSession, msg.paneId, session, by);
+      this.trackReaders(msg.paneId, scoped, by);
     }
     writeSnapshot(paneSnap, msg, by);
-    writeSnapshot(windowSnap, msg, by);
-    writeSnapshot(sessionSnap, msg, by);
+    for (const snap of snapshots) writeSnapshot(snap, msg, by);
     writeSnapshot(serverSnap, msg, by);
   }
 
   private trackReaders(
-    last: Map<number, Recipients>,
     paneId: number,
-    current: Bucket | undefined,
+    current: Bucket[] | undefined,
     by: number,
-  ): void {
-    const previous = last.get(paneId);
+  ) {
+    const previous = this.lastScoped.get(paneId);
     const cutoff = Math.min(by, this.lastSeq);
-    if (previous && previous.bucket === current) {
-      previous.by = cutoff;
-      return;
-    }
-    if (current) last.set(paneId, { bucket: current, by: cutoff });
-    else last.delete(paneId);
+    if (current?.length)
+      this.lastScoped.set(
+        paneId,
+        current.map((bucket) => ({ bucket, by: cutoff })),
+      );
+    else this.lastScoped.delete(paneId);
     if (previous)
-      this.notifyGap(previous.bucket, paneId, Math.min(previous.by, by));
+      for (const reader of previous)
+        if (!current?.includes(reader.bucket))
+          this.notifyGap(reader.bucket, paneId, Math.min(reader.by, by));
   }
 
   private notifyGap(
@@ -578,21 +603,14 @@ export class SinkRegistry {
 
   /** Readers with an earlier prefix may end before a held gap replays. */
   *scopedReaders(paneId: number, by: number): Iterable<BytesSink> {
-    for (const last of [this.lastWindow, this.lastSession]) {
-      const previous = last.get(paneId);
-      if (previous)
-        yield* readers({
-          bucket: previous.bucket,
-          by: Math.min(previous.by, by),
-        });
-    }
+    for (const { bucket, by: cutoff } of this.lastScoped.get(paneId) ?? [])
+      yield* readers({ bucket, by: Math.min(cutoff, by) });
   }
 
   /** Only the last recipients can have a partial stream to invalidate.
    * [LAW:single-enforcer] As on a move, forget them when interrupted. */
   scopedGap(paneId: number, by = this.lastSeq): void {
-    this.trackReaders(this.lastWindow, paneId, undefined, by);
-    this.trackReaders(this.lastSession, paneId, undefined, by);
+    this.trackReaders(paneId, undefined, by);
   }
 
   /**
@@ -647,8 +665,7 @@ export class SinkRegistry {
 
   /** Notify attachments that survived the loss of the previous stream. */
   gap(attachedBy: number): void {
-    this.lastWindow.clear();
-    this.lastSession.clear();
+    this.lastScoped.clear();
     // [LAW:no-ambient-temporal-coupling] The sequence excludes new
     // arrivals. Live Set iteration skips a sibling disposed mid-delivery.
     for (const bucket of this.buckets()) {
@@ -669,8 +686,7 @@ export class SinkRegistry {
    * transport adapter re-implements the sweep.
    */
   endAll(): void {
-    this.lastWindow.clear();
-    this.lastSession.clear();
+    this.lastScoped.clear();
     const buckets = this.buckets();
     const attached = buckets.flatMap((bucket) => [...bucket]);
     // Clear the buckets first so existing disposers cannot double-end.
@@ -688,11 +704,11 @@ export class SinkRegistry {
         return; // serverAttachments is never pruned
       case "session":
         this.sessionAttachments.delete(scope.sessionId);
-        if (!this.sessionAttachments.size) this.lastSession.clear();
+        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
         return;
       case "window":
         this.windowAttachments.delete(scope.windowId);
-        if (!this.windowAttachments.size) this.lastWindow.clear();
+        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
         return;
       case "pane":
         this.paneAttachments.delete(scope.paneId);
@@ -849,14 +865,14 @@ export class PaneInterestTracker {
 
   private isInteresting(paneId: number, serverCount: number): boolean {
     const meta = this.topology.get(paneId);
-    const admit =
-      this.registry.paneAttachmentCount(paneId) +
-      serverCount +
-      (meta !== undefined
-        ? this.registry.windowAttachmentCount(meta.windowId) +
-          this.registry.sessionAttachmentCount(meta.sessionId)
-        : 0);
-    return admit > 0;
+    if (serverCount || this.registry.paneAttachmentCount(paneId)) return true;
+    if (!meta) return false;
+    return (
+      this.registry.windowAttachmentCount(meta.windowId) > 0 ||
+      (meta.sessionIds ?? [meta.sessionId]).some(
+        (id) => this.registry.sessionAttachmentCount(id) > 0,
+      )
+    );
   }
 }
 

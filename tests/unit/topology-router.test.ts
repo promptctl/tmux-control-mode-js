@@ -85,6 +85,33 @@ function newRouter(options?: TopologyRouterOptions): TopologyRouter {
 // 1. Transport lifecycle
 // ---------------------------------------------------------------------------
 
+it.each([1, 2])(
+  "routes a held write through both links, first session %i",
+  async (first) => {
+    const router = newRouter();
+    const sinks = [1, 2, 3].map(() => makeSink());
+    const stops = sinks.map((sink, i) =>
+      router.attachBytesSink(sink, { scope: sessionScope(i + 1) }),
+    );
+    const direct = makeSink();
+    router.attachBytesSink(direct);
+    router.attachBytesSink(direct, { scope: windowScope(3) });
+    router.attachBytesSink(direct, { scope: paneScope(5) });
+    router.onTransportReady(async () =>
+      makeOkResponse([first, 3 - first].map((id) => "%5 @3 $" + id + " 0")),
+    );
+    router.dispatchBytes(makeChunk(5));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sinks.map((s) => s.chunks.length)).toEqual([1, 1, 0]);
+    expect(direct.chunks).toHaveLength(3);
+    stops[0]();
+    router.dispatchBytes(makeChunk(5));
+    expect(sinks.map((s) => s.chunks.length)).toEqual([1, 2, 0]);
+    router.onTransportClose();
+  },
+);
+
 describe("TopologyRouter — transport lifecycle", () => {
   it("marks a gap only on the attachments spanning the lost connection", () => {
     const router = newRouter();

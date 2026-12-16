@@ -815,7 +815,7 @@ export class TopologyRouter {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startWindowRefresh(windowId);
-    const command = `list-panes -t @${windowId} -F '${PANE_LIST_FORMAT}'`;
+    const command = `list-panes -t @${windowId} -a -f '#{==:#{window_id},@${windowId}}' -F '${PANE_LIST_FORMAT}'`;
     await this.query(conn, command, (reply) =>
       this.settleWindowRefresh(windowId, gen, command, reply),
     );
@@ -880,7 +880,7 @@ export class TopologyRouter {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startLocate();
-    const command = `list-panes -t %${paneId} -F '${PANE_LIST_FORMAT}'`;
+    const command = `list-panes -t %${paneId} -a -F '${PANE_LIST_FORMAT}'`;
     await this.query(conn, command, (reply) =>
       this.settleLocate(paneId, gen, command, reply),
     );
@@ -903,10 +903,13 @@ export class TopologyRouter {
       const row = rows.find((e) => e.paneId === paneId);
       // The listing of a pane's window that omits the pane is not an answer.
       if (row === undefined) throw new TmuxReplyFormatError(command, output);
-      // The reply lists the pane's whole window, as a refresh of it would; a
+      // -t checks the target. -a supplies all links, including unrelated windows. A
       // refresh or window event sent after it owns the window instead.
       if (!this.epoch.isListingCurrent(row.windowId, gen)) return;
-      this.applyListing(row.windowId, rows);
+      this.applyListing(
+        row.windowId,
+        rows.filter((r) => r.windowId === row.windowId),
+      );
     } catch (err) {
       // A gone pane is the answer that ends its hold. Any other failure may
       // leave a live pane unplaced, so — as a failed window refresh does —

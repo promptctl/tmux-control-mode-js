@@ -644,6 +644,8 @@ const client = new TmuxClient(transport, { idlePaneSuppression: true });
 const dispose = client.attachBytesSink(sink, { scope: paneScope(3) });
 ```
 
+A pane in a window linked to two sessions is delivered once to each matching session attachment. Either keeps it interesting. Scopes filter the bytes this control client receives. Attaching a sink for another session does not give the client a live feed of panes exclusive to that session.
+
 How it works: the library tracks, per pane, the number of attachments whose
 scope admits it (`paneScope` + `windowScope` + `sessionScope` + `serverScope`).
 When that count crosses 0 ↔ 1 it issues `refresh-client -A <pane>:pause` /

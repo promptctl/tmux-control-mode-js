@@ -291,6 +291,21 @@ export function describeTopologyMoves(
           makeRecordingSink(inAttached),
           { scope: sessionScope(attachedId) },
         );
+        const remote: ArrivedChunk[] = [];
+        const disposeRemote = conn.attachBytesSink(makeRecordingSink(remote), {
+          scope: sessionScope(
+            all.find((p) => p.sessionId !== attachedId)!.sessionId,
+          ),
+        });
+        await conn.execute("display-message -p settled");
+        await conn.execute(
+          "send-keys -t %" + paneId + " 'echo shared-before' Enter",
+        );
+        await readUntil(
+          () => [inAttached, remote].map((a) => textOf(a, paneId)),
+          (both) => both.every((text) => text.includes("shared-before")),
+          "missing linked output",
+        );
         tmux(socketName, ["unlink-window", "-t", `${other}:@${windowId}`]);
         // Replies in order: the unlink's notifications have arrived and their
         // queries have settled before the output is provoked.
@@ -307,6 +322,8 @@ export function describeTopologyMoves(
             seen.window.includes(marker) && seen.attached.includes(marker),
           `${marker} never reached both the window and the session sinks`,
         );
+        expect(textOf(remote, paneId)).not.toContain(marker);
+        disposeRemote();
         disposeWindow();
         disposeAttached();
       }, 20000);
