@@ -136,11 +136,15 @@ it("keeps output gaps aligned with the reply blocks of mixed command lines", asy
   await pending;
   expect(gaps).toEqual([1, 2]);
   const quoted = client.execute(
-    "refresh-client -B 'sub::x ; refresh-client -A %3:off ; y'",
+    `refresh-client -B "sub::x ; refresh-client -A %3:off ; y" ; refresh-client -A %4:off`,
   );
-  t.feed(replyTo(lastSent(t)));
+  t.feed(
+    block(5, "end", []) +
+      block(6, "end", []) +
+      sentinelBlock(7, lineNumberOf(lastSent(t))),
+  );
   await quoted;
-  expect(gaps).toEqual([1, 2]);
+  expect(gaps).toEqual([1, 2, 4]);
 });
 
 it("recognizes inline flow events only for the matching pane action", async () => {

@@ -192,28 +192,24 @@ interface FlowReply {
 
 // [LAW:single-enforcer] Direct and bridged commands meet as text at the
 // host. Consume one entry per reply block, including refused commands.
-// Stop at an ambiguous separator rather than interpreting quoted data.
 export function flowReplies(command: string) {
   if (!command.trimStart().startsWith("refresh-client")) return;
   const replies: (FlowReply | undefined)[] = [];
-  for (const part of command.split(";")) {
-    const flow = flowReply(part);
-    if (
-      !flow &&
-      !/^\s*refresh-client\s+-B\s+(?:[^\s'"\\]|'[^']*')+\s*$/.test(part)
-    )
-      break;
-    replies.push(flow);
-  }
+  // A subscription's format can contain literal semicolons and command
+  // text. Match from the previous separator only, keeping quoted and
+  // escaped characters together. Stop at an incomplete argument.
+  const parts =
+    /\s*refresh-client\s+((?:[^;'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+)(?:;|$)/gy;
+  for (const [, args] of command.matchAll(parts)) replies.push(flowReply(args));
   return replies.values();
 }
 
-function flowReply(part: string): FlowReply | undefined {
-  const words = part.trim().split(/\s+/);
-  if (words[0] !== "refresh-client" || words.length === 1) return;
+function flowReply(args: string): FlowReply | undefined {
+  const words = args.trim().split(/\s+/);
+  if (words[0] !== "-A" && words[0] !== "-f") return;
   const notices = new Map<string, PauseMessage | ContinueMessage>();
   const gaps: OutputDisabled[] = [];
-  for (let i = 1; i < words.length; i += 2) {
+  for (let i = 0; i < words.length; i += 2) {
     if (words[i] === "-f") {
       const flags = /^(["']?)([\w!,=-]+)\1$/.exec(words[i + 1]);
       if (!flags) return;

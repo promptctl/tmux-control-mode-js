@@ -80,6 +80,8 @@ export interface ChunkPayload {
  *   when the client discards output it cannot place.
  *   Discard partial parser state for that pane. The next bytes may begin
  *   mid-line or mid-character. An omitted ID interrupts all panes on this client.
+ *   On connection replacement, deliver the old stream's gap before
+ *   `reconnected`. A later gap interrupts the new stream.
  *   Like write(), it must be synchronous and non-throwing.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
