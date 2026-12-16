@@ -38,6 +38,7 @@ import type {
   CommandResponse,
   LayoutChangeMessage,
   WindowPaneChangedMessage,
+  WindowAddMessage,
   WindowCloseMessage,
   UnlinkedWindowCloseMessage,
   WindowRenamedMessage,
@@ -73,6 +74,7 @@ interface FakeReconnectedMessage {
 export type FakeNotification =
   | LayoutChangeMessage
   | WindowPaneChangedMessage
+  | WindowAddMessage
   | WindowCloseMessage
   | UnlinkedWindowCloseMessage
   | WindowRenamedMessage

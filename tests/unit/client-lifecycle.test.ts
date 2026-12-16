@@ -118,6 +118,31 @@ it("orders output gaps by successful block across multiple panes and flags", asy
   expect(seen).toEqual(["first", "second", "PREFIX", "after"]);
 });
 
+it("keeps output gaps aligned with the reply blocks of mixed command lines", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const gaps: (number | undefined)[] = [];
+  client.on("output-disabled", ({ paneId }) => gaps.push(paneId));
+  const pending = client.execute(
+    "refresh-client -A %1:off ; refresh-client -B sub::#{pane_id} ; refresh-client -A %2:off",
+  );
+  t.feed(
+    block(1, "end", []) +
+      block(2, "end", []) +
+      block(3, "end", []) +
+      sentinelBlock(4, lineNumberOf(lastSent(t))),
+  );
+  await pending;
+  expect(gaps).toEqual([1, 2]);
+  const quoted = client.execute(
+    "refresh-client -B 'sub::x ; refresh-client -A %3:off ; y'",
+  );
+  t.feed(replyTo(lastSent(t)));
+  await quoted;
+  expect(gaps).toEqual([1, 2]);
+});
+
 it("recognizes inline flow events only for the matching pane action", async () => {
   const t = createFakeTransport();
   const client = new TmuxClient(t);

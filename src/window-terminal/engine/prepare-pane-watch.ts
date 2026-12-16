@@ -66,12 +66,16 @@ export function preparePaneWatch(
       historyLines: history,
     });
     let previous: PaneRect | undefined;
+    let windowId: number | undefined;
     const layout = (event: TmuxEventMap["layout-change"]) => {
       const view = layoutPanes(event);
       if (view.kind === "malformed")
         return report(new Error(view.reason), "layout");
       const rect = view.panes.find((cell) => cell.id === pane)?.rect;
-      if (!rect) return;
+      if (!rect) {
+        leftWindow(event);
+        return;
+      }
       const changed = !previous || cellResized(previous, rect);
       previous = rect;
       if (changed) stream.resized();
@@ -83,7 +87,11 @@ export function preparePaneWatch(
     function dispose() {
       if (stream.state === "disposed") return;
       connection.off("layout-change", layout);
-      if (onAvailability) connection.off("session-changed", switched);
+      if (onAvailability) {
+        connection.off("session-changed", switched);
+        connection.off("window-close", leftWindow);
+        connection.off("unlinked-window-close", leftWindow);
+      }
       void observer?.dispose().catch((cause) => report(cause, "cleanup"));
       stream.dispose((cause) => report(cause, "cleanup"));
     }
@@ -136,15 +144,21 @@ export function preparePaneWatch(
           }
         }),
     };
-    // A switch can leave and return before the tree refresh finishes.
+    function leftWindow(event: { windowId: number }) {
+      if (event.windowId === windowId) switched();
+    }
+    // A session switch, unlink or pane move can be reversed before the next report.
     // Invalidate immediately even when both snapshots look identical.
     function switched() {
+      windowId = undefined;
       coverage = undefined;
       stream.suspendCoverage();
       publish("acquiring");
     }
     if (onAvailability) {
       connection.on("session-changed", switched);
+      connection.on("window-close", leftWindow);
+      connection.on("unlinked-window-close", leftWindow);
       stream.on("state-changed", (state) => {
         if (state === "seeding" && coverage) publish("acquiring");
       });
@@ -156,6 +170,7 @@ export function preparePaneWatch(
         }
         if (state.status === "current") {
           const locations = paneLocations(state, paneId);
+          windowId = locations[0]?.windowId;
           const next = locations.some((l) => l.sessionId === state.sessionId)
             ? "live"
             : locations.length
@@ -168,6 +183,7 @@ export function preparePaneWatch(
           else publish("gone");
           return;
         }
+        windowId = undefined;
         coverage = undefined;
         stream.suspendCoverage();
         publish(state.status === "waiting" ? "disconnected" : "acquiring");

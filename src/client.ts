@@ -825,9 +825,9 @@ export class TmuxClient
       return;
     }
     const reply = blockReply(block, terminator);
+    const flow = line.caller.flow?.next().value;
     if (reply instanceof Error) line.failure ??= reply;
     else {
-      const flow = line.caller.flow?.[line.responses.length];
       line.responses.push(reply);
       // [LAW:single-enforcer] Normalize the inline notification before the
       // next wire message. Keep execute()'s original response intact.

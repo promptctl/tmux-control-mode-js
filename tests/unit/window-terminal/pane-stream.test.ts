@@ -1694,6 +1694,28 @@ describe("public watchPane", () => {
     );
     return client;
   }
+  it("replaces the picture when a link disappears and returns between snapshots", async () => {
+    const client = previewClient();
+    const sink = new RecordingSink();
+    const states: string[] = [];
+    const watch = watchPane(client, PANE_ID, {
+      sink,
+      onError: vi.fn(),
+      onAvailability: (state) => states.push(state),
+    });
+    await vi.runAllTimersAsync();
+    client.injectNotification({ type: "window-close", windowId: 99 });
+    await vi.runAllTimersAsync();
+    expect(sink.seeds).toHaveLength(1);
+    client.injectNotification({ type: "window-close", windowId: 0 });
+    client.injectNotification({ type: "window-add", windowId: 0 });
+    expect(states.at(-1)).toBe("acquiring");
+    await vi.runAllTimersAsync();
+    expect(sink.seeds).toHaveLength(2);
+    expect(states.at(-1)).toBe("live");
+    watch.dispose();
+  });
+
   it("keeps rendering through a rename but suspends immediately on a session switch", async () => {
     const client = previewClient();
     const sink = new RecordingSink();
