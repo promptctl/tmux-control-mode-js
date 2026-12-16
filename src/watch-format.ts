@@ -37,6 +37,7 @@ type Registration =
 // [LAW:types-are-the-program] Only a report carries a value. The original
 // byte container is available to consumers with their own text encoding.
 export type FormatState =
+  | { readonly status: "unavailable" }
   | Registration
   | {
       readonly status: "value";
@@ -140,6 +141,31 @@ export async function readFormat(
   ).value;
 }
 
+const membershipChanges = [
+  "session-changed",
+  "sessions-changed",
+  "window-add",
+  "window-close",
+  "layout-change",
+  "unlinked-window-add",
+  "unlinked-window-close",
+] as const;
+
+// [LAW:no-silent-failure] An accepted subscription can be silent forever.
+// Only an empty, successful attached-session lookup establishes absence.
+async function available(client: Executor, target: FormatTarget) {
+  const id = formatTarget(target);
+  const command = listFormat(
+    target.kind === "pane" ? "#{pane_id}" : "#{window_id}",
+    id,
+  );
+  const { output } = successfulReply(await client.execute(command));
+  if (!output.length) return false;
+  if (output.length !== 1 || output[0].replace(/\r+$/, "") !== id)
+    throw new TmuxReplyFormatError(command, output);
+  return true;
+}
+
 /** Observe a tmux format across ready lifetimes of a borrowed connection. */
 export function watchFormat(
   client: TmuxConnection & SubscriptionSurface,
@@ -150,11 +176,27 @@ export function watchFormat(
   const what =
     query.what ??
     (query.target === undefined ? "" : formatTarget(query.target));
-  return watchReports(
+  let revision = 0;
+  const publish = (state: FormatState) => deliver([listener], state);
+  const watch = watchReports(
     client,
     what,
     recordFormat([textField(format)]),
     (state) => {
+      const start = ++revision;
+      if (query.target && state.status === "ready") {
+        void available(client, query.target).then(
+          (found) => {
+            if (start === revision)
+              publish(found ? state : { status: "unavailable" });
+          },
+          (error) => {
+            if (start === revision)
+              publish({ status: "error", error: asError(error) });
+          },
+        );
+        return;
+      }
       if (state.status !== "value") return listener(state);
       const row = recordFields(state.report.value);
       const value =
@@ -170,7 +212,14 @@ export function watchFormat(
         report: { ...state.report, value },
       });
     },
+    query.target ? membershipChanges : [],
   );
+  return {
+    dispose() {
+      revision++;
+      return watch.dispose();
+    },
+  };
 }
 
 // [LAW:single-enforcer] The tree and the text watcher own different wire

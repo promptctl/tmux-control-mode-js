@@ -248,6 +248,7 @@ const details = await readFormats(client, {
 });
 const title = watchFormat(client, query, (state) => {
   if (state.status === "value") console.log(state.value);
+  if (state.status === "unavailable") console.log("Target absent from this session");
   if (state.status === "error") console.error(state.error);
 });
 
@@ -256,6 +257,8 @@ await title.dispose();
 ~~~
 
 Omit `target` for the current context. A one-time read returns UTF-8 text, including empty strings. Named fields come from one reply. Reads and watches use the attached session, including when another session shares the window. A read rejects if its explicit target is missing there.
+
+An explicit pane or window watch rechecks membership on session and layout changes. Loading retires the old value. Unavailable means the target is absent from the attached session. An empty string is a value. Returning to the same target delivers its current value even when unchanged. Raw selectors and untargeted watches do not perform a membership lookup.
 
 Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration starts in loading and produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The report carries tmux IDs and the byte-preserving value with wire escaping removed, including any embedded newlines. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
 

@@ -228,6 +228,53 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       await expect(inspectPane(client, paneId)).rejects.toThrow();
     });
 
+    it("reports missing targets and restores even empty unchanged values through links", async () => {
+      run("split-window", "-d", "-t", "%0", "sleep 60");
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      const watches: ReturnType<typeof watchFormat>[] = [];
+      function follow(
+        target: ReturnType<typeof paneScope> | ReturnType<typeof windowScope>,
+      ) {
+        const query = { target, format: "#{@empty}" };
+        let status = "";
+        watches.push(
+          watchFormat(client, query, (s) => {
+            status = s.status === "value" ? "value " + s.value : s.status;
+          }),
+        );
+        return async (expected: string) => {
+          await readUntil(
+            () => status,
+            (s) => s === expected,
+            "wanted " + expected,
+            3500,
+          );
+          if (expected === "unavailable")
+            await expect(readFormat(client, query)).rejects.toThrow();
+          else expect(await readFormat(client, query)).toBe("");
+        };
+      }
+      try {
+        const pane = follow(paneScope(1)),
+          win = follow(windowScope(0));
+        await Promise.all([pane("value "), win("value ")]);
+        await selectSession(client, 1);
+        await Promise.all([pane("unavailable"), win("unavailable")]);
+        run("link-window", "-d", "-s", "@0", "-t", "other:4");
+        await Promise.all([pane("value "), win("value ")]);
+        run("unlink-window", "-t", "other:4");
+        await pane("unavailable");
+        await selectSession(client, 0);
+        await pane("value ");
+        await closePane(client, 1);
+        await pane("unavailable");
+        await follow(paneScope(1))("unavailable");
+        await win("value ");
+      } finally {
+        await Promise.all(watches.map((w) => w.dispose()));
+      }
+      expect(await current()).toBe("$0 @0 %0");
+    }, 20000);
     it("reads and watches the same text and keeps named fields separate", async () => {
       run("split-window", "-d", "-t", "%0", "sleep 60");
       const text = "café's \\ \trow\nnext\r";

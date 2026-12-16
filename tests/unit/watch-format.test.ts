@@ -66,6 +66,55 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   expect(client.held().listeners).toEqual([]);
 });
 
+it("retires target lookups and reports on switches, connection loss and disposal", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const commands = client.execute.bind(client);
+  const replies: (() => void)[] = [];
+  vi.spyOn(client, "execute").mockImplementation((cmd) =>
+    cmd.startsWith("list-panes")
+      ? new Promise((resolve) =>
+          replies.push(() =>
+            resolve({
+              success: true,
+              output: [],
+              timestamp: 0,
+              commandNumber: 0,
+            }),
+          ),
+        )
+      : commands(cmd),
+  );
+  const seen: string[] = [];
+  const watch = watchFormat(
+    client,
+    { target: paneScope(0), format: "#{}" },
+    (s) => seen.push(s.status),
+  );
+  await vi.runAllTimersAsync();
+  const old = client.subscriptionNamed("%0");
+  client.injectNotification({
+    type: "session-changed",
+    sessionId: 1,
+    name: "other",
+  });
+  await vi.runAllTimersAsync();
+  client.injectSubscriptionChanged(old, 0, "late\t");
+  replies.shift()!();
+  await vi.runAllTimersAsync();
+  expect(seen).toEqual(["loading", "loading"]);
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  replies.shift()!();
+  client.setConnectionState({ status: "ready" });
+  await vi.runAllTimersAsync();
+  const done = watch.dispose();
+  replies.shift()!();
+  await vi.runAllTimersAsync();
+  await done;
+  expect(seen).toEqual(["loading", "loading", "waiting", "loading"]);
+  expect(client.held().listeners).toEqual([]);
+});
 it("reports registration and cleanup failures through their own channels", async () => {
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
