@@ -424,7 +424,7 @@ const pane = watchPane(client, paneId, {
 pane.dispose();
 ```
 
-Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. To follow a remote pane, explicitly choose a location and call focusPane. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError.
+Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. To follow a remote pane, explicitly choose a location and call focusPane. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. Explicitly disabled output has no resume notification, so the preview stays acquiring until the next write triggers a fresh picture.
 
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The

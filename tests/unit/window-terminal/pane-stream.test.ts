@@ -1654,50 +1654,67 @@ describe("public watchPane", () => {
     );
     return client;
   }
-  it("keeps a failed preview refresh uncertain and retires late captures", async () => {
-    const client = readyClient();
-    const sink = new RecordingSink();
-    const states: string[] = [];
-    const onError = vi.fn();
-    client.setExecuteResponse((cmd) =>
-      cmd.includes("#{S:")
-        ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
-        : cmd.startsWith("display-message")
-          ? seedStateLine()
-          : "picture",
-    );
-    const watch = watchPane(client, PANE_ID, {
-      sink,
-      onError,
-      onAvailability: (s) => states.push(s),
-    });
-    await vi.runAllTimersAsync();
-    expect(states.at(-1)).toBe("live");
-    client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane") ? new Error("failed") : null,
-    );
-    client.injectOutput(PANE_ID, new Uint8Array([1]));
-    client.injectOutput(PANE_ID, new Uint8Array([2]));
-    await vi.runAllTimersAsync();
-    expect(states.at(-1)).toBe("acquiring");
-    expect(onError).toHaveBeenCalled();
-    expect(sink.writes).toHaveLength(0);
-    client.setExecuteFailure(() => null);
-    client.injectOutput(PANE_ID, new Uint8Array([3]));
-    await vi.runAllTimersAsync();
-    expect(states.at(-1)).toBe("live");
-    client.setConnectionState({ status: "reconnecting", attempt: 1 });
-    expect(states.at(-1)).toBe("disconnected");
-    client.setConnectionState({ status: "ready" });
-    watch.dispose();
-    await vi.runAllTimersAsync();
-    expect(sink.seeds).toHaveLength(2);
-    expect(client.held()).toEqual({
-      listeners: [],
-      subscriptions: [],
-      sinks: 0,
-    });
-  });
+  it.each(["first write", "resume", "output gap"])(
+    "recovers a failed preview capture on %s without painting stale bytes",
+    async (trigger) => {
+      const client = readyClient();
+      const sink = new RecordingSink();
+      const states: string[] = [];
+      const onError = vi.fn();
+      client.setExecuteResponse((cmd) =>
+        cmd.includes("#{S:")
+          ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
+          : cmd.startsWith("display-message")
+            ? seedStateLine()
+            : "picture",
+      );
+      const watch = watchPane(client, PANE_ID, {
+        sink,
+        onError,
+        onAvailability: (s) => states.push(s),
+      });
+      await vi.runAllTimersAsync();
+      expect(states.at(-1)).toBe("live");
+      if (trigger !== "first write") {
+        // Move past the special first write. A later pause can still lose output.
+        client.injectOutput(PANE_ID, new Uint8Array([0]));
+        await vi.runAllTimersAsync();
+        if (trigger === "resume")
+          client.injectNotification({ type: "pause", paneId: PANE_ID });
+        else client.injectGap(PANE_ID);
+        expect(states.at(-1)).toBe("acquiring");
+      }
+      const before = sink.seeds.length;
+      client.setExecuteFailure((cmd) =>
+        cmd.startsWith("capture-pane") ? new Error("failed") : null,
+      );
+      if (trigger === "resume")
+        client.injectNotification({ type: "continue", paneId: PANE_ID });
+      client.injectOutput(PANE_ID, new Uint8Array([1]));
+      client.injectOutput(PANE_ID, new Uint8Array([2]));
+      await vi.runAllTimersAsync();
+      expect(states.at(-1)).toBe("acquiring");
+      expect(onError).toHaveBeenCalled();
+      expect(sink.writes).toHaveLength(0);
+      client.setExecuteFailure(() => null);
+      client.injectOutput(PANE_ID, new Uint8Array([3]));
+      await vi.runAllTimersAsync();
+      expect(states.at(-1)).toBe("live");
+      client.injectOutput(PANE_ID, new Uint8Array([4]));
+      expect(sink.writes).toEqual([new Uint8Array([4])]);
+      client.setConnectionState({ status: "reconnecting", attempt: 1 });
+      expect(states.at(-1)).toBe("disconnected");
+      client.setConnectionState({ status: "ready" });
+      watch.dispose();
+      await vi.runAllTimersAsync();
+      expect(sink.seeds).toHaveLength(before + 1);
+      expect(client.held()).toEqual({
+        listeners: [],
+        subscriptions: [],
+        sinks: 0,
+      });
+    },
+  );
   it("cuts the capture at its own reply and restores cursor before live output", async () => {
     const client = readyClient();
     const sink = new RecordingSink();

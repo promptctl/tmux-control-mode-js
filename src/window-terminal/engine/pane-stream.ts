@@ -301,9 +301,9 @@ export class PaneStream implements ReseedTarget {
   // live in `startSeedCycle` (start), `seed()` (resolution), `markSeedStale`
   // and `resized`.
   private seedCycle: SeedCycle = { phase: "idle" };
-  // tmux paused this pane's output (`%pause`) and drops what it writes until
-  // `%continue`, so no capture taken in between is the whole picture.
-  private paused = false;
+  // A pause has a matching continue. Explicitly disabled output has no
+  // resume notice, so only new bytes show that delivery has resumed.
+  private blockedUntil: "continue" | "write" | undefined;
   // The size the newest capture was taken at, which its state line states;
   // null before the first and after a failed capture, which took no size.
   // [LAW:one-source-of-truth] The only size the stream holds. tmux's size
@@ -382,7 +382,7 @@ export class PaneStream implements ReseedTarget {
 
     this.onReconnected = () => {
       // A pause belonged to the connection that carried it.
-      this.paused = false;
+      this.blockedUntil = undefined;
       // The pane moved while we were disconnected: the cache and any
       // capture-pane in flight are pre-reconnect pictures, so the
       // ReseedScheduler's upcoming reseed() (or the next attach()) captures
@@ -416,6 +416,9 @@ export class PaneStream implements ReseedTarget {
     //   and `subscription-changed` are non-byte events and stay on the emitter.
     const paneSink: BytesSink = {
       write: (msg) => this.handlePaneBytes(msg.data),
+      gap: () => {
+        if (this.boundary && !this.blockedUntil) this.interrupt("write");
+      },
       // [LAW:types-are-the-program] end() is required by BytesSink contract.
       // PaneStream.dispose() owns teardown; end() is a no-op here.
       end(): void {
@@ -442,14 +445,11 @@ export class PaneStream implements ReseedTarget {
     // that says so.
     this.onPause = (ev) => {
       if (ev.paneId !== this.paneId) return;
-      this.paused = true;
-      this.markSeedStale();
-      if (this.sink === null) return;
-      this.setState("seeding");
+      this.interrupt("continue");
     };
     this.onContinue = (ev) => {
       if (ev.paneId !== this.paneId) return;
-      this.paused = false;
+      this.blockedUntil = undefined;
       this.resumed();
     };
     this.client.on("pause", this.onPause);
@@ -550,11 +550,21 @@ export class PaneStream implements ReseedTarget {
   // [LAW:no-ambient-temporal-coupling] tmux can retain a prefix while
   // outside the session and send it with the next write. Replace the
   // picture on that write without disturbing other readers of the bytes.
-  private boundary: "first-write" | "refresh" | undefined;
+  // A session-aware viewer still needs a complete picture after later gaps.
+  // Only an ordinary byte stream can resume without a successful capture.
+  private boundary: "first-write" | "refresh" | "current" | undefined;
   suspendCoverage(): void {
     this.detach();
     this.markSeedStale();
     this.boundary = "first-write";
+  }
+
+  // [LAW:single-enforcer] A gap retires both the cached picture and any
+  // capture in flight. Only the recovery signal differs.
+  private interrupt(until: "continue" | "write"): void {
+    this.blockedUntil = until;
+    this.markSeedStale();
+    if (this.sink) this.setState("seeding");
   }
 
   // The newest picture is not the pane's now: see `resized`.
@@ -762,12 +772,19 @@ export class PaneStream implements ReseedTarget {
       );
     }
 
+    if (this.blockedUntil === "write") {
+      this.blockedUntil = undefined;
+      this.boundary = "refresh";
+      void this.reseed();
+      return;
+    }
+
     // A live sink draws the byte (sink.write must be allocation-free per O3).
     // Detached, nobody will be handed the capture in flight with the byte
     // behind it, so it is marked stale rather than made to keep the pane's
     // output. Only the transient snapshot handoff retains chunks.
     if (this.currentState === "live") {
-      if (this.boundary) {
+      if (this.boundary === "first-write" || this.boundary === "refresh") {
         this.boundary = "refresh";
         void this.reseed();
         return;
@@ -812,7 +829,7 @@ export class PaneStream implements ReseedTarget {
    *   then, so no capture taken is whole, and `%continue` takes the pane.
    */
   private startSeedCycle(): Promise<void> {
-    if (this.paused) return Promise.resolve();
+    if (this.blockedUntil) return Promise.resolve();
     const cycle: Capturing = {
       phase: "capturing",
       then: "draw",
@@ -880,7 +897,7 @@ export class PaneStream implements ReseedTarget {
 
     // A capture taken while tmux has the pane paused misses what tmux dropped:
     // drop it and stay seeding. `%continue` reseeds.
-    if (this.paused) return;
+    if (this.blockedUntil) return;
 
     // Stale mid-flight: the pane moved between RPC issue and now (see
     // `markSeedStale`), or tmux resumed it after the capture ran (see
@@ -919,6 +936,7 @@ export class PaneStream implements ReseedTarget {
 
     if (this.boundary && !picture) {
       // A failed replacement establishes no boundary. Retry on the next write.
+      if (this.boundary === "current") this.boundary = "refresh";
       if (this.sink) this.setState("live");
       return;
     }
@@ -927,7 +945,7 @@ export class PaneStream implements ReseedTarget {
       if (this.sink) void this.startSeedCycle();
       return;
     }
-    if (this.boundary === "refresh") this.boundary = undefined;
+    if (this.boundary === "refresh") this.boundary = "current";
     // Cache for the next attach() — a re-attach reuses this without a fresh
     // capture-pane round-trip. A failed capture is no picture, so it is never
     // cached and the next attach is the natural recovery point. Bytes behind
@@ -993,12 +1011,10 @@ export class PaneStream implements ReseedTarget {
    * The capture's picture and where its `%begin` fell among the buffered
    * bytes, or null when there is none to seed with.
    *
-   * A failed capture falls through to live mode WITHOUT a seed; better to
-   * render live output than to wedge in 'seeding' forever. A failed capture is
-   * no picture of the pane, so it is never handed over as one: the sink keeps
-   * what it shows and the buffered bytes reach it as plain writes. Nothing is
-   * cached, so the next attach, reconnect or pane change captures again; until
-   * one comes, the sink shows what it had and `lastError` says why.
+   * A failed capture yields no picture. An ordinary stream forwards its
+   * buffered bytes as plain writes. A session-aware preview needs a complete
+   * replacement before it can resume painting. Until then the sink keeps
+   * its previous picture and `lastError` says why.
    *
    * [LAW:no-silent-failure] "Went live without a picture" is
    *   indistinguishable from "the pane is genuinely blank" — so the failure is

@@ -346,6 +346,11 @@ export class FakeTmuxClient {
     }
   }
 
+  /** Deliver the direct reader gap from pane or client-wide output suppression. */
+  injectGap(paneId?: number): void {
+    this.sinks.directGap(paneId);
+  }
+
   /** Push a byte chunk as if tmux had emitted it for the given pane. */
   injectOutput(paneId: number, data: Uint8Array): void {
     this.dispatch({ type: "output", paneId, data });
