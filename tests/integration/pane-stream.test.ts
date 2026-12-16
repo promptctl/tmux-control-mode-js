@@ -15,6 +15,8 @@
 import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
 import { Terminal } from "@xterm/headless";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { drawnSeed, rowsOf } from "../helpers/drawn-terminal.js";
 import {
@@ -28,13 +30,11 @@ import {
 } from "../helpers/integration.js";
 import type { TmuxClient } from "../../src/client.js";
 import { pressKey, sendKeys } from "../../src/commands/index.js";
-import { capturePaneScreen } from "../../src/pane-screen.js";
 import {
   PaneStream,
   type TerminalConnection,
 } from "../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../src/window-terminal/engine/terminal-sink.js";
-import { watchPane } from "../../src/window-terminal/engine/watch-pane.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
 
@@ -117,12 +117,18 @@ describe.skipIf(!RUN_INTEGRATION)(
       await previewAcrossSessions(socket, client, client);
     }, 20000);
 
-    it.each([false, true])(
-      "captures the alternate view and restores reflowed history on exit (retained pane: %s)",
-      async (retained) => {
+    it.each([
+      { warm: false, retained: false },
+      { warm: true, retained: false },
+      { warm: false, retained: true },
+    ])(
+      "captures alternate and restores reflowed history (warm: $warm, retained: $retained)",
+      async ({ warm, retained }) => {
         const program = [
           "stty -echo",
-          "printf '\\033[31m'",
+          "printf SEED-FIXTURE-READY",
+          "read start",
+          "printf '\\033[2J\\033[H\\033[3J\\033[31m'",
           "for n in 01 02 03 04 05 06 07 08 09; do printf 'MAIN-%s\\n' \"$n\"; done",
           "printf '\\033[3;5H\\033[?1049h\\033[2;4HALT-VIEW\\033[4;2H'",
           "read hold",
@@ -134,7 +140,12 @@ describe.skipIf(!RUN_INTEGRATION)(
         });
         const paneId = await getPrimaryPaneId(client);
         if (retained) await client.execute("set-option -w remain-on-exit on");
-        await waitForPaneText(client, paneId, "ALT-VIEW");
+        await waitForPaneText(client, paneId, "SEED-FIXTURE-READY");
+        await client.execute("resize-window -x 24 -y 5");
+        if (!warm) {
+          await pressKey(client, paneId, "Enter");
+          await waitForPaneText(client, paneId, "ALT-VIEW");
+        }
 
         const history = 3;
         const term = new Terminal({
@@ -186,6 +197,17 @@ describe.skipIf(!RUN_INTEGRATION)(
           );
         };
         try {
+          if (warm) {
+            await readUntil(
+              frame,
+              (value) =>
+                value.type === "normal" &&
+                value.rows.includes("SEED-FIXTURE-READY"),
+              "main screen was not drawn before entering alternate",
+              4000,
+            );
+            await pressKey(client, paneId, "Enter");
+          }
           await expectAlternate(5);
           await client.execute("resize-window -x 24 -y 6");
           await expectAlternate(6);

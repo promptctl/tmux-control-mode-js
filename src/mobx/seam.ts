@@ -6,6 +6,7 @@ import { observable, runInAction } from "mobx";
 import type { TmuxClient } from "../client.js";
 import type { ConnectionState } from "../connection-state.js";
 import type { EmitterMessage, TmuxEventMap } from "../emitter.js";
+import { successfulReply } from "../errors.js";
 import type { AttachOptions, BytesSink } from "../pane-output.js";
 import type { CommandResponse } from "../protocol/types.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
@@ -95,6 +96,7 @@ export class Seam implements TerminalConnection {
   ): Promise<CommandResponse> {
     const ids = what === "%*" ? [] : [paneNumber(parsePaneId(what))];
     return this.client.subscribeRaw(name, what, format).then((response) => {
+      successfulReply(response);
       runInAction(() => this.held.set(name, ids));
       return response;
     });
@@ -102,6 +104,7 @@ export class Seam implements TerminalConnection {
 
   unsubscribe(name: string): Promise<CommandResponse> {
     return this.client.unsubscribe(name).then((response) => {
+      successfulReply(response);
       runInAction(() => this.held.delete(name));
       return response;
     });

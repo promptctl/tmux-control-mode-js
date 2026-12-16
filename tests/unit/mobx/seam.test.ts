@@ -2,8 +2,9 @@
 // What the screens' connection records of what they hold on the server, and
 // what it refuses — tmux-reactive-51u.s60.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { TmuxClient } from "../../../src/client.js";
+import { TmuxCommandError } from "../../../src/errors.js";
 import { Seam } from "../../../src/mobx/seam.js";
 import {
   paneScope,
@@ -59,6 +60,23 @@ describe("Seam", () => {
     expect(seam.subscriptions).toEqual([{ name: "wt-%4", ids: [4] }]);
     await seam.unsubscribe("wt-%4");
     expect(seam.subscriptions).toEqual([]);
+  });
+
+  it("keeps the held names unchanged when a command receipt says it failed", async () => {
+    const { client } = fakeClient();
+    const seam = new Seam(client);
+    await seam.subscribeRaw("held", "%4", "#{pane_width}");
+    const failure = { ...OK, success: false };
+    vi.spyOn(client, "subscribeRaw").mockResolvedValueOnce(failure);
+    vi.spyOn(client, "unsubscribe").mockResolvedValueOnce(failure);
+
+    await expect(
+      seam.subscribeRaw("refused", "%*", "#{pane_width}"),
+    ).rejects.toBeInstanceOf(TmuxCommandError);
+    await expect(seam.unsubscribe("held")).rejects.toBeInstanceOf(
+      TmuxCommandError,
+    );
+    expect(seam.subscriptions).toEqual([{ name: "held", ids: [4] }]);
   });
 
   it("refuses, before sending anything, a sink or subscription of anything but one pane", () => {

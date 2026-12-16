@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
   readPaneText,
   capturePaneScreen,
+  TmuxCommandError,
   TmuxReplyFormatError,
 } from "@promptctl/tmux-control-mode-js/browser";
 
@@ -35,6 +36,17 @@ it("distinguishes a failed or malformed capture from an empty screen", async () 
       1,
     ),
   ).rejects.toBe(refusal);
+  await expect(
+    capturePaneScreen(
+      {
+        async execute() {
+          const response = await reply("row", "8\t1\t0\t").execute();
+          return { ...response, success: false };
+        },
+      },
+      1,
+    ),
+  ).rejects.toBeInstanceOf(TmuxCommandError);
   for (const bad of [reply(), reply("0\t3\t0\t"), reply("8\t3\t0\t")]) {
     await expect(capturePaneScreen(bad, 1)).rejects.toBeInstanceOf(
       TmuxReplyFormatError,

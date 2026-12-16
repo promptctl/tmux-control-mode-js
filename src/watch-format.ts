@@ -10,7 +10,7 @@ import {
   asError,
   successfulReply,
   isAlreadyUnsubscribed,
-  TransportSendError,
+  isLiveSendRefusal,
   TmuxReplyFormatError,
 } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
@@ -26,9 +26,14 @@ import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
-interface PendingRegistration {
-  readonly name: string;
+// [LAW:no-ambient-temporal-coupling] A request survives reconnects. Each
+// installed name belongs to a particular connection and request.
+interface ReportRequest {
   readonly what: string;
+}
+interface NamedRegistration {
+  readonly name: string;
+  readonly request: ReportRequest;
 }
 type Registration =
   | {
@@ -253,69 +258,72 @@ export function watchReports(
     state:
       | Registration
       | { readonly status: "error"; readonly cause: unknown }
-      | { readonly status: "value"; readonly report: Report },
+      | {
+          readonly status: "value";
+          readonly report: Report;
+          readonly requested: boolean;
+        },
   ) => void,
   changes: readonly (keyof TmuxEventMap)[] = [],
 ): ReportWatch {
-  // A name identifies one registration, even before its acknowledgement.
-  let active: string | undefined;
-  let replacement: PendingRegistration | undefined;
+  let requested: ReportRequest = { what };
+  let active: NamedRegistration | undefined;
+  let replacement: NamedRegistration | undefined;
   let reported = false;
-  let disposed = false;
+  let disposal: Promise<void> | undefined;
   let queued = false;
-  const publish = (state: Parameters<typeof listener>[0]) =>
-    deliver([listener], state);
+  const publish = (state: Parameters<typeof listener>[0]) => {
+    if (!disposal) deliver([listener], state);
+  };
 
   const report = (event: Report) => {
     if (replacement?.name === event.name) adopt(replacement);
-    if (event.name !== active) return;
+    if (event.name !== active?.name) return;
     reported = true;
-    publish({ status: "value", report: event });
+    publish({
+      status: "value",
+      report: event,
+      requested: active.request === requested,
+    });
   };
   // A borrowed adapter can throw before returning a promise.
-  const subscribe = async (name: string, target: string) =>
-    successfulReply(await client.subscribeRaw(name, target, format));
-  async function register(name: string) {
-    try {
-      await subscribe(name, what);
-    } catch (error) {
-      if (active === name) publish({ status: "error", cause: error });
-      return;
-    }
-    if (active === name && !reported) publish({ status: "ready" });
-  }
+  const subscribe = async ({ name, request }: NamedRegistration) =>
+    successfulReply(await client.subscribeRaw(name, request.what, format));
   // [LAW:no-ambient-temporal-coupling] The old scope can still answer while
   // the new one is being installed. A receipt or first report commits it.
-  function adopt(next: PendingRegistration) {
+  function adopt(next: NamedRegistration) {
     const previous = active;
     replacement = undefined;
-    active = next.name;
-    what = next.what;
+    active = next;
     reported = false;
-    releaseOwned(previous);
+    releaseOwned(previous?.name);
   }
-  async function replace(next: PendingRegistration) {
+  async function install(next: NamedRegistration) {
     try {
-      await subscribe(next.name, next.what);
+      await subscribe(next);
     } catch (cause) {
-      if (replacement !== next) return;
-      replacement = undefined;
-      releaseOwned(next.name);
-      publish({ status: "error", cause });
+      if (replacement === next) {
+        replacement = undefined;
+        releaseOwned(next.name);
+      } else if (active !== next || reported) {
+        return;
+      }
+      // A late refusal from the fallback does not describe this request.
+      if (next.request === requested) publish({ status: "error", cause });
       return;
     }
-    if (replacement !== next) return;
-    adopt(next);
-    if (!reported) publish({ status: "ready" });
+    if (replacement === next) adopt(next);
+    if (active === next && next.request === requested && !reported)
+      publish({ status: "ready" });
   }
   function start() {
-    const name = "watch" + uniqueToken();
-    active = name;
+    const next = { name: "watch" + uniqueToken(), request: requested };
+    active = next;
     reported = false;
-    void register(name);
+    void install(next);
   }
   function transition({ state }: TmuxEventMap["connection-state"]) {
-    if (disposed) return;
+    if (disposal) return;
     if (state.status !== "ready") {
       queued = false;
       active = undefined;
@@ -323,20 +331,24 @@ export function watchReports(
       publish({ status: "waiting", state });
     } else if (!active && !queued) {
       publish({ status: "loading" });
-      if (!disposed && client.connectionState.status === "ready") start();
+      if (!disposal && client.connectionState.status === "ready") start();
     }
   }
 
   // [LAW:no-silent-failure] Retired cleanup belongs to disposal. A late
   // refusal must not replace the next registration's current value.
   const pending = new Set<Promise<void>>();
-  const refused = new Map<string, unknown>();
+  const refused = new Map<
+    string,
+    { readonly cause: unknown; readonly retry: boolean }
+  >();
   async function release(name: string) {
     try {
       successfulReply(await client.unsubscribe(name));
     } catch (error) {
-      if (!isAlreadyUnsubscribed(error)) {
-        refused.set(name, error);
+      const retry = isLiveSendRefusal(error, client.connectionState);
+      if (retry || !isAlreadyUnsubscribed(error)) {
+        refused.set(name, { cause: error, retry });
         return;
       }
     }
@@ -349,7 +361,7 @@ export function watchReports(
     void task.then(() => pending.delete(task));
   }
   function retire() {
-    const name = active;
+    const name = active?.name;
     const next = replacement;
     active = undefined;
     replacement = undefined;
@@ -361,12 +373,12 @@ export function watchReports(
   // A cannot correct a read of B after a quick return to A. Re-arm before
   // fast reads. A disconnect cancels the queued replacement.
   function invalidate() {
-    if (active === undefined) return;
+    if (disposal || active === undefined) return;
     queued = true;
     retire();
     publish({ status: "loading" });
     queueMicrotask(() => {
-      if (!queued) return;
+      if (disposal || !queued) return;
       queued = false;
       start();
     });
@@ -378,38 +390,40 @@ export function watchReports(
   transition({ type: "connection-state", state: client.connectionState });
   return {
     rearm(target) {
-      if (disposed) return;
-      if (active === undefined) {
-        what = target;
-        return;
-      }
+      if (disposal) return;
+      requested = { what: target };
+      if (active === undefined) return;
       const previous = replacement;
-      const next = { name: "watch" + uniqueToken(), what: target };
+      const next = { name: "watch" + uniqueToken(), request: requested };
       replacement = next;
       releaseOwned(previous?.name);
-      if (replacement === next) void replace(next);
+      if (replacement === next) void install(next);
     },
-    async dispose() {
-      disposed = true;
-      queued = false;
-      client.off("connection-state", transition);
-      client.off("subscription-changed", report);
-      for (const event of changes) client.off(event, invalidate);
-      const last = active;
-      retire();
-      await Promise.all(pending);
-      // A retirement that never reached tmux still holds its old name.
-      // Retry that send once at disposal and preserve other refusals.
-      await Promise.all(
-        [...refused]
-          .filter(
-            ([name, cause]) =>
-              name !== last && cause instanceof TransportSendError,
-          )
-          .map(([name]) => release(name)),
-      );
-      const remaining = refused.values().next();
-      if (!remaining.done) throw remaining.value;
+    dispose() {
+      // [LAW:single-enforcer] Stop delivery at once and share one remote
+      // cleanup outcome, including any retry, with concurrent callers.
+      return (disposal ??= Promise.resolve().then(async () => {
+        client.off("connection-state", transition);
+        client.off("subscription-changed", report);
+        for (const event of changes) client.off(event, invalidate);
+        const last = active?.name;
+        retire();
+        await Promise.all(pending);
+        // A retirement that never reached tmux still holds its old name.
+        // Retry that send once at disposal and preserve other refusals.
+        await Promise.all(
+          [...refused]
+            .filter(([name, failure]) => name !== last && failure.retry)
+            .map(([name]) => release(name)),
+        );
+        const failures = [...refused.values()].map(({ cause }) => cause);
+        if (failures.length > 1)
+          throw new AggregateError(
+            failures,
+            "Could not release tmux subscriptions",
+          );
+        if (failures.length) throw failures[0];
+      }));
     },
   };
 }

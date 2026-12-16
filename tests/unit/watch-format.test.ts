@@ -15,6 +15,8 @@ import {
   type FormatState,
 } from "@promptctl/tmux-control-mode-js/browser";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
+import { deferred } from "../helpers/deferred.js";
+import { BridgeError } from "../../src/bridge-error.js";
 import { TransportSendError as RefusedSend } from "../../src/errors.js";
 import { watchReports } from "../../src/watch-format.js";
 
@@ -197,23 +199,82 @@ it("rejects disposal when a live transport refuses removal", async () => {
   await expect(watch.dispose()).rejects.toBe(refusal);
 });
 
-it("releases an older registration at disposal if its retirement could not be sent", async () => {
+it.each([
+  new RefusedSend("not sent"),
+  new BridgeError("BRIDGE_CLOSED", "upstream send refused"),
+  new BridgeError("BRIDGE_RATE_LIMITED", "bridge did not dispatch"),
+])(
+  "releases an older registration at disposal after a live %s",
+  async (refusal) => {
+    vi.useFakeTimers();
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const watch = watchReports(client, title.what, title.format, () => {});
+    const older = client.subscriptionNamed(title.what);
+    const remove = vi
+      .spyOn(client, "unsubscribe")
+      .mockRejectedValueOnce(refusal);
+
+    watch.rearm("%*");
+    await vi.runAllTimersAsync();
+    expect(client.held().subscriptions).toContain(older);
+    const disposed = watch.dispose();
+    expect(watch.dispose()).toBe(disposed);
+    await vi.runAllTimersAsync();
+    await disposed;
+    expect(client.held().subscriptions).toEqual([]);
+    expect(remove.mock.calls.filter(([name]) => name === older)).toHaveLength(
+      2,
+    );
+  },
+);
+
+it("retains both cleanup causes when two owned registrations cannot be removed", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
   const watch = watchReports(client, title.what, title.format, () => {});
-  const older = client.subscriptionNamed(title.what);
-  vi.spyOn(client, "unsubscribe").mockRejectedValueOnce(
-    new RefusedSend("not sent"),
-  );
-
+  const failures = [
+    new Error("retirement failed"),
+    new Error("removal failed"),
+  ];
+  vi.spyOn(client, "unsubscribe")
+    .mockRejectedValueOnce(failures[0])
+    .mockRejectedValueOnce(failures[1]);
   watch.rearm("%*");
   await vi.runAllTimersAsync();
-  expect(client.held().subscriptions).toContain(older);
+  const disposed = expect(watch.dispose()).rejects.toMatchObject({
+    errors: failures,
+  });
+  await vi.runAllTimersAsync();
+  await disposed;
+});
+
+it("ignores a late refusal from the fallback while the requested watch registers", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const former = deferred<Awaited<ReturnType<typeof client.subscribeRaw>>>();
+  vi.spyOn(client, "subscribeRaw").mockReturnValueOnce(former.promise);
+  const failures = vi.fn();
+  const samples = vi.fn();
+  const watch = watchReports(client, title.what, title.format, (state) => {
+    if (state.status === "error") failures(state.cause);
+    if (state.status === "value") samples(state.report.value, state.requested);
+  });
+  watch.rearm("%*");
+  former.reject(new Error("earlier scope refused"));
+  await vi.runAllTimersAsync();
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed("%*"),
+    3,
+    "current report",
+  );
+  expect(samples).toHaveBeenCalledWith("current report", true);
+  expect(failures).not.toHaveBeenCalled();
   const disposed = watch.dispose();
   await vi.runAllTimersAsync();
   await disposed;
-  expect(client.held().subscriptions).toEqual([]);
 });
 
 it("keeps a working pane report after a replacement scope is refused", async () => {
@@ -225,7 +286,7 @@ it("keeps a working pane report after a replacement scope is refused", async () 
   const observed = vi.fn();
   const watch = watchReports(client, title.what, title.format, (state) => {
     if (state.status === "error") rejected(state.cause);
-    if (state.status === "value") observed(state.report.value);
+    if (state.status === "value") observed(state.report.value, state.requested);
   });
   await vi.runAllTimersAsync();
   const first = client.subscriptionNamed(title.what);
@@ -236,7 +297,16 @@ it("keeps a working pane report after a replacement scope is refused", async () 
   expect(rejected.mock.calls[0]?.[0]).toBe(refusal);
   expect(client.held().subscriptions).toEqual([first]);
   client.injectSubscriptionChanged(first, 3, "still live");
-  expect(observed).toHaveBeenCalledWith("still live");
+  expect(observed).toHaveBeenCalledWith("still live", false);
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  client.setConnectionState({ status: "ready" });
+  await vi.runAllTimersAsync();
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed("%*"),
+    3,
+    "recovered",
+  );
+  expect(observed).toHaveBeenCalledWith("recovered", true);
   const stopped = watch.dispose();
   await vi.runAllTimersAsync();
   await stopped;

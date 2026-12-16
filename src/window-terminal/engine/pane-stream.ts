@@ -48,9 +48,9 @@ import type {
 import {
   paneScope,
   isConnectionGone,
-  TransportSendError,
   TmuxReplyFormatError,
 } from "../../browser.js";
+import { isLiveSendRefusal, successfulReply } from "../../errors.js";
 import { watchReports, type ReportWatch } from "../../watch-format.js";
 import type { CommandResponse } from "../../protocol/index.js";
 import { readFlag } from "../../protocol/flag.js";
@@ -430,7 +430,8 @@ export class PaneStream implements ReseedTarget {
       `%${this.paneId}`,
       PANE_REPORT_FORMAT,
       (notice) => {
-        if (notice.status === "value") this.handlePaneReport(notice.report);
+        if (notice.status === "value")
+          this.handlePaneReport(notice.report, notice.requested);
         else if (notice.status === "error") {
           if (this.mainScreen.kind === "waiting")
             this.mainScreen = { kind: "watch-refused" };
@@ -605,7 +606,6 @@ export class PaneStream implements ReseedTarget {
       return;
     }
 
-    this.setState("seeding");
     void this.startSeedCycle();
   }
 
@@ -627,7 +627,11 @@ export class PaneStream implements ReseedTarget {
     if (this.currentState === "detached") {
       const previous = this.mainScreen.kind;
       this.mainScreen = { kind: "unknown" };
-      if (previous === "waiting" || previous === "reported")
+      if (
+        previous === "waiting" ||
+        previous === "reported" ||
+        previous === "watch-refused"
+      )
         this.paneReports.rearm(`%${this.paneId}`);
     }
   }
@@ -697,9 +701,6 @@ export class PaneStream implements ReseedTarget {
     // is already running (the reconnect handler marked it stale, so it'll
     // auto-re-issue on resolution), there's nothing for reseed() to do.
     if (this.seedCycle.phase !== "idle") return;
-    // Re-enter seeding so any byte arriving during the new capture is
-    // buffered, not interleaved with the previous live frame.
-    this.setState("seeding");
     await this.startSeedCycle();
   }
 
@@ -811,7 +812,10 @@ export class PaneStream implements ReseedTarget {
    *   then, so no capture taken is whole, and `%continue` takes the pane.
    */
   private startSeedCycle(): Promise<void> {
-    if (this.blockedUntil) return Promise.resolve();
+    if (this.blockedUntil) {
+      this.setState("seeding");
+      return Promise.resolve();
+    }
     const cycle: Capturing = {
       phase: "capturing",
       then: "draw",
@@ -820,7 +824,13 @@ export class PaneStream implements ReseedTarget {
       continues: 0,
     };
     this.seedCycle = cycle;
-    return this.seed(cycle);
+    // State listeners may synchronously deliver pane bytes or retire the
+    // attachment. The cycle must own those bytes before announcing it.
+    this.setState("seeding");
+    if (this.seedCycle !== cycle) return Promise.resolve();
+    if (!this.blockedUntil) return this.seed(cycle);
+    this.seedCycle = { phase: "idle" };
+    return Promise.resolve();
   }
 
   /**
@@ -856,7 +866,7 @@ export class PaneStream implements ReseedTarget {
     const command = seedCaptureCommand(this.paneId, this.historyLines);
     let outcome: Outcome<CommandResponse>;
     try {
-      const value = await this.client.execute(command);
+      const value = successfulReply(await this.client.execute(command));
       outcome = { ok: true, value };
     } catch (error) {
       outcome = { ok: false, error };
@@ -1000,9 +1010,12 @@ export class PaneStream implements ReseedTarget {
       this.mainScreen = picture.alternateScreen
         ? { kind: "unknown" }
         : { kind: "drawn", picture: { size: picture.size, pid: picture.pid } };
-      if (previous.kind === "waiting" || previous.kind === "reported")
+      if (
+        previous.kind === "waiting" ||
+        previous.kind === "reported" ||
+        previous.kind === "watch-refused"
+      )
         this.paneReports.rearm(`%${this.paneId}`);
-      if (previous.kind === "watch-refused") this.clearError("subscribe");
       return;
     }
     if (previous.kind === "waiting") return;
@@ -1068,7 +1081,10 @@ export class PaneStream implements ReseedTarget {
     };
   }
 
-  private handlePaneReport(ev: TmuxEventMap["subscription-changed"]): void {
+  private handlePaneReport(
+    ev: TmuxEventMap["subscription-changed"],
+    requested: boolean,
+  ): void {
     if (ev.paneId !== this.paneId) return;
     if (this.currentState === "disposed") return;
     const report = parsePaneReport(ev.value);
@@ -1084,9 +1100,10 @@ export class PaneStream implements ReseedTarget {
       (this.mainScreen.kind === "waiting" || refused) &&
       (!report.alternateScreen || report.dead);
     if (finished) this.mainScreen = { kind: "reported" };
-    // A report from the narrower scope can still describe geometry after
-    // a recovery registration is refused. Clear that failure on a return.
-    if (!refused || finished) this.clearError("subscribe");
+    else if (refused && requested) this.mainScreen = { kind: "waiting" };
+    // A fallback still describes geometry. Only the requested registration
+    // or a report that finds main again answers the handoff failure.
+    if (requested || finished) this.clearError("subscribe");
     // A report is not a size to draw at: tmux sends it up to a second late.
     // It says only whether the newest picture is at the pane's size and of
     // its process. A size that differs means the pane moved past the picture
@@ -1116,10 +1133,11 @@ export class PaneStream implements ReseedTarget {
   //   Pass the cause through for consumers to inspect.
   private reportError(phase: PaneStreamErrorPhase, cause: unknown): void {
     if (this.currentState === "disposed") return;
-    const refusedWhileReady =
-      cause instanceof TransportSendError &&
-      this.client.connectionState.status === "ready";
-    if (isConnectionGone(cause) && !refusedWhileReady) return;
+    if (
+      isConnectionGone(cause) &&
+      !isLiveSendRefusal(cause, this.client.connectionState)
+    )
+      return;
     const error: PaneStreamError = { phase, paneId: this.paneId, cause };
     // Delete-then-set so a re-reported phase moves to the end of the Map's
     // insertion order — keeps `lastError` recency-correct across both seams.
@@ -1159,21 +1177,29 @@ interface PaneReport extends Picture {
 
 // [LAW:one-source-of-truth] The report PaneStream subscribes to and the
 //   grammar `parsePaneReport` reads.
-const PANE_REPORT_FORMAT = recordFormat([
-  "#{pane_width}",
-  "#{pane_height}",
-  "#{pane_pid}",
-  "#{alternate_on}",
-  "#{pane_dead}",
-]);
+const PANE_REPORT_FIELDS = [
+  "pane_width",
+  "pane_height",
+  "pane_pid",
+  "alternate_on",
+  "pane_dead",
+] as const;
+const PANE_REPORT_FORMAT = recordFormat(
+  PANE_REPORT_FIELDS.map((field) => `#{${field}}`),
+);
 
+// [LAW:parse-dont-validate] A report can drive a retake only once its pane
+// dimensions, process and flags have a valid wire representation.
 function parsePaneReport(value: string): PaneReport | null {
   const fields = recordFields(value);
-  if (fields?.length !== 5) return null;
-  const size = parseGrid(fields[0], fields[1]);
-  const pid = readPanePid(fields[2]);
-  const alternateScreen = readFlag(fields[3]);
-  const dead = readFlag(fields[4]);
+  if (fields?.length !== PANE_REPORT_FIELDS.length) return null;
+  const values = Object.fromEntries(
+    PANE_REPORT_FIELDS.map((name, i) => [name, fields[i]] as const),
+  );
+  const size = parseGrid(values.pane_width, values.pane_height);
+  const pid = readPanePid(values.pane_pid);
+  const alternateScreen = readFlag(values.alternate_on);
+  const dead = readFlag(values.pane_dead);
   return size === null ||
     pid === undefined ||
     alternateScreen === undefined ||

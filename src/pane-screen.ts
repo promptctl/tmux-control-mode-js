@@ -98,7 +98,7 @@ export async function capturePaneScreen(
   { history = 0, format = "ansi" }: ScreenCaptureOptions = {},
 ): Promise<PaneScreen> {
   const command = screenCommand(paneId, history, format, SCREEN_FORMAT);
-  const { output } = await client.execute(command);
+  const { output } = successfulReply(await client.execute(command));
   // [LAW:parse-dont-validate] Metadata is the final line, never screen
   // text. Refuse a truncated reply instead of fabricating an empty pane.
   const metadata = output.slice(-1);
@@ -123,6 +123,8 @@ export async function capturePaneScreen(
   };
 }
 
+// [LAW:dataflow-not-control-flow] Convert a history depth to tmux's range at
+// the wire boundary so captures use the same operation for every safe depth.
 function historyStart(history: number | "all"): string {
   if (history === "all") return " -S -";
   // tmux accepts signed int offsets and caps history-limit at INT_MAX.

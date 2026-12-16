@@ -16,6 +16,7 @@
 // `instanceof TmuxCommandError` is the authoritative check.
 
 import { BridgeError } from "./bridge-error.js";
+import type { ConnectionState } from "./connection-state.js";
 import { commandLineFault } from "./protocol/encoder.js";
 import type { CommandResponse } from "./protocol/types.js";
 import type { TmuxVersion } from "./tmux-compat.js";
@@ -324,6 +325,20 @@ export const isConnectionGone = (err: unknown): boolean =>
   err instanceof TransportClosedError ||
   err instanceof TransportSendError ||
   (err instanceof BridgeError && err.code === "BRIDGE_CLOSED");
+
+// [LAW:single-enforcer] A ready connection can still own a name if the
+// transport refuses the send or the bridge refuses to dispatch it.
+export function isLiveSendRefusal(
+  err: unknown,
+  state: ConnectionState,
+): boolean {
+  return (
+    state.status === "ready" &&
+    (err instanceof TransportSendError ||
+      (err instanceof BridgeError &&
+        (err.code === "BRIDGE_CLOSED" || err.code === "BRIDGE_RATE_LIMITED")))
+  );
+}
 
 /**
  * Classify an `unsubscribe` rejection as "the name already holds no
