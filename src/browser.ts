@@ -165,6 +165,8 @@ export type {
 } from "./commands/index.js";
 
 export {
+  readPaneText,
+  type PaneTextOptions,
   capturePaneScreen,
   type PaneScreen,
   type ScreenCaptureOptions,

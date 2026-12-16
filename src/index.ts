@@ -180,6 +180,8 @@ export {
 } from "./watch-server.js";
 
 export {
+  readPaneText,
+  type PaneTextOptions,
   capturePaneScreen,
   type PaneScreen,
   type ScreenCaptureOptions,

@@ -1,6 +1,6 @@
 import type { TmuxConnection } from "./client.js";
-import { TmuxReplyFormatError } from "./errors.js";
-import { latin1ToBytes } from "./protocol/byte-codec.js";
+import { successfulReply, TmuxReplyFormatError } from "./errors.js";
+import { latin1ToText, latin1ToBytes } from "./protocol/byte-codec.js";
 import { displayMessageFormat } from "./protocol/encoder.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { paneIdOf } from "./protocol/targets.js";
@@ -42,9 +42,7 @@ export function screenCommand(
   format: "plain" | "ansi",
   state: string,
 ): string {
-  if (history !== "all") historyCount(history);
-  const start =
-    history === 0 ? "" : history === "all" ? " -S -" : ` -S -${history}`;
+  const start = historyStart(history);
   const target = paneIdOf(paneId);
   return `capture-pane -p${format === "ansi" ? "e" : ""}qN${start} -t ${target} ; ${displayMessageFormat(state, target)}`;
 }
@@ -116,4 +114,32 @@ export async function capturePaneScreen(
     geometry,
     lines: screenLines(rows, count).map(latin1ToBytes),
   };
+}
+
+function historyStart(history: number | "all"): string {
+  if (history !== "all") historyCount(history);
+  return history === 0 ? "" : history === "all" ? " -S -" : ` -S -${history}`;
+}
+
+export interface PaneTextOptions {
+  readonly history?: number | "all";
+  /** Keep physical row boundaries when false. Defaults to joining soft wraps. */
+  readonly joinWrapped?: boolean;
+}
+
+// [LAW:single-enforcer] tmux alone knows whether a row ended at a soft wrap.
+export async function readPaneText(
+  client: Pick<TmuxConnection, "execute">,
+  paneId: number,
+  { history = 0, joinWrapped = true }: PaneTextOptions = {},
+): Promise<string> {
+  const command =
+    "capture-pane -p" +
+    (joinWrapped ? "J" : "") +
+    historyStart(history) +
+    " -t " +
+    paneIdOf(paneId);
+  const { output } = successfulReply(await client.execute(command));
+  if (!output.length) throw new TmuxReplyFormatError(command, output);
+  return output.map((row) => latin1ToText(row.replace(/ +$/, ""))).join("\n");
 }

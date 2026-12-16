@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import {
+  readPaneText,
   capturePaneScreen,
   TmuxReplyFormatError,
 } from "@promptctl/tmux-control-mode-js/browser";
@@ -39,4 +40,13 @@ it("distinguishes a failed or malformed capture from an empty screen", async () 
       TmuxReplyFormatError,
     );
   }
+});
+
+it("decodes unstyled rows and preserves real blanks", async () => {
+  expect(await readPaneText(reply("caf\xc3\xa9  ", "", "end", ""), 0)).toBe(
+    "café\n\nend\n",
+  );
+  expect(await readPaneText(reply(""), 0)).toBe("");
+  await expect(readPaneText(reply(), 0)).rejects.toThrow();
+  await expect(readPaneText(reply("a"), 0, { history: -1 })).rejects.toThrow();
 });

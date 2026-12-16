@@ -4,6 +4,7 @@ import {
   currentLocation,
   uniquePanes,
   paneLocations,
+  readPaneText,
   readServer,
   connect,
   connectWatcher,
@@ -61,6 +62,36 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       killTmuxServer(socketPath);
     });
 
+    it("searches wrapped text in a different session without changing selection", async () => {
+      run(
+        "new-session",
+        "-d",
+        "-s",
+        "tiny",
+        "-x",
+        "8",
+        "-y",
+        "4",
+        "printf 'old\\nolder\\nprior\\n\\033[31mcafé-abcdefgh\\033[0m\\nend\\n'; sleep 20",
+      );
+      await readUntil(
+        () => readPaneText(client, 1),
+        (text) => text.includes("end"),
+        "missing text",
+      );
+      expect(await readPaneText(client, 1)).toBe("café-abcdefgh\nend\n");
+      expect(await readPaneText(client, 1, { joinWrapped: false })).toBe(
+        "café-abc\ndefgh\nend\n",
+      );
+      expect(await readPaneText(client, 1, { history: 1 })).toBe(
+        "prior\ncafé-abcdefgh\nend\n",
+      );
+      expect(await readPaneText(client, 1, { history: "all" })).toContain(
+        "old\nolder\nprior",
+      );
+      expect(await current()).toBe("$0 @0 %0");
+      await expect(readPaneText(client, 9999)).rejects.toThrow();
+    });
     it("reads without borrowing the connection beyond the reply", async () => {
       const state = await readServer(client);
       expect(state).toMatchObject({

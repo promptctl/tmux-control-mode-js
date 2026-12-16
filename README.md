@@ -567,6 +567,16 @@ Things to know:
 
 ## Capturing a pane screen
 
+For plain UTF-8 text use readPaneText. It joins soft wraps by default, strips trailing ASCII spaces and separates the remaining rows with LF. Blank rows count, including at the bottom. No extra final newline is added. History defaults to zero. A number adds up to that many preceding physical rows and "all" includes all retained history. The first row in the range can begin partway through a wrapped line.
+
+~~~ts
+const rows = (await readPaneText(client, paneId, { joinWrapped: false })).split("\n");
+for (const pane of uniquePanes(await readServer(client))) {
+  const text = await readPaneText(client, pane.id, { history: "all" });
+  if (text.includes(query)) console.log(pane.id);
+}
+~~~
+
 `capturePane(client, paneId)` returns styled text with soft wraps joined across the full history. To reproduce the physical rows, use `capturePaneScreen` from the root or browser entry point.
 
 ```ts
