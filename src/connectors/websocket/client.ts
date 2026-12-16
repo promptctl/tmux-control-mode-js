@@ -758,7 +758,9 @@ export class WebSocketTmuxClient
         self.emitError(BridgeError.fromPayload(f.error)),
       // Synthetic events carry no topology or bytes, so they bypass the router.
       event: (self, _ready, f) =>
-        isTmuxMessage(f.msg) ? self.dispatchEvent(f.msg) : self.announce(f.msg),
+        isTmuxMessage(f.msg) || f.msg.type === "output-disabled"
+          ? self.dispatchEvent(f.msg)
+          : self.announce(f.msg),
       result: (self, _ready, f) => self.onResult(f),
       pong: (_self, ready, f) => ready.heartbeat.onPong(f.id),
       draining: (self, ready, f) => self.onDraining(ready, f.deadlineMs),
@@ -813,7 +815,9 @@ export class WebSocketTmuxClient
     this.delivery.post(this.notifyDraining, deadlineMs);
   }
 
-  private dispatchEvent(msg: TmuxMessage): void {
+  private dispatchEvent(
+    msg: TmuxMessage | import("../../emitter.js").OutputDisabled,
+  ): void {
     // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
     //   byte-dispatch path. ChunkPayload strips wire discriminator fields before
     //   dispatch — sinks receive only {paneId, data}.

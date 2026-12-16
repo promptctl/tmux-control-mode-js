@@ -895,37 +895,40 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(late.events).toEqual([]);
   });
 
-  it("orders a pause after held output for each scope, before the resumed bytes", async () => {
-    const router = newRouter();
-    const { run, replies } = controlledRun();
-    const pane = trace(router, paneScope(5));
-    const server = trace(router);
-    const session = trace(router, sessionScope(1));
-    const window = trace(router, windowScope(2));
-    const disposed = trace(router, windowScope(2));
-    const lines: string[] = [];
-    attachLineSink(router, ({ line }) => lines.push(line), {
-      scope: sessionScope(1),
-    });
-    router.onTransportReady(run);
-    write(router, 5, "PRE");
-    router.handleNotification({ type: "pause", paneId: 5 });
-    disposed.stop();
-    expect(pane.events).toEqual(["5:PRE", "gap 5"]);
-    router.handleNotification({ type: "continue", paneId: 5 });
-    write(router, 5, "POST\n");
-    const sequence = ["5:PRE", "gap 5", "5:POST\n"];
-    expect(pane.events).toEqual(sequence);
-    expect(server.events).toEqual(sequence);
-    expect(session.events).toEqual([]);
-    expect(window.events).toEqual([]);
-    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
-    await settle();
-    expect(session.events).toEqual(sequence);
-    expect(window.events).toEqual(sequence);
-    expect(disposed.events).toEqual(["end"]);
-    expect(lines).toEqual(["POST"]);
-  });
+  it.each(["pause", "output-disabled"] as const)(
+    "orders %s after held output for each scope, before the resumed bytes",
+    async (type) => {
+      const router = newRouter();
+      const { run, replies } = controlledRun();
+      const pane = trace(router, paneScope(5));
+      const server = trace(router);
+      const session = trace(router, sessionScope(1));
+      const window = trace(router, windowScope(2));
+      const disposed = trace(router, windowScope(2));
+      const lines: string[] = [];
+      attachLineSink(router, ({ line }) => lines.push(line), {
+        scope: sessionScope(1),
+      });
+      router.onTransportReady(run);
+      write(router, 5, "PRE");
+      router.handleNotification({ type, paneId: 5 });
+      disposed.stop();
+      expect(pane.events).toEqual(["5:PRE", "gap 5"]);
+      router.handleNotification({ type: "continue", paneId: 5 });
+      write(router, 5, "POST\n");
+      const sequence = ["5:PRE", "gap 5", "5:POST\n"];
+      expect(pane.events).toEqual(sequence);
+      expect(server.events).toEqual(sequence);
+      expect(session.events).toEqual([]);
+      expect(window.events).toEqual([]);
+      replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      expect(session.events).toEqual(sequence);
+      expect(window.events).toEqual(sequence);
+      expect(disposed.events).toEqual(["end"]);
+      expect(lines).toEqual(["POST"]);
+    },
+  );
 
   it("discards a paused prefix even when disposed before continue", async () => {
     const router = newRouter();

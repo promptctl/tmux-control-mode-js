@@ -18,6 +18,7 @@ import { TmuxParser } from "./protocol/parser.js";
 import {
   commandLine,
   paneActionReplies,
+  outputDisabled,
   detachClient,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -136,6 +137,7 @@ export interface SubscriptionSurface {
 // transport's refusal to send at all, or the transport dying before tmux ever
 // replied.
 interface PendingEntry {
+  readonly disabled: ReturnType<typeof outputDisabled>;
   readonly flowReplies: ReturnType<typeof paneActionReplies>;
   // Which command line this client wrote it is: its sentinel names it.
   readonly lineNumber: number;
@@ -480,6 +482,7 @@ export class TmuxClient
       // Enqueue BEFORE send: a synchronous transport (the mock's trampoline)
       // may deliver %begin within send() and must find this entry in the FIFO.
       const entry: PendingEntry = {
+        disabled: outputDisabled(command),
         flowReplies: paneActionReplies(command),
         lineNumber: ++this.linesWritten,
         resolve,
@@ -830,7 +833,11 @@ export class TmuxClient
       line.responses.push(reply);
       // [LAW:single-enforcer] Normalize the inline notification before the
       // next wire message. Keep execute()'s original response intact.
-      const { flowReplies } = line.caller;
+      const { flowReplies, disabled } = line.caller;
+      if (disabled) {
+        this.router.handleNotification(disabled);
+        this.announce(disabled);
+      }
       if (flowReplies)
         for (const row of reply.output) {
           const event = flowReplies.get(row.replace(/\r+$/, ""));

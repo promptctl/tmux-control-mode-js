@@ -444,6 +444,20 @@ export function refreshClientSetFlags(flags: readonly string[]): string {
   return `refresh-client -f ${tmuxEscape(flags.join(","))}`;
 }
 
+// [LAW:single-enforcer] Only recognize the standalone forms emitted by
+// the helpers. Neither emits a tmux pause notice.
+export interface OutputDisabled {
+  readonly type: "output-disabled";
+  readonly paneId?: number;
+}
+export function outputDisabled(command: string): OutputDisabled | undefined {
+  const pane = /^refresh-client -A '%(\d+):off'$/.exec(command);
+  if (pane) return { type: "output-disabled", paneId: Number(pane[1]) };
+  const flags = /^refresh-client -f '([^']*)'$/.exec(command);
+  if (flags?.[1].split(",").includes("no-output"))
+    return { type: "output-disabled" };
+}
+
 export function refreshClientClearFlags(flags: readonly string[]): string {
   return refreshClientSetFlags(flags.map((f) => `!${f}`));
 }

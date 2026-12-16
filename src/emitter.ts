@@ -56,7 +56,9 @@ export type EmitterTmuxMessage = Exclude<TmuxMessage, PaneOutputMessage>;
  * it says what the event is about, and `TmuxEventMap`'s synthetic arm picks
  * it up automatically via mapped type.
  */
+export type OutputDisabled = import("./protocol/encoder.js").OutputDisabled;
 export type SyntheticEmitterMessage =
+  | OutputDisabled
   | ConnectionStateMessage
   | ReconnectedMessage
   | ProtocolErrorMessage
@@ -92,6 +94,7 @@ export type EmitterMessage = EmitterTmuxMessage | SyntheticEmitterMessage;
 const SYNTHETIC_EVENT_SUBJECTS = {
   "connection-state": "lifecycle",
   reconnected: "lifecycle",
+  "output-disabled": "reply-stream",
   "protocol-error": "reply-stream",
   "unsolicited-response": "reply-stream",
   "unguarded-line": "reply-stream",

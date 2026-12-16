@@ -595,10 +595,16 @@ export class SinkRegistry {
   }
 
   /** Pane and server readers always receive output immediately. */
-  directGap(paneId: number): void {
+  directGap(paneId: number | undefined): void {
     const by = this.lastSeq;
-    this.notifyGap(this.paneAttachments.get(paneId), paneId, by);
+    if (paneId === undefined)
+      for (const [id, bucket] of this.paneAttachments)
+        this.notifyGap(bucket, id, by);
+    else this.notifyGap(this.paneAttachments.get(paneId), paneId, by);
     this.notifyGap(this.serverAttachments, paneId, by);
+  }
+  scopedPaneIds() {
+    return this.lastScoped.keys();
   }
 
   /** Readers with an earlier prefix may end before a held gap replays. */

@@ -619,13 +619,27 @@ export class TopologyRouter {
    * [LAW:single-enforcer] All topology mutations go through here. Transport
    *   adapters do not touch the topology table or the epoch tracker directly.
    */
-  handleNotification(msg: TmuxMessage): void {
+  handleNotification(
+    msg: TmuxMessage | import("./emitter.js").OutputDisabled,
+  ): void {
     this.delivery.step(this.routeNotification, msg);
   }
 
-  private readonly routeNotification = (msg: TmuxMessage): void => {
+  private readonly routeNotification = (
+    msg: TmuxMessage | import("./emitter.js").OutputDisabled,
+  ): void => {
     switch (msg.type) {
       case "pause":
+      case "output-disabled":
+        if (msg.paneId === undefined) {
+          this.sinks.directGap(undefined);
+          const panes = new Set(this.sinks.scopedPaneIds());
+          if (this.connection.phase === "live")
+            for (const id of this.connection.hold.last.keys()) panes.add(id);
+          for (const id of panes) this.interruptScoped(id);
+          break;
+        }
+
         // [LAW:no-ambient-temporal-coupling] Waiting for continue would
         // flush an interrupted prefix if the reader detaches first.
         this.sinks.directGap(msg.paneId);

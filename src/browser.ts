@@ -143,6 +143,7 @@ export {
   sendKeys,
   sendKeyBytes,
   splitWindow,
+  PaneAction,
   setPaneAction,
   subscribeRaw,
   unsubscribe,

@@ -233,7 +233,7 @@ export class TmuxClientProxy
       } else if (msg.state.status === "closed") {
         this.router.onTransportClose();
       }
-    } else if (isTmuxMessage(msg)) {
+    } else if (isTmuxMessage(msg) || msg.type === "output-disabled") {
       // [LAW:single-enforcer] All topology mutations route through the router.
       // [LAW:types-are-the-program] Only true wire messages enter the topology
       //   path — `isTmuxMessage` keeps synthetic events (reconnected,

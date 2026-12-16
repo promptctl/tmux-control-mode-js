@@ -73,6 +73,24 @@ function createFakeTransport(): FakeTransport {
   };
 }
 
+it("orders explicit gaps at successful replies only", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, (e) => seen.push(e.line));
+  t.feed("%output %0 PRE\n");
+  const failed = setPaneAction(client, 0, PaneAction.Off);
+  t.feed(
+    replyTo(lastSent(t), ["refused"], "error") + "%output %0 FIX\\012lost\n",
+  );
+  await expect(failed).rejects.toThrow();
+  const off = setPaneAction(client, 0, PaneAction.Off);
+  t.feed(replyTo(lastSent(t)) + "%output %0 NEXT\\012\n");
+  await off;
+  stop();
+  expect(seen).toEqual(["PREFIX", "NEXT"]);
+});
 it("recognizes inline flow events only for the matching pane action", async () => {
   const t = createFakeTransport();
   const client = new TmuxClient(t);

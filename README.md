@@ -618,11 +618,12 @@ begin mid-line. Output printed during a pause is lost. For streaming
 UTF-8 without line splitting, attach one `createTextStreamSink(handler)`
 per `paneScope(id)`. It discards unfinished characters at the same breaks.
 
+A successful setPaneAction with PaneAction.Off interrupts that pane. Setting the no-output flag with setFlags interrupts every pane on that control client, including readers on a shared bridge. The break is delivered before subsequent bytes, even if a listener stops before output resumes. A rejected command leaves the stream intact.
+
 A custom byte sink can implement `gap(paneId?)` to reset its parser in
 write order, even when a pane listing delays delivery. With a pane ID,
 discard partial state for that pane alone. This happens on a tmux pause
-or when the pane prints outside the subscribed scope. An omitted ID means
-the whole connection was replaced. A permanent close or disposal calls
+or when the pane prints outside the subscribed scope. An omitted ID interrupts all panes, as on connection replacement or a client-wide output break. A permanent close or disposal calls
 `end()` once. The last line reader in a scope flushes only uninterrupted
 trailing text on disposal.
 

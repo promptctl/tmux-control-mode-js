@@ -410,6 +410,7 @@ function describeFailure(fact: ConnectionFact): string | null {
   switch (fact.type) {
     // The state transitions around a reconnect already told it.
     case "reconnected":
+    case "output-disabled":
       return null;
     case "protocol-error":
       return fact.kind === "terminator"
