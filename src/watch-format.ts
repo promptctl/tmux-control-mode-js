@@ -295,11 +295,16 @@ export function watchReports(
     reported = false;
     releaseOwned(previous?.name);
   }
+  // A borrowed adapter may throw before returning a promise. Report that
+  // after the caller can attach its error listener to the new watch.
+  async function subscribe({ name, request }: NamedRegistration) {
+    return successfulReply(
+      await client.subscribeRaw(name, request.what, format),
+    );
+  }
   async function install(next: NamedRegistration) {
     try {
-      successfulReply(
-        await client.subscribeRaw(next.name, next.request.what, format),
-      );
+      await subscribe(next);
     } catch (cause) {
       if (replacement === next) {
         replacement = undefined;
