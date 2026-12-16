@@ -4,6 +4,7 @@ import {
   currentLocation,
   uniquePanes,
   paneLocations,
+  inspectPane,
   readPaneText,
   readServer,
   connect,
@@ -186,7 +187,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(
         new TextDecoder().decode((await capturePane(client, paneId)).bytes),
       ).toContain("failed-launch");
+      expect(await inspectPane(client, paneId)).toEqual({
+        status: { state: "dead" },
+        exit: { kind: "status", status: 7 },
+      });
       await closeWindow(client, windowId);
+      await expect(inspectPane(client, paneId)).rejects.toThrow();
     });
 
     it("reads and watches the same text and keeps named fields separate", async () => {

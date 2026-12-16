@@ -39,3 +39,45 @@ export function readPaneProcess(
     ? { state: "empty" }
     : { state: "running", pid: running };
 }
+
+/**
+ * How a pane's process ended: its exit status, or the signal that ended it,
+ * by tmux's name for it (`kill`, `term`, …), a number where tmux has none.
+ */
+export type PaneExit =
+  | { readonly kind: "status"; readonly status: number }
+  | { readonly kind: "signal"; readonly signal: string };
+
+/** A pane's process, and how it ended, null while tmux has no status for it. */
+export interface ProcessReport {
+  readonly status: PaneProcessStatus;
+  readonly exit: PaneExit | null;
+}
+
+// tmux writes the status of a process that exited and the signal of one a
+// signal ended, once it has reaped it; before then, and for a pane whose
+// process runs, neither.
+function readExit(status: string, signal: string): PaneExit | null | undefined {
+  if (signal !== "") {
+    return status === "" ? { kind: "signal", signal } : undefined;
+  }
+  if (status === "") return null;
+  const code = parseUint(status);
+  return code === undefined ? undefined : { kind: "status", status: code };
+}
+
+// [LAW:one-source-of-truth] A retained exit has the same meaning on a model and a one-time read.
+export const PROCESS_FIELDS = [
+  "#{pane_dead}",
+  "#{pane_pid}",
+  "#{pane_dead_status}",
+  "#{pane_dead_signal}",
+] as const;
+export function readProcessReport(
+  fields: readonly string[],
+): ProcessReport | undefined {
+  if (fields.length !== PROCESS_FIELDS.length) return undefined;
+  const status = readPaneProcess(fields[0], fields[1]);
+  const exit = readExit(fields[2], fields[3]);
+  return status && exit !== undefined ? { status, exit } : undefined;
+}

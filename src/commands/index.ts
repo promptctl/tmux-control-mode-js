@@ -89,7 +89,35 @@ import {
   UnrecognizedTmuxVersionError,
 } from "../errors.js";
 
+import { paneIdOf } from "../protocol/targets.js";
+import { recordFields, recordFormat } from "../protocol/record.js";
+import { displayMessageFormat } from "../protocol/encoder.js";
+import {
+  PROCESS_FIELDS,
+  readProcessReport,
+  type ProcessReport,
+} from "../protocol/pane-process.js";
+export type { ProcessReport, PaneExit } from "../protocol/pane-process.js";
+
 export { PaneAction };
+
+/** Read the current process and any retained exit information in one reply. */
+export async function inspectPane(
+  client: Executor,
+  paneId: number,
+): Promise<ProcessReport> {
+  const target = paneIdOf(paneId);
+  const command = displayMessageFormat(
+    recordFormat(["#{pane_id}", ...PROCESS_FIELDS]),
+    target,
+  );
+  const { output } = successfulReply(await client.execute(command));
+  const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  const report =
+    row?.[0] === target ? readProcessReport(row.slice(1)) : undefined;
+  if (!report) throw new TmuxReplyFormatError(command, output);
+  return report;
+}
 export type { NewWindowPlacement, PaneProcess, SplitOptions };
 
 // [LAW:one-source-of-truth] The command string lives in encoder.ts, the line

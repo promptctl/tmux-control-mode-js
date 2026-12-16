@@ -106,6 +106,19 @@ process's output visible. Read its state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
 `closeWindow(client, error.created.windowId)` to remove that window.
+Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. Once a failed process has been retained, inspect its diagnostic before removing the window you own.
+
+~~~ts
+const report = await inspectPane(client, created.paneId);
+if (report.status.state === "dead") {
+  try {
+    console.log(report.exit, await readPaneText(client, created.paneId, { history: "all" }));
+  } finally {
+    await closeWindow(client, created.windowId);
+  }
+}
+~~~
+
 For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 
 While the pane has no process, tmux refuses an attach from a client that has
