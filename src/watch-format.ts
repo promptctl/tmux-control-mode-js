@@ -10,6 +10,7 @@ import {
   asError,
   successfulReply,
   isAlreadyUnsubscribed,
+  TransportSendError,
   TmuxReplyFormatError,
 } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
@@ -25,20 +26,24 @@ import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
+interface PendingRegistration {
+  readonly name: string;
+  readonly what: string;
+}
 type Registration =
   | {
       readonly status: "waiting";
       readonly state: Exclude<ConnectionState, { status: "ready" }>;
     }
   | { readonly status: "loading" }
-  | { readonly status: "ready" }
-  | { readonly status: "error"; readonly error: Error };
+  | { readonly status: "ready" };
 
 // [LAW:types-are-the-program] Only a report carries a value. The original
 // byte container is available to consumers with their own text encoding.
 export type FormatState =
   | { readonly status: "unavailable" }
   | Registration
+  | { readonly status: "error"; readonly error: Error }
   | {
       readonly status: "value";
       readonly value: string;
@@ -207,6 +212,8 @@ export function watchFormat(
         );
         return;
       }
+      if (state.status === "error")
+        return listener({ status: "error", error: asError(state.cause) });
       if (state.status !== "value") return listener(state);
       const row = recordFields(state.report.value);
       const value =
@@ -243,12 +250,16 @@ export function watchReports(
   what: string,
   format: string,
   listener: (
-    state: Registration | { readonly status: "value"; readonly report: Report },
+    state:
+      | Registration
+      | { readonly status: "error"; readonly cause: unknown }
+      | { readonly status: "value"; readonly report: Report },
   ) => void,
   changes: readonly (keyof TmuxEventMap)[] = [],
 ): ReportWatch {
   // A name identifies one registration, even before its acknowledgement.
   let active: string | undefined;
+  let replacement: PendingRegistration | undefined;
   let reported = false;
   let disposed = false;
   let queued = false;
@@ -256,21 +267,46 @@ export function watchReports(
     deliver([listener], state);
 
   const report = (event: Report) => {
+    if (replacement?.name === event.name) adopt(replacement);
     if (event.name !== active) return;
     reported = true;
     publish({ status: "value", report: event });
   };
   // A borrowed adapter can throw before returning a promise.
-  const subscribe = async (name: string) =>
-    successfulReply(await client.subscribeRaw(name, what, format));
+  const subscribe = async (name: string, target: string) =>
+    successfulReply(await client.subscribeRaw(name, target, format));
   async function register(name: string) {
     try {
-      await subscribe(name);
+      await subscribe(name, what);
     } catch (error) {
-      if (active === name) publish({ status: "error", error: asError(error) });
+      if (active === name) publish({ status: "error", cause: error });
       return;
     }
     if (active === name && !reported) publish({ status: "ready" });
+  }
+  // [LAW:no-ambient-temporal-coupling] The old scope can still answer while
+  // the new one is being installed. A receipt or first report commits it.
+  function adopt(next: PendingRegistration) {
+    const previous = active;
+    replacement = undefined;
+    active = next.name;
+    what = next.what;
+    reported = false;
+    releaseOwned(previous);
+  }
+  async function replace(next: PendingRegistration) {
+    try {
+      await subscribe(next.name, next.what);
+    } catch (cause) {
+      if (replacement !== next) return;
+      replacement = undefined;
+      releaseOwned(next.name);
+      publish({ status: "error", cause });
+      return;
+    }
+    if (replacement !== next) return;
+    adopt(next);
+    if (!reported) publish({ status: "ready" });
   }
   function start() {
     const name = "watch" + uniqueToken();
@@ -283,6 +319,7 @@ export function watchReports(
     if (state.status !== "ready") {
       queued = false;
       active = undefined;
+      replacement = undefined;
       publish({ status: "waiting", state });
     } else if (!active && !queued) {
       publish({ status: "loading" });
@@ -293,25 +330,31 @@ export function watchReports(
   // [LAW:no-silent-failure] Retired cleanup belongs to disposal. A late
   // refusal must not replace the next registration's current value.
   const pending = new Set<Promise<void>>();
-  const refused = new Map<string, Error>();
+  const refused = new Map<string, unknown>();
   async function release(name: string) {
     try {
-      await client.unsubscribe(name);
+      successfulReply(await client.unsubscribe(name));
     } catch (error) {
       if (!isAlreadyUnsubscribed(error)) {
-        refused.set(name, asError(error));
+        refused.set(name, error);
         return;
       }
     }
     refused.delete(name);
   }
-  function retire() {
-    const name = active;
-    active = undefined;
+  function releaseOwned(name: string | undefined) {
     if (name === undefined) return;
     const task = release(name);
     pending.add(task);
     void task.then(() => pending.delete(task));
+  }
+  function retire() {
+    const name = active;
+    const next = replacement;
+    active = undefined;
+    replacement = undefined;
+    releaseOwned(name);
+    releaseOwned(next?.name);
   }
 
   // [LAW:no-ambient-temporal-coupling] A change-only timer that last saw
@@ -336,8 +379,15 @@ export function watchReports(
   return {
     rearm(target) {
       if (disposed) return;
-      what = target;
-      invalidate();
+      if (active === undefined) {
+        what = target;
+        return;
+      }
+      const previous = replacement;
+      const next = { name: "watch" + uniqueToken(), what: target };
+      replacement = next;
+      releaseOwned(previous?.name);
+      if (replacement === next) void replace(next);
     },
     async dispose() {
       disposed = true;
@@ -348,10 +398,15 @@ export function watchReports(
       const last = active;
       retire();
       await Promise.all(pending);
-      // A refused retirement can leave the name owned on a live connection.
-      // Dispose is the final opportunity to release older registrations.
+      // A retirement that never reached tmux still holds its old name.
+      // Retry that send once at disposal and preserve other refusals.
       await Promise.all(
-        [...refused.keys()].filter((name) => name !== last).map(release),
+        [...refused]
+          .filter(
+            ([name, cause]) =>
+              name !== last && cause instanceof TransportSendError,
+          )
+          .map(([name]) => release(name)),
       );
       const remaining = refused.values().next();
       if (!remaining.done) throw remaining.value;

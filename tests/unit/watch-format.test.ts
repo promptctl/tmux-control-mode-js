@@ -15,6 +15,8 @@ import {
   type FormatState,
 } from "@promptctl/tmux-control-mode-js/browser";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
+import { TransportSendError as RefusedSend } from "../../src/errors.js";
+import { watchReports } from "../../src/watch-format.js";
 
 const title = { what: "%3", format: "#{pane_title}" };
 afterEach(() => {
@@ -193,6 +195,51 @@ it("rejects disposal when a live transport refuses removal", async () => {
   const refusal = new TransportSendError("not sent");
   client.setExecuteFailure(() => refusal);
   await expect(watch.dispose()).rejects.toBe(refusal);
+});
+
+it("releases an older registration at disposal if its retirement could not be sent", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const watch = watchReports(client, title.what, title.format, () => {});
+  const older = client.subscriptionNamed(title.what);
+  vi.spyOn(client, "unsubscribe").mockRejectedValueOnce(
+    new RefusedSend("not sent"),
+  );
+
+  watch.rearm("%*");
+  await vi.runAllTimersAsync();
+  expect(client.held().subscriptions).toContain(older);
+  const disposed = watch.dispose();
+  await vi.runAllTimersAsync();
+  await disposed;
+  expect(client.held().subscriptions).toEqual([]);
+});
+
+it("keeps a working pane report after a replacement scope is refused", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const refusal = { reason: "wildcard subscriptions refused" };
+  const rejected = vi.fn();
+  const observed = vi.fn();
+  const watch = watchReports(client, title.what, title.format, (state) => {
+    if (state.status === "error") rejected(state.cause);
+    if (state.status === "value") observed(state.report.value);
+  });
+  await vi.runAllTimersAsync();
+  const first = client.subscriptionNamed(title.what);
+  vi.spyOn(client, "subscribeRaw").mockRejectedValueOnce(refusal);
+  watch.rearm("%*");
+  await vi.runAllTimersAsync();
+
+  expect(rejected.mock.calls[0]?.[0]).toBe(refusal);
+  expect(client.held().subscriptions).toEqual([first]);
+  client.injectSubscriptionChanged(first, 3, "still live");
+  expect(observed).toHaveBeenCalledWith("still live");
+  const stopped = watch.dispose();
+  await vi.runAllTimersAsync();
+  await stopped;
 });
 
 it("keeps pane and window zero distinct across input and subscriptions", async () => {

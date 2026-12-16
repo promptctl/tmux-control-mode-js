@@ -216,6 +216,9 @@ export function watchServer(
             listener({ status: "error", error: asError(error) });
           }
           break;
+        case "error":
+          listener({ status: "error", error: asError(state.cause) });
+          break;
         default:
           listener(state);
       }

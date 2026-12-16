@@ -275,7 +275,7 @@ interface CaptureReply {
 // attachment can stand in for a fresh capture on return from alternate.
 // An outstanding format report can be consumed before a capture runs.
 type MainScreen =
-  | { readonly kind: "unknown" | "waiting" | "reported" }
+  | { readonly kind: "unknown" | "waiting" | "reported" | "watch-refused" }
   | { readonly kind: "drawn"; readonly picture: Picture };
 
 // ---------------------------------------------------------------------------
@@ -433,8 +433,8 @@ export class PaneStream implements ReseedTarget {
         if (notice.status === "value") this.handlePaneReport(notice.report);
         else if (notice.status === "error") {
           if (this.mainScreen.kind === "waiting")
-            this.mainScreen = { kind: "reported" };
-          this.reportError("subscribe", notice.error);
+            this.mainScreen = { kind: "watch-refused" };
+          this.reportError("subscribe", notice.cause);
         }
       },
     );
@@ -624,6 +624,12 @@ export class PaneStream implements ReseedTarget {
     if (this.seedCycle.phase === "presenting")
       this.seedCycle = { phase: "idle" };
     this.setState("detached");
+    if (this.currentState === "detached") {
+      const previous = this.mainScreen.kind;
+      this.mainScreen = { kind: "unknown" };
+      if (previous === "waiting" || previous === "reported")
+        this.paneReports.rearm(`%${this.paneId}`);
+    }
   }
 
   on<E extends EventName>(event: E, handler: Listener<E>): Unsubscribe {
@@ -996,6 +1002,7 @@ export class PaneStream implements ReseedTarget {
         : { kind: "drawn", picture: { size: picture.size, pid: picture.pid } };
       if (previous.kind === "waiting" || previous.kind === "reported")
         this.paneReports.rearm(`%${this.paneId}`);
+      if (previous.kind === "watch-refused") this.clearError("subscribe");
       return;
     }
     if (previous.kind === "waiting") return;
@@ -1072,9 +1079,14 @@ export class PaneStream implements ReseedTarget {
       );
       return;
     }
-    // The subscription just delivered a pane report, so the subscribe seam is
-    // demonstrably working — clear any outstanding subscribe failure.
-    this.clearError("subscribe");
+    const refused = this.mainScreen.kind === "watch-refused";
+    const finished =
+      (this.mainScreen.kind === "waiting" || refused) &&
+      (!report.alternateScreen || report.dead);
+    if (finished) this.mainScreen = { kind: "reported" };
+    // A report from the narrower scope can still describe geometry after
+    // a recovery registration is refused. Clear that failure on a return.
+    if (!refused || finished) this.clearError("subscribe");
     // A report is not a size to draw at: tmux sends it up to a second late.
     // It says only whether the newest picture is at the pane's size and of
     // its process. A size that differs means the pane moved past the picture
@@ -1084,10 +1096,6 @@ export class PaneStream implements ReseedTarget {
     // too, since neither prints anything that would. A stream with no
     // picture of known size takes it again too. tmux sends a report only
     // when its value changes, so a late one costs one capture at most.
-    const finished =
-      this.mainScreen.kind === "waiting" &&
-      (!report.alternateScreen || report.dead);
-    if (finished) this.mainScreen = { kind: "reported" };
     if (finished || !showsPane(this.captured, report)) this.retake();
   }
 

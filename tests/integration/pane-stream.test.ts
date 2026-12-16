@@ -238,20 +238,18 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     it("attach() seeds with capture-pane output, leaving the cursor where tmux has it", async () => {
       session = uniqueName("seed");
-      client = await createSession(socket, session);
+      client = await attachSession(socket, session, {
+        newSessionFlags: [
+          "-x",
+          "80",
+          "-y",
+          "24",
+          "sh",
+          "-c",
+          "printf HELLO_SEED_MARKER; read hold",
+        ],
+      });
       const paneId = await getPrimaryPaneId(client);
-
-      // Put a known marker on the pane so the seed is non-empty. printf
-      // assembles it, so only the command's output, not the typed command
-      // line, carries the whole marker. `read` then holds the shell with the
-      // cursor after the marker: no prompt follows it, so the capture and the
-      // cursor read below see one screen.
-      await sendKeys(
-        client,
-        `%${paneId}`,
-        "printf 'HELLO_%s' SEED_MARKER; read",
-      );
-      await client.execute(`send-keys -t %${paneId} Enter`);
       await waitForPaneText(client, paneId, "HELLO_SEED_MARKER");
 
       const sink = new CollectorSink();
