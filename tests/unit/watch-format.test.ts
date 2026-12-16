@@ -250,6 +250,26 @@ it("retains both cleanup causes when two owned registrations cannot be removed",
   await disposed;
 });
 
+it("waits for a retirement that synchronously reenters disposal", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const watch = watchReports(client, title.what, title.format, () => {});
+  const retirement = deferred<Awaited<ReturnType<typeof client.unsubscribe>>>();
+  const disposed = vi.fn();
+  vi.spyOn(client, "unsubscribe").mockImplementationOnce(() => {
+    void watch.dispose().then(disposed, disposed);
+    return retirement.promise;
+  });
+  watch.rearm("%*");
+  await vi.runAllTimersAsync();
+  expect(disposed).not.toHaveBeenCalled();
+  const refusal = new Error("retired registration could not be removed");
+  retirement.reject(refusal);
+  await vi.runAllTimersAsync();
+  expect(disposed).toHaveBeenCalledExactlyOnceWith(refusal);
+});
+
 it("ignores a late refusal from the fallback while the requested watch registers", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();

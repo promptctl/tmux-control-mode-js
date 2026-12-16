@@ -360,8 +360,14 @@ export function watchReports(
   }
   function releaseOwned(name: string | undefined) {
     if (name === undefined) return;
-    const task = release(name);
+    // Unsubscribe can call back into dispose before returning its receipt.
+    // Track the retirement before issuing that command.
+    let complete!: (result: Promise<void>) => void;
+    const task = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
     pending.add(task);
+    complete(release(name));
     void task.then(() => pending.delete(task));
   }
   function retire() {
