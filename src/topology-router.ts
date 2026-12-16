@@ -1,3 +1,4 @@
+import type { OutputDisabled } from "./emitter.js";
 // src/topology-router.ts
 // TopologyRouter — the shared substrate component for pane-output routing.
 //
@@ -619,14 +620,12 @@ export class TopologyRouter {
    * [LAW:single-enforcer] All topology mutations go through here. Transport
    *   adapters do not touch the topology table or the epoch tracker directly.
    */
-  handleNotification(
-    msg: TmuxMessage | import("./emitter.js").OutputDisabled,
-  ): void {
+  handleNotification(msg: TmuxMessage | OutputDisabled): void {
     this.delivery.step(this.routeNotification, msg);
   }
 
   private readonly routeNotification = (
-    msg: TmuxMessage | import("./emitter.js").OutputDisabled,
+    msg: TmuxMessage | OutputDisabled,
   ): void => {
     switch (msg.type) {
       case "pause":

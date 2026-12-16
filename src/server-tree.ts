@@ -8,7 +8,12 @@ import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 import { deliver } from "./deliver.js";
 import { dimension } from "./pane-screen.js";
-import { watchReports, type FormatState, type Watch } from "./watch-format.js";
+import {
+  membershipChanges,
+  watchReports,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
 
 export interface PaneInfo {
   readonly id: number;
@@ -103,12 +108,17 @@ const details = {
   ],
 };
 // The outer session belongs to this client. Inside S, session_id is the loop's.
-const format = recordFormat([numericId("session_id")]) + listingFormat(details);
+// [LAW:no-silent-failure] A cut between two complete rows would otherwise
+// be a valid smaller tree. The final field belongs to the outer format.
+const format =
+  recordFormat([numericId("session_id")]) +
+  listingFormat(details) +
+  recordFormat(["end"]);
 const command = displayMessageFormat(format);
 
 function tree(value: string): ServerSnapshot | undefined {
   const fields = recordFields(value);
-  if (!fields?.length) return undefined;
+  if (fields?.pop() !== "end") return undefined;
   const sessionId = parseUint(fields[0]);
   const rows = listingRows(fields.slice(1), details);
   if (sessionId === undefined || !rows?.some((s) => s.id === sessionId))
@@ -159,17 +169,11 @@ function tree(value: string): ServerSnapshot | undefined {
 }
 
 const changes = [
-  "session-changed",
-  "sessions-changed",
+  ...membershipChanges,
   "session-renamed",
   "session-window-changed",
-  "window-add",
-  "window-close",
   "window-renamed",
   "window-pane-changed",
-  "layout-change",
-  "unlinked-window-add",
-  "unlinked-window-close",
   "unlinked-window-renamed",
 ] as const;
 

@@ -1,3 +1,4 @@
+import type { OutputDisabled } from "../../emitter.js";
 import { paneTarget } from "../../protocol/targets.js";
 import { wireSplit } from "../rpc.js";
 // src/connectors/websocket/client.ts
@@ -815,9 +816,7 @@ export class WebSocketTmuxClient
     this.delivery.post(this.notifyDraining, deadlineMs);
   }
 
-  private dispatchEvent(
-    msg: TmuxMessage | import("../../emitter.js").OutputDisabled,
-  ): void {
+  private dispatchEvent(msg: TmuxMessage | OutputDisabled): void {
     // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
     //   byte-dispatch path. ChunkPayload strips wire discriminator fields before
     //   dispatch — sinks receive only {paneId, data}.

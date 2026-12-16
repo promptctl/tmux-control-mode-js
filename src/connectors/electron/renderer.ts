@@ -235,10 +235,7 @@ export class TmuxClientProxy
       }
     } else if (isTmuxMessage(msg) || msg.type === "output-disabled") {
       // [LAW:single-enforcer] All topology mutations route through the router.
-      // [LAW:types-are-the-program] Only true wire messages enter the topology
-      //   path — `isTmuxMessage` keeps synthetic events (reconnected,
-      //   protocol-error, unsolicited-response) out by construction, so no cast is
-      //   needed and none can smuggle a non-TmuxMessage into handleNotification.
+      // The host also reports successful output suppression in wire order.
       this.router.handleNotification(msg);
     }
     this.announce(msg);

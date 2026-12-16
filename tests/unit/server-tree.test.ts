@@ -23,7 +23,8 @@ function listing(name: string, moved = false) {
     pane(1) +
     row("W", 9, 5, 1, "target", 1) +
     pane(2) +
-    (moved ? row("P", 3, 0, 1, 40, 24, "moved") : "")
+    (moved ? row("P", 3, 0, 1, 40, 24, "moved") : "") +
+    row("end")
   );
 }
 function ok(value: string): CommandResponse {
@@ -62,6 +63,9 @@ it("reads the same linked tree without holding resources or accepting a partial 
   const bad = readServer(client);
   client.seeds.shift()!(ok(listing("A").slice(0, -1)));
   await expect(bad).rejects.toThrow();
+  const truncated = readServer(client);
+  client.seeds.shift()!(ok(listing("A", true).split("P\t3\t")[0]));
+  await expect(truncated).rejects.toThrow();
   const refused = readServer(client);
   client.seeds.shift()!({ ...ok(listing("A")), success: false });
   await expect(refused).rejects.toThrow();

@@ -1661,7 +1661,7 @@ describe("public watchPane", () => {
     const onError = vi.fn();
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
-        ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\t"
+        ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
         : cmd.startsWith("display-message")
           ? seedStateLine()
           : "picture",

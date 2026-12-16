@@ -29,6 +29,8 @@ import type {
   ReconnectedMessage,
   TopologyErrorMessage,
 } from "./connection-state.js";
+import type { OutputDisabled } from "./protocol/encoder.js";
+export type { OutputDisabled };
 import type { CrossSessionLayoutMessage } from "./cross-session-layout.js";
 
 /**
@@ -56,7 +58,6 @@ export type EmitterTmuxMessage = Exclude<TmuxMessage, PaneOutputMessage>;
  * it says what the event is about, and `TmuxEventMap`'s synthetic arm picks
  * it up automatically via mapped type.
  */
-export type OutputDisabled = import("./protocol/encoder.js").OutputDisabled;
 export type SyntheticEmitterMessage =
   | OutputDisabled
   | ConnectionStateMessage

@@ -141,7 +141,7 @@ export async function readFormat(
   ).value;
 }
 
-const membershipChanges = [
+export const membershipChanges = [
   "session-changed",
   "sessions-changed",
   "window-add",

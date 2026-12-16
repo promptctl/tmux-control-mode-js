@@ -106,7 +106,7 @@ process's output visible. Read its state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
 `closeWindow(client, error.created.windowId)` to remove that window.
-Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. Once a failed process has been retained, inspect its diagnostic before removing the window you own.
+Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. When inspecting a retained failure, include history because tmux's exit banner can push the diagnostic off the visible screen. Remove the window only if you own it.
 
 ~~~ts
 const report = await inspectPane(client, created.paneId);
@@ -429,8 +429,7 @@ Pass the optional onAvailability callback to watchPane or mountPaneTerminal for 
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The
 stream captures again on resize, resume after lost output and reconnect.
-A failed capture reports an error and forwards buffered bytes without
-replacing the screen. Treat byte arrays as borrowed. The caller owns the
+A failed capture reports an error. The standard stream forwards buffered bytes without replacing the screen. During session-aware recovery the viewer withholds uncertain bytes and retries the picture on the next write. Treat byte arrays as borrowed. The caller owns the
 renderer and connection. Disposing stops delivery immediately. Remote
 cleanup failures reach `onError(cause, phase)`. The `renderer` phase means a sink
 callback threw and the watch stopped. Callbacks run synchronously. A renderer

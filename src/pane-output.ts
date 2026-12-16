@@ -230,20 +230,29 @@ export class PaneTopologyManager {
   // [LAW:one-source-of-truth] Group a listing before publishing placements.
   // Old links must not survive a refresh of the same window.
   private place(entries: readonly PaneListEntry[]) {
-    const groups = new Map<number, Set<number>>();
-    for (const { windowId, sessionId } of entries) {
-      const ids = groups.get(windowId) ?? new Set<number>();
-      ids.add(sessionId);
-      groups.set(windowId, ids);
+    const windows = new Map<
+      number,
+      { sessions: Set<number>; panes: Map<number, boolean> }
+    >();
+    for (const { windowId, sessionId, paneId, floating } of entries) {
+      let group = windows.get(windowId);
+      if (!group) {
+        group = { sessions: new Set(), panes: new Map() };
+        windows.set(windowId, group);
+      }
+      group.sessions.add(sessionId);
+      group.panes.set(paneId, floating);
     }
-    for (const { paneId, windowId, sessionId, floating } of entries) {
-      const ids = groups.get(windowId)!;
-      this.table.set(
-        paneId,
-        ids.size === 1
-          ? { sessionId, windowId, floating }
-          : { sessionId, windowId, floating, sessionIds: [...ids] },
-      );
+    for (const [windowId, { sessions, panes }] of windows) {
+      const sessionIds = [...sessions];
+      const sessionId = sessionIds[0];
+      for (const [paneId, floating] of panes)
+        this.table.set(
+          paneId,
+          sessionIds.length === 1
+            ? { sessionId, windowId, floating }
+            : { sessionId, sessionIds, windowId, floating },
+        );
     }
   }
 
@@ -539,17 +548,12 @@ export class SinkRegistry {
     const paneSnap = everyScope
       ? snapshotBucket(this.paneAttachments.get(msg.paneId))
       : undefined;
-    const scoped: Bucket[] = [];
-    if (meta) {
-      const window = this.windowAttachments.get(meta.windowId);
-      if (window) scoped.push(window);
-      if (this.sessionAttachments.size)
-        for (const id of meta.sessionIds ?? [meta.sessionId]) {
-          const session = this.sessionAttachments.get(id);
-          if (session) scoped.push(session);
-        }
-    }
-    const snapshots = scoped.map(snapshotBucket);
+    // Keep the direct pane/server path allocation-free.
+    const scoped =
+      meta && this.hasTopologyDependentSinks()
+        ? this.scopedBuckets(meta)
+        : undefined;
+    const snapshots = scoped?.map(snapshotBucket);
     const serverSnap = everyScope
       ? snapshotBucket(this.serverAttachments)
       : undefined;
@@ -558,12 +562,22 @@ export class SinkRegistry {
       admission.kind === "live"
         ? Number.POSITIVE_INFINITY
         : admission.attachedBy;
-    if (meta !== undefined && this.hasTopologyDependentSinks()) {
-      this.trackReaders(msg.paneId, scoped, by);
-    }
+    if (scoped) this.trackReaders(msg.paneId, scoped, by);
     writeSnapshot(paneSnap, msg, by);
-    for (const snap of snapshots) writeSnapshot(snap, msg, by);
+    if (snapshots) for (const snap of snapshots) writeSnapshot(snap, msg, by);
     writeSnapshot(serverSnap, msg, by);
+  }
+
+  private scopedBuckets(meta: PaneMeta): Bucket[] {
+    const buckets: Bucket[] = [];
+    const window = this.windowAttachments.get(meta.windowId);
+    if (window) buckets.push(window);
+    if (this.sessionAttachments.size)
+      for (const id of meta.sessionIds ?? [meta.sessionId]) {
+        const session = this.sessionAttachments.get(id);
+        if (session) buckets.push(session);
+      }
+    return buckets;
   }
 
   private trackReaders(

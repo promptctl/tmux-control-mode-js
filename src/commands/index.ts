@@ -27,6 +27,7 @@ import type {
   SplitOptions,
 } from "../protocol/encoder.js";
 import {
+  displayMessageFormat,
   type PaneLocation,
   type CellSize,
   type SplitPaneOptions,
@@ -93,7 +94,6 @@ import {
 
 import { paneIdOf } from "../protocol/targets.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
-import { displayMessageFormat } from "../protocol/encoder.js";
 import {
   PROCESS_FIELDS,
   readProcessReport,
