@@ -321,6 +321,15 @@ export function watchReports(
       publish({ status: "ready" });
   }
   function start() {
+    // [LAW:no-ambient-temporal-coupling] A loading listener can reconnect
+    // synchronously. Only start if that callback left the watch unowned.
+    if (
+      disposal ||
+      active ||
+      queued ||
+      client.connectionState.status !== "ready"
+    )
+      return;
     const next = { name: "watch" + uniqueToken(), request: requested };
     active = next;
     reported = false;
@@ -335,7 +344,7 @@ export function watchReports(
       publish({ status: "waiting", state });
     } else if (!active && !queued) {
       publish({ status: "loading" });
-      if (!disposal && client.connectionState.status === "ready") start();
+      start();
     }
   }
 

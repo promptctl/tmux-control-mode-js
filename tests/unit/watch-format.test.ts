@@ -70,6 +70,25 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   expect(client.held().listeners).toEqual([]);
 });
 
+it("owns one registration when the loading listener reconnects synchronously", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  let reconnect = true;
+  const watch = watchFormat(client, title, (state) => {
+    if (state.status !== "loading" || !reconnect) return;
+    reconnect = false;
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+  });
+  client.setConnectionState({ status: "ready" });
+  await vi.runAllTimersAsync();
+  expect(client.held().subscriptions).toHaveLength(1);
+  const stopped = watch.dispose();
+  await vi.runAllTimersAsync();
+  await stopped;
+  expect(client.held().subscriptions).toEqual([]);
+});
+
 it("distinguishes a missing pane from an empty value after it returns", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
