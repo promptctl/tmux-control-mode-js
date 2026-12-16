@@ -19,11 +19,19 @@
 //   output, the lastSeed cache) stays in PaneStream at the boundary.
 
 import { latin1ToBytes } from "../../protocol/byte-codec.js";
+import { displayMessageFormat, tmuxEscape } from "../../protocol/encoder.js";
 import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
+import { paneIdOf } from "../../protocol/targets.js";
 import { parseUint } from "../../protocol/uint.js";
-import { dimension, screenLines, type Grid } from "../../pane-screen.js";
+import {
+  capturePaneRowsCommand,
+  dimension,
+  screenCommand,
+  screenLines,
+  type Grid,
+} from "../../pane-screen.js";
 export { parseGrid } from "../../pane-screen.js";
 
 /**
@@ -36,6 +44,8 @@ export interface Seed {
   readonly size: Grid;
   /** The pane's process when captured (see {@link SeedState}). */
   readonly pid: number | null;
+  readonly alternateScreen: boolean;
+  readonly dead: boolean;
 }
 
 /**
@@ -65,6 +75,7 @@ export interface SeedState {
   /** Scrollback line count (`history_size`). */
   readonly historySize: number;
   readonly alternateScreen: boolean;
+  readonly dead: boolean;
   readonly cursorVisible: boolean;
   readonly insertMode: boolean;
   readonly applicationCursorKeys: boolean;
@@ -96,7 +107,8 @@ export function buildSeed(
 
   const lines = screenLines(
     captureOutput,
-    Math.min(historyLines, historySize) + size.rows,
+    size.rows +
+      (state.alternateScreen ? 0 : Math.min(historyLines, historySize)),
   );
   const cursor = cursorRow(state, lines);
 
@@ -128,7 +140,24 @@ export function buildSeed(
       modes(state),
   );
 
-  return { captured, size, pid: state.pid };
+  return {
+    captured,
+    size,
+    pid: state.pid,
+    alternateScreen: state.alternateScreen,
+    dead: state.dead,
+  };
+}
+
+// [LAW:no-ambient-temporal-coupling] tmux selects and captures the active
+// grid in the same queue turn as the state read. The alternate grid has no
+// history of its own. Asking it for history would prepend main-screen rows.
+export function seedCaptureCommand(paneId: number, history: number): string {
+  if (history === 0) return screenCommand(paneId, 0, "ansi", SEED_STATE_FORMAT);
+  const target = paneIdOf(paneId);
+  const alternate = tmuxEscape(capturePaneRowsCommand(target, 0, "ansi"));
+  const main = tmuxEscape(capturePaneRowsCommand(target, history, "ansi"));
+  return `if-shell -F -t ${target} '#{alternate_on}' ${alternate} ${main} ; ${displayMessageFormat(SEED_STATE_FORMAT, target)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +263,8 @@ function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
 // autowrap — all of which affect how screen content lays out.
 //   On a reseed, ?1049l exits a stale alt screen before drawing main-screen
 //   content; ?1049h enters alt screen before drawing alt-screen content.
+//   xterm saves its cursor per buffer, so a repeated enter preserves the
+//   main buffer's saved cursor and rendition when alternate is already active.
 // [LAW:one-source-of-truth] tmux holds the pane's history; a seed replaces
 //   the buffer it draws into with tmux's copy. On the main screen that is
 //   the scrollback and the screen, so however often a pane is recaptured,
@@ -300,6 +331,7 @@ const STATE_FIELDS = {
   scroll_region_lower: "count",
   pane_width: "dimension",
   pane_pid: "pid",
+  pane_dead: "flag",
 } as const satisfies Record<string, keyof typeof READ>;
 
 export type SeedStateField = keyof typeof STATE_FIELDS;
@@ -381,6 +413,7 @@ export function parseSeedState(line: string): SeedState | null {
     pid: f.pane_pid,
     historySize: f.history_size,
     alternateScreen: f.alternate_on,
+    dead: f.pane_dead,
     cursorVisible: f.cursor_flag,
     insertMode: f.insert_flag,
     applicationCursorKeys: f.keypad_cursor_flag,

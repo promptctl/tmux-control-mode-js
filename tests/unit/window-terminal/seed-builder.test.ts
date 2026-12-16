@@ -30,7 +30,8 @@ const text = (bytes: Uint8Array): string =>
 
 // A state reply as tmux writes it, from its fields separated by `;` here for
 // reading.
-const reply = (fields: string): string => recordFormat(fields.split(";"));
+const reply = (fields: string): string =>
+  recordFormat(`${fields};0`.split(";"));
 
 const parsed = (line: string): SeedState => {
   const state = parseSeedState(line);
@@ -51,6 +52,7 @@ describe("parseSeedState", () => {
       pid: 4242,
       historySize: 100,
       alternateScreen: true,
+      dead: false,
       cursorVisible: false,
       insertMode: true,
       applicationCursorKeys: true,

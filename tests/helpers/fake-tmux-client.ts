@@ -220,7 +220,7 @@ export class FakeTmuxClient {
    */
   execute(command: string): Promise<CommandResponse> {
     this.commandLog.push(command);
-    if (command.startsWith("capture-pane")) {
+    if (command.includes("capture-pane")) {
       this.captureLog.push(command);
     }
     const failure = this.executeFailure(command);

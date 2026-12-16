@@ -6,6 +6,13 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `./window-terminal` and `./pane-stream`: an alternate-screen refresh draws
+  only the program's viewport. A view opened during the program restores the
+  main screen, cursor and bounded scrollback when tmux reports the return.
+  Views that already have a usable main buffer can restore it in place.
+
 ### Added
 
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close

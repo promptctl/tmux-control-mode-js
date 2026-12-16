@@ -6,10 +6,12 @@
 // behavioural contract directly.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Terminal } from "@xterm/headless";
 import { layoutString } from "../../helpers/layout.js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { drawnSeed } from "../../helpers/drawn-terminal.js";
+import { draw, drawnSeed } from "../../helpers/drawn-terminal.js";
+import { deferred } from "../../helpers/deferred.js";
 import {
   paneReport,
   SEED_PANE_PID,
@@ -87,6 +89,12 @@ class RecordingSink implements TerminalSink {
 
 const PANE_ID = 7;
 
+function readyTmuxClient(): FakeTmuxClient {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  return client;
+}
+
 function makeStream(
   opts: {
     client?: FakeTmuxClient;
@@ -98,7 +106,7 @@ function makeStream(
   client: FakeTmuxClient;
   stream: PaneStream;
 } {
-  const client = opts.client ?? new FakeTmuxClient();
+  const client = opts.client ?? readyTmuxClient();
   client.setExecuteResponse((cmd) => {
     if (cmd.startsWith("display-message")) return opts.state ?? seedStateLine();
     return opts.capture ?? "";
@@ -115,7 +123,7 @@ function makeStream(
 // before the capture ran.)
 function printAfterNextBegin(client: FakeTmuxClient, data: Uint8Array): void {
   const once = (ev: { commandNumber: number }): void => {
-    if (!client.commandNumbered(ev.commandNumber).startsWith("capture-pane"))
+    if (!client.commandNumbered(ev.commandNumber).includes("capture-pane"))
       return;
     client.off("begin", once);
     client.injectOutput(PANE_ID, data);
@@ -302,7 +310,7 @@ describe("PaneStream — state machine", () => {
     // what the sink shows with a blank one.
     const { client, stream } = makeStream();
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane") ? tmuxError("capture failed") : null,
+      cmd.includes("capture-pane") ? tmuxError("capture failed") : null,
     );
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -331,7 +339,7 @@ describe("PaneStream — state machine", () => {
     expect(cause).toBeInstanceOf(TmuxReplyFormatError);
     expect(cause).toMatchObject({ output: [truncated] });
     expect((cause as TmuxReplyFormatError).command).toMatch(
-      /^capture-pane .* ; display-message -p -t '%7' /,
+      /capture-pane .* ; display-message -p -t '%7' /,
     );
 
     client.setExecuteResponse((cmd) =>
@@ -463,56 +471,263 @@ describe("PaneStream — state machine", () => {
     expect(text.startsWith("\x1b[?1049l")).toBe(true);
   });
 
-  it("seed preamble opens with ?1049h for alt-screen pane (alternate_on=1)", async () => {
-    const { stream } = makeStream({
-      capture: "alt-row-0\nalt-row-1",
-      state: seedStateLine({ pane_height: 3, alternate_on: 1 }),
+  it("restores main from the first normal report, and watches another alternate capture", async () => {
+    const client = readyTmuxClient();
+    const target = `%${PANE_ID}`;
+    let alternate = true;
+    client.setExecuteResponse((cmd) => {
+      if (cmd.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          alternate_on: alternate ? 1 : 0,
+        });
+      if (cmd.includes("capture-pane"))
+        return alternate ? "ALT\n" : "RESTORED\n";
+      return "";
     });
+    const stream = new PaneStream({ client, paneId: PANE_ID });
     const sink = new RecordingSink();
-    stream.attach(sink);
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    const text = sink.seedTexts[0] ?? "";
-    expect(text.startsWith("\x1b[?1049h")).toBe(true);
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("ALT");
+      const first = client.subscriptionNamed("%*");
+
+      // The first sample was Normal, while a pending capture finds the pane
+      // back in Alternate. That picture needs a new first sample of its own.
+      const inFlight = stream.reseed();
+      client.injectSubscriptionChanged(first, PANE_ID, paneReport(80, 2));
+      await inFlight;
+      await flushTicks();
+      const next = client.subscriptionNamed("%*");
+      expect(next).not.toBe(first);
+      expect(client.held().subscriptions).not.toContain(first);
+      alternate = false;
+      client.injectSubscriptionChanged(next, PANE_ID, paneReport(80, 2));
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("RESTORED");
+      expect(stream.lastError).toBeNull();
+      expect(client.held().subscriptions).toEqual([
+        client.subscriptionNamed(target),
+      ]);
+
+      // Closing an alternate view retires its observation before any sample.
+      alternate = true;
+      await stream.reseed();
+      // An output gap invalidates the existing normal buffer for this view.
+      client.injectGap(PANE_ID);
+      client.injectOutput(PANE_ID, new Uint8Array([0]));
+      await flushTicks();
+      expect(client.held().subscriptions).toEqual([
+        client.subscriptionNamed("%*"),
+      ]);
+    } finally {
+      stream.dispose();
+    }
+    expect(client.held().subscriptions).toEqual([]);
   });
 
-  it("reseed from alt screen to main screen: preamble switches screen buffer", async () => {
-    // The critical reseed-from-alt regression: the XtermSink terminal was
-    // left in alt screen after an alt-screen seed; a subsequent reconnect
-    // reseed for a main-screen pane must emit ?1049l + CUP so the seed
-    // content lands on the main screen at row 0, not mid-alt-screen.
-    const client = new FakeTmuxClient();
-    client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message")
-        ? seedStateLine({ pane_height: 3, alternate_on: 1 })
-        : "alt-content",
-    );
+  it("keeps the live main cursor and foreground across a same-size alternate seed", async () => {
+    const client = readyTmuxClient();
+    let alternate = false;
+    client.setExecuteResponse((command) => {
+      if (command.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          alternate_on: Number(alternate),
+        });
+      return command.includes("capture-pane")
+        ? alternate
+          ? "ALT\n"
+          : "BASE\n"
+        : "";
+    });
+    const term = new Terminal({ allowProposedApi: true });
     const stream = new PaneStream({ client, paneId: PANE_ID });
+    const bytes = new TextEncoder();
+    try {
+      stream.attach({
+        resize: (cols, rows) => term.resize(cols, rows),
+        seed: (captured, trailing) => {
+          term.write(captured);
+          for (const chunk of trailing) term.write(chunk);
+        },
+        write: (chunk) => term.write(chunk),
+      });
+      await flushTicks();
+      client.injectOutput(
+        PANE_ID,
+        bytes.encode("\x1b[1;5H\x1b[31m\x1b[?1049h"),
+      );
+      alternate = true;
+      await stream.reseed();
+      await draw(term, "");
+      expect(term.buffer.active.type).toBe("alternate");
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049lZ"));
+      await draw(term, "");
+      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe(
+        "BASEZ",
+      );
+      expect(term.buffer.active.getLine(0)?.getCell(4)?.getFgColor()).toBe(1);
+      expect(client.held().subscriptions).toEqual([
+        client.subscriptionNamed(`%${PANE_ID}`),
+      ]);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
 
-    const sink1 = new RecordingSink();
-    stream.attach(sink1);
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    // First seed established alt screen.
-    expect(sink1.seedTexts[0]?.startsWith("\x1b[?1049h")).toBe(true);
-    stream.detach();
+  it("retakes the main screen after pre-capture output delivered by a seeding listener", async () => {
+    const client = readyTmuxClient();
+    let alternate = false;
+    let main = "OLD";
+    client.setExecuteResponse((cmd) => {
+      if (cmd.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          alternate_on: Number(alternate),
+        });
+      return cmd.includes("capture-pane")
+        ? `${alternate ? "ALT" : main}\n`
+        : "";
+    });
+    const stream = new PaneStream({ client, paneId: PANE_ID });
+    const sink = new RecordingSink();
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("OLD");
+      const stop = stream.on("state-changed", (state) => {
+        if (state !== "seeding") return;
+        main = "EDITED";
+        alternate = true;
+        client.injectOutput(
+          PANE_ID,
+          new TextEncoder().encode("EDITED\x1b[?1049h"),
+        );
+      });
+      await stream.reseed();
+      stop();
+      expect(sink.seedTexts.at(-1)).toContain("ALT");
+      alternate = false;
+      client.injectSubscriptionChanged(
+        client.subscriptionNamed("%*"),
+        PANE_ID,
+        paneReport(80, 2),
+      );
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("EDITED");
+      expect(sink.writes).toEqual([]);
+    } finally {
+      stream.dispose();
+    }
+  });
 
-    // Reconnect: pane is now on main screen.
-    client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message")
-        ? seedStateLine({ pane_height: 3 })
-        : "main-content",
-    );
-    client.setConnectionState({ status: "reconnecting", attempt: 1 });
-    client.setConnectionState({ status: "ready" });
+  it("recovers a retained main screen after a reconnect interrupts widening the watch", async () => {
+    const client = readyTmuxClient();
+    let alternate = true;
+    client.setExecuteResponse((cmd) => {
+      if (cmd.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          alternate_on: Number(alternate),
+          pane_dead: Number(!alternate),
+        });
+      return cmd.includes("capture-pane")
+        ? alternate
+          ? "ALT\n"
+          : "RETAINED\n"
+        : "";
+    });
+    const stream = new PaneStream({ client, paneId: PANE_ID });
+    const pending = deferred<Awaited<ReturnType<typeof client.subscribeRaw>>>();
+    const subscribe = vi
+      .spyOn(client, "subscribeRaw")
+      .mockReturnValueOnce(pending.promise);
+    const sink = new RecordingSink();
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("ALT");
+      expect(subscribe.mock.calls[0]?.[1]).toBe("%*");
 
-    const sink2 = new RecordingSink();
-    stream.attach(sink2);
-    expect(stream.state).toBe("seeding");
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    // Reseed must exit alt screen before drawing main content.
-    expect(sink2.seedTexts[0]?.startsWith("\x1b[?1049l")).toBe(true);
+      client.setConnectionState({ status: "reconnecting", attempt: 1 });
+      client.setConnectionState({ status: "ready" });
+      pending.reject(new TransportClosedError("first connection closed"));
+      await flushTicks();
+      expect(subscribe.mock.calls.map(([, target]) => target)).toEqual([
+        "%*",
+        "%*",
+      ]);
+      alternate = false;
+      const recovery = client.subscriptionNamed("%*");
+      client.injectSubscriptionChanged(
+        recovery,
+        PANE_ID,
+        paneReport(80, 2, SEED_PANE_PID, { dead: true }),
+      );
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("RETAINED");
+      expect(stream.lastError).toBeNull();
+      expect(client.held().subscriptions).toEqual([
+        client.subscriptionNamed(`%${PANE_ID}`),
+      ]);
+    } finally {
+      stream.dispose();
+    }
+  });
+
+  it("keeps a handback refusal visible until pane-only reporting recovers", async () => {
+    const client = readyTmuxClient();
+    let alternate = true;
+    let width = 80;
+    client.setExecuteResponse((cmd) => {
+      if (cmd.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          pane_width: width,
+          alternate_on: Number(alternate),
+        });
+      return cmd.includes("capture-pane")
+        ? alternate
+          ? "ALT\n"
+          : "MAIN\n"
+        : "";
+    });
+    const stream = new PaneStream({ client, paneId: PANE_ID });
+    const sink = new RecordingSink();
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      const wildcard = client.subscriptionNamed("%*");
+      const refusal = new BridgeError(
+        "BRIDGE_RATE_LIMITED",
+        "pane watch was not dispatched",
+      );
+      vi.spyOn(client, "subscribeRaw").mockRejectedValueOnce(refusal);
+      alternate = false;
+      client.injectSubscriptionChanged(wildcard, PANE_ID, paneReport(width, 2));
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("MAIN");
+      expect(stream.lastError?.cause).toBe(refusal);
+
+      width = 81;
+      client.injectSubscriptionChanged(wildcard, PANE_ID, paneReport(width, 2));
+      await flushTicks();
+      expect(sink.events).toContain("resize(81x2)");
+      expect(stream.lastError?.cause).toBe(refusal);
+
+      client.setConnectionState({ status: "reconnecting", attempt: 1 });
+      client.setConnectionState({ status: "ready" });
+      await flushTicks();
+      const narrow = client.subscriptionNamed(`%${PANE_ID}`);
+      expect(client.held().subscriptions).toEqual([narrow]);
+      client.injectSubscriptionChanged(narrow, PANE_ID, paneReport(width, 2));
+      expect(stream.lastError).toBeNull();
+    } finally {
+      stream.dispose();
+    }
   });
 
   it("dispose() → 'disposed' and is idempotent", () => {
@@ -609,7 +824,7 @@ describe("PaneStream — state machine", () => {
   });
 
   it("seeds over a connection that announces the reply's begin inside execute()", async () => {
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setBeginAnnounced("in-execute");
     const { stream } = makeStream({ client, capture: "first-screen" });
     const sink = new RecordingSink();
@@ -621,7 +836,7 @@ describe("PaneStream — state machine", () => {
   });
 
   it("a reply that outruns its begin fails the seed loudly and goes live with every buffered byte", async () => {
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setBeginAnnounced("never");
     const { stream } = makeStream({ client, capture: "first-screen" });
     const sink = new RecordingSink();
@@ -652,7 +867,7 @@ describe("sendKeyBytes", () => {
     // Zero keys has no valid wire form (send-keys -H with no bytes errors).
     // The empty send must short-circuit to the synthetic no-op response
     // (commandNumber -1) rather than building a malformed command.
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     const res = await sendKeyBytes(client, PANE_ID, new Uint8Array());
     expect(res.success).toBe(true);
     expect(res.commandNumber).toBe(-1);
@@ -666,7 +881,7 @@ describe("sendKeyBytes", () => {
     // i.e. byte 0x04 (Ctrl-D). Every keystroke's last byte was corrupted into a
     // stray control code; against a shell that exits on EOF this killed the
     // session outright. Assert the exact, untruncated wire reaches execute().
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     const seen: string[] = [];
     client.setExecuteResponse((cmd) => {
       seen.push(cmd);
@@ -758,7 +973,7 @@ describe("PaneStream — activity counter coalescing", () => {
 describe("PaneStream — seam failure observability (kwv.3)", () => {
   it("a failed pane-size subscribe surfaces on lastError and the 'error' event", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
       isSubscribe(cmd) ? tmuxError("no such pane") : null,
     );
@@ -778,7 +993,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
 
   it("a connection-gone subscribe failure stays quiet (reconnect re-drives it)", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
       isSubscribe(cmd) ? new TransportClosedError("socket closed") : null,
     );
@@ -792,12 +1007,9 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     stream.dispose();
   });
 
-  it("a TransportSendError subscribe failure also stays quiet (the other no-live-connection class)", async () => {
-    // isConnectionGone classifies BOTH TransportClosedError and
-    // TransportSendError as quiet; this pins the TransportSendError branch so a
-    // silent removal of it would fail here.
+  it("reports a subscription send refusal while the connection stays ready", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
       isSubscribe(cmd)
         ? new TransportSendError("transport refused the send")
@@ -808,18 +1020,18 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     stream.on("error", (e) => errors.push(e));
     await flushTicks();
 
-    expect(stream.lastError).toBeNull();
-    expect(errors).toEqual([]);
+    expect(stream.lastError?.phase).toBe("subscribe");
+    expect(errors.map((error) => error.phase)).toEqual(["subscribe"]);
     stream.dispose();
   });
 
-  it("a closed bridge (BRIDGE_CLOSED) is connection-gone too; another bridge error surfaces", async () => {
+  it("reports BRIDGE_CLOSED when a ready bridge refuses an upstream send", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
       isSubscribe(cmd)
-        ? new BridgeError("BRIDGE_CLOSED", "socket dropped")
-        : cmd.startsWith("capture-pane")
+        ? new BridgeError("BRIDGE_CLOSED", "upstream send refused")
+        : cmd.includes("capture-pane")
           ? new BridgeError("BRIDGE_TIMEOUT", "slow")
           : null,
     );
@@ -828,7 +1040,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     stream.on("error", (e) => errors.push(e));
     stream.attach(new RecordingSink());
     await flushTicks();
-    expect(errors.map((e) => e.phase)).toEqual(["seed"]);
+    expect(errors.map((e) => e.phase)).toEqual(["subscribe", "seed"]);
     stream.dispose();
   });
 
@@ -842,7 +1054,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     try {
       const isUnsubscribe = (cmd: string): boolean =>
         /^refresh-client -B '[^':]*'$/.test(cmd);
-      const absent = new FakeTmuxClient();
+      const absent = readyTmuxClient();
       // An unsubscribe made during a reconnect reaches a bridge peer that
       // never held the name.
       absent.setExecuteFailure((cmd) =>
@@ -853,13 +1065,13 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
       new PaneStream({ client: absent, paneId: PANE_ID }).dispose();
 
       // A dispose while the connection is down: the subscription went with it.
-      const gone = new FakeTmuxClient();
+      const gone = readyTmuxClient();
       gone.setExecuteFailure((cmd) =>
         isUnsubscribe(cmd) ? new TransportClosedError("socket closed") : null,
       );
       new PaneStream({ client: gone, paneId: PANE_ID }).dispose();
 
-      const refused = new FakeTmuxClient();
+      const refused = readyTmuxClient();
       const refusal = tmuxError("server exited unexpectedly");
       refused.setExecuteFailure((cmd) => (isUnsubscribe(cmd) ? refusal : null));
       new PaneStream({ client: refused, paneId: PANE_ID }).dispose();
@@ -875,7 +1087,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     // The subscribe seam's recovery point: a subscription-changed carrying a
     // valid size proves the subscription is working, so lastError must clear.
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? seedStateLine() : "",
     );
@@ -902,9 +1114,9 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
 
   it("a failed capture-pane seed surfaces on the 'error' seam yet the stream still goes live", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane") ? tmuxError("capture failed") : null,
+      cmd.includes("capture-pane") ? tmuxError("capture failed") : null,
     );
     const stream = new PaneStream({ client, paneId: PANE_ID });
     const errors: PaneStreamError[] = [];
@@ -919,11 +1131,31 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     stream.dispose();
   });
 
+  it("does not paint a failed capture receipt that contains valid-looking rows", async () => {
+    const { client, stream } = makeStream({ capture: "DO NOT PAINT" });
+    const execute = client.execute.bind(client);
+    vi.spyOn(client, "execute").mockImplementation(async (cmd) => {
+      const reply = await execute(cmd);
+      return cmd.includes("capture-pane")
+        ? { ...reply, success: false }
+        : reply;
+    });
+    const sink = new RecordingSink();
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      expect(sink.seedTexts).toEqual([]);
+      expect(stream.lastError?.cause).toBeInstanceOf(TmuxCommandError);
+    } finally {
+      stream.dispose();
+    }
+  });
+
   it("a corrupted-terminator (TmuxProtocolError) seed failure also surfaces", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane")
+      cmd.includes("capture-pane")
         ? new TmuxProtocolError(1, "%end 2 3") // truncated guard terminator
         : null,
     );
@@ -940,9 +1172,9 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
 
   it("a connection-gone seed failure stays quiet but still transitions to live", async () => {
     vi.useRealTimers();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane")
+      cmd.includes("capture-pane")
         ? new TransportClosedError("socket closed")
         : null,
     );
@@ -961,12 +1193,12 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
   it("recovers after a transient seed failure: a later reseed paints the captured screen", async () => {
     vi.useRealTimers();
     let failCapture = true;
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? seedStateLine() : "recovered-screen",
     );
     client.setExecuteFailure((cmd) =>
-      failCapture && cmd.startsWith("capture-pane")
+      failCapture && cmd.includes("capture-pane")
         ? tmuxError("transient")
         : null,
     );
@@ -997,7 +1229,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     // failure creeps back in through the pull model.
     vi.useRealTimers();
     let failCapture = true;
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? seedStateLine() : "screen",
     );
@@ -1005,7 +1237,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
       // subscribe fails permanently (no pane geometry will ever arrive)...
       if (isSubscribe(cmd)) return tmuxError("no such pane");
       // ...seed fails only transiently.
-      if (failCapture && cmd.startsWith("capture-pane")) {
+      if (failCapture && cmd.includes("capture-pane")) {
         return tmuxError("transient");
       }
       return null;
@@ -1030,7 +1262,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
 
 describe("PaneStream — pane-size subscription lifecycle", () => {
   it("two streams of one pane keep separate subscriptions: disposing one leaves the other's", async () => {
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     const a = new PaneStream({ client, paneId: PANE_ID });
     const nameA = client.subscriptionNamed(`%${PANE_ID}`);
     const b = new PaneStream({ client, paneId: PANE_ID });
@@ -1055,30 +1287,27 @@ describe("PaneStream — pane-size subscription lifecycle", () => {
   });
 
   it("subscribes through the connection's subscription methods", () => {
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     const spy = vi.spyOn(client, "subscribeRaw");
     const stream = new PaneStream({ client, paneId: PANE_ID });
     expect(spy).toHaveBeenCalledWith(
       client.subscriptionNamed(`%${PANE_ID}`),
       `%${PANE_ID}`,
-      "#{pane_width}\t#{pane_height}\t#{pane_pid}\t",
+      "#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{alternate_on}\t#{pane_dead}\t",
     );
     stream.dispose();
   });
 
-  it("re-issues its subscription on 'reconnected'", async () => {
-    const client = new FakeTmuxClient();
+  it("obtains a fresh report registration after reconnecting", async () => {
+    const client = readyTmuxClient();
     const stream = new PaneStream({ client, paneId: PANE_ID });
-    const name = client.subscriptionNamed(`%${PANE_ID}`);
-    const subscribes = () =>
-      client
-        .commands()
-        .filter((c) => c.startsWith(`refresh-client -B '${name}':`));
-    expect(subscribes()).toHaveLength(1);
-    client.setConnectionState({ status: "ready" });
+    const target = `%${PANE_ID}`;
+    const first = client.subscriptionNamed(target);
     client.setConnectionState({ status: "reconnecting", attempt: 1 });
     client.setConnectionState({ status: "ready" });
-    expect(subscribes()).toHaveLength(2);
+    const next = client.subscriptionNamed(target);
+    expect(next).not.toBe(first);
+    expect(client.held().subscriptions).toEqual([next]);
     stream.dispose();
     await flushTicks();
   });
@@ -1134,7 +1363,7 @@ describe("PaneStream — floods (pause/continue)", () => {
   // A pane whose capture states the size it is at now, as tmux's does.
   function makePane(cols = 80, rows = 24) {
     const pane = { cols, rows, pid: SEED_PANE_PID, failCapture: false };
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
         ? seedStateLine({
@@ -1145,9 +1374,7 @@ describe("PaneStream — floods (pause/continue)", () => {
         : "hello",
     );
     client.setExecuteFailure((cmd) =>
-      pane.failCapture && cmd.startsWith("capture-pane")
-        ? tmuxError("x")
-        : null,
+      pane.failCapture && cmd.includes("capture-pane") ? tmuxError("x") : null,
     );
     const stream = new PaneStream({ client, paneId: PANE_ID });
     const name = client.subscriptionNamed(`%${PANE_ID}`);
@@ -1221,7 +1448,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     // A pane outside the control client's session is never reported, so a
     // resize of it is known only from the next capture.
     let state = seedStateLine();
-    const client = new FakeTmuxClient();
+    const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? state : "hello",
     );
@@ -1416,7 +1643,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.dispose();
   });
 
-  it("takes only a decimal width, height and pid record from the subscription, and reports any other", () => {
+  it("reports malformed geometry, process or screen state in a pane report", () => {
     const { client, stream } = makeStream();
     const name = client.subscriptionNamed(`%${PANE_ID}`);
     const sink = new RecordingSink();
@@ -1424,14 +1651,14 @@ describe("PaneStream — floods (pause/continue)", () => {
     const errors: unknown[] = [];
     stream.on("error", ({ phase, cause }) => errors.push([phase, cause]));
     const values = [
-      "0x50\t24\t4242\t",
-      "1e2\t24\t4242\t",
+      "0x50\t24\t4242\t0\t0\t",
+      "1e2\t24\t4242\t0\t0\t",
       "80\t24\t",
-      "80\t24\t4242\t1\t",
-      "80\t0\t4242\t",
-      " 80\t24\t4242\t",
-      "80\t24\t-1\t",
-      "80\t24\t4242",
+      "80\t24\t4242\t1\t2\t",
+      "80\t0\t4242\t0\t0\t",
+      " 80\t24\t4242\t0\t0\t",
+      "80\t24\t-1\t0\t0\t",
+      "80\t24\t4242\t0\t0",
     ];
     for (const value of values) {
       client.injectSubscriptionChanged(name, PANE_ID, value);
@@ -1647,8 +1874,7 @@ describe("public watchPane", () => {
     watch.dispose();
   });
   function readyClient() {
-    const client = new FakeTmuxClient();
-    client.setConnectionState({ status: "ready" });
+    const client = readyTmuxClient();
     client.setExecuteResponse((c) =>
       c.startsWith("display-message") ? seedStateLine({ cursor_x: 3 }) : "abc",
     );
@@ -1664,7 +1890,7 @@ describe("public watchPane", () => {
       await vi.runAllTimersAsync();
       client.injectGap(id);
       client.setExecuteFailure((cmd) =>
-        cmd.startsWith("capture-pane") ? new Error("capture failed") : null,
+        cmd.includes("capture-pane") ? new Error("capture failed") : null,
       );
       client.injectOutput(PANE_ID, new Uint8Array([1]));
       await vi.runAllTimersAsync();
@@ -1775,7 +2001,7 @@ describe("public watchPane", () => {
       }
       const before = sink.seeds.length;
       client.setExecuteFailure((cmd) =>
-        cmd.startsWith("capture-pane") ? new Error("failed") : null,
+        cmd.includes("capture-pane") ? new Error("failed") : null,
       );
       if (trigger === "resume")
         client.injectNotification({ type: "continue", paneId: PANE_ID });
@@ -1832,7 +2058,7 @@ describe("public watchPane", () => {
     client.setExecuteResponse((c) =>
       c.startsWith("display-message")
         ? seedStateLine({ pane_width: count <= 2 ? 80 : 90 })
-        : c.startsWith("capture-pane")
+        : c.includes("capture-pane")
           ? `picture-${++count}`
           : "",
     );
@@ -1931,7 +2157,7 @@ describe("public watchPane", () => {
     const sub = new Error("subscription refused");
     const capture = new Error("capture refused");
     client.setExecuteFailure((c) =>
-      isSubscribe(c) ? sub : c.startsWith("capture-pane") ? capture : null,
+      isSubscribe(c) ? sub : c.includes("capture-pane") ? capture : null,
     );
     const watch = watchPane(client, PANE_ID, {
       sink: new RecordingSink(),

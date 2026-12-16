@@ -21,6 +21,7 @@ const ticks = async (n = 4): Promise<void> => {
 };
 
 function screenOver(client: FakeTmuxClient): PaneScreen {
+  client.setConnectionState({ status: "ready" });
   const screen: PaneScreen = new PaneScreen(0, {
     shows: () => true,
     schedule: () =>
@@ -66,7 +67,7 @@ it("lists a pane report it cannot read until tmux sends a readable one", async (
 it("shows nothing once a capture fails, and lists why until one draws", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteFailure((command) =>
-    command.startsWith("capture-pane") ? refused : null,
+    command.includes("capture-pane") ? refused : null,
   );
   const screen = screenOver(client);
   const stop = autorun(() => void screen.rows);
@@ -109,7 +110,7 @@ it("knows its pane's cell from a layout heard before it drew, and takes nothing 
   const stop = autorun(() => void screen.rows);
   await ticks();
   const captures = () =>
-    client.commands().filter((command) => command.startsWith("capture-pane"))
+    client.commands().filter((command) => command.includes("capture-pane"))
       .length;
   expect(captures()).toBe(1);
 
@@ -128,7 +129,7 @@ it("takes its picture again when its cell changes size, and not when a layout le
   const stop = autorun(() => void screen.rows);
   await ticks();
   const captures = () =>
-    client.commands().filter((command) => command.startsWith("capture-pane"))
+    client.commands().filter((command) => command.includes("capture-pane"))
       .length;
   expect(captures()).toBe(1);
 
