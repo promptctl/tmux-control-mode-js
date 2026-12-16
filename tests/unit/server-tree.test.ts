@@ -1,5 +1,8 @@
 import { it, expect, vi, afterEach } from "vitest";
 import {
+  currentLocation,
+  uniquePanes,
+  paneLocations,
   readServer,
   watchServer,
   type ServerState,
@@ -42,6 +45,19 @@ it("reads the same linked tree without holding resources or accepting a partial 
   const read = readServer(client);
   client.seeds.shift()!(ok(listing("A")));
   const result = await read;
+  expect(
+    currentLocation({
+      ...result,
+      sessions: result.sessions.map((s) => ({ ...s, attached: true })),
+    }),
+  ).toEqual({ sessionId: 2, windowId: 9, paneId: 2 });
+  expect(uniquePanes(result).map((p) => p.id)).toEqual([1, 3, 2]);
+  expect(paneLocations(result, 1)).toEqual([
+    { sessionId: 1, windowId: 5, paneId: 1 },
+    { sessionId: 2, windowId: 5, paneId: 1 },
+  ]);
+  expect(paneLocations(result, 99)).toEqual([]);
+  expect(currentLocation({ ...result, sessionId: 99 })).toBeUndefined();
   expect(client.held()).toMatchObject({ listeners: [], subscriptions: [] });
   const bad = readServer(client);
   client.seeds.shift()!(ok(listing("A").slice(0, -1)));

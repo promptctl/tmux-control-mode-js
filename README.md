@@ -265,6 +265,26 @@ const server = watchServer(client, (state) => {
 await server.dispose();
 ~~~
 
+A picker can remember its own selection and offer every link to one search hit. A separate human terminal may be attached elsewhere. Selecting a window or pane can change the selection other clients see in the same session or window.
+
+~~~ts
+import { currentLocation, uniquePanes, paneLocations, focusPane } from "@promptctl/tmux-control-mode-js";
+
+const saved = currentLocation(snapshot);
+const hit = uniquePanes(snapshot).find(pane => pane.title.includes(query));
+if (hit && saved) {
+  const destination = await choose(paneLocations(snapshot, hit.id));
+  if (destination) {
+    await focusPane(client, destination);
+    try {
+      await inspect(hit);
+    } finally {
+      await focusPane(client, saved);
+    }
+  }
+}
+~~~
+
 A current tree includes the connection's own session ID and an attached flag for each session with any clients. A linked window appears under each session with that session's index and active flag. Its window and pane IDs identify the same resources across links. The watcher reads immediately on registration, follows tmux notifications and receives format changes on tmux's subscription timer. Loading and waiting states have no current tree. A disconnect retires the old view. On reconnect the watcher registers and reads again. Disposal releases the watch and leaves the connection open.
 
 ## A server as MobX observables

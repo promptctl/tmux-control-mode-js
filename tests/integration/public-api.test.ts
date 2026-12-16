@@ -1,6 +1,9 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
+  currentLocation,
+  uniquePanes,
+  paneLocations,
   readServer,
   connect,
   connectWatcher,
@@ -260,9 +263,11 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       run("new-window", "-d", "-t", "work", "sleep 60");
       run("split-window", "-d", "-t", "@2", "sleep 60");
       run("link-window", "-d", "-s", "@2", "-t", "other:4");
-      const hit = (await listPanes(client)).find(
-        (p) => p.sessionId === 1 && p.paneId === 3,
-      )!;
+      const tree = await readServer(client);
+      const saved = currentLocation(tree)!;
+      expect(saved).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+      expect(uniquePanes(tree)).toHaveLength(4);
+      const hit = paneLocations(tree, 3).find((p) => p.sessionId === 1)!;
       run("rename-session", "-t", "other", "renamed");
       run("move-window", "-s", "renamed:4", "-t", "renamed:7");
       await focusPane(client, hit);
@@ -273,7 +278,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await current()).toBe("$1 @2 %3");
       await selectPane(client, 2);
       expect(await current()).toBe("$1 @2 %2");
-      await selectSession(client, 0);
+      await focusPane(client, saved);
+      run("unlink-window", "-t", "renamed:7");
+      expect(paneLocations(await readServer(client), 3)).toEqual([
+        { sessionId: 0, windowId: 2, paneId: 3 },
+      ]);
+      await expect(focusPane(client, hit)).rejects.toThrow();
       expect(await current()).toBe("$0 @0 %0");
       await selectWindow(client, 2, 0);
       expect(await current()).toBe("$0 @2 %2");

@@ -1,6 +1,6 @@
 import type { SubscriptionSurface, TmuxConnection } from "./client.js";
 import { asError, successfulReply, TmuxReplyFormatError } from "./errors.js";
-import { displayMessageFormat } from "./protocol/encoder.js";
+import { displayMessageFormat, type PaneLocation } from "./protocol/encoder.js";
 import { readFlag } from "./protocol/flag.js";
 import { escapeFreeTextField, readFreeText } from "./protocol/free-text.js";
 import { listingFormat, listingRows, numericId } from "./protocol/listing.js";
@@ -55,6 +55,41 @@ export async function readServer(
   client: Pick<TmuxConnection, "execute">,
 ): Promise<ServerSnapshot> {
   return snapshot(successfulReply(await client.execute(command)).output);
+}
+
+/** The active location on the connection that supplied this snapshot. */
+export function currentLocation({
+  sessions,
+  sessionId,
+}: ServerSnapshot): PaneLocation | undefined {
+  const window = sessions
+    .find((s) => s.id === sessionId)
+    ?.windows.find((w) => w.active);
+  const pane = window?.panes.find((p) => p.active);
+  return window && pane
+    ? { sessionId, windowId: window.id, paneId: pane.id }
+    : undefined;
+}
+
+// [LAW:domain-language] A pane is one resource with one location per session link.
+export function uniquePanes({ sessions }: ServerSnapshot): PaneInfo[] {
+  const panes = new Map<number, PaneInfo>();
+  for (const session of sessions)
+    for (const window of session.windows)
+      for (const pane of window.panes) panes.set(pane.id, pane);
+  return [...panes.values()];
+}
+
+export function paneLocations(
+  { sessions }: ServerSnapshot,
+  paneId: number,
+): PaneLocation[] {
+  const locations: PaneLocation[] = [];
+  for (const session of sessions)
+    for (const window of session.windows)
+      if (window.panes.some((p) => p.id === paneId))
+        locations.push({ sessionId: session.id, windowId: window.id, paneId });
+  return locations;
 }
 
 const details = {
