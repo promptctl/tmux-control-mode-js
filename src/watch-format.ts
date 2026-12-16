@@ -286,9 +286,6 @@ export function watchReports(
       requested: active.request === requested,
     });
   };
-  // A borrowed adapter can throw before returning a promise.
-  const subscribe = async ({ name, request }: NamedRegistration) =>
-    successfulReply(await client.subscribeRaw(name, request.what, format));
   // [LAW:no-ambient-temporal-coupling] The old scope can still answer while
   // the new one is being installed. A receipt or first report commits it.
   function adopt(next: NamedRegistration) {
@@ -300,7 +297,9 @@ export function watchReports(
   }
   async function install(next: NamedRegistration) {
     try {
-      await subscribe(next);
+      successfulReply(
+        await client.subscribeRaw(next.name, next.request.what, format),
+      );
     } catch (cause) {
       if (replacement === next) {
         replacement = undefined;
@@ -369,6 +368,29 @@ export function watchReports(
     releaseOwned(next?.name);
   }
 
+  async function finishDisposal() {
+    client.off("connection-state", transition);
+    client.off("subscription-changed", report);
+    for (const event of changes) client.off(event, invalidate);
+    const last = active?.name;
+    retire();
+    await Promise.all(pending);
+    // A retirement that never reached tmux still holds its old name.
+    // Retry that send once at disposal and preserve other refusals.
+    await Promise.all(
+      [...refused]
+        .filter(([name, failure]) => name !== last && failure.retry)
+        .map(([name]) => release(name)),
+    );
+    const failures = [...refused.values()].map(({ cause }) => cause);
+    if (failures.length > 1)
+      throw new AggregateError(
+        failures,
+        "Could not release tmux subscriptions",
+      );
+    if (failures.length) throw failures[0];
+  }
+
   // [LAW:no-ambient-temporal-coupling] A change-only timer that last saw
   // A cannot correct a read of B after a quick return to A. Re-arm before
   // fast reads. A disconnect cancels the queued replacement.
@@ -400,30 +422,16 @@ export function watchReports(
       if (replacement === next) void install(next);
     },
     dispose() {
-      // [LAW:single-enforcer] Stop delivery at once and share one remote
-      // cleanup outcome, including any retry, with concurrent callers.
-      return (disposal ??= Promise.resolve().then(async () => {
-        client.off("connection-state", transition);
-        client.off("subscription-changed", report);
-        for (const event of changes) client.off(event, invalidate);
-        const last = active?.name;
-        retire();
-        await Promise.all(pending);
-        // A retirement that never reached tmux still holds its old name.
-        // Retry that send once at disposal and preserve other refusals.
-        await Promise.all(
-          [...refused]
-            .filter(([name, failure]) => name !== last && failure.retry)
-            .map(([name]) => release(name)),
-        );
-        const failures = [...refused.values()].map(({ cause }) => cause);
-        if (failures.length > 1)
-          throw new AggregateError(
-            failures,
-            "Could not release tmux subscriptions",
-          );
-        if (failures.length) throw failures[0];
-      }));
+      // [LAW:no-ambient-temporal-coupling] Publish the shared completion
+      // before unsubscribe can reenter. Queue the command on this turn.
+      if (!disposal) {
+        let complete!: (result: Promise<void>) => void;
+        disposal = new Promise((resolve) => {
+          complete = resolve;
+        });
+        complete(finishDisposal());
+      }
+      return disposal;
     },
   };
 }
