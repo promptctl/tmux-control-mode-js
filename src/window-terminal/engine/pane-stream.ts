@@ -547,6 +547,16 @@ export class PaneStream implements ReseedTarget {
     this.retake();
   }
 
+  // [LAW:no-ambient-temporal-coupling] tmux can retain a prefix while
+  // outside the session and send it with the next write. Replace the
+  // picture on that write without disturbing other readers of the bytes.
+  private boundary: "first-write" | "refresh" | undefined;
+  suspendCoverage(): void {
+    this.detach();
+    this.markSeedStale();
+    this.boundary = "first-write";
+  }
+
   // The newest picture is not the pane's now: see `resized`.
   private retake(): void {
     this.lastSeed = null;
@@ -757,6 +767,11 @@ export class PaneStream implements ReseedTarget {
     // behind it, so it is marked stale rather than made to keep the pane's
     // output. Only the transient snapshot handoff retains chunks.
     if (this.currentState === "live") {
+      if (this.boundary) {
+        this.boundary = "refresh";
+        void this.reseed();
+        return;
+      }
       // sink is non-null in 'live' by construction (attach assigns it
       // before transitioning). Trust the state machine.
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -902,6 +917,17 @@ export class PaneStream implements ReseedTarget {
     // snapshot; `trailing` is the rest. A failed capture holds none of them.
     const trailing = cycle.buffer.slice(reply === null ? 0 : reply.begunAt);
 
+    if (this.boundary && !picture) {
+      // A failed replacement establishes no boundary. Retry on the next write.
+      if (this.sink) this.setState("live");
+      return;
+    }
+    if (this.boundary === "first-write" && trailing.length && picture) {
+      this.boundary = "refresh";
+      if (this.sink) void this.startSeedCycle();
+      return;
+    }
+    if (this.boundary === "refresh") this.boundary = undefined;
     // Cache for the next attach() — a re-attach reuses this without a fresh
     // capture-pane round-trip. A failed capture is no picture, so it is never
     // cached and the next attach is the natural recovery point. Bytes behind

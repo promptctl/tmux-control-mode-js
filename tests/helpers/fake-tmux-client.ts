@@ -338,6 +338,7 @@ export class FakeTmuxClient {
   setConnectionState(next: ConnectionState): void {
     if (sameState(this.currentState, next)) return;
     const previous = this.currentState;
+    if (next.status !== "ready") this.subscriptions.clear();
     this.currentState = next;
     this.dispatch({ type: "connection-state", state: next });
     if (previous.status === "reconnecting" && next.status === "ready") {

@@ -12,6 +12,7 @@
 // [LAW:verifiable-goals] Both gates are bounded; both produce a deterministic
 // pass/fail without operator intervention. Skipped when TMUX_INTEGRATION!=1.
 
+import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { drawnSeed } from "../helpers/drawn-terminal.js";
@@ -108,6 +109,10 @@ describe.skipIf(!RUN_INTEGRATION)(
       socket = "";
     });
 
+    it("restores quiet open and new viewers across session changes", async () => {
+      client = await createSession(socket, "original");
+      await previewAcrossSessions(socket, client, client);
+    }, 20000);
     it("attach() seeds with capture-pane output, leaving the cursor where tmux has it", async () => {
       session = uniqueName("seed");
       client = await createSession(socket, session);

@@ -6,6 +6,7 @@
 // integration tests. When tmux is installed, these tests prove the bridge
 // works end-to-end: browser API surface → JSON/binary over the wire → tmux.
 
+import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, afterEach, beforeEach, expect } from "vitest";
 import { createServer, type Server } from "node:http";
 import {
@@ -229,6 +230,20 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
     await fx.shutdown();
   });
 
+  it("preserves repeated bytes in a viewer and a peer logger", async () => {
+    const { client } = createWsBackedClient(fx.url);
+    const { client: logger } = createWsBackedClient(fx.url);
+    try {
+      await Promise.all([
+        waitForStatus(client, "ready"),
+        waitForStatus(logger, "ready"),
+      ]);
+      await previewAcrossSessions(fx.socketName, client, logger);
+    } finally {
+      await client.close();
+      await logger.close();
+    }
+  }, 20000);
   it("handshake: client reaches 'ready' after welcome", async () => {
     const { client } = createWsBackedClient(fx.url);
     await waitForStatus(client, "ready");

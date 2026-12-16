@@ -3,6 +3,7 @@ import { sendKeyBytes } from "../../browser.js";
 import {
   preparePaneWatch,
   type PaneConnection,
+  type PaneAvailability,
 } from "../engine/prepare-pane-watch.js";
 import type { PaneId } from "../ids.js";
 import { FittedXtermSink } from "./fitted-xterm-sink.js";
@@ -12,6 +13,7 @@ export interface PaneTerminalOptions {
   readonly connection: PaneConnection;
   readonly pane: PaneId | number;
   readonly history?: number;
+  readonly onAvailability?: (state: PaneAvailability) => void;
   /** Maximum font size in pixels. The grid belongs to tmux. */
   readonly fontSize?: number;
   readonly xterm?: XtermOptions;
@@ -43,6 +45,7 @@ export function mountPaneTerminal(
     onError,
   );
   const watch = pane.attach({
+    onAvailability: options.onAvailability,
     sink,
     onError(cause, phase) {
       if (phase === "renderer") dispose();
