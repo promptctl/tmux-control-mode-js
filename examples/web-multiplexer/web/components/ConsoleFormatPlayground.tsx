@@ -106,6 +106,13 @@ function ResultBody({
   readonly result: PlaygroundResult;
   readonly mode: PlaygroundMode;
 }): React.JSX.Element {
+  if (result.status === "unavailable") {
+    return (
+      <Text size="sm" c="dimmed">
+        Target unavailable in this session. Waiting for it to return.
+      </Text>
+    );
+  }
   if (result.status === "idle") {
     return (
       <Text size="sm" c="dimmed">

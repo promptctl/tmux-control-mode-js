@@ -394,7 +394,9 @@ export class ConsoleStore {
             value: state.value,
             updateCount: (prev.status === "value" ? prev.updateCount : 0) + 1,
           };
-        } else if (state.status === "waiting") {
+        } else if (state.status === "unavailable") {
+          this.playgroundResult = { status: "unavailable" };
+        } else if (state.status === "waiting" || state.status === "loading") {
           this.playgroundResult = { status: "idle" };
         } else if (state.status === "error") {
           this.teardownSubscription();

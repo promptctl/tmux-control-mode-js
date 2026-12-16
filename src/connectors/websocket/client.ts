@@ -38,7 +38,7 @@ import {
 } from "../../connection-state.js";
 import {
   TypedEmitter,
-  isTmuxMessage,
+  routesPaneOutput,
   type EmitterMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
@@ -757,9 +757,8 @@ export class WebSocketTmuxClient
         self.emitError(outOfPhase(f.k, "after welcome")),
       error: (self, _ready, f) =>
         self.emitError(BridgeError.fromPayload(f.error)),
-      // Synthetic events carry no topology or bytes, so they bypass the router.
       event: (self, _ready, f) =>
-        isTmuxMessage(f.msg) || f.msg.type === "output-disabled"
+        routesPaneOutput(f.msg)
           ? self.dispatchEvent(f.msg)
           : self.announce(f.msg),
       result: (self, _ready, f) => self.onResult(f),

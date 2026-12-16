@@ -575,6 +575,31 @@ describe("ConsoleStore — Playground subscription lifecycle", () => {
     expect(store.playgroundResult.status).not.toBe("value");
   });
 
+  it("retires a missing target value and keeps watching for its return", async () => {
+    const { store, rig } = subscribedStore();
+    store.setPlaygroundTarget({ kind: "explicit", target: "%5" });
+    rig.emit(subEvent(rig.name(), "old"));
+    expect(store.playgroundResult).toMatchObject({
+      status: "value",
+      value: "old",
+    });
+    rig.emit({ type: "session-changed", sessionId: 2, name: "elsewhere" });
+    await tick();
+    rig.registrations.at(-1)!.resolve(ok([]));
+    await tick();
+    rig.execCalls.at(-1)!.d.resolve(ok([]));
+    await tick();
+    expect(store.playgroundResult).toEqual({ status: "unavailable" });
+    rig.emit({ type: "session-changed", sessionId: 1, name: "back" });
+    await tick();
+    rig.emit(subEvent(rig.name(), "new"));
+    expect(store.playgroundResult).toMatchObject({
+      status: "value",
+      value: "new",
+    });
+    store.dispose();
+  });
+
   it("applies subscription values, counting updates and ignoring other subscriptions", () => {
     const { store, rig } = subscribedStore();
     expect(store.playgroundResult).toEqual({ status: "idle" }); // before the first fire

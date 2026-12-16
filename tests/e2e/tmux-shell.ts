@@ -16,11 +16,6 @@
 //   explicit pane command > default-command > default-shell > $SHELL,
 // so an explicit `/bin/sh` wins outright; `-f /dev/null` drops the user's
 // hooks/status/default-command from the server entirely.
-//
-// [LAW:no-ambient-temporal-coupling] The demo app's `ensureSession` runs
-// `has-session` before creating one, so a session the suite seeded FIRST is
-// attached to rather than recreated under the login shell. The suite is thus
-// the single owner of the pane's shell + lifecycle.
 
 /** Minimal, quiet shell present on macOS + Linux CI. */
 export const E2E_SHELL = "/bin/sh";
@@ -28,9 +23,7 @@ export const E2E_SHELL = "/bin/sh";
 /**
  * tmux args (after `-L <socket>`) that seed a detached session whose single
  * pane runs {@link E2E_SHELL}, with the developer's `~/.tmux.conf` discarded.
- *
- * Use BEFORE launching the demo app so its `ensureSession` attaches to this
- * session instead of spawning the user's login shell.
+ * Launch the demo after seeding. It requires an existing session.
  */
 export function cleanSessionArgs(session: string): readonly string[] {
   return ["-f", "/dev/null", "new-session", "-d", "-s", session, E2E_SHELL];

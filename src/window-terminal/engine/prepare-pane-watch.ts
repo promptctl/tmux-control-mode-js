@@ -83,6 +83,7 @@ export function preparePaneWatch(
     function dispose() {
       if (stream.state === "disposed") return;
       connection.off("layout-change", layout);
+      if (onAvailability) connection.off("session-changed", switched);
       void observer?.dispose().catch((cause) => report(cause, "cleanup"));
       stream.dispose((cause) => report(cause, "cleanup"));
     }
@@ -135,11 +136,24 @@ export function preparePaneWatch(
           }
         }),
     };
+    // A switch can leave and return before the tree refresh finishes.
+    // Invalidate immediately even when both snapshots look identical.
+    function switched() {
+      coverage = undefined;
+      stream.suspendCoverage();
+      publish("acquiring");
+    }
     if (onAvailability) {
+      connection.on("session-changed", switched);
       stream.on("state-changed", (state) => {
         if (state === "seeding" && coverage) publish("acquiring");
       });
       observer = watchServer(connection, (state) => {
+        // A tree refresh alone (e.g. a rename) does not interrupt output.
+        if (state.status === "loading") {
+          if (!coverage && last !== "gone") publish("acquiring");
+          return;
+        }
         if (state.status === "current") {
           const locations = paneLocations(state, paneId);
           const next = locations.some((l) => l.sessionId === state.sessionId)
@@ -147,7 +161,7 @@ export function preparePaneWatch(
             : locations.length
               ? "snapshot-only"
               : undefined;
-          if (next && next === coverage) return;
+          if (next ? next === coverage : last === "gone") return;
           stream.suspendCoverage();
           coverage = next;
           if (next) stream.attach(renderer);

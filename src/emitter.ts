@@ -142,6 +142,14 @@ export function isTmuxMessage(ev: EmitterMessage): ev is EmitterTmuxMessage {
   return eventSubject(ev) === "tmux";
 }
 
+// [LAW:single-enforcer] Explicit suppression is a host fact that interrupts
+// pane bytes in wire order, just like a tmux pause.
+export function routesPaneOutput(
+  event: EmitterMessage,
+): event is EmitterTmuxMessage | OutputDisabled {
+  return isTmuxMessage(event) || event.type === "output-disabled";
+}
+
 /**
  * Maps each event-type string to its corresponding message variant, giving
  * per-event listeners autocomplete on names and type-safe handler arguments.

@@ -115,8 +115,9 @@ export async function inspectPane(
   );
   const { output } = successfulReply(await client.execute(command));
   const row = output.length === 1 ? recordFields(output[0]) : undefined;
-  const report =
-    row?.[0] === target ? readProcessReport(row.slice(1)) : undefined;
+  if (!output.length || (row && row[0] !== target))
+    throw new Error(`tmux could not resolve pane ${target}`);
+  const report = row && readProcessReport(row.slice(1));
   if (!report) throw new TmuxReplyFormatError(command, output);
   return report;
 }

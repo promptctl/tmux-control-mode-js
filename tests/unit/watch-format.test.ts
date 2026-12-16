@@ -66,6 +66,45 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   expect(client.held().listeners).toEqual([]);
 });
 
+it("distinguishes a missing pane from an empty value after it returns", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const states: FormatState[] = [];
+  const execute = client.execute.bind(client);
+  let present = false;
+  vi.spyOn(client, "execute").mockImplementation(async (cmd) =>
+    cmd.startsWith("list-panes")
+      ? {
+          success: true,
+          output: present ? ["%0"] : [],
+          timestamp: 0,
+          commandNumber: 1,
+        }
+      : execute(cmd),
+  );
+  const watch = watchFormat(
+    client,
+    { target: paneScope(0), format: "#{pane_title}" },
+    (s) => states.push(s),
+  );
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)?.status).toBe("unavailable");
+  present = true;
+  client.injectNotification({
+    type: "session-changed",
+    sessionId: 1,
+    name: "back",
+  });
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)?.status).toBe("ready");
+  client.injectSubscriptionChanged(client.subscriptionNamed("%0"), 0, "\t");
+  expect(states.at(-1)).toMatchObject({ status: "value", value: "" });
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
+});
+
 it("retires target lookups and reports on switches, connection loss and disposal", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();

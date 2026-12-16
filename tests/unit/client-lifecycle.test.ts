@@ -91,6 +91,33 @@ it("orders explicit gaps at successful replies only", async () => {
   stop();
   expect(seen).toEqual(["PREFIX", "NEXT"]);
 });
+it("orders output gaps by successful block across multiple panes and flags", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, (e) => seen.push(e.line));
+  t.feed("%output %0 LOST\n%output %1 LOST\n%output %2 PRE\n");
+  const pending = client.execute(
+    `refresh-client -A %0:off -A "%1:off" ; refresh-client -f no-output`,
+  );
+  t.feed(
+    block(1, "end", []) +
+      "%output %0 first\\012\n%output %1 second\\012\n" +
+      block(2, "error", ["refused"]) +
+      sentinelBlock(3, lineNumberOf(lastSent(t))) +
+      "%output %2 FIX\\012\n",
+  );
+  await expect(pending).rejects.toThrow();
+  const all = client.execute("refresh-client -f 'ignore-size,no-output'");
+  t.feed(
+    "%output %0 LOST\n" + replyTo(lastSent(t)) + "%output %0 after\\012\n",
+  );
+  await all;
+  stop();
+  expect(seen).toEqual(["first", "second", "PREFIX", "after"]);
+});
+
 it("recognizes inline flow events only for the matching pane action", async () => {
   const t = createFakeTransport();
   const client = new TmuxClient(t);

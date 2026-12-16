@@ -413,17 +413,11 @@ export type DispatchAdmission =
 export const liveAdmission: DispatchAdmission = { kind: "live" };
 
 /**
- * Scope-bifurcated registry for `BytesSink` attachments.
- *
- * Stores attachments in four buckets keyed by scope kind. Dispatch for a
- * given `paneId` iterates all four matching buckets (pane, window, session,
- * server) and calls `sink.write(msg)` for each — in that order, most to
- * least specific.
+ * Deliver each chunk in scope order to the pane, its window, every
+ * linked session and the server. Each matching attachment receives it once.
  *
  * [LAW:single-enforcer] One dispatch path. All TmuxConnection implementations
  *   own one instance; none duplicate the snapshot logic or the bucket layout.
- * [LAW:dataflow-not-control-flow] dispatch() runs the same four bucket lookups
- *   on every chunk. Which buckets are non-empty is data, not guarded control.
  * [LAW:types-are-the-program] Attachment-record Sets make per-attachment
  *   identity structural: each attach() call yields an independent entry even
  *   for the same sink instance, with no "is this sink already attached" check.
@@ -528,8 +522,7 @@ export class SinkRegistry {
    * the pane is unknown (topology race). In that case only pane-scoped and
    * server-scoped attachments match.
    *
-   * [LAW:dataflow-not-control-flow] Same four snapshot+iterate paths on every
-   *   chunk, regardless of which buckets are populated. Snapshots are taken
+   * [LAW:dataflow-not-control-flow] Snapshot every matching scope
    *   before the first write so re-entrant attach/detach in a sink's write
    *   cannot back-fill or skip the current chunk.
    *
@@ -540,10 +533,8 @@ export class SinkRegistry {
     meta: PaneMeta | undefined,
     admission: DispatchAdmission = liveAdmission,
   ): void {
-    // Snapshot all four buckets synchronously before any write() call. The
-    // up-front capture is load-bearing across buckets too: a pane-sink's write
-    // attaching a server-sink must not deliver to it this chunk, so all four
-    // memberships are frozen before the first write fires.
+    // A pane sink may attach a server sink during write(). The new sink
+    // only participates in subsequent chunks.
     const everyScope = admission.kind === "live";
     const paneSnap = everyScope
       ? snapshotBucket(this.paneAttachments.get(msg.paneId))
@@ -813,7 +804,7 @@ export interface PaneInterestListener {
  * ```
  * admit(p) = paneAttachmentCount(p)
  *          + windowAttachmentCount(window(p))
- *          + sessionAttachmentCount(session(p))
+ *          + sum(sessionAttachmentCount(s) for s in sessions(p))
  *          + serverAttachmentCount()
  * ```
  *

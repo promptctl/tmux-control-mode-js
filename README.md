@@ -429,7 +429,10 @@ Pass the optional onAvailability callback to watchPane or mountPaneTerminal for 
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The
 stream captures again on resize, resume after lost output and reconnect.
-A failed capture reports an error. The standard stream forwards buffered bytes without replacing the screen. During session-aware recovery the viewer withholds uncertain bytes and retries the picture on the next write. Treat byte arrays as borrowed. The caller owns the
+After a known gap, all viewers withhold uncertain bytes until a fresh
+capture succeeds. If it fails, the next write triggers another attempt.
+An ordinary viewer whose initial capture fails can still stream buffered
+bytes. Capture failures reach `onError`. Treat byte arrays as borrowed. The caller owns the
 renderer and connection. Disposing stops delivery immediately. Remote
 cleanup failures reach `onError(cause, phase)`. The `renderer` phase means a sink
 callback threw and the watch stopped. Callbacks run synchronously. A renderer

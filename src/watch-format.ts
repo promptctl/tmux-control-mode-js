@@ -141,14 +141,19 @@ export async function readFormat(
   ).value;
 }
 
-export const membershipChanges = [
+const windowMembershipChanges = [
   "session-changed",
   "sessions-changed",
   "window-add",
   "window-close",
-  "layout-change",
   "unlinked-window-add",
   "unlinked-window-close",
+] as const;
+
+// Splits and joins move panes. A layout change alone cannot unlink a window.
+export const membershipChanges = [
+  ...windowMembershipChanges,
+  "layout-change",
 ] as const;
 
 // [LAW:no-silent-failure] An accepted subscription can be silent forever.
@@ -212,7 +217,11 @@ export function watchFormat(
         report: { ...state.report, value },
       });
     },
-    query.target ? membershipChanges : [],
+    query.target?.kind === "window"
+      ? windowMembershipChanges
+      : query.target
+        ? membershipChanges
+        : [],
   );
   return {
     dispose() {

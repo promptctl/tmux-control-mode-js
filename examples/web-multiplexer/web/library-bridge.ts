@@ -410,6 +410,8 @@ function describeFailure(fact: ConnectionFact): string | null {
   switch (fact.type) {
     // The state transitions around a reconnect already told it.
     case "reconnected":
+      return null;
+    // Intentional flow control, accounted for by the pane readers.
     case "output-disabled":
       return null;
     case "protocol-error":

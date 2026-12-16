@@ -74,6 +74,7 @@ export type PlaygroundTarget =
  * subscription mode; previous values are not retained.
  */
 export type PlaygroundResult =
+  | { readonly status: "unavailable" }
   | { readonly status: "idle" }
   | {
       readonly status: "value";

@@ -180,20 +180,35 @@ export function refreshClientPaneAction(
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
-// [LAW:parse-dont-validate] Older tmux writes flow events in the reply.
-// Only a line consisting entirely of pane actions can opt into decoding
-// them. A captured row or display-message may contain identical text.
-export function paneActionReplies(
-  command: string,
-): ReadonlyMap<string, PauseMessage | ContinueMessage> | undefined {
+export interface OutputDisabled {
+  readonly type: "output-disabled";
+  readonly paneId?: number;
+}
+
+interface FlowReply {
+  readonly notices: ReadonlyMap<string, PauseMessage | ContinueMessage>;
+  readonly gaps: readonly OutputDisabled[];
+}
+
+// [LAW:single-enforcer] Direct and bridged commands meet as text at the
+// host. Recognize only lines made of flow controls, one entry per reply
+// block. A failed later command must never announce an earlier gap again.
+export function flowReplies(command: string): FlowReply[] | undefined {
   if (!command.trimStart().startsWith("refresh-client")) return;
-  const replies = new Map<string, PauseMessage | ContinueMessage>();
-  // [LAW:no-silent-failure] A line can yield a block per command (§5.6).
-  // The pane-argument grammar below excludes embedded separators.
+  const replies: FlowReply[] = [];
   for (const part of command.split(";")) {
     const words = part.trim().split(/\s+/);
     if (words[0] !== "refresh-client" || words.length === 1) return;
+    const notices = new Map<string, PauseMessage | ContinueMessage>();
+    const gaps: OutputDisabled[] = [];
     for (let i = 1; i < words.length; i += 2) {
+      if (words[i] === "-f") {
+        const flags = /^(["']?)([\w!,=-]+)\1$/.exec(words[i + 1]);
+        if (!flags) return;
+        if (flags[2].split(",").includes("no-output"))
+          gaps.push({ type: "output-disabled" });
+        continue;
+      }
       if (words[i] !== "-A") return;
       const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(
         words[i + 1],
@@ -202,9 +217,14 @@ export function paneActionReplies(
       const paneId = parseUint(arg[2]);
       if (paneId === undefined || !isResourceId(paneId)) return;
       const action = arg[3];
+      if (action === PaneAction.Off)
+        gaps.push({ type: "output-disabled", paneId });
+      // [LAW:parse-dont-validate] Older tmux can return an inline pause
+      // or continue. Only a matching action can make a row a notice.
       if (action === PaneAction.Pause || action === PaneAction.Continue)
-        replies.set(`%${action} %${paneId}`, { type: action, paneId });
+        notices.set(`%${action} %${paneId}`, { type: action, paneId });
     }
+    replies.push({ notices, gaps });
   }
   return replies;
 }
@@ -470,20 +490,6 @@ export function splitWindow(options: SplitOptions = {}): string {
 // [LAW:one-source-of-truth] refresh-client -f wire format lives here only.
 export function refreshClientSetFlags(flags: readonly string[]): string {
   return `refresh-client -f ${tmuxEscape(flags.join(","))}`;
-}
-
-// [LAW:single-enforcer] Only recognize the standalone forms emitted by
-// the helpers. Neither emits a tmux pause notice.
-export interface OutputDisabled {
-  readonly type: "output-disabled";
-  readonly paneId?: number;
-}
-export function outputDisabled(command: string): OutputDisabled | undefined {
-  const pane = /^refresh-client -A '%(\d+):off'$/.exec(command);
-  if (pane) return { type: "output-disabled", paneId: Number(pane[1]) };
-  const flags = /^refresh-client -f '([^']*)'$/.exec(command);
-  if (flags?.[1].split(",").includes("no-output"))
-    return { type: "output-disabled" };
 }
 
 export function refreshClientClearFlags(flags: readonly string[]): string {

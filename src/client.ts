@@ -17,8 +17,7 @@ import { DeliveryQueue } from "./delivery-queue.js";
 import { TmuxParser } from "./protocol/parser.js";
 import {
   commandLine,
-  paneActionReplies,
-  outputDisabled,
+  flowReplies,
   detachClient,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -137,8 +136,7 @@ export interface SubscriptionSurface {
 // transport's refusal to send at all, or the transport dying before tmux ever
 // replied.
 interface PendingEntry {
-  readonly disabled: ReturnType<typeof outputDisabled>;
-  readonly flowReplies: ReturnType<typeof paneActionReplies>;
+  readonly flow: ReturnType<typeof flowReplies>;
   // Which command line this client wrote it is: its sentinel names it.
   readonly lineNumber: number;
   readonly resolve: (response: CommandResponse) => void;
@@ -482,8 +480,7 @@ export class TmuxClient
       // Enqueue BEFORE send: a synchronous transport (the mock's trampoline)
       // may deliver %begin within send() and must find this entry in the FIFO.
       const entry: PendingEntry = {
-        disabled: outputDisabled(command),
-        flowReplies: paneActionReplies(command),
+        flow: flowReplies(command),
         lineNumber: ++this.linesWritten,
         resolve,
         reject,
@@ -830,19 +827,19 @@ export class TmuxClient
     const reply = blockReply(block, terminator);
     if (reply instanceof Error) line.failure ??= reply;
     else {
+      const flow = line.caller.flow?.[line.responses.length];
       line.responses.push(reply);
       // [LAW:single-enforcer] Normalize the inline notification before the
       // next wire message. Keep execute()'s original response intact.
-      const { flowReplies, disabled } = line.caller;
-      if (disabled) {
-        this.router.handleNotification(disabled);
-        this.announce(disabled);
+      if (!flow) return;
+      for (const gap of flow.gaps) {
+        this.router.handleNotification(gap);
+        this.announce(gap);
       }
-      if (flowReplies)
-        for (const row of reply.output) {
-          const event = flowReplies.get(row.replace(/\r+$/, ""));
-          if (event) this.handleMessage(event);
-        }
+      for (const row of reply.output) {
+        const event = flow.notices.get(row.replace(/\r+$/, ""));
+        if (event) this.handleMessage(event);
+      }
     }
   }
 

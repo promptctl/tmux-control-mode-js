@@ -75,9 +75,7 @@ interface AppHandle {
 
 async function launchApp(): Promise<AppHandle> {
   const socket = freshSocket();
-  // Seed the session with a clean shell BEFORE the app boots so its
-  // ensureSession attaches instead of spawning the developer's login shell —
-  // the DOM assertions below need a quiet, deterministic pane. See
+  // Provide a quiet shell for deterministic DOM assertions. See
   // tmux-shell.ts.
   tmux(socket, cleanSessionArgs("web-multiplexer-demo"));
   const app = await electron.launch({
@@ -87,7 +85,6 @@ async function launchApp(): Promise<AppHandle> {
       ...process.env,
       TMUX_DEMO_HEADLESS: "1",
       TMUX_DEMO_SOCKET: socket,
-      TMUX_DEMO_SESSION: "web-multiplexer-demo",
     },
   });
   const page = await app.firstWindow();

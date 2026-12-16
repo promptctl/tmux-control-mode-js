@@ -1654,20 +1654,87 @@ describe("public watchPane", () => {
     );
     return client;
   }
+  it.each([PANE_ID, undefined])(
+    "restores an ordinary viewer after suppressed output (%s)",
+    async (id) => {
+      const client = readyClient();
+      const sink = new RecordingSink();
+      const onError = vi.fn();
+      const watch = watchPane(client, PANE_ID, { sink, onError });
+      await vi.runAllTimersAsync();
+      client.injectGap(id);
+      client.setExecuteFailure((cmd) =>
+        cmd.startsWith("capture-pane") ? new Error("capture failed") : null,
+      );
+      client.injectOutput(PANE_ID, new Uint8Array([1]));
+      await vi.runAllTimersAsync();
+      expect(onError).toHaveBeenCalled();
+      expect(sink.writes).toEqual([]);
+      client.setExecuteFailure(() => null);
+      client.setExecuteResponse((c) =>
+        c.startsWith("display-message") ? seedStateLine() : "PRELOSTPOST",
+      );
+      client.injectOutput(PANE_ID, new Uint8Array([2]));
+      await vi.runAllTimersAsync();
+      expect(sink.seedTexts.at(-1)).toContain("PRELOSTPOST");
+      client.injectOutput(PANE_ID, new Uint8Array([3]));
+      expect(sink.writes).toEqual([new Uint8Array([3])]);
+      watch.dispose();
+    },
+  );
+
+  function previewClient() {
+    const client = readyClient();
+    client.setExecuteResponse((cmd) =>
+      cmd.includes("#{S:")
+        ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
+        : cmd.startsWith("display-message")
+          ? seedStateLine()
+          : "picture",
+    );
+    return client;
+  }
+  it("keeps rendering through a rename but suspends immediately on a session switch", async () => {
+    const client = previewClient();
+    const sink = new RecordingSink();
+    const states: string[] = [];
+    const watch = watchPane(client, PANE_ID, {
+      sink,
+      onError: vi.fn(),
+      onAvailability: (s) => states.push(s),
+    });
+    await vi.runAllTimersAsync();
+    client.injectNotification({
+      type: "window-renamed",
+      windowId: 99,
+      name: "unrelated",
+    });
+    await vi.runAllTimersAsync();
+    expect(states).toEqual(["acquiring", "live"]);
+    expect(sink.seeds).toHaveLength(1);
+    client.injectNotification({
+      type: "session-changed",
+      sessionId: 1,
+      name: "away",
+    });
+    expect(states.at(-1)).toBe("acquiring");
+    client.injectNotification({
+      type: "session-changed",
+      sessionId: 0,
+      name: "work",
+    });
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)).toBe("live");
+    expect(sink.seeds).toHaveLength(2);
+    watch.dispose();
+  });
   it.each(["first write", "resume", "output gap"])(
     "recovers a failed preview capture on %s without painting stale bytes",
     async (trigger) => {
-      const client = readyClient();
+      const client = previewClient();
       const sink = new RecordingSink();
       const states: string[] = [];
       const onError = vi.fn();
-      client.setExecuteResponse((cmd) =>
-        cmd.includes("#{S:")
-          ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
-          : cmd.startsWith("display-message")
-            ? seedStateLine()
-            : "picture",
-      );
       const watch = watchPane(client, PANE_ID, {
         sink,
         onError,

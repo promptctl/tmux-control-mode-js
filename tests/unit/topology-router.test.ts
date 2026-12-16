@@ -930,6 +930,33 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     },
   );
 
+  it("orders a client-wide break after held bytes for every affected pane", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const session = trace(router, sessionScope(1));
+    const server = trace(router);
+    router.onTransportReady(run);
+    write(router, 5, "one");
+    write(router, 6, "two");
+    router.handleNotification({ type: "output-disabled" });
+    write(router, 5, "after");
+    expect(server.events).toEqual([
+      "5:one",
+      "6:two",
+      "gap undefined",
+      "5:after",
+    ]);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
+    await settle();
+    for (const id of [5, 6]) {
+      expect(
+        session.events.filter(
+          (e) => e.startsWith(id + ":") || e === "gap " + id,
+        ),
+      ).toEqual(id === 5 ? ["5:one", "gap 5", "5:after"] : ["6:two", "gap 6"]);
+    }
+  });
+
   it("discards a paused prefix even when disposed before continue", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();

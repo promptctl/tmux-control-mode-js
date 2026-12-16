@@ -32,3 +32,22 @@ it("distinguishes a retained zero, a signal and an unavailable outcome", async (
   await expect(inspect("%1", "1", "", "0", "")).rejects.toThrow();
   await expect(inspect("%0", "1", "", "0", "term")).rejects.toThrow();
 });
+
+it("distinguishes a vanished pane from a malformed process reply", async () => {
+  const read = (output: string[]) =>
+    inspectPane(
+      {
+        async execute() {
+          return { success: true, commandNumber: 1, timestamp: 0, output };
+        },
+      },
+      7,
+    );
+  await expect(read([])).rejects.toThrow("tmux could not resolve pane %7");
+  await expect(read(["\t\t\t\t\t"])).rejects.toThrow(
+    "tmux could not resolve pane %7",
+  );
+  await expect(read(["%7\tbad\t"])).rejects.toMatchObject({
+    name: "TmuxReplyFormatError",
+  });
+});
