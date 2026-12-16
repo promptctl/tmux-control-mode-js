@@ -1,5 +1,5 @@
 import type { SubscriptionSurface, TmuxConnection } from "./client.js";
-import { asError, TmuxReplyFormatError } from "./errors.js";
+import { asError, successfulReply, TmuxReplyFormatError } from "./errors.js";
 import { displayMessageFormat } from "./protocol/encoder.js";
 import { readFlag } from "./protocol/flag.js";
 import { escapeFreeTextField, readFreeText } from "./protocol/free-text.js";
@@ -42,6 +42,21 @@ export type ServerState =
       readonly sessions: SessionInfo[];
     };
 
+export type ServerSnapshot = Extract<ServerState, { status: "current" }>;
+
+// [LAW:one-source-of-truth] Both delivery paths require one complete record.
+function snapshot(output: readonly string[]): ServerSnapshot {
+  const result = output.length === 1 ? tree(output[0]) : undefined;
+  if (!result) throw new TmuxReplyFormatError(command, output);
+  return result;
+}
+
+export async function readServer(
+  client: Pick<TmuxConnection, "execute">,
+): Promise<ServerSnapshot> {
+  return snapshot(successfulReply(await client.execute(command)).output);
+}
+
 const details = {
   S: ["#{session_attached}"],
   W: [escapeFreeTextField("#{window_name}"), "#{window_zoomed_flag}"],
@@ -56,7 +71,7 @@ const details = {
 const format = recordFormat([numericId("session_id")]) + listingFormat(details);
 const command = displayMessageFormat(format);
 
-function tree(value: string): ServerState | undefined {
+function tree(value: string): ServerSnapshot | undefined {
   const fields = recordFields(value);
   if (!fields?.length) return undefined;
   const sessionId = parseUint(fields[0]);
@@ -131,28 +146,18 @@ export function watchServer(
   let revision = 0;
   const listener = (state: ServerState) => deliver([observe], state);
 
-  function publish(output: readonly string[]) {
-    const state = output.length === 1 ? tree(output[0]) : undefined;
-    listener(
-      state ?? {
-        status: "error",
-        error: new TmuxReplyFormatError(command, output),
-      },
-    );
-  }
-
   // [LAW:no-ambient-temporal-coupling] Every report, disconnect or
   // invalidation retires the preceding seed, including a late failure.
   async function seed(start: number) {
-    let output: readonly string[];
+    let result: ServerSnapshot;
     try {
-      output = (await client.execute(command)).output;
+      result = await readServer(client);
     } catch (error) {
       if (start === revision)
         listener({ status: "error", error: asError(error) });
       return;
     }
-    if (start === revision) publish(output);
+    if (start === revision) listener(result);
   }
 
   const watch = watchReports(
@@ -166,7 +171,11 @@ export function watchServer(
           void seed(revision);
           break;
         case "value":
-          publish([state.report.value]);
+          try {
+            listener(snapshot([state.report.value]));
+          } catch (error) {
+            listener({ status: "error", error: asError(error) });
+          }
           break;
         default:
           listener(state);

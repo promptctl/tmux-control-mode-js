@@ -244,7 +244,13 @@ For explicit wire names, subscribeRaw and unsubscribe work as methods or free fu
 Use the root or browser export for a complete snapshot over a connection you already own. No MobX or process launcher is required.
 
 ~~~ts
-import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+import { readServer, watchServer } from "@promptctl/tmux-control-mode-js/browser";
+
+// One complete reply, no subscription. A failed or incomplete read rejects.
+const snapshot = await readServer(client);
+console.log(snapshot.sessionId, snapshot.sessions);
+
+// For continuous observation, the current state has the same shape.
 
 const server = watchServer(client, (state) => {
   if (state.status === "error") console.error(state.error);

@@ -1,5 +1,6 @@
 import { it, expect, vi, afterEach } from "vitest";
 import {
+  readServer,
   watchServer,
   type ServerState,
 } from "@promptctl/tmux-control-mode-js/browser";
@@ -34,6 +35,33 @@ class Connection extends FakeTmuxClient {
 }
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("reads the same linked tree without holding resources or accepting a partial reply", async () => {
+  const client = new Connection();
+  const read = readServer(client);
+  client.seeds.shift()!(ok(listing("A")));
+  const result = await read;
+  expect(client.held()).toMatchObject({ listeners: [], subscriptions: [] });
+  const bad = readServer(client);
+  client.seeds.shift()!(ok(listing("A").slice(0, -1)));
+  await expect(bad).rejects.toThrow();
+  const refused = readServer(client);
+  client.seeds.shift()!({ ...ok(listing("A")), success: false });
+  await expect(refused).rejects.toThrow();
+  vi.spyOn(client, "execute").mockRejectedValueOnce(new Error("disconnected"));
+  await expect(readServer(client)).rejects.toThrow("disconnected");
+  vi.useFakeTimers();
+  client.setConnectionState({ status: "ready" });
+  const states: ServerState[] = [];
+  const watch = watchServer(client, (s) => states.push(s));
+  await vi.runAllTimersAsync();
+  client.seeds.shift()!(ok(listing("A")));
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)).toEqual(result);
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
 });
 
 it("retires delayed reads across a move and a reconnect, then releases just the watch", async () => {

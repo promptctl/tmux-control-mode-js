@@ -180,6 +180,8 @@ export {
   type Watch,
 } from "./watch-format.js";
 export {
+  readServer,
+  type ServerSnapshot,
   watchServer,
   type ServerState,
   type PaneInfo,

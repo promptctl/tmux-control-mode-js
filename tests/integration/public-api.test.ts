@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
+  readServer,
   connect,
   connectWatcher,
   selectSession,
@@ -15,6 +16,7 @@ import {
   listWindows,
 } from "@promptctl/tmux-control-mode-js";
 import {
+  readServer as browserRead,
   focusPane,
   splitPane,
   resizePane,
@@ -56,6 +58,16 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       killTmuxServer(socketPath);
     });
 
+    it("reads without borrowing the connection beyond the reply", async () => {
+      const state = await readServer(client);
+      expect(state).toMatchObject({
+        status: "current",
+        sessionId: 0,
+        sessions: [{ id: 0, windows: [{ id: 0, panes: [{ id: 0 }] }] }],
+      });
+      expect(await browserRead(client)).toEqual(state);
+      expect(await current()).toBe("$0 @0 %0");
+    });
     it("identifies concurrent splits and acts on them even after renaming and linking", async () => {
       const [left, lower] = await Promise.all([
         splitPane(client, {
