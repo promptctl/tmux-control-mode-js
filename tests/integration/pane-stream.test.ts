@@ -14,8 +14,9 @@
 
 import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
+import { Terminal } from "@xterm/headless";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
-import { drawnSeed } from "../helpers/drawn-terminal.js";
+import { drawnSeed, rowsOf } from "../helpers/drawn-terminal.js";
 import {
   uniqueSocket,
   uniqueName,
@@ -26,12 +27,14 @@ import {
   waitForPaneText,
 } from "../helpers/integration.js";
 import type { TmuxClient } from "../../src/client.js";
-import { sendKeys } from "../../src/commands/index.js";
+import { pressKey, sendKeys } from "../../src/commands/index.js";
+import { capturePaneScreen } from "../../src/pane-screen.js";
 import {
   PaneStream,
   type TerminalConnection,
 } from "../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../src/window-terminal/engine/terminal-sink.js";
+import { watchPane } from "../../src/window-terminal/engine/watch-pane.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
 
@@ -113,6 +116,105 @@ describe.skipIf(!RUN_INTEGRATION)(
       client = await createSession(socket, "original");
       await previewAcrossSessions(socket, client, client);
     }, 20000);
+
+    it("seeds both buffers during an alternate visit and refreshes the main grid on exit", async () => {
+      const program = [
+        "stty -echo",
+        "printf '\\033[31m'",
+        "for n in 01 02 03 04 05 06 07 08 09; do printf 'MAIN-%s\\n' \"$n\"; done",
+        "printf '\\033[3;5H\\033[?1049h\\033[2;4HALT-VIEW\\033[4;2H'",
+        "read hold",
+        "printf '\\033[?1049l'",
+        "read hold",
+      ].join("; ");
+      client = await attachSession(socket, uniqueName("alternate"), {
+        newSessionFlags: ["-x", "24", "-y", "5", "sh", "-c", program],
+      });
+      const paneId = await getPrimaryPaneId(client);
+      await waitForPaneText(client, paneId, "ALT-VIEW");
+
+      const history = 3;
+      const term = new Terminal({
+        scrollback: history,
+        allowProposedApi: true,
+      });
+      const errors: unknown[] = [];
+      let drawnHeight = 0;
+      const watch = watchPane(client, paneId, {
+        history,
+        onError: (cause) => errors.push(cause),
+        sink: {
+          resize: (cols, rows) => term.resize(cols, rows),
+          seed(bytes, trailing) {
+            const height = term.rows;
+            term.write(bytes, () => {
+              drawnHeight = height;
+            });
+            for (const chunk of trailing) term.write(chunk);
+          },
+          write: (bytes) => term.write(bytes),
+        },
+      });
+      const frame = () => ({
+        type: term.buffer.active.type,
+        cols: term.cols,
+        rows: rowsOf(term).map((row) => row.trimEnd()),
+        cursor: [term.buffer.active.cursorX, term.buffer.active.cursorY],
+        drawnHeight,
+        errors,
+      });
+      const expectAlternate = async (height: number) => {
+        const view = await readUntil(
+          frame,
+          (value) => value.type === "alternate" && value.drawnHeight === height,
+          `alternate viewport was not drawn at height ${height}`,
+          4000,
+        );
+        expect(view.cols).toBe(24);
+        expect(view.rows).toEqual([
+          "",
+          "   ALT-VIEW",
+          ...Array<string>(height - 2).fill(""),
+        ]);
+        expect(view.cursor).toEqual([1, 3]);
+        expect(term.buffer.active.getLine(1)?.getCell(3)?.getFgColor()).toBe(1);
+        expect(term.buffer.normal.baseY).toBe(history);
+        expect(
+          term.buffer.normal.getLine(0)?.translateToString(true).trimEnd(),
+        ).toBe("MAIN-03");
+      };
+      try {
+        await expectAlternate(5);
+        await client.execute("resize-window -x 24 -y 6");
+        await expectAlternate(6);
+
+        await pressKey(client, paneId, "Enter");
+        await waitForPaneText(client, paneId, "MAIN-09");
+        const screen = await capturePaneScreen(client, paneId, {
+          history,
+          format: "plain",
+        });
+        const rows = screen.lines.map((bytes) =>
+          new TextDecoder().decode(bytes).trimEnd(),
+        );
+        // tmux pulled one history row back into view on exit, so the oldest
+        // requested row was not part of either alternate seed.
+        expect(rows[0]).toBe("MAIN-02");
+        const restored = await readUntil(
+          frame,
+          (value) => value.type === "normal" && value.rows[0] === rows[0],
+          "the normal viewport was not refreshed from tmux on exit",
+          4000,
+        );
+        expect(restored.rows).toEqual(rows);
+        expect(restored.cursor).toEqual([4, 3]);
+      } finally {
+        watch.dispose();
+        term.dispose();
+      }
+      expect(errors).toEqual([]);
+    });
+
     it("attach() seeds with capture-pane output, leaving the cursor where tmux has it", async () => {
       session = uniqueName("seed");
       client = await createSession(socket, session);

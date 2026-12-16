@@ -1502,6 +1502,11 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     const history = await capturePaneScreen(client, paneId, { history: "all" });
     expect(history.lines.map(text).at(-4)).toContain("old");
     expect(history.lines.map(text).at(-3)).toContain("\x1b[");
+    expect(
+      await capturePaneScreen(client, paneId, {
+        history: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toEqual(history);
     expect(text((await capturePane(client, paneId)).bytes)).toContain(
       "abcdefghijk",
     );

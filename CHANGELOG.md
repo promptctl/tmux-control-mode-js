@@ -6,6 +6,14 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `./window-terminal` and `./pane-stream`: attaching to or refreshing a pane
+  in a full-screen program draws its alternate screen and keeps the shell's
+  main screen and scrollback available. When tmux reports that the program
+  returned to the main screen, the pane refreshes the history, viewport and
+  cursor at the current size.
+
 ### Added
 
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close

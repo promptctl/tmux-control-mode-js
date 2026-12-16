@@ -463,56 +463,53 @@ describe("PaneStream — state machine", () => {
     expect(text.startsWith("\x1b[?1049l")).toBe(true);
   });
 
-  it("seed preamble opens with ?1049h for alt-screen pane (alternate_on=1)", async () => {
-    const { stream } = makeStream({
-      capture: "alt-row-0\nalt-row-1",
-      state: seedStateLine({ pane_height: 3, alternate_on: 1 }),
-    });
-    const sink = new RecordingSink();
-    stream.attach(sink);
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    const text = sink.seedTexts[0] ?? "";
-    expect(text.startsWith("\x1b[?1049h")).toBe(true);
-  });
-
-  it("reseed from alt screen to main screen: preamble switches screen buffer", async () => {
-    // The critical reseed-from-alt regression: the XtermSink terminal was
-    // left in alt screen after an alt-screen seed; a subsequent reconnect
-    // reseed for a main-screen pane must emit ?1049l + CUP so the seed
-    // content lands on the main screen at row 0, not mid-alt-screen.
+  it("restores main from the first normal report, and watches another alternate capture", async () => {
     const client = new FakeTmuxClient();
-    client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message")
-        ? seedStateLine({ pane_height: 3, alternate_on: 1 })
-        : "alt-content",
-    );
-    const stream = new PaneStream({ client, paneId: PANE_ID });
-
-    const sink1 = new RecordingSink();
-    stream.attach(sink1);
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    // First seed established alt screen.
-    expect(sink1.seedTexts[0]?.startsWith("\x1b[?1049h")).toBe(true);
-    stream.detach();
-
-    // Reconnect: pane is now on main screen.
-    client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message")
-        ? seedStateLine({ pane_height: 3 })
-        : "main-content",
-    );
-    client.setConnectionState({ status: "reconnecting", attempt: 1 });
     client.setConnectionState({ status: "ready" });
+    const target = `%${PANE_ID}`;
+    let alternate = true;
+    client.setExecuteResponse((cmd) => {
+      if (cmd.startsWith("display-message"))
+        return seedStateLine({
+          pane_height: 2,
+          alternate_on: alternate ? 1 : 0,
+        });
+      if (cmd.startsWith("capture-pane"))
+        return alternate ? "ALT\n" : "RESTORED\n";
+      if (cmd.startsWith("if-shell") && alternate) return "ALT\n\nSAVED\n";
+      return "";
+    });
+    const stream = new PaneStream({ client, paneId: PANE_ID });
+    const sink = new RecordingSink();
+    try {
+      stream.attach(sink);
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("SAVED");
+      const first = client.subscriptionNamed(target);
 
-    const sink2 = new RecordingSink();
-    stream.attach(sink2);
-    expect(stream.state).toBe("seeding");
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    // Reseed must exit alt screen before drawing main content.
-    expect(sink2.seedTexts[0]?.startsWith("\x1b[?1049l")).toBe(true);
+      // The first sample was Normal, while a pending capture finds the pane
+      // back in Alternate. That picture needs a new first sample of its own.
+      const inFlight = stream.reseed();
+      client.injectSubscriptionChanged(first, PANE_ID, "0");
+      await inFlight;
+      await flushTicks();
+      const next = client.subscriptionNamed(target);
+      expect(next).not.toBe(first);
+      expect(client.held().subscriptions).not.toContain(first);
+      alternate = false;
+      client.injectSubscriptionChanged(next, PANE_ID, "0");
+      await flushTicks();
+      expect(sink.seedTexts.at(-1)).toContain("RESTORED");
+      expect(stream.lastError).toBeNull();
+
+      // Closing an alternate view retires its observation before any sample.
+      alternate = true;
+      await stream.reseed();
+      expect(client.held().subscriptions).toHaveLength(2);
+    } finally {
+      stream.dispose();
+    }
+    expect(client.held().subscriptions).toEqual([]);
   });
 
   it("dispose() → 'disposed' and is idempotent", () => {

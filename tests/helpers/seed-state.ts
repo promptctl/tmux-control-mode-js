@@ -7,7 +7,10 @@
 
 import { recordFormat } from "../../src/protocol/record.js";
 import {
+  buildSeed,
+  readSeedCapture,
   SEED_STATE_FIELDS,
+  type SeedState,
   type SeedStateField,
 } from "../../src/window-terminal/engine/seed-builder.js";
 
@@ -40,9 +43,22 @@ export function seedStateLine(
     scroll_region_lower: rows - 1,
     pane_width: 80,
     pane_pid: SEED_PANE_PID,
+    alternate_saved_x: 0xffffffff,
+    alternate_saved_y: 0xffffffff,
     ...fields,
   };
   return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
+}
+
+/** Draw a scripted capture through the same parser and builder as PaneStream. */
+export function seedFromCapture(
+  lines: readonly string[],
+  state: SeedState,
+  history: number,
+) {
+  const capture = readSeedCapture(lines, state, history);
+  if (capture === null) throw new Error("malformed seed fixture");
+  return buildSeed(capture);
 }
 
 /** PaneStream's subscription report of a pane's size and process. */

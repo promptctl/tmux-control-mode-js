@@ -27,12 +27,14 @@
 
 import type { Grid, TerminalSink } from "./terminal-sink.js";
 import {
+  ALTERNATE_ON_FORMAT,
   buildSeed,
   parseGrid,
   parseSeedState,
-  SEED_STATE_FORMAT,
+  readSeedCapture,
+  seedCaptureCommand,
   type Seed,
-  type SeedState,
+  type SeedCapture,
 } from "./seed-builder.js";
 import { uniqueToken } from "../../token.js";
 import { isAlreadyUnsubscribed } from "../../browser.js";
@@ -52,8 +54,9 @@ import {
   isConnectionGone,
   TmuxReplyFormatError,
 } from "../../browser.js";
-import { screenCommand } from "../../pane-screen.js";
+import { watchReports, type Watch } from "../../watch-format.js";
 import type { CommandResponse } from "../../protocol/index.js";
+import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
 
@@ -85,6 +88,7 @@ import {
 // (tsconfig.core.json — no DOM, no @types/node) still compiles.
 declare const setTimeout: (handler: () => void, ms?: number) => unknown;
 declare const clearTimeout: (id: unknown) => void;
+declare const queueMicrotask: (handler: () => void) => void;
 declare const Date: { now(): number };
 
 // ---------------------------------------------------------------------------
@@ -110,9 +114,9 @@ export interface PaneActivity {
  * - `"subscribe"` — the per-pane size subscription (`refresh-client -B`) issued
  *   at construction. Without it tmux never reports this pane's geometry, so
  *   the sink keeps the size of the newest seed while the pane moves on.
- * - `"seed"` — the `capture-pane` + `display-message` snapshot at attach. A
- *   failed seed leaves the consumer unable to tell "seed failed" from "the pane
- *   is genuinely blank."
+ * - `"seed"` — taking or restoring the pane's picture. A failed capture
+ *   can leave the pane blank or stale. A failed alternate-screen exit watch
+ *   leaves the main picture as captured before tmux reflowed it on exit.
  */
 export type PaneStreamErrorPhase = "subscribe" | "seed";
 
@@ -264,8 +268,7 @@ interface Begin {
 
 /** A capture's reply, parsed, with where its `%begin` fell. */
 interface CaptureReply {
-  readonly output: readonly string[];
-  readonly state: SeedState;
+  readonly capture: SeedCapture;
   readonly begunAt: number;
   // tmux resumed the pane after the capture ran: the capture misses what
   // tmux dropped while the pane was paused.
@@ -286,6 +289,10 @@ export class PaneStream implements ReseedTarget {
 
   private currentState: PaneStreamState = "idle";
   private sink: PaneSink | null = null;
+  private mainScreenWatch: Watch | null = null;
+  // A refused release can arrive after the stream's listeners have detached.
+  private reportWatchCleanup = (cause: unknown): void =>
+    this.reportError("seed", cause);
   // The pane's picture as of a capture nothing has followed — kept so a
   // re-attach can hand the new sink that picture WITHOUT a fresh capture-pane
   // round-trip (re-mount churn on an idle pane → exactly one capture). Set
@@ -641,6 +648,7 @@ export class PaneStream implements ReseedTarget {
     if (this.currentState === "disposed") return;
     if (this.sink === null && this.currentState === "detached") return;
     this.sink = null;
+    this.stopMainScreenWatch();
     if (this.seedCycle.phase === "presenting")
       this.seedCycle = { phase: "idle" };
     this.setState("detached");
@@ -660,8 +668,10 @@ export class PaneStream implements ReseedTarget {
     },
   ): void {
     if (this.currentState === "disposed") return;
+    this.reportWatchCleanup = onCleanupError;
     this.setState("disposed");
     this.seedCycle = { phase: "idle" };
+    this.stopMainScreenWatch();
 
     // [LAW:single-enforcer] One disposer per attachment. The library's
     //   `attachBytesSink` returned function is idempotent and fires
@@ -869,12 +879,7 @@ export class PaneStream implements ReseedTarget {
 
     // [LAW:one-source-of-truth] Keep the capture command number for the
     // %begin cut. The final row includes cursor and modes as well as size.
-    const command = screenCommand(
-      this.paneId,
-      this.historyLines,
-      "ansi",
-      SEED_STATE_FORMAT,
-    );
+    const command = seedCaptureCommand(this.paneId, this.historyLines);
     let outcome: Outcome<CommandResponse>;
     try {
       const value = await this.client.execute(command);
@@ -925,10 +930,7 @@ export class PaneStream implements ReseedTarget {
     // padding, Latin-1→bytes) lives in `buildSeed`; PaneStream owns only the
     // effects around it — the RPCs that produced these inputs, the cache, and
     // the sink handoff below.
-    const picture =
-      reply === null
-        ? null
-        : buildSeed(reply.output, reply.state, this.historyLines);
+    const picture = reply && buildSeed(reply.capture);
     // The buffered bytes tmux wrote before the capture's `%begin` are in the
     // snapshot; `trailing` is the rest. A failed capture holds none of them.
     const trailing = cycle.buffer.slice(reply === null ? 0 : reply.begunAt);
@@ -993,6 +995,8 @@ export class PaneStream implements ReseedTarget {
       sink.resize(picture.size.cols, picture.size.rows);
       if (this.seedCycle !== delivery) return;
       sink.seed(picture.captured, trailing);
+      if (this.seedCycle !== delivery) return;
+      this.trackMainScreen(picture, delivery);
     }
     // Array iteration includes any chunks appended by a synchronous write.
     for (const chunk of delivery.buffer) {
@@ -1003,6 +1007,61 @@ export class PaneStream implements ReseedTarget {
     this.seedCycle = { phase: "idle" };
     if (delivery.then === "draw-then-retake") void this.reseed();
     else this.setState("live");
+  }
+
+  // [LAW:no-ambient-temporal-coupling] A fresh subscription gets a first
+  // sample even if the whole alternate visit fell between tmux's checks.
+  // Only a new capture after exit can include tmux's main-screen reflow.
+  private trackMainScreen(picture: Seed, delivery: Presenting): void {
+    if (!picture.alternateScreen) {
+      this.stopMainScreenWatch();
+      return;
+    }
+    if (this.mainScreenWatch) return;
+    const watch = watchReports(
+      this.client,
+      `%${this.paneId}`,
+      ALTERNATE_ON_FORMAT,
+      (notice) => {
+        if (notice.status !== "value" && notice.status !== "error") return;
+        // A connection may report in subscribeRaw itself. Arm the watch
+        // before accepting its first report.
+        queueMicrotask(() => {
+          if (this.mainScreenWatch !== watch) return;
+          if (notice.status === "error") {
+            this.stopMainScreenWatch();
+            this.reportError("seed", notice.error);
+            return;
+          }
+          if (notice.report.paneId !== this.paneId) return;
+          const alternate = readFlag(notice.report.value);
+          if (alternate === true) return;
+          this.stopMainScreenWatch();
+          if (alternate === false) this.retake();
+          else
+            this.reportError(
+              "seed",
+              new TmuxReplyFormatError(ALTERNATE_ON_FORMAT, [
+                notice.report.value,
+              ]),
+            );
+        });
+      },
+    );
+    if (this.seedCycle === delivery) this.mainScreenWatch = watch;
+    else this.releaseMainScreenWatch(watch);
+  }
+
+  private stopMainScreenWatch(): void {
+    const watch = this.mainScreenWatch;
+    this.mainScreenWatch = null;
+    if (watch) this.releaseMainScreenWatch(watch);
+  }
+
+  private releaseMainScreenWatch(watch: Watch): void {
+    void watch
+      .dispose()
+      .catch((cause: unknown) => this.reportWatchCleanup(cause));
   }
 
   /**
@@ -1046,13 +1105,14 @@ export class PaneStream implements ReseedTarget {
     // The state reply is the reply's last line: display-message prints one.
     const stateLine = output.slice(-1);
     const state = parseSeedState(stateLine.join(""));
-    if (state === null) {
+    const capture =
+      state && readSeedCapture(output.slice(0, -1), state, this.historyLines);
+    if (capture === null) {
       this.reportError("seed", new TmuxReplyFormatError(command, stateLine));
       return null;
     }
     return {
-      output: output.slice(0, -1),
-      state,
+      capture,
       begunAt: begin.at,
       resumedAfter: begin.continues < cycle.continues,
     };

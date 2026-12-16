@@ -30,7 +30,11 @@ import type {
 } from "../../src/browser.js";
 import { SinkRegistry, serverScope } from "../../src/browser.js";
 import { seedStateLine } from "./seed-state.js";
-import { SEED_STATE_FORMAT } from "../../src/window-terminal/engine/seed-builder.js";
+import {
+  ALTERNATE_ON_FORMAT,
+  parseSeedState,
+  SEED_STATE_FORMAT,
+} from "../../src/window-terminal/engine/seed-builder.js";
 import type {
   BeginMessage,
   OutputMessage,
@@ -255,8 +259,17 @@ export class FakeTmuxClient {
         // the real TmuxClient.execute, which never throws synchronously.
         let output: string[];
         try {
-          output = command.split(" ; ").flatMap((cmd) => {
-            const payload = this.captureHandler(cmd);
+          const commands = command.split(" ; ");
+          const replies = commands.map((cmd) => this.captureHandler(cmd));
+          output = commands.flatMap((cmd, index) => {
+            // The branch and state query see the same scripted pane state.
+            if (
+              cmd.startsWith("if-shell -F ") &&
+              cmd.includes(ALTERNATE_ON_FORMAT) &&
+              !parseSeedState(replies.at(-1) ?? "")?.alternateScreen
+            )
+              return [];
+            const payload = replies[index];
             if (cmd.startsWith("display-message")) return [payload];
             return payload === "" ? [] : payload.split("\n");
           });

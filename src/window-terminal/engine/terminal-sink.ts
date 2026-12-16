@@ -61,12 +61,13 @@ export interface TerminalSink {
    * its pen's colours and attributes and its character set, and under origin
    * mode a CUP addresses rows within the scroll region. The grid is the pane's
    * history above its screen, and the seed's erase acts on the screen buffer
-   * it draws into: a main-screen seed replaces the sink's scrollback with
-   * tmux's, so a pane recaptured any number of times holds its history once.
-   * (The alternate screen has no scrollback; the main buffer keeps what it
-   * held until the next main-screen seed.) Each element of `trailing` is the
-   * same raw byte stream `write()` carries, so the renderer is the single
-   * decoding authority; the library never interprets the captured grid bytes.
+   * it draws into. Every seed replaces the main buffer's history once. A
+   * seed taken on the alternate screen paints the saved main viewport first,
+   * then enters and paints the alternate buffer with only its visible rows.
+   * A live pane gets a fresh normal seed after tmux reports the return to
+   * main, where tmux may have reflowed the saved grid. Each element of
+   * `trailing` is the same raw byte stream `write()` carries, so the renderer
+   * is the single decoding authority.
    *
    * `captured` is the pane's whole picture as of the capture: every byte the
    * sink was given before this call is already inside it, so nothing the sink

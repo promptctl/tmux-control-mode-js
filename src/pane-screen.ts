@@ -42,9 +42,16 @@ export function screenCommand(
   format: "plain" | "ansi",
   state: string,
 ): string {
-  const start = historyStart(history);
   const target = paneIdOf(paneId);
-  return `capture-pane -p${format === "ansi" ? "e" : ""}qN${start} -t ${target} ; ${displayMessageFormat(state, target)}`;
+  return `${capturePaneRowsCommand(target, history, format)} ; ${displayMessageFormat(state, target)}`;
+}
+
+export function capturePaneRowsCommand(
+  target: ReturnType<typeof paneIdOf>,
+  history: number | "all",
+  format: "plain" | "ansi",
+): string {
+  return `capture-pane -p${format === "ansi" ? "e" : ""}qN${historyStart(history)} -t ${target}`;
 }
 
 // [LAW:one-source-of-truth] Preserve genuine blank bottom rows. tmux's
@@ -117,8 +124,11 @@ export async function capturePaneScreen(
 }
 
 function historyStart(history: number | "all"): string {
-  if (history !== "all") historyCount(history);
-  return history === 0 ? "" : history === "all" ? " -S -" : ` -S -${history}`;
+  if (history === "all") return " -S -";
+  // tmux accepts signed int offsets and caps history-limit at INT_MAX.
+  // A larger depth is valid and covers all history, but tmux ignores its offset.
+  const depth = historyCount(history);
+  return depth === 0 ? "" : depth > 0x7fffffff ? " -S -" : ` -S -${depth}`;
 }
 
 export interface PaneTextOptions {
