@@ -5,10 +5,14 @@
 import { compareStructural } from "mobx";
 import { readFlag } from "../protocol/flag.js";
 import { readFreeText } from "../protocol/free-text.js";
-import { readPaneProcess } from "../protocol/pane-process.js";
+import {
+  readProcessReport,
+  PROCESS_FIELDS,
+  type ProcessReport,
+} from "../protocol/pane-process.js";
 import { numericId, listingFormat, listingRows } from "../protocol/listing.js";
 import { recordFields } from "../protocol/record.js";
-import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
+import type { PaneGeometry } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
 import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
 import {
@@ -311,19 +315,7 @@ export interface Cursor {
   readonly visible: boolean;
 }
 
-/**
- * How a pane's process ended: its exit status, or the signal that ended it,
- * by tmux's name for it (`kill`, `term`, …), a number where tmux has none.
- */
-export type PaneExit =
-  | { readonly kind: "status"; readonly status: number }
-  | { readonly kind: "signal"; readonly signal: string };
-
-/** A pane's process, and how it ended, null while tmux has no status for it. */
-export interface ProcessReport {
-  readonly status: PaneProcessStatus;
-  readonly exit: PaneExit | null;
-}
+export type { PaneExit, ProcessReport } from "../protocol/pane-process.js";
 
 /** A window's size in cells, and whether a pane is zoomed. */
 export interface WindowSize {
@@ -349,18 +341,6 @@ function uints<K extends string>(
     values[key] = value;
   }
   return values;
-}
-
-// tmux writes the status of a process that exited and the signal of one a
-// signal ended, once it has reaped it; before then, and for a pane whose
-// process runs, neither.
-function readExit(status: string, signal: string): PaneExit | null | undefined {
-  if (signal !== "") {
-    return status === "" ? { kind: "signal", signal } : undefined;
-  }
-  if (status === "") return null;
-  const code = parseUint(status);
-  return code === undefined ? undefined : { kind: "status", status: code };
 }
 
 // `status` is `on`, `off` or a line count from 2 to 5.
@@ -398,17 +378,8 @@ export const CURSOR: FieldGroup<Cursor> = {
 export const PROCESS: FieldGroup<ProcessReport> = {
   stem: "process",
   owner: "pane",
-  fields: [
-    "#{pane_dead}",
-    "#{pane_pid}",
-    "#{pane_dead_status}",
-    "#{pane_dead_signal}",
-  ],
-  read: (f) => {
-    const status = readPaneProcess(f[0], f[1]);
-    const exit = readExit(f[2], f[3]);
-    return status && exit !== undefined ? { status, exit } : undefined;
-  },
+  fields: PROCESS_FIELDS,
+  read: readProcessReport,
 };
 
 function textGroup(

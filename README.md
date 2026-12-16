@@ -106,6 +106,19 @@ process's output visible. Read its state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
 `closeWindow(client, error.created.windowId)` to remove that window.
+Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. When inspecting a retained failure, include history because tmux's exit banner can push the diagnostic off the visible screen. Remove the window only if you own it.
+
+~~~ts
+const report = await inspectPane(client, created.paneId);
+if (report.status.state === "dead") {
+  try {
+    console.log(report.exit, await readPaneText(client, created.paneId, { history: "all" }));
+  } finally {
+    await closeWindow(client, created.windowId);
+  }
+}
+~~~
+
 For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 
 While the pane has no process, tmux refuses an attach from a client that has
@@ -194,6 +207,15 @@ separately (`cross-session-layout-change`).
 
 ## Resource IDs
 
+Use sendKeys for literal text, sendKeyBytes for bytes and pressKey for Enter, Escape, Tab, Backspace, Delete, arrow names (Up, Down, Left, Right), Home, End, PageUp, PageDown, Ctrl+C, Ctrl+D or Ctrl+Z. Acknowledgement means tmux accepted input. Observe the program's output separately to tell what it did.
+
+~~~ts
+const stop = attachLineSink(client, ({ line }) => console.log(line), { scope: paneScope(paneId) });
+await sendKeys(client, paneId, "Enter"); // five letters
+await pressKey(client, paneId, "Enter"); // submit to the chosen prompt
+// Call stop() when finished observing.
+~~~
+
 Use the numeric IDs from listings, creation results or the server tree directly. For example, `sendKeys(client, pane.id, text)`, `capturePaneScreen(client, pane.id)` and `paneScope(pane.id)` use the same identity, including zero. Both terminal mounts and window terminal focus accept IDs too. An index is a position and can change. Keep IDs within the server that issued them.
 
 Where both panes and windows are valid, `paneScope(3)` and `windowScope(3)` distinguish them. Explicit tmux strings such as `"%3"` still work for input and mounts, and `what` still accepts raw watch selectors.
@@ -226,6 +248,7 @@ const details = await readFormats(client, {
 });
 const title = watchFormat(client, query, (state) => {
   if (state.status === "value") console.log(state.value);
+  if (state.status === "unavailable") console.log("Target absent from this session");
   if (state.status === "error") console.error(state.error);
 });
 
@@ -234,6 +257,8 @@ await title.dispose();
 ~~~
 
 Omit `target` for the current context. A one-time read returns UTF-8 text, including empty strings. Named fields come from one reply. Reads and watches use the attached session, including when another session shares the window. A read rejects if its explicit target is missing there.
+
+An explicit pane or window watch rechecks membership on session and layout changes. Loading retires the old value. Unavailable means the target is absent from the attached session. An empty string is a value. Returning to the same target delivers its current value even when unchanged. Raw selectors and untargeted watches do not perform a membership lookup.
 
 Each watch owns a fresh name on each ready connection. A waiting state carries the connection state, including closure. Registration starts in loading and produces ready or an error. A report that arrives before acknowledgement goes straight to value. The value is UTF-8 text. The report carries tmux IDs and the byte-preserving value with wire escaping removed, including any embedded newlines. A live watch registers again on reconnect. Disposal stops delivery immediately and rejects if remote cleanup fails. The connection stays open.
 
@@ -244,7 +269,13 @@ For explicit wire names, subscribeRaw and unsubscribe work as methods or free fu
 Use the root or browser export for a complete snapshot over a connection you already own. No MobX or process launcher is required.
 
 ~~~ts
-import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+import { readServer, watchServer } from "@promptctl/tmux-control-mode-js/browser";
+
+// One complete reply, no subscription. A failed or incomplete read rejects.
+const snapshot = await readServer(client);
+console.log(snapshot.sessionId, snapshot.sessions);
+
+// For continuous observation, the current state has the same shape.
 
 const server = watchServer(client, (state) => {
   if (state.status === "error") console.error(state.error);
@@ -257,6 +288,26 @@ const server = watchServer(client, (state) => {
 });
 
 await server.dispose();
+~~~
+
+A picker can remember its own selection and offer every link to one search hit. A separate human terminal may be attached elsewhere. Selecting a window or pane can change the selection other clients see in the same session or window.
+
+~~~ts
+import { currentLocation, uniquePanes, paneLocations, focusPane } from "@promptctl/tmux-control-mode-js";
+
+const saved = currentLocation(snapshot);
+const hit = uniquePanes(snapshot).find(pane => pane.title.includes(query));
+if (hit && saved) {
+  const destination = await choose(paneLocations(snapshot, hit.id));
+  if (destination) {
+    await focusPane(client, destination);
+    try {
+      await inspect(hit);
+    } finally {
+      await focusPane(client, saved);
+    }
+  }
+}
 ~~~
 
 A current tree includes the connection's own session ID and an attached flag for each session with any clients. A linked window appears under each session with that session's index and active flag. Its window and pane IDs identify the same resources across links. The watcher reads immediately on registration, follows tmux notifications and receives format changes on tmux's subscription timer. Loading and waiting states have no current tree. A disconnect retires the old view. On reconnect the watcher registers and reads again. Disposal releases the watch and leaves the connection open.
@@ -357,6 +408,7 @@ emulator that consumes bytes in order.
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 
 const pane = watchPane(client, paneId, {
+  onAvailability: state => console.log(state),
   history: 500,
   sink: {
     resize(cols, rows) { renderer.resize(cols, rows); },
@@ -372,11 +424,15 @@ const pane = watchPane(client, paneId, {
 pane.dispose();
 ```
 
+Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. To follow a remote pane, explicitly choose a location and call focusPane. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. Explicitly disabled output has no resume notification, so the preview stays acquiring until the next write triggers a fresh picture.
+
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The
 stream captures again on resize, resume after lost output and reconnect.
-A failed capture reports an error and forwards buffered bytes without
-replacing the screen. Treat byte arrays as borrowed. The caller owns the
+After a known gap, all viewers withhold uncertain bytes until a fresh
+capture succeeds. If it fails, the next write triggers another attempt.
+An ordinary viewer whose initial capture fails can still stream buffered
+bytes. Capture failures reach `onError`. Treat byte arrays as borrowed. The caller owns the
 renderer and connection. Disposing stops delivery immediately. Remote
 cleanup failures reach `onError(cause, phase)`. The `renderer` phase means a sink
 callback threw and the watch stopped. Callbacks run synchronously. A renderer
@@ -538,6 +594,16 @@ Things to know:
 
 ## Capturing a pane screen
 
+For plain UTF-8 text use readPaneText. It joins soft wraps by default, strips trailing ASCII spaces and separates the remaining rows with LF. Blank rows count, including at the bottom. No extra final newline is added. History defaults to zero. A number adds up to that many preceding physical rows and "all" includes all retained history. The first row in the range can begin partway through a wrapped line.
+
+~~~ts
+const rows = (await readPaneText(client, paneId, { joinWrapped: false })).split("\n");
+for (const pane of uniquePanes(await readServer(client))) {
+  const text = await readPaneText(client, pane.id, { history: "all" });
+  if (text.includes(query)) console.log(pane.id);
+}
+~~~
+
 `capturePane(client, paneId)` returns styled text with soft wraps joined across the full history. To reproduce the physical rows, use `capturePaneScreen` from the root or browser entry point.
 
 ```ts
@@ -579,11 +645,20 @@ begin mid-line. Output printed during a pause is lost. For streaming
 UTF-8 without line splitting, attach one `createTextStreamSink(handler)`
 per `paneScope(id)`. It discards unfinished characters at the same breaks.
 
+For automation that must ignore fragments, set completeOnly. Each pane's first LF after attachment or a gap establishes a boundary, so the reader skips that first line even when it looks complete. It never emits an unterminated tail on disposal. A complete line only establishes what the terminal printed. Echoed input can also look like a response.
+
+~~~ts
+const stopMatching = attachLineSink(client, ({ line }) => {
+  if (line === "READY") onReady();
+}, { scope: paneScope(paneId), completeOnly: true });
+~~~
+
+A successful setPaneAction with PaneAction.Off interrupts that pane. Setting the no-output flag with setFlags interrupts every pane on that control client, including readers on a shared bridge. The break is delivered before subsequent bytes, even if a listener stops before output resumes. A rejected command leaves the stream intact.
+
 A custom byte sink can implement `gap(paneId?)` to reset its parser in
 write order, even when a pane listing delays delivery. With a pane ID,
 discard partial state for that pane alone. This happens on a tmux pause
-or when the pane prints outside the subscribed scope. An omitted ID means
-the whole connection was replaced. A permanent close or disposal calls
+or when the pane prints outside the subscribed scope. An omitted ID interrupts all panes, as on connection replacement or a client-wide output break. A permanent close or disposal calls
 `end()` once. The last line reader in a scope flushes only uninterrupted
 trailing text on disposal.
 
@@ -617,6 +692,8 @@ const client = new TmuxClient(transport, { idlePaneSuppression: true });
 // scope admits; disposing it re-pauses them when nothing else admits them.
 const dispose = client.attachBytesSink(sink, { scope: paneScope(3) });
 ```
+
+A pane in a window linked to two sessions is delivered once to each matching session attachment. Either keeps it interesting. Scopes filter the bytes this control client receives. Attaching a sink for another session does not give the client a live feed of panes exclusive to that session.
 
 How it works: the library tracks, per pane, the number of attachments whose
 scope admits it (`paneScope` + `windowScope` + `sessionScope` + `serverScope`).

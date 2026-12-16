@@ -1,3 +1,4 @@
+import { watchServer, paneLocations } from "../../server-tree.js";
 import { deliver } from "../../deliver.js";
 import type { TmuxEventMap } from "../../browser.js";
 import {
@@ -21,7 +22,14 @@ export type PaneWatchPhase =
   | "layout"
   | "renderer"
   | "cleanup";
+export type PaneAvailability =
+  | "acquiring"
+  | "live"
+  | "snapshot-only"
+  | "gone"
+  | "disconnected";
 export interface PaneWatchOptions {
+  readonly onAvailability?: (state: PaneAvailability) => void;
   /** Consume borrowed bytes or enqueue a copy synchronously, in delivery order. */
   readonly sink: PaneSink;
   readonly history?: number;
@@ -46,7 +54,8 @@ export function preparePaneWatch(
   function attach({
     sink,
     onError,
-  }: Pick<PaneWatchOptions, "sink" | "onError">): PaneWatch {
+    onAvailability,
+  }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">): PaneWatch {
     const report = (cause: unknown, phase: PaneWatchPhase) =>
       deliver([() => onError(cause, phase)], undefined);
     // [LAW:no-ambient-temporal-coupling] A zoom immediately undone may
@@ -57,12 +66,16 @@ export function preparePaneWatch(
       historyLines: history,
     });
     let previous: PaneRect | undefined;
+    let windowId: number | undefined;
     const layout = (event: TmuxEventMap["layout-change"]) => {
       const view = layoutPanes(event);
       if (view.kind === "malformed")
         return report(new Error(view.reason), "layout");
       const rect = view.panes.find((cell) => cell.id === pane)?.rect;
-      if (!rect) return;
+      if (!rect) {
+        leftWindow(event);
+        return;
+      }
       const changed = !previous || cellResized(previous, rect);
       previous = rect;
       if (changed) stream.resized();
@@ -70,9 +83,16 @@ export function preparePaneWatch(
     connection.on("layout-change", layout);
     stream.on("error", ({ cause, phase }) => report(cause, phase));
 
+    let observer: ReturnType<typeof watchServer> | undefined;
     function dispose() {
       if (stream.state === "disposed") return;
       connection.off("layout-change", layout);
+      if (onAvailability) {
+        connection.off("session-changed", switched);
+        connection.off("window-close", leftWindow);
+        connection.off("unlinked-window-close", leftWindow);
+      }
+      void observer?.dispose().catch((cause) => report(cause, "cleanup"));
       stream.dispose((cause) => report(cause, "cleanup"));
     }
     // [LAW:no-silent-failure] A failed renderer cannot apply the rest of
@@ -82,7 +102,15 @@ export function preparePaneWatch(
       report(cause, "renderer");
     }
     const visible = sink.isVisible?.bind(sink);
-    stream.attach({
+    let coverage: "live" | "snapshot-only" | undefined;
+    let last: PaneAvailability | undefined;
+    function publish(state: PaneAvailability) {
+      if (onAvailability && last !== state && stream.state !== "disposed") {
+        last = state;
+        deliver([onAvailability], state);
+      }
+    }
+    const renderer: PaneSink = {
       resize(cols, rows) {
         try {
           sink.resize(cols, rows);
@@ -93,6 +121,7 @@ export function preparePaneWatch(
       seed(bytes, trailing) {
         try {
           sink.seed(bytes, trailing);
+          if (coverage) publish(coverage);
         } catch (error) {
           failed(error);
         }
@@ -114,7 +143,53 @@ export function preparePaneWatch(
             return false;
           }
         }),
-    });
+    };
+    function leftWindow(event: { windowId: number }) {
+      if (event.windowId === windowId) switched();
+    }
+    // A session switch, unlink or pane move can be reversed before the next report.
+    // Invalidate immediately even when both snapshots look identical.
+    function switched() {
+      windowId = undefined;
+      coverage = undefined;
+      stream.suspendCoverage();
+      publish("acquiring");
+    }
+    if (onAvailability) {
+      connection.on("session-changed", switched);
+      connection.on("window-close", leftWindow);
+      connection.on("unlinked-window-close", leftWindow);
+      stream.on("state-changed", (state) => {
+        if (state === "seeding" && coverage) publish("acquiring");
+      });
+      observer = watchServer(connection, (state) => {
+        // A tree refresh alone (e.g. a rename) does not interrupt output.
+        if (state.status === "loading") {
+          if (!coverage && last !== "gone") publish("acquiring");
+          return;
+        }
+        if (state.status === "current") {
+          const locations = paneLocations(state, paneId);
+          windowId = locations[0]?.windowId;
+          const next = locations.some((l) => l.sessionId === state.sessionId)
+            ? "live"
+            : locations.length
+              ? "snapshot-only"
+              : undefined;
+          if (next ? next === coverage : last === "gone") return;
+          stream.suspendCoverage();
+          coverage = next;
+          if (next) stream.attach(renderer);
+          else publish("gone");
+          return;
+        }
+        windowId = undefined;
+        coverage = undefined;
+        stream.suspendCoverage();
+        publish(state.status === "waiting" ? "disconnected" : "acquiring");
+        if (state.status === "error") report(state.error, "seed");
+      });
+    } else stream.attach(renderer);
     return { dispose };
   }
 }

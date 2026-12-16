@@ -89,7 +89,6 @@ const APP_ENV = {
   ...process.env,
   TMUX_DEMO_HEADLESS: "1",
   TMUX_DEMO_SOCKET: SOCKET,
-  TMUX_DEMO_SESSION: SESSION,
 };
 
 function killServer(): void {
@@ -151,9 +150,7 @@ function killAltSockets(): void {
   altSockets.clear();
 }
 
-// Each test starts from a freshly-seeded session: kill any prior server on
-// our socket, then seed SESSION with a clean shell so the demo app attaches
-// to it (rather than spawning the developer's login shell). See tmux-shell.ts.
+// The fixture supplies the existing session the demo attaches to.
 test.beforeEach(() => {
   killServer();
   tmux(SOCKET, cleanSessionArgs(SESSION));

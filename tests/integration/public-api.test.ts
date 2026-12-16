@@ -1,10 +1,17 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
+  currentLocation,
+  uniquePanes,
+  paneLocations,
+  inspectPane,
+  readPaneText,
+  readServer,
   connect,
   connectWatcher,
   selectSession,
   listPanes,
+  pressKey,
   sendKeys,
   newWindow,
   closeWindow,
@@ -15,6 +22,8 @@ import {
   listWindows,
 } from "@promptctl/tmux-control-mode-js";
 import {
+  readServer as browserRead,
+  pressKey as browserKey,
   focusPane,
   splitPane,
   resizePane,
@@ -56,6 +65,77 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       killTmuxServer(socketPath);
     });
 
+    it("sends literal input and named keys without changing selection", async () => {
+      run("new-window", "-d", "stty raw -echo; printf READY; exec cat");
+      await readUntil(
+        () => readPaneText(client, 1),
+        (s) => s.includes("READY"),
+        "receiver ready",
+      );
+      const bytes: Buffer[] = [];
+      const stop = client.attachBytesSink(
+        { write: (e) => bytes.push(Buffer.from(e.data)), end() {} },
+        { scope: paneScope(1) },
+      );
+      try {
+        await sendKeys(client, 1, "Enter");
+        await browserKey(client, 1, "Enter");
+        await pressKey(client, 1, "Ctrl+C");
+        await pressKey(client, 1, "Up");
+        await expect(pressKey(client, 1, "Unknown" as "Up")).rejects.toThrow();
+        await expect(pressKey(client, 99, "Escape")).rejects.toThrow();
+        await readUntil(
+          () => Buffer.concat(bytes).toString(),
+          (s) => s.endsWith("\x1b[A"),
+          "navigation key",
+        );
+        expect(Buffer.concat(bytes).toString()).toBe("Enter\r\x03\x1b[A");
+        expect(await current()).toBe("$0 @0 %0");
+        expect((await readPaneText(client, 0)).trim()).toBe("");
+      } finally {
+        stop();
+      }
+    });
+    it("searches wrapped text in a different session without changing selection", async () => {
+      run(
+        "new-session",
+        "-d",
+        "-s",
+        "tiny",
+        "-x",
+        "8",
+        "-y",
+        "4",
+        "printf 'old\\nolder\\nprior\\n\\033[31mcafé-abcdefgh\\033[0m\\nend\\n'; sleep 20",
+      );
+      await readUntil(
+        () => readPaneText(client, 1),
+        (text) => text.includes("end"),
+        "missing text",
+      );
+      expect(await readPaneText(client, 1)).toBe("café-abcdefgh\nend\n");
+      expect(await readPaneText(client, 1, { joinWrapped: false })).toBe(
+        "café-abc\ndefgh\nend\n",
+      );
+      expect(await readPaneText(client, 1, { history: 1 })).toBe(
+        "prior\ncafé-abcdefgh\nend\n",
+      );
+      expect(await readPaneText(client, 1, { history: "all" })).toContain(
+        "old\nolder\nprior",
+      );
+      expect(await current()).toBe("$0 @0 %0");
+      await expect(readPaneText(client, 9999)).rejects.toThrow();
+    });
+    it("reads without borrowing the connection beyond the reply", async () => {
+      const state = await readServer(client);
+      expect(state).toMatchObject({
+        status: "current",
+        sessionId: 0,
+        sessions: [{ id: 0, windows: [{ id: 0, panes: [{ id: 0 }] }] }],
+      });
+      expect(await browserRead(client)).toEqual(state);
+      expect(await current()).toBe("$0 @0 %0");
+    });
     it("identifies concurrent splits and acts on them even after renaming and linking", async () => {
       const [left, lower] = await Promise.all([
         splitPane(client, {
@@ -140,9 +220,61 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(
         new TextDecoder().decode((await capturePane(client, paneId)).bytes),
       ).toContain("failed-launch");
+      expect(await inspectPane(client, paneId)).toEqual({
+        status: { state: "dead" },
+        exit: { kind: "status", status: 7 },
+      });
       await closeWindow(client, windowId);
+      await expect(inspectPane(client, paneId)).rejects.toThrow();
     });
 
+    it("reports missing targets and restores even empty unchanged values through links", async () => {
+      run("split-window", "-d", "-t", "%0", "sleep 60");
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      const watches: ReturnType<typeof watchFormat>[] = [];
+      function follow(
+        target: ReturnType<typeof paneScope> | ReturnType<typeof windowScope>,
+      ) {
+        const query = { target, format: "#{@empty}" };
+        let status = "";
+        watches.push(
+          watchFormat(client, query, (s) => {
+            status = s.status === "value" ? "value " + s.value : s.status;
+          }),
+        );
+        return async (expected: string) => {
+          await readUntil(
+            () => status,
+            (s) => s === expected,
+            "wanted " + expected,
+            3500,
+          );
+          if (expected === "unavailable")
+            await expect(readFormat(client, query)).rejects.toThrow();
+          else expect(await readFormat(client, query)).toBe("");
+        };
+      }
+      try {
+        const pane = follow(paneScope(1)),
+          win = follow(windowScope(0));
+        await Promise.all([pane("value "), win("value ")]);
+        await selectSession(client, 1);
+        await Promise.all([pane("unavailable"), win("unavailable")]);
+        run("link-window", "-d", "-s", "@0", "-t", "other:4");
+        await Promise.all([pane("value "), win("value ")]);
+        run("unlink-window", "-t", "other:4");
+        await pane("unavailable");
+        await selectSession(client, 0);
+        await pane("value ");
+        await closePane(client, 1);
+        await pane("unavailable");
+        await follow(paneScope(1))("unavailable");
+        await win("value ");
+      } finally {
+        await Promise.all(watches.map((w) => w.dispose()));
+      }
+      expect(await current()).toBe("$0 @0 %0");
+    }, 20000);
     it("reads and watches the same text and keeps named fields separate", async () => {
       run("split-window", "-d", "-t", "%0", "sleep 60");
       const text = "café's \\ \trow\nnext\r";
@@ -248,9 +380,11 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       run("new-window", "-d", "-t", "work", "sleep 60");
       run("split-window", "-d", "-t", "@2", "sleep 60");
       run("link-window", "-d", "-s", "@2", "-t", "other:4");
-      const hit = (await listPanes(client)).find(
-        (p) => p.sessionId === 1 && p.paneId === 3,
-      )!;
+      const tree = await readServer(client);
+      const saved = currentLocation(tree)!;
+      expect(saved).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+      expect(uniquePanes(tree)).toHaveLength(4);
+      const hit = paneLocations(tree, 3).find((p) => p.sessionId === 1)!;
       run("rename-session", "-t", "other", "renamed");
       run("move-window", "-s", "renamed:4", "-t", "renamed:7");
       await focusPane(client, hit);
@@ -261,7 +395,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await current()).toBe("$1 @2 %3");
       await selectPane(client, 2);
       expect(await current()).toBe("$1 @2 %2");
-      await selectSession(client, 0);
+      await focusPane(client, saved);
+      run("unlink-window", "-t", "renamed:7");
+      expect(paneLocations(await readServer(client), 3)).toEqual([
+        { sessionId: 0, windowId: 2, paneId: 3 },
+      ]);
+      await expect(focusPane(client, hit)).rejects.toThrow();
       expect(await current()).toBe("$0 @0 %0");
       await selectWindow(client, 2, 0);
       expect(await current()).toBe("$0 @2 %2");

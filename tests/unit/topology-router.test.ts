@@ -85,6 +85,33 @@ function newRouter(options?: TopologyRouterOptions): TopologyRouter {
 // 1. Transport lifecycle
 // ---------------------------------------------------------------------------
 
+it.each([1, 2])(
+  "routes a held write through both links, first session %i",
+  async (first) => {
+    const router = newRouter();
+    const sinks = [1, 2, 3].map(() => makeSink());
+    const stops = sinks.map((sink, i) =>
+      router.attachBytesSink(sink, { scope: sessionScope(i + 1) }),
+    );
+    const direct = makeSink();
+    router.attachBytesSink(direct);
+    router.attachBytesSink(direct, { scope: windowScope(3) });
+    router.attachBytesSink(direct, { scope: paneScope(5) });
+    router.onTransportReady(async () =>
+      makeOkResponse([first, 3 - first].map((id) => "%5 @3 $" + id + " 0")),
+    );
+    router.dispatchBytes(makeChunk(5));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sinks.map((s) => s.chunks.length)).toEqual([1, 1, 0]);
+    expect(direct.chunks).toHaveLength(3);
+    stops[0]();
+    router.dispatchBytes(makeChunk(5));
+    expect(sinks.map((s) => s.chunks.length)).toEqual([1, 2, 0]);
+    router.onTransportClose();
+  },
+);
+
 describe("TopologyRouter — transport lifecycle", () => {
   it("marks a gap only on the attachments spanning the lost connection", () => {
     const router = newRouter();
@@ -868,36 +895,66 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(late.events).toEqual([]);
   });
 
-  it("orders a pause after held output for each scope, before the resumed bytes", async () => {
+  it.each(["pause", "output-disabled"] as const)(
+    "orders %s after held output for each scope, before the resumed bytes",
+    async (type) => {
+      const router = newRouter();
+      const { run, replies } = controlledRun();
+      const pane = trace(router, paneScope(5));
+      const server = trace(router);
+      const session = trace(router, sessionScope(1));
+      const window = trace(router, windowScope(2));
+      const disposed = trace(router, windowScope(2));
+      const lines: string[] = [];
+      attachLineSink(router, ({ line }) => lines.push(line), {
+        scope: sessionScope(1),
+      });
+      router.onTransportReady(run);
+      write(router, 5, "PRE");
+      router.handleNotification({ type, paneId: 5 });
+      disposed.stop();
+      expect(pane.events).toEqual(["5:PRE", "gap 5"]);
+      router.handleNotification({ type: "continue", paneId: 5 });
+      write(router, 5, "POST\n");
+      const sequence = ["5:PRE", "gap 5", "5:POST\n"];
+      expect(pane.events).toEqual(sequence);
+      expect(server.events).toEqual(sequence);
+      expect(session.events).toEqual([]);
+      expect(window.events).toEqual([]);
+      replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      expect(session.events).toEqual(sequence);
+      expect(window.events).toEqual(sequence);
+      expect(disposed.events).toEqual(["end"]);
+      expect(lines).toEqual(["POST"]);
+    },
+  );
+
+  it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();
-    const pane = trace(router, paneScope(5));
-    const server = trace(router);
     const session = trace(router, sessionScope(1));
-    const window = trace(router, windowScope(2));
-    const disposed = trace(router, windowScope(2));
-    const lines: string[] = [];
-    attachLineSink(router, ({ line }) => lines.push(line), {
-      scope: sessionScope(1),
-    });
+    const server = trace(router);
     router.onTransportReady(run);
-    write(router, 5, "PRE");
-    router.handleNotification({ type: "pause", paneId: 5 });
-    disposed.stop();
-    expect(pane.events).toEqual(["5:PRE", "gap 5"]);
-    router.handleNotification({ type: "continue", paneId: 5 });
-    write(router, 5, "POST\n");
-    const sequence = ["5:PRE", "gap 5", "5:POST\n"];
-    expect(pane.events).toEqual(sequence);
-    expect(server.events).toEqual(sequence);
-    expect(session.events).toEqual([]);
-    expect(window.events).toEqual([]);
-    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    write(router, 5, "one");
+    write(router, 6, "two");
+    router.handleNotification({ type: "output-disabled" });
+    write(router, 5, "after");
+    expect(server.events).toEqual([
+      "5:one",
+      "6:two",
+      "gap undefined",
+      "5:after",
+    ]);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
     await settle();
-    expect(session.events).toEqual(sequence);
-    expect(window.events).toEqual(sequence);
-    expect(disposed.events).toEqual(["end"]);
-    expect(lines).toEqual(["POST"]);
+    for (const id of [5, 6]) {
+      expect(
+        session.events.filter(
+          (e) => e.startsWith(id + ":") || e === "gap " + id,
+        ),
+      ).toEqual(id === 5 ? ["5:one", "gap 5", "5:after"] : ["6:two", "gap 6"]);
+    }
   });
 
   it("discards a paused prefix even when disposed before continue", async () => {

@@ -33,7 +33,7 @@ import {
   type HostConnection,
 } from "../shared/demo-ipc-channels.js";
 import type { DemoIpc } from "../web/demo-ipc.js";
-import type { TmuxSockets } from "./tmux-sockets.js";
+import { demoSocket } from "../server/tmux-target.js";
 
 /** The library's main bridge as the host holds it: installed, then disposed. */
 export interface InstalledBridge {
@@ -48,9 +48,9 @@ export interface PagePort {
 }
 
 export interface DemoHostDeps {
-  readonly sockets: TmuxSockets;
-  /** A control client attaching to `session` on `socket`, not yet ready. */
-  readonly attach: (socket: string, session: string) => TmuxClient;
+  readonly socketNames: () => readonly string[];
+  readonly isAlive: (socket: string) => boolean;
+  readonly attach: (socket: string) => TmuxClient;
   /** The library's main bridge over `client`, which the page's proxies reach. */
   readonly installBridge: (client: TmuxClient) => InstalledBridge;
   readonly startFirehose: StartFirehose;
@@ -106,25 +106,17 @@ export class DemoHost {
    */
   readonly started: Promise<void>;
 
-  /** Attach to `session` on `socket`, making the session if it is missing. */
-  constructor(
-    private readonly deps: DemoHostDeps,
-    socket: string,
-    session: string,
-  ) {
+  constructor(private readonly deps: DemoHostDeps) {
     this.clock = deps.clock ?? SYSTEM_CLOCK;
-    const first = this.begin(socket, () => {
-      deps.sockets.ensureSession(socket, session);
-      return session;
-    });
+    const first = this.begin(demoSocket());
     this.connection = first;
     this.started = this.settle(first);
   }
 
   /**
-   * Leave the current socket and attach to `socket`'s first session. Rejects,
-   * with the host disconnected and saying why, unless it ends connected there;
-   * nothing is torn down when `socket` has no live server, or while another
+   * Let tmux choose an existing session on the selected server.
+   * A failed attach leaves the host disconnected with the reason.
+   * Nothing is torn down when `socket` has no live server, or while another
    * attach is in flight.
    */
   async switchTo(socket: string): Promise<void> {
@@ -132,15 +124,11 @@ export class DemoHost {
     if (from.kind === "connecting" || from.kind === "shut-down") {
       throw new Error(`cannot switch sockets: ${reasonOf(from)}`);
     }
-    if (!this.deps.sockets.isAlive(socket)) {
+    if (!this.deps.isAlive(socket)) {
       throw new Error(`tmux server on socket "${socket}" is not alive`);
     }
     const tapping = from.kind === "connected" && from.firehose !== null;
-    const next = this.begin(socket, () => {
-      const session = this.deps.sockets.sessionToAttach(socket);
-      this.deps.sockets.ensureSession(socket, session);
-      return session;
-    });
+    const next = this.begin(socket);
     // The old client is let go once it is no longer the connection, so the
     // `exit` its close announces finds it already replaced.
     this.move(next);
@@ -167,7 +155,9 @@ export class DemoHost {
   listSockets(): readonly string[] {
     const c = this.connection;
     const attached = c.kind === "connected" ? c.link.socket : null;
-    return this.deps.sockets.live().filter((name) => name !== attached);
+    return this.deps
+      .socketNames()
+      .filter((name) => name !== attached && this.deps.isAlive(name));
   }
 
   /** The connection as the page reads it. */
@@ -253,14 +243,10 @@ export class DemoHost {
     this.connection = { ...c, firehose: null };
   }
 
-  /**
-   * Start attaching to `socket`: the client spawned, or the failure that
-   * stopped it. The session is chosen, and made, before tmux is attached.
-   */
-  private begin(socket: string, session: () => string): Connection {
+  private begin(socket: string): Connection {
     let client: TmuxClient;
     try {
-      client = this.deps.attach(socket, session());
+      client = this.deps.attach(socket);
     } catch (err) {
       return failed(socket, err);
     }

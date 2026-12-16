@@ -109,7 +109,7 @@ export type { Outcome, ReportError } from "./delivery-queue.js";
 export { createTextStreamSink } from "./sinks/text-stream.js";
 
 export { attachLineSink } from "./line-sink.js";
-export type { LineEvent, LineHandler } from "./line-sink.js";
+export type { LineEvent, LineHandler, LineSinkOptions } from "./line-sink.js";
 
 export { spawnTmux } from "./transport/spawn.js";
 export type {
@@ -141,10 +141,15 @@ export {
   selectSession,
   selectWindow,
   selectPane,
+  inspectPane,
+  type ProcessReport,
+  type PaneExit,
   focusPane,
   listWindows,
   listPanes,
   listSessions,
+  pressKey,
+  type NamedKey,
   sendKeys,
   sendKeyBytes,
   splitWindow,
@@ -180,6 +185,8 @@ export {
 } from "./watch-server.js";
 
 export {
+  readPaneText,
+  type PaneTextOptions,
   capturePaneScreen,
   type PaneScreen,
   type ScreenCaptureOptions,
@@ -195,6 +202,11 @@ export {
   type Watch,
 } from "./watch-format.js";
 export {
+  readServer,
+  type ServerSnapshot,
+  currentLocation,
+  uniquePanes,
+  paneLocations,
   watchServer,
   type ServerState,
   type PaneInfo,

@@ -8,6 +8,7 @@ import {
 export {
   type PaneWatch,
   type PaneWatchOptions,
+  type PaneAvailability,
   type PaneWatchPhase,
   type PaneConnection,
   type PaneSink,

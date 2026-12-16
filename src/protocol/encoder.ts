@@ -180,33 +180,57 @@ export function refreshClientPaneAction(
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
-// [LAW:parse-dont-validate] Older tmux writes flow events in the reply.
-// Only a line consisting entirely of pane actions can opt into decoding
-// them. A captured row or display-message may contain identical text.
-export function paneActionReplies(
-  command: string,
-): ReadonlyMap<string, PauseMessage | ContinueMessage> | undefined {
+export interface OutputDisabled {
+  readonly type: "output-disabled";
+  readonly paneId?: number;
+}
+
+interface FlowReply {
+  readonly notices: ReadonlyMap<string, PauseMessage | ContinueMessage>;
+  readonly gaps: readonly OutputDisabled[];
+}
+
+// [LAW:single-enforcer] Direct and bridged commands meet as text at the
+// host. Consume one entry per reply block, including refused commands.
+export function flowReplies(command: string) {
   if (!command.trimStart().startsWith("refresh-client")) return;
-  const replies = new Map<string, PauseMessage | ContinueMessage>();
-  // [LAW:no-silent-failure] A line can yield a block per command (§5.6).
-  // The pane-argument grammar below excludes embedded separators.
-  for (const part of command.split(";")) {
-    const words = part.trim().split(/\s+/);
-    if (words[0] !== "refresh-client" || words.length === 1) return;
-    for (let i = 1; i < words.length; i += 2) {
-      if (words[i] !== "-A") return;
-      const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(
-        words[i + 1],
-      );
-      if (!arg) return;
-      const paneId = parseUint(arg[2]);
-      if (paneId === undefined || !isResourceId(paneId)) return;
-      const action = arg[3];
-      if (action === PaneAction.Pause || action === PaneAction.Continue)
-        replies.set(`%${action} %${paneId}`, { type: action, paneId });
+  const replies: (FlowReply | undefined)[] = [];
+  // A subscription's format can contain literal semicolons and command
+  // text. Match from the previous separator only, keeping quoted and
+  // escaped characters together. Stop at an incomplete argument.
+  const parts =
+    /\s*refresh-client\s+((?:[^;'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+)(?:;|$)/gy;
+  for (const [, args] of command.matchAll(parts)) replies.push(flowReply(args));
+  return replies.values();
+}
+
+function flowReply(args: string): FlowReply | undefined {
+  const words = args.trim().split(/\s+/);
+  if (words[0] !== "-A" && words[0] !== "-f") return;
+  const notices = new Map<string, PauseMessage | ContinueMessage>();
+  const gaps: OutputDisabled[] = [];
+  for (let i = 0; i < words.length; i += 2) {
+    if (words[i] === "-f") {
+      const flags = /^(["']?)([\w!,=-]+)\1$/.exec(words[i + 1]);
+      if (!flags) return;
+      if (flags[2].split(",").includes("no-output"))
+        gaps.push({ type: "output-disabled" });
+      continue;
     }
+    if (words[i] !== "-A") return;
+    const arg = /^(["']?)%(\d+):(pause|continue|on|off)\1$/.exec(words[i + 1]);
+    if (!arg) return;
+    const paneId = parseUint(arg[2]);
+    if (paneId === undefined || !isResourceId(paneId)) return;
+    const action = arg[3];
+    if (action === PaneAction.Off)
+      gaps.push({ type: "output-disabled", paneId });
+    // [LAW:parse-dont-validate] Older tmux can return an inline pause
+    // or continue. Only a matching action can make a row a notice.
+    if (action === PaneAction.Pause || action === PaneAction.Continue)
+      notices.set(`%${action} %${paneId}`, { type: action, paneId });
   }
-  return replies;
+  return { notices, gaps };
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.
@@ -422,6 +446,34 @@ export function sendKeyBytes(
   if (bytes.length === 0) return null;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
   return `send-keys -H -t ${tmuxEscape(at)} ${hex.join(" ")}`;
+}
+
+// [LAW:parse-dont-validate] Only these names can enter tmux key lookup.
+// An unknown key would otherwise be typed literally.
+const keyNames = {
+  Enter: "Enter",
+  Escape: "Escape",
+  Tab: "Tab",
+  Backspace: "BSpace",
+  Delete: "DC",
+  Up: "Up",
+  Down: "Down",
+  Left: "Left",
+  Right: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "PPage",
+  PageDown: "NPage",
+  "Ctrl+C": "C-c",
+  "Ctrl+D": "C-d",
+  "Ctrl+Z": "C-z",
+} as const;
+export type NamedKey = keyof typeof keyNames;
+
+export function pressKey(paneId: number, key: NamedKey): string {
+  if (typeof key !== "string" || !Object.hasOwn(keyNames, key))
+    throw new TypeError("Unsupported terminal key");
+  return "send-keys -t " + tmuxEscape(paneIdOf(paneId)) + " " + keyNames[key];
 }
 
 // Text keys are their UTF-8 bytes.

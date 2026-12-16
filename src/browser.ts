@@ -19,6 +19,7 @@ export {
   attachLineSink,
   type LineEvent,
   type LineHandler,
+  type LineSinkOptions,
 } from "./line-sink.js";
 export { createTextStreamSink } from "./sinks/text-stream.js";
 
@@ -136,13 +137,19 @@ export {
   selectSession,
   selectWindow,
   selectPane,
+  inspectPane,
+  type ProcessReport,
+  type PaneExit,
   focusPane,
   listWindows,
   listPanes,
   listSessions,
+  pressKey,
+  type NamedKey,
   sendKeys,
   sendKeyBytes,
   splitWindow,
+  PaneAction,
   setPaneAction,
   subscribeRaw,
   unsubscribe,
@@ -165,6 +172,8 @@ export type {
 } from "./commands/index.js";
 
 export {
+  readPaneText,
+  type PaneTextOptions,
   capturePaneScreen,
   type PaneScreen,
   type ScreenCaptureOptions,
@@ -180,6 +189,11 @@ export {
   type Watch,
 } from "./watch-format.js";
 export {
+  readServer,
+  type ServerSnapshot,
+  currentLocation,
+  uniquePanes,
+  paneLocations,
   watchServer,
   type ServerState,
   type PaneInfo,

@@ -27,8 +27,9 @@ import { demoAttachArgs } from "./tmux-target.js";
 export type SpawnControlClient = () => TmuxClient;
 
 /** A `tmux -C` client against the demo's target server. */
-export const spawnDemoClient: SpawnControlClient = () =>
-  new TmuxClient(spawnTmux(demoAttachArgs()));
+export function spawnDemoClient(socket?: string): TmuxClient {
+  return new TmuxClient(spawnTmux(demoAttachArgs(socket)));
+}
 
 /**
  * How long an ended connection stands before `ready()` spawns again: with tmux

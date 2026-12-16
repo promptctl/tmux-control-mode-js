@@ -3,6 +3,7 @@ import {
   paneScope,
   windowScope,
   sendKeyBytes,
+  pressKey,
   sendKeys,
   splitWindow,
   TransportSendError,
@@ -65,6 +66,94 @@ it("follows a title across reconnects without reviving a stopped watch", async (
   expect(client.held().listeners).toEqual([]);
 });
 
+it("distinguishes a missing pane from an empty value after it returns", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const states: FormatState[] = [];
+  const execute = client.execute.bind(client);
+  let present = false;
+  vi.spyOn(client, "execute").mockImplementation(async (cmd) =>
+    cmd.startsWith("list-panes")
+      ? {
+          success: true,
+          output: present ? ["%0"] : [],
+          timestamp: 0,
+          commandNumber: 1,
+        }
+      : execute(cmd),
+  );
+  const watch = watchFormat(
+    client,
+    { target: paneScope(0), format: "#{pane_title}" },
+    (s) => states.push(s),
+  );
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)?.status).toBe("unavailable");
+  present = true;
+  client.injectNotification({
+    type: "session-changed",
+    sessionId: 1,
+    name: "back",
+  });
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)?.status).toBe("ready");
+  client.injectSubscriptionChanged(client.subscriptionNamed("%0"), 0, "\t");
+  expect(states.at(-1)).toMatchObject({ status: "value", value: "" });
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
+});
+
+it("retires target lookups and reports on switches, connection loss and disposal", async () => {
+  vi.useFakeTimers();
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const commands = client.execute.bind(client);
+  const replies: (() => void)[] = [];
+  vi.spyOn(client, "execute").mockImplementation((cmd) =>
+    cmd.startsWith("list-panes")
+      ? new Promise((resolve) =>
+          replies.push(() =>
+            resolve({
+              success: true,
+              output: [],
+              timestamp: 0,
+              commandNumber: 0,
+            }),
+          ),
+        )
+      : commands(cmd),
+  );
+  const seen: string[] = [];
+  const watch = watchFormat(
+    client,
+    { target: paneScope(0), format: "#{}" },
+    (s) => seen.push(s.status),
+  );
+  await vi.runAllTimersAsync();
+  const old = client.subscriptionNamed("%0");
+  client.injectNotification({
+    type: "session-changed",
+    sessionId: 1,
+    name: "other",
+  });
+  await vi.runAllTimersAsync();
+  client.injectSubscriptionChanged(old, 0, "late\t");
+  replies.shift()!();
+  await vi.runAllTimersAsync();
+  expect(seen).toEqual(["loading", "loading"]);
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  replies.shift()!();
+  client.setConnectionState({ status: "ready" });
+  await vi.runAllTimersAsync();
+  const done = watch.dispose();
+  replies.shift()!();
+  await vi.runAllTimersAsync();
+  await done;
+  expect(seen).toEqual(["loading", "loading", "waiting", "loading"]);
+  expect(client.held().listeners).toEqual([]);
+});
 it("reports registration and cleanup failures through their own channels", async () => {
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
@@ -109,10 +198,12 @@ it("rejects disposal when a live transport refuses removal", async () => {
 it("keeps pane and window zero distinct across input and subscriptions", async () => {
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
+  await pressKey(client, 0, "Escape");
   await sendKeys(client, 0, "a");
   await sendKeyBytes(client, "%0", new Uint8Array([0xff]));
   await splitWindow(client, { target: 0 });
   expect(client.commands()).toEqual([
+    "send-keys -t '%0' Escape",
     "send-keys -H -t '%0' 61",
     "send-keys -H -t '%0' ff",
     "split-window -h -t '%0'",

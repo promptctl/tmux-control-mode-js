@@ -62,6 +62,24 @@ function pane(paneId: number, windowId: number, sessionId: number) {
 // Join pulse — a pane entering the universe fires once, by its current interest
 // ---------------------------------------------------------------------------
 
+it.each([1, 2])(
+  "keeps a shared pane running through either link, first session %i",
+  (first) => {
+    const { topology, tracker, rec, attach } = setup();
+    topology.seed([first, 3 - first].map((id) => pane(5, 3, id)));
+    const stop = attach(sessionScope(1));
+    tracker.recompute();
+    attach(sessionScope(2));
+    stop();
+    tracker.recompute();
+    topology.seed([pane(5, 3, 1)]);
+    tracker.recompute();
+    expect(rec.events).toEqual([
+      { kind: "interesting", paneId: 5 },
+      { kind: "idle", paneId: 5 },
+    ]);
+  },
+);
 describe("PaneInterestTracker — join pulse", () => {
   it("fires idle when a pane enters topology with no admitting attachment", () => {
     const { topology, tracker, rec } = setup();

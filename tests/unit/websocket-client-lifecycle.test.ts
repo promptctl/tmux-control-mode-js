@@ -818,6 +818,7 @@ describe("pane streams across a reconnect", () => {
     const second: string[] = [];
     const text: string[] = [];
     const lifecycle: string[] = [];
+    client.on("reconnected", () => lifecycle.push("reconnected"));
     const collect: LineHandler = ({ line }) => lines.push(line);
     const stopFirst = attachLineSink(client, collect);
     const stopSecond = attachLineSink(client, ({ line }) => second.push(line));
@@ -860,6 +861,7 @@ describe("pane streams across a reconnect", () => {
       "write",
       "write",
       "gap",
+      "reconnected",
       "write",
       "write",
       "end",

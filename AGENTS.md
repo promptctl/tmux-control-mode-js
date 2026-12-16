@@ -19,6 +19,13 @@ result easy to follow. When that path needs substantial glue, ask why.
   on detach is a reasonable policy. Seamless recovery needs its own reason to
   be part of the demonstration.
 
+**The multiplexer is a guest on the user's tmux server.** On launch, show
+the sessions the user sees with `tmux -L default ls`. A private demo server
+makes their work appear to have vanished. If attach fails, show the failure
+and let the user pick a live server. Startup and switching only attach.
+Quitting releases the client. Keep server shutdown and socket deletion out
+of the app entirely. Fixtures own any servers and sessions they need.
+
 During review, prioritize library defects, misleading output, unsafe behavior,
 resource leaks, and examples that teach consumers a workaround. Keep failures
 visible and respect the host's trust boundaries. For demo-only complexity,

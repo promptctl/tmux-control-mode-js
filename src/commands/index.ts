@@ -27,6 +27,7 @@ import type {
   SplitOptions,
 } from "../protocol/encoder.js";
 import {
+  displayMessageFormat,
   type PaneLocation,
   type CellSize,
   type SplitPaneOptions,
@@ -52,6 +53,8 @@ import {
   listWindowsCommand,
   listPanesCommand,
   listSessionsCommand,
+  pressKey as encodePressKey,
+  type NamedKey,
   sendKeys as encodeSendKeys,
   sendKeyBytes as encodeSendKeyBytes,
   splitWindow as encodeSplitWindow,
@@ -89,7 +92,35 @@ import {
   UnrecognizedTmuxVersionError,
 } from "../errors.js";
 
+import { paneIdOf } from "../protocol/targets.js";
+import { recordFields, recordFormat } from "../protocol/record.js";
+import {
+  PROCESS_FIELDS,
+  readProcessReport,
+  type ProcessReport,
+} from "../protocol/pane-process.js";
+export type { ProcessReport, PaneExit } from "../protocol/pane-process.js";
+
 export { PaneAction };
+
+/** Read the current process and any retained exit information in one reply. */
+export async function inspectPane(
+  client: Executor,
+  paneId: number,
+): Promise<ProcessReport> {
+  const target = paneIdOf(paneId);
+  const command = displayMessageFormat(
+    recordFormat(["#{pane_id}", ...PROCESS_FIELDS]),
+    target,
+  );
+  const { output } = successfulReply(await client.execute(command));
+  const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (!output.length || (row && row[0] !== target))
+    throw new Error(`tmux could not resolve pane ${target}`);
+  const report = row && readProcessReport(row.slice(1));
+  if (!report) throw new TmuxReplyFormatError(command, output);
+  return report;
+}
 export type { NewWindowPlacement, PaneProcess, SplitOptions };
 
 // [LAW:one-source-of-truth] The command string lives in encoder.ts, the line
@@ -323,6 +354,15 @@ function executeKeys(
   return cmd === null
     ? Promise.resolve(emptyKeysResponse())
     : client.execute(cmd);
+}
+
+export type { NamedKey };
+export async function pressKey(
+  client: Executor,
+  paneId: number,
+  key: NamedKey,
+): Promise<CommandResponse> {
+  return successfulReply(await client.execute(encodePressKey(paneId, key)));
 }
 
 export function sendKeys(

@@ -411,6 +411,9 @@ function describeFailure(fact: ConnectionFact): string | null {
     // The state transitions around a reconnect already told it.
     case "reconnected":
       return null;
+    // Intentional flow control, accounted for by the pane readers.
+    case "output-disabled":
+      return null;
     case "protocol-error":
       return fact.kind === "terminator"
         ? `tmux reply stream: command ${fact.commandNumber}'s reply ended on an unreadable line: ${fact.line}`

@@ -73,6 +73,80 @@ function createFakeTransport(): FakeTransport {
   };
 }
 
+it("orders explicit gaps at successful replies only", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, (e) => seen.push(e.line));
+  t.feed("%output %0 PRE\n");
+  const failed = setPaneAction(client, 0, PaneAction.Off);
+  t.feed(
+    replyTo(lastSent(t), ["refused"], "error") + "%output %0 FIX\\012lost\n",
+  );
+  await expect(failed).rejects.toThrow();
+  const off = setPaneAction(client, 0, PaneAction.Off);
+  t.feed(replyTo(lastSent(t)) + "%output %0 NEXT\\012\n");
+  await off;
+  stop();
+  expect(seen).toEqual(["PREFIX", "NEXT"]);
+});
+it("orders output gaps by successful block across multiple panes and flags", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const seen: string[] = [];
+  const stop = attachLineSink(client, (e) => seen.push(e.line));
+  t.feed("%output %0 LOST\n%output %1 LOST\n%output %2 PRE\n");
+  const pending = client.execute(
+    `refresh-client -A %0:off -A "%1:off" ; refresh-client -f no-output`,
+  );
+  t.feed(
+    block(1, "end", []) +
+      "%output %0 first\\012\n%output %1 second\\012\n" +
+      block(2, "error", ["refused"]) +
+      sentinelBlock(3, lineNumberOf(lastSent(t))) +
+      "%output %2 FIX\\012\n",
+  );
+  await expect(pending).rejects.toThrow();
+  const all = client.execute("refresh-client -f 'ignore-size,no-output'");
+  t.feed(
+    "%output %0 LOST\n" + replyTo(lastSent(t)) + "%output %0 after\\012\n",
+  );
+  await all;
+  stop();
+  expect(seen).toEqual(["first", "second", "PREFIX", "after"]);
+});
+
+it("keeps output gaps aligned with the reply blocks of mixed command lines", async () => {
+  const t = createFakeTransport();
+  const client = new TmuxClient(t);
+  t.feed(STARTUP_GREETING);
+  const gaps: (number | undefined)[] = [];
+  client.on("output-disabled", ({ paneId }) => gaps.push(paneId));
+  const pending = client.execute(
+    "refresh-client -A %1:off ; refresh-client -B sub::#{pane_id} ; refresh-client -A %2:off",
+  );
+  t.feed(
+    block(1, "end", []) +
+      block(2, "end", []) +
+      block(3, "end", []) +
+      sentinelBlock(4, lineNumberOf(lastSent(t))),
+  );
+  await pending;
+  expect(gaps).toEqual([1, 2]);
+  const quoted = client.execute(
+    `refresh-client -B "sub::x ; refresh-client -A %3:off ; y" ; refresh-client -A %4:off`,
+  );
+  t.feed(
+    block(5, "end", []) +
+      block(6, "end", []) +
+      sentinelBlock(7, lineNumberOf(lastSent(t))),
+  );
+  await quoted;
+  expect(gaps).toEqual([1, 2, 4]);
+});
+
 it("recognizes inline flow events only for the matching pane action", async () => {
   const t = createFakeTransport();
   const client = new TmuxClient(t);

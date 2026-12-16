@@ -1,3 +1,4 @@
+import type { OutputDisabled } from "../../emitter.js";
 import { paneTarget } from "../../protocol/targets.js";
 import { wireSplit } from "../rpc.js";
 // src/connectors/websocket/client.ts
@@ -37,7 +38,7 @@ import {
 } from "../../connection-state.js";
 import {
   TypedEmitter,
-  isTmuxMessage,
+  routesPaneOutput,
   type EmitterMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
@@ -756,9 +757,10 @@ export class WebSocketTmuxClient
         self.emitError(outOfPhase(f.k, "after welcome")),
       error: (self, _ready, f) =>
         self.emitError(BridgeError.fromPayload(f.error)),
-      // Synthetic events carry no topology or bytes, so they bypass the router.
       event: (self, _ready, f) =>
-        isTmuxMessage(f.msg) ? self.dispatchEvent(f.msg) : self.announce(f.msg),
+        routesPaneOutput(f.msg)
+          ? self.dispatchEvent(f.msg)
+          : self.announce(f.msg),
       result: (self, _ready, f) => self.onResult(f),
       pong: (_self, ready, f) => ready.heartbeat.onPong(f.id),
       draining: (self, ready, f) => self.onDraining(ready, f.deadlineMs),
@@ -790,12 +792,12 @@ export class WebSocketTmuxClient
     };
     clearTimeout(phase.deadline);
     conn.phase = ready;
-    this.setConnectionState({ status: "ready" });
     ready.heartbeat.start();
-    // [LAW:no-ambient-temporal-coupling] Even a synchronous reply to a
-    // replay belongs to the new stream. Restore coverage before queued
-    // disables, then bootstrap the topology those calls may have changed.
+    // [LAW:no-ambient-temporal-coupling] Deliver the old stream's gap
+    // before reconnected starts a new picture, even on a quiet pane.
+    // A synchronous reply during replay belongs to the new stream.
     this.router.onTransportReady(ready.run, () => {
+      this.setConnectionState({ status: "ready" });
       this.replayCrossSessionLayoutEnables(conn);
       this.outbox.flush();
     });
@@ -813,7 +815,7 @@ export class WebSocketTmuxClient
     this.delivery.post(this.notifyDraining, deadlineMs);
   }
 
-  private dispatchEvent(msg: TmuxMessage): void {
+  private dispatchEvent(msg: TmuxMessage | OutputDisabled): void {
     // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
     //   byte-dispatch path. ChunkPayload strips wire discriminator fields before
     //   dispatch — sinks receive only {paneId, data}.

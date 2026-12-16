@@ -38,6 +38,7 @@ import type {
   CommandResponse,
   LayoutChangeMessage,
   WindowPaneChangedMessage,
+  WindowAddMessage,
   WindowCloseMessage,
   UnlinkedWindowCloseMessage,
   WindowRenamedMessage,
@@ -73,6 +74,7 @@ interface FakeReconnectedMessage {
 export type FakeNotification =
   | LayoutChangeMessage
   | WindowPaneChangedMessage
+  | WindowAddMessage
   | WindowCloseMessage
   | UnlinkedWindowCloseMessage
   | WindowRenamedMessage
@@ -338,11 +340,17 @@ export class FakeTmuxClient {
   setConnectionState(next: ConnectionState): void {
     if (sameState(this.currentState, next)) return;
     const previous = this.currentState;
+    if (next.status !== "ready") this.subscriptions.clear();
     this.currentState = next;
     this.dispatch({ type: "connection-state", state: next });
     if (previous.status === "reconnecting" && next.status === "ready") {
       this.dispatch({ type: "reconnected" });
     }
+  }
+
+  /** Deliver the direct reader gap from pane or client-wide output suppression. */
+  injectGap(paneId?: number): void {
+    this.sinks.directGap(paneId);
   }
 
   /** Push a byte chunk as if tmux had emitted it for the given pane. */

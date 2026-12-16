@@ -1,3 +1,4 @@
+import type { OutputDisabled } from "./emitter.js";
 // src/topology-router.ts
 // TopologyRouter — the shared substrate component for pane-output routing.
 //
@@ -619,13 +620,25 @@ export class TopologyRouter {
    * [LAW:single-enforcer] All topology mutations go through here. Transport
    *   adapters do not touch the topology table or the epoch tracker directly.
    */
-  handleNotification(msg: TmuxMessage): void {
+  handleNotification(msg: TmuxMessage | OutputDisabled): void {
     this.delivery.step(this.routeNotification, msg);
   }
 
-  private readonly routeNotification = (msg: TmuxMessage): void => {
+  private readonly routeNotification = (
+    msg: TmuxMessage | OutputDisabled,
+  ): void => {
     switch (msg.type) {
       case "pause":
+      case "output-disabled":
+        if (msg.paneId === undefined) {
+          this.sinks.directGap(undefined);
+          const panes = new Set(this.sinks.scopedPaneIds());
+          if (this.connection.phase === "live")
+            for (const id of this.connection.hold.last.keys()) panes.add(id);
+          for (const id of panes) this.interruptScoped(id);
+          break;
+        }
+
         // [LAW:no-ambient-temporal-coupling] Waiting for continue would
         // flush an interrupted prefix if the reader detaches first.
         this.sinks.directGap(msg.paneId);
@@ -815,7 +828,7 @@ export class TopologyRouter {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startWindowRefresh(windowId);
-    const command = `list-panes -t @${windowId} -F '${PANE_LIST_FORMAT}'`;
+    const command = `list-panes -t @${windowId} -a -f '#{==:#{window_id},@${windowId}}' -F '${PANE_LIST_FORMAT}'`;
     await this.query(conn, command, (reply) =>
       this.settleWindowRefresh(windowId, gen, command, reply),
     );
@@ -880,7 +893,7 @@ export class TopologyRouter {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startLocate();
-    const command = `list-panes -t %${paneId} -F '${PANE_LIST_FORMAT}'`;
+    const command = `list-panes -t %${paneId} -a -F '${PANE_LIST_FORMAT}'`;
     await this.query(conn, command, (reply) =>
       this.settleLocate(paneId, gen, command, reply),
     );
@@ -903,10 +916,13 @@ export class TopologyRouter {
       const row = rows.find((e) => e.paneId === paneId);
       // The listing of a pane's window that omits the pane is not an answer.
       if (row === undefined) throw new TmuxReplyFormatError(command, output);
-      // The reply lists the pane's whole window, as a refresh of it would; a
+      // -t checks the target. -a supplies all links, including unrelated windows. A
       // refresh or window event sent after it owns the window instead.
       if (!this.epoch.isListingCurrent(row.windowId, gen)) return;
-      this.applyListing(row.windowId, rows);
+      this.applyListing(
+        row.windowId,
+        rows.filter((r) => r.windowId === row.windowId),
+      );
     } catch (err) {
       // A gone pane is the answer that ends its hold. Any other failure may
       // leave a live pane unplaced, so — as a failed window refresh does —
