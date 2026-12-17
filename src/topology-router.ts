@@ -75,6 +75,7 @@ interface Hold {
   // [LAW:one-source-of-truth] Index the final retained event per pane for
   // coalescing breaks without scanning the replay queue on each refusal.
   readonly last: Map<number, HeldEvent>;
+  clientGap?: { by: number; covered: Set<number> };
   bytes: number;
   refusedBytes: number;
 }
@@ -122,14 +123,24 @@ class OutputFlow {
     return this.noOutput || this.off.has(id) ? "write" : undefined;
   }
 
+  // A raw command or older bridge can restore output without a notice.
+  writing(id: number) {
+    this.noOutput = false;
+    this.off.delete(id);
+  }
+
+  retire(id: number) {
+    this.paused.delete(id);
+    this.off.delete(id);
+  }
+
   // Only IDs known before requesting a full listing can be retired by it.
   retireMissing() {
     const ids = new Set([...this.paused, ...this.off]);
     return (listing: PaneTopologyManager) => {
       for (const id of ids) {
         if (listing.get(id)) continue;
-        this.paused.delete(id);
-        this.off.delete(id);
+        this.retire(id);
       }
     };
   }
@@ -291,7 +302,11 @@ export class TopologyRouter {
           isTargetGone(reply.error, "pane")
         )
           return;
-        this.reportError(topologyError("continue of %" + paneId, reply.error));
+        this.reportError(
+          Object.assign(topologyError("continue of %" + paneId, reply.error), {
+            paneId,
+          }),
+        );
       },
     );
   }
@@ -535,6 +550,8 @@ export class TopologyRouter {
 
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
+    if (this.connection.phase === "live")
+      this.connection.flow.writing(payload.paneId);
     // [LAW:no-ambient-temporal-coupling] A listing can resume an idle
     // pane synchronously before its pending bytes have replayed. A reader
     // with pending output stays in replay order until the queue drains.
@@ -630,6 +647,18 @@ export class TopologyRouter {
   //   an empty hold makes it a no-op.
   private releaseHeld(conn: LiveConnection): void {
     const { hold } = conn;
+    // [LAW:no-ambient-temporal-coupling] The first listing can reveal
+    // panes with no prior bytes. Their client-wide break precedes any
+    // bytes held since. Known panes already have their own ordered break.
+    if (hold.clientGap) {
+      const { by, covered } = hold.clientGap;
+      for (const id of this.topology.paneIds()) {
+        if (covered.has(id)) continue;
+        this.sinks.scopedGap(id, by, this.topology.get(id));
+        covered.add(id);
+      }
+      if (!conn.inFlight.size) delete hold.clientGap;
+    }
     if (hold.refusedBytes > 0) {
       this.reportError(
         new Error(
@@ -721,6 +750,15 @@ export class TopologyRouter {
           if (this.connection.phase === "live")
             for (const id of this.connection.hold.last.keys()) panes.add(id);
           for (const id of panes) this.interruptScoped(id);
+          if (
+            this.connection.phase === "live" &&
+            this.connection.inFlight.size &&
+            this.sinks.hasTopologyDependentSinks()
+          )
+            this.connection.hold.clientGap = {
+              by: this.sinks.attachSeq(),
+              covered: panes,
+            };
           break;
         }
 
@@ -1015,7 +1053,10 @@ export class TopologyRouter {
       // A gone pane is the answer that ends its hold. Any other failure may
       // leave a live pane unplaced, so — as a failed window refresh does —
       // re-place it with the server-wide query, and report it.
-      if (!isTargetGone(err, "pane")) {
+      if (isTargetGone(err, "pane")) {
+        if (this.connection.phase === "live")
+          this.connection.flow.retire(paneId);
+      } else {
         void this.bootstrap();
         this.reportError(topologyError(`locate of %${paneId}`, err));
       }

@@ -120,9 +120,44 @@ it.runIf(process.env.TMUX_INTEGRATION === "1")(
   },
 );
 
+it.runIf(process.env.TMUX_INTEGRATION === "1")(
+  "withdraws a visible prompt after a silent respawn",
+  async () => {
+    const socket = uniqueSocket("respawn");
+    const client = await attachSession(socket, uniqueName("quiet"), {
+      newSessionFlags: ["printf 'Proceed?'; sleep 60"],
+    });
+    try {
+      const id = await getPrimaryPaneId(client);
+      let current: PaneTextState | undefined;
+      const view = watchPaneText(client, id, (s) => {
+        current = s;
+      });
+      try {
+        await readUntil(
+          () => current,
+          (s) => s?.status === "live" && s.rows[0] === "Proceed?",
+          "initial prompt",
+        );
+        await client.execute("respawn-pane -k -t %" + id + " 'sleep 60'");
+        await readUntil(
+          () => current,
+          (s) => s?.status === "live" && s.rows.every((row) => row === ""),
+          "cleared screen",
+        );
+      } finally {
+        view.dispose();
+      }
+    } finally {
+      client.close();
+      killTmuxServer(socket);
+    }
+  },
+);
+
 it
   .runIf(process.env.TMUX_INTEGRATION === "1")
-  .each(["pause", "off", "flags", "overlap"])(
+  .each(["pause", "off", "flags", "overlap", "raw"])(
   "waits out %s that began before attachment",
   async (mode) => {
     const socket = uniqueSocket("prior");
@@ -136,7 +171,7 @@ it
       await waitForPaneText(client, id, "before");
       if (mode === "pause" || mode === "overlap")
         await setPaneAction(client, id, PaneAction.Pause);
-      if (mode === "off" || mode === "overlap")
+      if (mode === "off" || mode === "overlap" || mode === "raw")
         await setPaneAction(client, id, PaneAction.Off);
       if (mode === "flags") await setFlags(client, ["no-output"]);
       const states: PaneTextState[] = [];
@@ -145,17 +180,22 @@ it
         if (mode === "overlap")
           await setPaneAction(client, id, PaneAction.Continue);
         if (mode === "flags") await clearFlags(client, ["no-output"]);
+        else if (mode === "raw")
+          await client.execute(
+            "display-message -p ready ; refresh-client -A '%" + id + ":on'",
+          );
         else
           await setPaneAction(
             client,
             id,
             mode === "pause" ? PaneAction.Continue : PaneAction.On,
           );
-        await readUntil(
-          () => states.at(-1),
-          (s) => s?.status === "live" && s.rows[0] === "before",
-          "quiet pane after enabling output",
-        );
+        if (mode !== "raw")
+          await readUntil(
+            () => states.at(-1),
+            (s) => s?.status === "live" && s.rows[0] === "before",
+            "quiet pane after enabling output",
+          );
         await pressKey(client, id, "Enter");
         await readUntil(
           () => states.at(-1),

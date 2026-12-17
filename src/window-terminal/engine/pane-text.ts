@@ -1,6 +1,7 @@
 import {
   paneScope,
   type PaneLocation,
+  type TmuxEventMap,
   type LineHandler,
   type LineSinkOptions,
 } from "../../browser.js";
@@ -20,6 +21,8 @@ import {
   type PaneWatchPhase,
 } from "./prepare-pane-watch.js";
 import { readPaneText } from "../../pane-screen.js";
+import { watchReports } from "../../watch-format.js";
+import { PANE_REPORT_FORMAT } from "./pane-stream.js";
 
 type Coverage = "live" | "snapshot-only";
 
@@ -115,6 +118,24 @@ function observe(
       /* The membership watch owns teardown. */
     },
   };
+  // [LAW:one-source-of-truth] A silent respawn clears the grid and
+  // border status changes the rows inside the same layout cell. tmux
+  // reports both even when the byte stream is quiet.
+  const reports = watchReports(
+    connection,
+    "%" + paneId,
+    PANE_REPORT_FORMAT,
+    (state) => {
+      if (state.status === "value" && state.report.paneId === paneId) refresh();
+      if (state.status === "error")
+        publish({ status: "error", phase: "subscribe", cause: state.cause });
+    },
+  );
+  function refused({ error }: TmuxEventMap["topology-error"]) {
+    if (error.paneId === paneId)
+      publish({ status: "error", phase: "subscribe", cause: error });
+  }
+  connection.on("topology-error", refused);
   const detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
   connection.on("continue", resume);
   connection.on("output-enabled", resume);
@@ -140,6 +161,12 @@ function observe(
       coverage = undefined;
       connection.off("continue", resume);
       connection.off("output-enabled", resume);
+      connection.off("topology-error", refused);
+      void reports
+        .dispose()
+        .catch((cause) =>
+          publish({ status: "error", phase: "cleanup", cause }),
+        );
       detach();
     },
   });

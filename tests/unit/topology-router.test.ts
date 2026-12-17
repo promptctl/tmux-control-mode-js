@@ -986,6 +986,21 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     window.stop();
     stop();
   });
+  it("places a client-wide break before output for panes first seen in the pending listing", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const first = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    router.handleNotification({ type: "output-disabled" });
+    const later = trace(router, windowScope(2));
+    router.handleNotification({ type: "output-enabled" });
+    write(router, 5, "after");
+    for (const reply of replies)
+      reply.resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
+    await settle();
+    expect(first.events).toEqual(["gap 5", "gap 6", "5:after"]);
+    expect(later.events).toEqual(["5:after"]);
+  });
   it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();

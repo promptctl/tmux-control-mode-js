@@ -1199,7 +1199,7 @@ const PANE_REPORT_FIELDS = [
   "alternate_on",
   "pane_dead",
 ] as const;
-const PANE_REPORT_FORMAT = recordFormat(
+export const PANE_REPORT_FORMAT = recordFormat(
   PANE_REPORT_FIELDS.map((field) => `#{${field}}`),
 );
 

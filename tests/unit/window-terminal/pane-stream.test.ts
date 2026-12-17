@@ -2050,6 +2050,31 @@ describe("public watchPane", () => {
     watch.dispose();
     await vi.runAllTimersAsync();
   });
+  it("reports failure to resume the selected pane on an owned connection", async () => {
+    const client = previewClient();
+    const states: PaneTextState[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        open: async () => client,
+        onText: (s) => states.push(s),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectGap(PANE_ID);
+    const error = Object.assign(new Error("continue refused"), {
+      paneId: PANE_ID,
+    });
+    client.injectNotification({ type: "topology-error", error });
+    expect(states.at(-1)).toEqual({
+      status: "error",
+      phase: "subscribe",
+      cause: error,
+    });
+    view.dispose();
+    await vi.runAllTimersAsync();
+  });
   it("reports failed release on a borrowed client", async () => {
     const client = previewClient();
     const states: PaneTextState[] = [];

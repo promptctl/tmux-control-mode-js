@@ -90,15 +90,9 @@ export interface ReconnectedMessage {
 }
 
 /**
- * Emitted when the pane table that session- and window-scoped sinks route by
- * could not be kept true: a bootstrap (`list-panes -a`) or a window refresh
- * failed, or output held for unplaced panes overflowed the hold.
- *
- * A pane the table has not placed matches only pane- and server-scoped sinks,
- * so in each of the three a session/window-scoped consumer misses output of
- * the affected panes, indistinguishable from a quiet tmux. This event is
- * the observable distinction between "no output because routing failed" and
- * "no output because tmux wrote none."
+ * Emitted when a listing fails, the hold for unplaced output overflows
+ * or an automatic continue fails for a paused pane. Without this event
+ * a reader could mistake lost output for a quiet pane.
  *
  * [LAW:no-silent-failure] The failure is surfaced, not swallowed.
  *   [LAW:effects-at-boundaries] The router (pure substrate) describes the
@@ -113,10 +107,10 @@ export interface ReconnectedMessage {
 export interface TopologyErrorMessage {
   readonly type: "topology-error";
   /**
-   * `message` says which of the three happened; for a failed query, `cause`
-   * is what its command rejected with.
+   * A failed command supplies its rejection as `cause`. A failed automatic
+   * continue also identifies the pane whose readers are waiting.
    */
-  readonly error: Error;
+  readonly error: Error & { readonly paneId?: number };
 }
 
 /**
