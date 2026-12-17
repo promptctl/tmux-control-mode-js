@@ -1,10 +1,14 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
+import { mkdtempSync, writeFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
   currentLocation,
   uniquePanes,
   paneLocations,
   inspectPane,
+  waitForPaneExit,
   readPaneText,
   readServer,
   connect,
@@ -15,14 +19,14 @@ import {
   sendKeys,
   newWindow,
   closeWindow,
-  queryTmuxVersion,
+  checkTmuxVersion,
   EMPTY_WINDOW_MIN_VERSION,
-  meetsTmuxVersion,
   UnsupportedTmuxVersionError,
   listWindows,
 } from "@promptctl/tmux-control-mode-js";
 import {
   readServer as browserRead,
+  respawnPane,
   pressKey as browserKey,
   focusPane,
   splitPane,
@@ -48,6 +52,9 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
   () => {
     let socketPath: string;
     let client: TmuxClient;
+    const canRetain = async () =>
+      (await checkTmuxVersion(client, EMPTY_WINDOW_MIN_VERSION)).kind ===
+      "meets";
     const run = (...args: string[]) => tmux(socketPath, args);
     const current = async () =>
       (
@@ -193,11 +200,188 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await links()).toHaveLength(0);
     });
 
-    it("keeps a failing program's diagnostic or refuses before allocating", async () => {
-      const supported = meetsTmuxVersion(
-        await queryTmuxVersion(client),
-        EMPTY_WINDOW_MIN_VERSION,
+    it("retains immediate success and failure without changing a neighbor or focus", async () => {
+      if (!(await canRetain())) {
+        await expect(
+          newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+        ).rejects.toBeInstanceOf(UnsupportedTmuxVersionError);
+        expect(await listWindows(client)).toHaveLength(1);
+        return;
+      }
+      const neighbor = () =>
+        run("show-options", "-pAv", "-t", "%0", "remain-on-exit");
+      const before = neighbor();
+      const focus = await current();
+      for (const status of [0, 23]) {
+        const { paneId, windowId } = await newWindow(client, {
+          sessionId: 0,
+          keepOnExit: "always",
+          command: `echo early-message; i=0; while [ "$i" -lt 100 ]; do echo line; i=$((i+1)); done; exit ${status}`,
+        });
+        await readUntil(
+          () => listPanes(client),
+          (ps) =>
+            ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
+          "retained exit",
+        );
+        const exit = (await inspectPane(client, paneId)).exit;
+        expect(exit).toEqual({
+          kind: "status",
+          status,
+        });
+        expect(await waitForPaneExit(client, paneId)).toEqual(exit);
+        expect(await readPaneText(client, paneId)).not.toContain(
+          "early-message",
+        );
+        expect(
+          await readPaneText(client, paneId, { history: "all" }),
+        ).toContain("early-message");
+        expect(await current()).toBe(focus);
+        expect(neighbor()).toBe(before);
+        await closeWindow(client, windowId);
+        await expect(inspectPane(client, paneId)).rejects.toThrow();
+        await expect(waitForPaneExit(client, paneId)).rejects.toThrow();
+      }
+    });
+
+    it("keeps only failures with either failure-only spelling", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      for (const mode of [
+        { keepOnExit: "failed" as const },
+        { keepOnFailure: true },
+      ]) {
+        const success = await newWindow(client, {
+          sessionId: 0,
+          command: "exit 0",
+          ...mode,
+        });
+        await readUntil(
+          () => listPanes(client),
+          (ps) => ps.every((p) => p.paneId !== success.paneId),
+          "successful window removed",
+        );
+      }
+      const failed = await newWindow(client, {
+        sessionId: 0,
+        command: "exit 23",
+        keepOnExit: "failed",
+      });
+      expect(await waitForPaneExit(client, failed.paneId)).toEqual({
+        kind: "status",
+        status: 23,
+      });
+      await closeWindow(client, failed.windowId);
+    });
+
+    it("canceling a wait leaves another waiter and the running pane alone", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      const { paneId, windowId } = await newWindow(client, {
+        sessionId: 0,
+        keepOnExit: "always",
+        command: "read answer; exit 3",
+      });
+      const cancel = new AbortController();
+      const first = waitForPaneExit(client, paneId, { signal: cancel.signal });
+      const second = waitForPaneExit(client, paneId, {
+        signal: AbortSignal.timeout(5000),
+      });
+      cancel.abort();
+      await expect(first).rejects.toBe(cancel.signal.reason);
+      expect((await inspectPane(client, paneId)).status.state).toBe("running");
+      await pressKey(client, paneId, "Enter");
+      await expect(second).resolves.toEqual({ kind: "status", status: 3 });
+      await closeWindow(client, windowId);
+    });
+
+    it("passes literal program words through windows, splits and retained respawns", async () => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "literal-")));
+      const program = join(cwd, "tool's $HOME");
+      // [LAW:behavior-not-structure] Report what reached the process, including
+      // the difference between no argument and one empty argument.
+      writeFileSync(
+        program,
+        `#!/usr/bin/env node
+console.log(JSON.stringify([process.cwd(),process.env.IFS,...process.argv.slice(2)]))
+if(process.env.HOLD_OPEN==="1")process.stdin.resume()
+else process.exitCode=Number(process.env.RESULT)
+`,
+        { mode: 0o755 },
       );
+      const args = [
+        "two words",
+        "$HOME",
+        "it's here",
+        "",
+        "-k",
+        ";",
+        "end;",
+        "a\\nb",
+        "雪",
+        "#{pane_id}",
+      ];
+      const environment = { IFS: "literal", HOLD_OPEN: "1" };
+      const verify = async (paneId: number, words: string[]) => {
+        const expected = JSON.stringify([cwd, "literal", ...words]);
+        await readUntil(
+          () => readPaneText(client, paneId, { history: "all" }),
+          (text) => text.split("\n").includes(expected),
+          "literal process inputs",
+        );
+      };
+      try {
+        const win = await newWindow(client, {
+          sessionId: 0,
+          command: [program, ...args],
+          environment,
+          cwd,
+        });
+        await verify(win.paneId, args);
+        const split = await splitPane(client, {
+          paneId: win.paneId,
+          orientation: "vertical",
+          command: [program],
+          environment,
+          cwd,
+        });
+        await verify(split.paneId, []);
+        await closeWindow(client, win.windowId);
+        if (await canRetain()) {
+          const retained = await newWindow(client, {
+            sessionId: 0,
+            command: [program, ...args],
+            environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "0" },
+            cwd,
+            keepOnExit: "always",
+          });
+          const { paneId } = retained;
+          await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+            kind: "status",
+            status: 0,
+          });
+          await verify(paneId, args);
+          await respawnPane(client, paneId, {
+            command: [program, ""],
+            environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "9" },
+            cwd,
+          });
+          await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+            kind: "status",
+            status: 9,
+          });
+          await verify(paneId, [""]);
+          await closeWindow(client, retained.windowId);
+        }
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps a failing program's diagnostic or refuses before allocating", async () => {
+      const supported = await canRetain();
       const result = newWindow(client, {
         sessionId: 0,
         command: "echo failed-launch; exit 7",

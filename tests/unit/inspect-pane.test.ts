@@ -1,5 +1,90 @@
-import { expect, it } from "vitest";
-import { inspectPane } from "@promptctl/tmux-control-mode-js/browser";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  inspectPane,
+  waitForPaneExit,
+  type CommandResponse,
+} from "@promptctl/tmux-control-mode-js/browser";
+import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
+import { deferred } from "../helpers/deferred.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+function processReply(fields: string): CommandResponse {
+  return {
+    success: true,
+    timestamp: 0,
+    commandNumber: 1,
+    output: ["%0\t" + fields + "\t"],
+  };
+}
+function waitingClient() {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const first = deferred<CommandResponse>();
+  const execute = vi
+    .spyOn(client, "execute")
+    .mockReturnValueOnce(first.promise);
+  return { client, first, execute };
+}
+
+it("picks up a retained signal after a running reply overtaken by exit", async () => {
+  vi.useFakeTimers();
+  const { client, first, execute } = waitingClient();
+  const done = waitForPaneExit(client, 0);
+  execute.mockResolvedValue(processReply("1\t\t\tterm"));
+  first.resolve(processReply("0\t42\t\t"));
+  await vi.advanceTimersToNextTimerAsync();
+  await expect(done).resolves.toEqual({ kind: "signal", signal: "term" });
+  expect(client.held().listeners).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+it.each(["abort", "disconnect"])(
+  "stops on %s during a read, before a late reply",
+  async (reason) => {
+    vi.useFakeTimers();
+    const { client, first, execute } = waitingClient();
+    const controller = new AbortController();
+    const done = waitForPaneExit(client, 0, { signal: controller.signal });
+    if (reason === "abort") controller.abort(new Error("aborted"));
+    else client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    await expect(done).rejects.toThrow(
+      reason === "abort" ? "aborted" : "Connection",
+    );
+    expect(client.held().listeners).toEqual([]);
+    first.resolve(processReply("0\t42\t\t"));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+it("cancels the scheduled inspection between reads", async () => {
+  vi.useFakeTimers();
+  const { client, first, execute } = waitingClient();
+  const controller = new AbortController();
+  const done = waitForPaneExit(client, 0, { signal: controller.signal });
+  first.resolve(processReply("0\t42\t\t"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vi.getTimerCount()).toBe(1);
+  controller.abort();
+  await expect(done).rejects.toBe(controller.signal.reason);
+  await vi.runAllTimersAsync();
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(client.held().listeners).toEqual([]);
+});
+
+it("refuses a pre-canceled wait and never invents a missing exit", async () => {
+  const { client, first, execute } = waitingClient();
+  await expect(
+    waitForPaneExit(client, 0, { signal: AbortSignal.abort() }),
+  ).rejects.toThrow();
+  expect(execute).not.toHaveBeenCalled();
+  first.resolve(processReply("1\t\t\t"));
+  await expect(waitForPaneExit(client, 0)).rejects.toThrow(
+    "without an available exit",
+  );
+  expect(client.held().listeners).toEqual([]);
+});
 it("distinguishes a retained zero, a signal and an unavailable outcome", async () => {
   const inspect = (...fields: string[]) =>
     inspectPane(
@@ -30,6 +115,7 @@ it("distinguishes a retained zero, a signal and an unavailable outcome", async (
     pid: 34,
   });
   await expect(inspect("%1", "1", "", "0", "")).rejects.toThrow();
+  await expect(inspect("%0", "1", "bad-pid", "0", "")).rejects.toThrow();
   await expect(inspect("%0", "1", "", "0", "term")).rejects.toThrow();
 });
 

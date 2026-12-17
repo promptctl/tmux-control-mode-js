@@ -100,12 +100,17 @@ resolves to that session or to nothing; a name can also match as a prefix, a
 pattern, another session's id or a client. `environment` is for the window's
 process alone: the session's environment is not changed.
 
-A successful launch confirms creation. The shell can still fail. Pass
-`keepOnFailure: true` to `newWindow` on tmux 3.8+ to keep an unsuccessful
-process's output visible. Read its state with `listPanes`. Older tmux versions
+A successful launch confirms creation. The shell can still fail. By default
+tmux decides whether to keep the window. On tmux 3.8+, pass
+`keepOnExit: "failed"` to keep failures or `keepOnExit: "always"` to inspect
+even an immediate success. Each retained window stays on the server until
+removed. The legacy `keepOnFailure: true` means `"failed"`. Use only one
+spelling. Read the pane's state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
-`closeWindow(client, error.created.windowId)` to remove that window.
+`closeWindow(client, error.created.windowId)` to remove that window on the
+original server. If the connection drops during setup, verify ownership
+before cleanup. A replacement server can reuse the same IDs.
 Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. When inspecting a retained failure, include history because tmux's exit banner can push the diagnostic off the visible screen. Remove the window only if you own it.
 
 ~~~ts
@@ -118,6 +123,40 @@ if (report.status.state === "dead") {
   }
 }
 ~~~
+
+Pass a string for a shell command or a nonempty array for a literal program
+and arguments. This works for `newWindow`, `splitPane` and `respawnPane`.
+An empty argument stays empty. For a program with no arguments, use
+`[program]`. This form uses `/usr/bin/env --` to avoid shell evaluation,
+so the lone program cannot be `-` or contain `=`. If you read the optional
+`command` field from TypeScript, narrow with `typeof command === "string"`
+before using string methods.
+
+To wait for a command, retain every exit on a window you control.
+
+~~~ts
+const { sessionId } = await readServer(client);
+const job = await newWindow(client, {
+  sessionId,
+  command: ["npm", "test", "--", "specs/cost $5.test.js"],
+  keepOnExit: "always",
+});
+const exit = await waitForPaneExit(client, job.paneId, {
+  signal: AbortSignal.timeout(120_000),
+});
+if (exit.kind === "status" && exit.status === 0) {
+  await closeWindow(client, job.windowId);
+} else {
+  console.log(exit, await readPaneText(client, job.paneId, { history: "all" }));
+}
+~~~
+
+`waitForPaneExit` inspects immediately, then 250 ms after each running
+reply on the same ready connection. It returns a status or signal. A missing
+pane, empty pane, unavailable exit, canceled wait or disconnect rejects.
+Canceling stops observation only. The caller still owns the window and
+connection. A respawn can replace the result before you see it, and retained
+history can contain earlier runs. Prefer a fresh window for each job.
 
 For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 
