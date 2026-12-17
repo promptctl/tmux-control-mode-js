@@ -615,8 +615,8 @@ export function prepareRespawn(process: PaneProcess) {
   return (id: number) => `respawn-pane -t ${tmuxEscape(paneIdOf(id))}${args}`;
 }
 
-export function retainFailure(paneId: number): string {
-  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit failed`;
+export function retainExit(paneId: number, mode: "always" | "failed"): string {
+  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit ${mode === "always" ? "on" : "failed"}`;
 }
 
 export interface SplitPaneOptions extends PaneProcess {

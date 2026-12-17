@@ -100,9 +100,12 @@ resolves to that session or to nothing; a name can also match as a prefix, a
 pattern, another session's id or a client. `environment` is for the window's
 process alone: the session's environment is not changed.
 
-A successful launch confirms creation. The shell can still fail. Pass
-`keepOnFailure: true` to `newWindow` on tmux 3.8+ to keep an unsuccessful
-process's output visible. Read its state with `listPanes`. Older tmux versions
+A successful launch confirms creation. The shell can still fail. By default
+tmux decides whether to keep the window. On tmux 3.8+, pass
+`keepOnExit: "failed"` to keep failures or `keepOnExit: "always"` to inspect
+even an immediate success. Each retained window stays on the server until
+removed. The legacy `keepOnFailure: true` means `"failed"`. Use only one
+spelling. Read the pane's state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
 `closeWindow(client, error.created.windowId)` to remove that window.

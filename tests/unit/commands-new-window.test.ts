@@ -25,7 +25,10 @@ const VERSION_PROBE = displayMessageVersion();
 
 // Records every command sent, so "nothing was sent" is the empty list. The
 // version probe is answered as tmux 3.8, every other command with `output`.
-function fakeConnection(output: readonly string[]): {
+function fakeConnection(
+  output: readonly string[],
+  version = "3.8",
+): {
   client: TmuxConnection;
   sent: string[];
 } {
@@ -36,7 +39,7 @@ function fakeConnection(output: readonly string[]): {
       return Promise.resolve({
         commandNumber: sent.length,
         timestamp: Date.now(),
-        output: command === VERSION_PROBE ? ["3.8"] : output,
+        output: command === VERSION_PROBE ? [version] : output,
         success: true,
       });
     },
@@ -289,6 +292,43 @@ it("stops before launching if the adapter returns a refused option as data", asy
     cause: { message: "refused" },
   });
   expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+
+it("refuses mixed or unknown retention before allocation", async () => {
+  const { client, sent } = fakeConnection([]);
+  await expect(
+    newWindow(client, {
+      sessionId: 0,
+      keepOnFailure: false,
+      keepOnExit: "always",
+    }),
+  ).rejects.toThrow(RangeError);
+  // @ts-expect-error Exercise a JavaScript caller.
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "sometimes" }),
+  ).rejects.toThrow(RangeError);
+  expect(sent).toEqual([]);
+});
+
+it("refuses retention on older servers before opening a window", async () => {
+  const { client, sent } = fakeConnection([], "3.7");
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).rejects.toMatchObject({ name: "UnsupportedTmuxVersionError" });
+  expect(sent).toEqual([VERSION_PROBE]);
+});
+
+it("returns cleanup IDs on a refused retained respawn", async () => {
+  const { client } = fakeConnection(["@3\t%7\t"]);
+  const execute = client.execute;
+  const cause = new Error("respawn refused");
+  client.execute = (command) =>
+    command.startsWith("respawn-pane")
+      ? Promise.reject(cause)
+      : execute(command);
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).rejects.toMatchObject({ cause, created: { windowId: 3, paneId: 7 } });
 });
 
 it("validates retained launch input before allocating a resource", async () => {

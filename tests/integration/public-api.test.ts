@@ -193,6 +193,49 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await links()).toHaveLength(0);
     });
 
+    it("retains immediate success and failure without changing a neighbor or focus", async () => {
+      if (
+        !meetsTmuxVersion(
+          await queryTmuxVersion(client),
+          EMPTY_WINDOW_MIN_VERSION,
+        )
+      ) {
+        await expect(
+          newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+        ).rejects.toBeInstanceOf(UnsupportedTmuxVersionError);
+        expect(await listWindows(client)).toHaveLength(1);
+        return;
+      }
+      const neighbor = () =>
+        run("show-options", "-pAv", "-t", "%0", "remain-on-exit");
+      const before = neighbor();
+      const focus = await current();
+      for (const status of [0, 23]) {
+        const { paneId, windowId } = await newWindow(client, {
+          sessionId: 0,
+          keepOnExit: "always",
+          command: `echo early-message; exit ${status}`,
+        });
+        await readUntil(
+          () => listPanes(client),
+          (ps) =>
+            ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
+          "retained exit",
+        );
+        expect((await inspectPane(client, paneId)).exit).toEqual({
+          kind: "status",
+          status,
+        });
+        expect(
+          await readPaneText(client, paneId, { history: "all" }),
+        ).toContain("early-message");
+        expect(await current()).toBe(focus);
+        expect(neighbor()).toBe(before);
+        await closeWindow(client, windowId);
+        await expect(inspectPane(client, paneId)).rejects.toThrow();
+      }
+    });
+
     it("keeps a failing program's diagnostic or refuses before allocating", async () => {
       const supported = meetsTmuxVersion(
         await queryTmuxVersion(client),

@@ -36,7 +36,7 @@ import {
   rename,
   closeResource,
   prepareRespawn,
-  retainFailure,
+  retainExit,
   switchClient,
   selectWindow as encodeSelectWindow,
   selectPane as encodeSelectPane,
@@ -218,8 +218,8 @@ async function createResource(
  * `environment` value. A newline in any of them reaches tmux as written.
  *
  * tmux does not refuse a command that cannot run: the ids come back and the
- * window closes when the shell exits. {@link newEmptyWindow} is how to keep
- * that pane.
+ * window normally closes when the shell exits. Use keepOnExit to inspect
+ * the outcome even when the process finishes before the IDs arrive.
  *
  * A `cwd` that does not exist does NOT reject: tmux starts the pane in $HOME
  * instead (verified on tmux 3.8; tmux 3.3 keeps the server's cwd, see
@@ -237,12 +237,15 @@ export async function newWindow(
 ): Promise<NewWindowResult> {
   // [LAW:no-ambient-temporal-coupling] Only a retained launch needs a
   // process-free window. Install the option before the process can exit.
-  if (!options.keepOnFailure)
+  const retention = windowRetention(options);
+  if (!retention)
     return createResource(client, encodeNewWindow(options, options));
   const start = prepareRespawn(options);
   const created = await newEmptyWindow(client, options);
   try {
-    successfulReply(await client.execute(retainFailure(created.paneId)));
+    successfulReply(
+      await client.execute(retainExit(created.paneId, retention)),
+    );
     successfulReply(await client.execute(start(created.paneId)));
     return created;
   } catch (cause) {
@@ -608,8 +611,26 @@ export async function focusPane(
 }
 
 export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
-  /** Keep a failed process and its diagnostic visible (tmux 3.8+). */
+  /** Keep the pane after failure or after any exit (tmux 3.8+). Omit for tmux defaults. */
+  readonly keepOnExit?: "failed" | "always";
+  /** Legacy alternative to keepOnExit. True means "failed". */
   readonly keepOnFailure?: boolean;
+}
+
+// [LAW:single-enforcer] Preserve the extensible options interface. Resolve
+// the legacy spelling here before either launch path can allocate a window.
+function windowRetention({ keepOnExit, keepOnFailure }: NewWindowOptions) {
+  if (keepOnExit === undefined) {
+    if (keepOnFailure === undefined || keepOnFailure === false)
+      return undefined;
+    if (keepOnFailure === true) return "failed";
+    throw new RangeError("keepOnFailure must be a boolean");
+  }
+  if (keepOnFailure !== undefined)
+    throw new RangeError("Choose either keepOnExit or keepOnFailure");
+  if (keepOnExit !== "always" && keepOnExit !== "failed")
+    throw new RangeError("keepOnExit must be always or failed");
+  return keepOnExit;
 }
 
 // [LAW:no-silent-failure] A failure after allocation still transfers
