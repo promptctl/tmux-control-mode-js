@@ -226,6 +226,19 @@ interface Presenting {
   then: CaptureThen;
 }
 
+// [LAW:composability] A bytes sink borrows its input only during write.
+// Snapshot delivery retains a copy, with its arrival time for capture replay.
+function bufferChunk(
+  cycle: Capturing | Presenting,
+  data: Uint8Array,
+  receivedAt: number,
+): void {
+  const copy = new Uint8Array(data);
+  if (cycle.phase === "capturing")
+    cycle.buffer.push({ data: copy, receivedAt });
+  else cycle.buffer.push(copy);
+}
+
 /**
  * What a capture's resolution does with it.
  * - `draw` — it is the newest picture: hand it to the sink.
@@ -822,12 +835,8 @@ export class PaneStream implements ReseedTarget {
       this.sink!.write(data);
     } else if (this.sink === null) {
       this.markSeedStale();
-    } else if (this.seedCycle.phase === "capturing") {
-      // [LAW:composability] Snapshot delivery retains both input and time.
-      // A bytes sink only borrows data during write.
-      this.seedCycle.buffer.push({ data: new Uint8Array(data), receivedAt });
-    } else if (this.seedCycle.phase === "presenting") {
-      this.seedCycle.buffer.push(new Uint8Array(data));
+    } else if (this.seedCycle.phase !== "idle") {
+      bufferChunk(this.seedCycle, data, receivedAt);
     }
   }
 
