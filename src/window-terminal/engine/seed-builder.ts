@@ -32,6 +32,12 @@ import {
   screenLines,
   type Grid,
 } from "../../pane-screen.js";
+import {
+  renditionEscape,
+  RenditionTracker,
+  type RenditionCheckpoint,
+  type RenditionScreen,
+} from "./rendition.js";
 export { parseGrid } from "../../pane-screen.js";
 
 /**
@@ -102,6 +108,8 @@ export function buildSeed(
   captureOutput: readonly string[],
   state: SeedState,
   historyLines: number,
+  rendition?: RenditionCheckpoint,
+  renderedScreen?: RenditionScreen,
 ): Seed {
   const { size, historySize } = state;
 
@@ -111,15 +119,22 @@ export function buildSeed(
       (state.alternateScreen ? 0 : Math.min(historyLines, historySize)),
   );
   const cursor = cursorRow(state, lines);
+  const gridRendition = new RenditionTracker();
+  let shift = SI;
+  let upperRows = "";
+  for (const line of lines.slice(0, cursor.index)) {
+    gridRendition.feed(line);
+    const shiftAt = Math.max(line.lastIndexOf(SI), line.lastIndexOf(SO));
+    if (shiftAt >= 0) shift = line[shiftAt];
+    // A scrolling line feed fills the new row with the current background.
+    upperRows += line + DEFAULT_BACKGROUND + "\r\n" + gridRendition.background;
+  }
+  const cursorRendition =
+    state.cursor.kind === "wrap-pending" ? gridRendition.active + shift : "";
 
-  // [LAW:no-ambient-temporal-coupling] The seed's order, owned here: the
-  // screen buffer, the clear and autowrap, which lay the content out; the
-  // rows above the cursor's, which scroll the history in; the cursor's row
-  // and the rows below it, joined by bare CR LF so nothing between the save
-  // `cursor.start` makes and the restore after them saves again; the scroll
-  // region and origin mode, whose DECSTBM homes the cursor; the cursor's
-  // placement after that home; and tmux's other modes after it, so a reprint
-  // draws with the clear's IRM off.
+  // [LAW:no-ambient-temporal-coupling] Paint the grid, position the cursor,
+  // then restore the live rendition and any split control sequence. The
+  // renderer's program-owned cursor save has no part in painting the grid.
   //
   // The capture text arrives as Latin-1 (one code unit per raw byte — see the
   // transport). Convert back to the exact byte sequence so the sink receives
@@ -127,17 +142,17 @@ export function buildSeed(
   // the single decoding authority. We never UTF-8-decode terminal data. The
   // mode escapes are ASCII, so they encode 1:1.
   const captured = latin1ToBytes(
-    preamble(state) +
-      lines
-        .slice(0, cursor.index)
-        .map((line) => line + NEWLINE)
-        .join("") +
+    preamble(state, rendition, renderedScreen) +
+      upperRows +
       cursor.start +
+      gridRendition.background +
       lines.slice(cursor.index).join("\r\n") +
-      `${ESC}[u` + // SCORC: the pen and shift `cursor.start` saved
       region(state) +
+      cursorRendition +
       cursor.place +
-      modes(state),
+      modes(state) +
+      (rendition?.active ?? `${ESC}[0m`) +
+      (rendition?.pending ?? ""),
   );
 
   return {
@@ -190,37 +205,21 @@ const ESC = "\x1b";
 //     along it, and a pending wrap's reprint prints the cursor's row over
 //     itself; the live stream can leave insert mode on.
 const SI = "\x0f";
+const SO = "\x0e";
 const CLEAR = `${ESC}[r${ESC}[H${ESC}[0m${ESC}[2J${ESC}[3J${ESC}(B${ESC})0${SI}${ESC}[4l`;
-
-// Line feeds that scroll in `n` lines with the default background, under the
-// pen in force before them. capture-pane carries one pen across its lines,
-// writing only what changes, and xterm fills a line a feed scrolls in with the
-// current background, so a bare LF after a row ending on a coloured cell
-// paints the next row's tail. CSI s/u keep the pen and the GL shift across the
-// feeds with SGR 49 in force (a TerminalSink owes both; see
-// `TerminalSink.seed`). The save overwrites the cursor a program saved before
-// the reseed, which tmux does not report.
-function feed(n: number): string {
-  return `${ESC}[s${ESC}[49m${"\n".repeat(n)}${ESC}[u`;
-}
-
-// Between the rows above the cursor's: a feed, then the next row's start. CUD
-// reaches the new line whether or not the feed scrolled.
-const NEWLINE = `${feed(1)}\r${ESC}[B`;
+const DEFAULT_BACKGROUND = `${ESC}[49m`;
 
 // The cursor's row: its index in the lines the seed draws, and the two halves
 // the seed draws around the rows below it and the modes that home the cursor.
 interface CursorRow {
   readonly index: number;
   /**
-   * Saves the pen and shift the capture has in force at the row's start,
-   * feeds in every line the screen still lacks, and returns to the row's
-   * start, so every row from here down lands on a line already in the screen.
+   * Feeds in every line the screen still lacks and returns to the cursor's
+   * row. Every row from here down lands on a line already in the screen.
    */
   readonly start: string;
   /**
-   * Puts the cursor where tmux has it; the seed draws it under the pen and
-   * shift `start` saved.
+   * Places the cursor, reprinting the row if the cursor has a pending wrap.
    */
   readonly place: string;
 }
@@ -237,9 +236,7 @@ interface CursorRow {
 //   program's printing left it. tmux keeps the wrap pending after the row is
 //   erased or a bare line feed leaves it, and reports nothing of the row's
 //   width, so over a row that stops short the cursor ends after its last
-//   cell. xterm.js's SCORC restores the pen's colours and attributes but not
-//   its underline style or colour, so cells that take those from the row
-//   above reprint with the ones the rows below it left.
+//   cell. Reprinting uses the rendition and shift at the row's start.
 // [LAW:dataflow-not-control-flow] Every seed draws the same way; the cursor's
 //   kind selects only the CUP's column and the row printed from it.
 function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
@@ -254,7 +251,7 @@ function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
       : { col: s.cursor.col + 1, reprint: "" };
   return {
     index,
-    start: `${feed(s.size.rows - 1 - row)}${ESC}[${row + 1};1H`,
+    start: `${DEFAULT_BACKGROUND}${"\n".repeat(s.size.rows - 1 - row)}${ESC}[${row + 1};1H`,
     place: `${ESC}[${row - frame.top + 1};${col}H${reprint}`,
   };
 }
@@ -262,20 +259,46 @@ function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
 // Before content: establish the correct screen buffer, clear it, then set
 // autowrap — all of which affect how screen content lays out.
 //   On a reseed, ?1049l exits a stale alt screen before drawing main-screen
-//   content; ?1049h enters alt screen before drawing alt-screen content.
-//   xterm saves its cursor per buffer, so a repeated enter preserves the
-//   main buffer's saved cursor and rendition when alternate is already active.
+//   content. An already active alternate buffer can be repainted with ?47h,
+//   which leaves its program-owned save slot alone. If the capture covered
+//   the live enter, ?1049h must save the pen that tmux did at that enter.
 // [LAW:one-source-of-truth] tmux holds the pane's history; a seed replaces
 //   the buffer it draws into with tmux's copy. On the main screen that is
 //   the scrollback and the screen, so however often a pane is recaptured,
 //   its history is there once; the alternate screen has no scrollback.
 // [LAW:dataflow-not-control-flow] The clear is the same bytes for every
 //   seed; the state selects only the screen buffer and the modes.
-function preamble(s: SeedState): string {
+function preamble(
+  s: SeedState,
+  rendition: RenditionCheckpoint | undefined,
+  renderedScreen: RenditionScreen | undefined,
+): string {
+  const screen = s.alternateScreen
+    ? enterAlternate(rendition?.screen, renderedScreen)
+    : `${ESC}[?1049l`;
   return (
-    mode(s.alternateScreen, `${ESC}[?1049h`, `${ESC}[?1049l`) +
+    (rendition?.pending ? "\x18" : "") + // CAN: end the partial control before drawing
+    screen +
     CLEAR +
     mode(s.autowrap, `${ESC}[?7h`, `${ESC}[?7l`) // DECAWM
+  );
+}
+
+function enterAlternate(
+  captured: RenditionScreen | undefined,
+  rendered: RenditionScreen | undefined,
+): string {
+  const saved =
+    captured?.kind === "alternate" ? captured.returnAttributes : undefined;
+  // [LAW:no-ambient-temporal-coupling] A return and re-entry may both be
+  // covered by the snapshot. Save the new main pen on the main buffer.
+  const reenter = rendered?.kind === "alternate";
+  if (reenter && (!saved || saved === rendered.returnAttributes))
+    return `${ESC}[?47h`;
+  return (
+    (reenter ? `${ESC}[?1049l` : "") +
+    (saved ? renditionEscape(saved) : "") +
+    `${ESC}[?1049h`
   );
 }
 
@@ -289,9 +312,7 @@ function region(s: SeedState): string {
 
 // After the cursor: the modes the captured grid can't carry, none of which
 // clears a pending wrap.
-//   SI and SGR 0 end the shift and pen the capture's last cell left set:
-//   capture-pane writes no reset after it, and tmux reports neither the
-//   program's shift nor its pen, so the live stream gets tmux's initial ones.
+//   SI ends the shift the capture's last cell left set.
 //   G1 stays the line-drawing set, which a curses program designates once
 //   at startup and then reaches with SO.
 function modes(s: SeedState): string {
@@ -300,7 +321,7 @@ function modes(s: SeedState): string {
     mode(s.insertMode, `${ESC}[4h`, `${ESC}[4l`) + // IRM
     mode(s.applicationCursorKeys, `${ESC}[?1h`, `${ESC}[?1l`) + // DECCKM
     mode(s.applicationKeypad, `${ESC}=`, `${ESC}>`) + // DECKPAM/DECKPNM
-    `${SI}${ESC}[0m` // SGR 0
+    SI
   );
 }
 

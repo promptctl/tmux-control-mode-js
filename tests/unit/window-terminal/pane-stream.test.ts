@@ -135,6 +135,200 @@ async function flushTicks(n = 4): Promise<void> {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
+function attachTerminal(stream: PaneStream, term: Terminal): void {
+  stream.attach({
+    resize: (cols, rows) => term.resize(cols, rows),
+    seed: (captured, trailing) => {
+      term.write(captured);
+      for (const chunk of trailing) term.write(chunk);
+    },
+    write: (chunk) => term.write(chunk),
+  });
+}
+
+describe("PaneStream — live rendition across captures", () => {
+  const bytes = new TextEncoder();
+
+  it.each([
+    {
+      name: "a reset followed by later SGR",
+      before: "\x1b[39m",
+      after: "A\x1b[32mB",
+      colors: [-1, 2],
+    },
+    {
+      name: "an SGR split by the capture",
+      before: "\x1b[3",
+      after: "2mA",
+      colors: [2],
+    },
+    {
+      name: "an opaque DCS payload",
+      before: "\x1bPtmux;\x1b\x1b[32m\x1b\\",
+      after: "A",
+      colors: [1],
+    },
+  ])(
+    "uses the rendition at the matching begin ($name)",
+    async ({ before, after, colors }) => {
+      const { client, stream } = makeStream({
+        capture: "\x1b[31;44mR",
+        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+      });
+      const term = new Terminal({ allowProposedApi: true });
+      try {
+        attachTerminal(stream, term);
+        await flushTicks();
+        client.injectOutput(PANE_ID, bytes.encode("\x1b[31;44m"));
+        const seed = stream.reseed();
+        client.injectOutput(PANE_ID, bytes.encode(before));
+        printAfterNextBegin(client, bytes.encode(after));
+        await seed;
+        await draw(term, "");
+
+        const line = term.buffer.active.getLine(0);
+        expect(line?.translateToString(true)).toBe(
+          colors.length === 2 ? "RAB" : "RA",
+        );
+        expect(line?.getCell(0)?.getFgColor()).toBe(1);
+        expect(
+          colors.map((_, i) => line?.getCell(i + 1)?.getFgColor()),
+        ).toEqual(colors);
+        expect(line?.getCell(1)?.getBgColor()).toBe(4);
+      } finally {
+        stream.dispose();
+        term.dispose();
+      }
+    },
+  );
+
+  it("keeps the program's saved rendition available after a main-screen repaint", async () => {
+    const { client, stream } = makeStream({
+      capture: "BASE",
+      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7\x1b[32m"));
+      printAfterNextBegin(client, bytes.encode("\x1b8Z"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("BASEZ");
+      expect(line?.getCell(4)?.getFgColor()).toBe(1);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "restores the main rendition after a buffered alternate enter (re-entry: %s)",
+    async (reenter) => {
+      const { client, stream } = makeStream({
+        capture: "BASE",
+        state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+      });
+      const term = new Terminal({ allowProposedApi: true });
+      try {
+        attachTerminal(stream, term);
+        await flushTicks();
+        if (reenter) {
+          client.injectOutput(
+            PANE_ID,
+            bytes.encode("\x1b[31m\x1b[?1049h\x1b[34mOLD"),
+          );
+          await draw(term, "");
+        }
+        client.setExecuteResponse((cmd) => {
+          if (cmd.startsWith("display-message"))
+            return seedStateLine({
+              cursor_x: 3,
+              pane_height: 2,
+              alternate_on: 1,
+            });
+          return cmd.includes("capture-pane") ? "\x1b[32mALT\n" : "";
+        });
+        const seed = stream.reseed();
+        client.injectOutput(
+          PANE_ID,
+          bytes.encode(
+            (reenter ? "\x1b[?1049l\x1b[35m" : "\x1b[31m") +
+              "\x1b[?1049h\x1b[32mALT",
+          ),
+        );
+        printAfterNextBegin(client, bytes.encode("\x1b[?1049lZ"));
+        await seed;
+        await draw(term, "");
+        expect(term.buffer.active.type).toBe("normal");
+        const line = term.buffer.active.getLine(0);
+        expect(line?.translateToString(true)).toBe("BASEZ");
+        expect(line?.getCell(4)?.getFgColor()).toBe(reenter ? 5 : 1);
+      } finally {
+        stream.dispose();
+        term.dispose();
+      }
+    },
+  );
+
+  it("discards an earlier rendition across a known output gap", async () => {
+    const { client, stream } = makeStream({
+      capture: "\x1b[31mR",
+      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m"));
+      client.injectGap(PANE_ID);
+      printAfterNextBegin(client, bytes.encode("A"));
+      client.injectOutput(PANE_ID, bytes.encode("\x00"));
+      await flushTicks();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RA");
+      expect(line?.getCell(0)?.getFgColor()).toBe(1);
+      expect(line?.getCell(1)?.isFgDefault()).toBe(true);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("keeps the observed rendition when a failed capture is retried", async () => {
+    const { client, stream } = makeStream({
+      capture: "\x1b[31mR",
+      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m"));
+      client.setExecuteFailure((cmd) =>
+        cmd.includes("capture-pane") ? tmuxError("temporary refusal") : null,
+      );
+      await stream.reseed();
+      expect(stream.lastError?.phase).toBe("seed");
+
+      client.setExecuteFailure(() => null);
+      printAfterNextBegin(client, bytes.encode("A"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RA");
+      expect(line?.getCell(1)?.getFgColor()).toBe(1);
+      expect(stream.lastError).toBeNull();
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+});
+
 describe("PaneStream — state machine", () => {
   it("starts in 'idle'", () => {
     const { stream } = makeStream();
