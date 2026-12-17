@@ -12,6 +12,7 @@
     "types": []
   },
   "references": [
+    { "path": "../pane-text" },
     { "path": ".." },
     { "path": "../protocol" },
     { "path": "../transport" },

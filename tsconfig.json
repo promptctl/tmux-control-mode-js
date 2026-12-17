@@ -9,6 +9,7 @@
     { "path": "src/keymap" },
     { "path": "src/connectors" },
     { "path": "src/window-terminal" },
+    { "path": "src/pane-text" },
     { "path": "src/mobx" }
   ],
   "files": []

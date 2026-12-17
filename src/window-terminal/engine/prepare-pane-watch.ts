@@ -55,7 +55,7 @@ export function preparePaneWatch(
     sink,
     onError,
     onAvailability,
-  }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">): PaneWatch {
+  }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">) {
     const report = (cause: unknown, phase: PaneWatchPhase) =>
       deliver([() => onError(cause, phase)], undefined);
     // [LAW:no-ambient-temporal-coupling] A zoom immediately undone may
@@ -103,6 +103,7 @@ export function preparePaneWatch(
     }
     const visible = sink.isVisible?.bind(sink);
     let coverage: "live" | "snapshot-only" | undefined;
+    let seeded = false;
     let last: PaneAvailability | undefined;
     function publish(state: PaneAvailability) {
       if (onAvailability && last !== state && stream.state !== "disposed") {
@@ -121,7 +122,7 @@ export function preparePaneWatch(
       seed(bytes, trailing) {
         try {
           sink.seed(bytes, trailing);
-          if (coverage) publish(coverage);
+          seeded = true;
         } catch (error) {
           failed(error);
         }
@@ -160,6 +161,11 @@ export function preparePaneWatch(
       connection.on("window-close", leftWindow);
       connection.on("unlinked-window-close", leftWindow);
       stream.on("state-changed", (state) => {
+        // [LAW:no-ambient-temporal-coupling] A capture already due for
+        // replacement is drawn while still seeding. Only a settled stream
+        // with a real picture can advertise coverage.
+        if (state === "live" && seeded && coverage) publish(coverage);
+        if (state !== "live") seeded = false;
         if (state === "seeding" && coverage) publish("acquiring");
       });
       observer = watchServer(connection, (state) => {
@@ -190,6 +196,6 @@ export function preparePaneWatch(
         if (state.status === "error") report(state.error, "seed");
       });
     } else stream.attach(renderer);
-    return { dispose };
+    return { dispose, refresh: () => stream.resized() };
   }
 }
