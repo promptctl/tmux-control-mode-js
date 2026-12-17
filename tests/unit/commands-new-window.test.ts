@@ -69,6 +69,8 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
   [{ cwd: "/tmp/a\0b" }, "PaneProcess.cwd"],
   [{ command: "" }, "PaneProcess.command"],
   [{ command: "a\0b" }, "PaneProcess.command"],
+  [{ command: [""] }, "PaneProcess.command"],
+  [{ command: ["run", "a\0b"] }, "PaneProcess.command"],
   [{ environment: { "": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A=B": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A\0B": "v" } }, "PaneProcess.environment name"],
@@ -76,6 +78,18 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
 ];
 
 describe("newWindow", () => {
+  it("rejects missing program words and env assignments before retained allocation", async () => {
+    const { client, sent } = fakeConnection([]);
+    const sparse = ["tool"];
+    sparse.length = 2;
+    for (const command of [[], sparse, ["a=b"], ["-"], ["run", 2], null]) {
+      await expect(
+        // @ts-expect-error JavaScript callers can supply malformed vectors.
+        newWindow(client, { sessionId: 0, keepOnExit: "always", command }),
+      ).rejects.toThrow(RangeError);
+    }
+    expect(sent).toEqual([]);
+  });
   it("opens a background window in the session with that id, with cwd and command", async () => {
     const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, {

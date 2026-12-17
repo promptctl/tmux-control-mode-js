@@ -35,11 +35,13 @@ export interface SplitOptions {
  */
 export interface PaneProcess {
   /**
-   * A command line for the pane's shell (`default-shell -c`). Omitted: an
+   * A command line for the pane's shell (`default-shell -c`), or a literal
+   * program followed by its arguments. A program alone uses /usr/bin/env
+   * and cannot contain "=". Omitted: an
    * interactive shell, or, from `respawnPane` on a pane that has run a
    * command, that command again.
    */
-  readonly command?: string;
+  readonly command?: string | readonly [program: string, ...args: string[]];
   /**
    * Variables for this process alone, on top of the session's environment,
    * which is not changed. Values arrive as written: tmux expands nothing in
@@ -334,6 +336,31 @@ function environmentEntry(name: string, value: string): string {
   return `${name}=${noNul(`PaneProcess.environment value of ${name}`, value)}`;
 }
 
+// [LAW:types-are-the-program] A string asks tmux for shell evaluation.
+// A vector always names one executable, even when it takes no arguments.
+function commandWords(command: PaneProcess["command"]): string[] {
+  if (command === undefined) return [];
+  const field = "PaneProcess.command";
+  if (typeof command === "string")
+    return ["--", tmuxEscape(nonEmpty(field, command))];
+  if (!Array.isArray(command) || !command.length)
+    throw new RangeError("PaneProcess.command needs a program");
+  // [LAW:parse-dont-validate] Array.from visits holes as well as empty words.
+  const words = Array.from(command, (word: unknown, index) => {
+    if (typeof word !== "string")
+      throw new RangeError("PaneProcess.command words must be strings");
+    return index === 0 ? nonEmpty(field, word) : noNul(field, word);
+  });
+  if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
+  // [LAW:no-silent-failure] tmux runs a single word through default-shell.
+  // env preserves argv and environment, but treats NAME=VALUE as an assignment.
+  if (words[0].includes("=") || words[0] === "-")
+    throw new RangeError(
+      "A program without arguments cannot be '-' or contain '='",
+    );
+  return ["--", "/usr/bin/env", "--", tmuxEscape(words[0])];
+}
+
 // [LAW:one-source-of-truth] How a pane's process is written for tmux, shared
 // by new-window and respawn-pane: `[-c dir] [-e NAME=VALUE]... [-- command]`.
 // tmux format-expands -c but neither -e nor the command (verified on 3.2a and
@@ -356,9 +383,7 @@ function paneProcessArgs({
       "-e",
       tmuxEscape(environmentEntry(name, value)),
     ]),
-    ...(command === undefined
-      ? []
-      : ["--", tmuxEscape(nonEmpty("PaneProcess.command", command))]),
+    ...commandWords(command),
   ];
   return args.map((arg) => ` ${arg}`).join("");
 }

@@ -122,10 +122,23 @@ if (report.status.state === "dead") {
 }
 ~~~
 
+Pass a string for a shell command or a nonempty array for a literal program
+and arguments. This works for `newWindow`, `splitPane` and `respawnPane`.
+An empty argument stays empty. For a program with no arguments, use
+`[program]`. This form uses `/usr/bin/env --` to avoid shell evaluation,
+so the lone program cannot be `-` or contain `=`. If you read the optional
+`command` field from TypeScript, narrow with `typeof command === "string"`
+before using string methods.
+
 To wait for a command, retain every exit on a window you control.
 
 ~~~ts
-const job = await newWindow(client, { sessionId, command: "npm test", keepOnExit: "always" });
+const { sessionId } = await readServer(client);
+const job = await newWindow(client, {
+  sessionId,
+  command: ["npm", "test", "--", "specs/cost $5.test.js"],
+  keepOnExit: "always",
+});
 const exit = await waitForPaneExit(client, job.paneId, {
   signal: AbortSignal.timeout(120_000),
 });

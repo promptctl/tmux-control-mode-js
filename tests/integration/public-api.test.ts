@@ -1,4 +1,7 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
+import { mkdtempSync, writeFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import {
   currentLocation,
@@ -24,6 +27,7 @@ import {
 } from "@promptctl/tmux-control-mode-js";
 import {
   readServer as browserRead,
+  respawnPane,
   pressKey as browserKey,
   focusPane,
   splitPane,
@@ -266,6 +270,93 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       await pressKey(client, paneId, "Enter");
       await expect(second).resolves.toEqual({ kind: "status", status: 3 });
       await closeWindow(client, windowId);
+    });
+
+    it("passes literal program words through windows, splits and retained respawns", async () => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "literal-")));
+      const program = join(cwd, "tool's $HOME");
+      // [LAW:behavior-not-structure] Report what reached the process, including
+      // the difference between no argument and one empty argument.
+      writeFileSync(
+        program,
+        `#!/usr/bin/env node
+console.log(JSON.stringify([process.cwd(),process.env.IFS,...process.argv.slice(2)]))
+if(process.env.HOLD_OPEN)process.stdin.resume()
+`,
+        { mode: 0o755 },
+      );
+      const args = [
+        "two words",
+        "$HOME",
+        "it's here",
+        "",
+        "-k",
+        ";",
+        "end;",
+        "a\\nb",
+        "雪",
+        "#{pane_id}",
+      ];
+      const environment = { IFS: "literal", HOLD_OPEN: "1" };
+      const verify = async (paneId: number, words: string[]) => {
+        const expected = JSON.stringify([cwd, "literal", ...words]);
+        await readUntil(
+          () => readPaneText(client, paneId, { history: "all" }),
+          (text) => text.split("\n").includes(expected),
+          "literal process inputs",
+        );
+      };
+      try {
+        const win = await newWindow(client, {
+          sessionId: 0,
+          command: [program, ...args],
+          environment,
+          cwd,
+        });
+        await verify(win.paneId, args);
+        const split = await splitPane(client, {
+          paneId: win.paneId,
+          orientation: "vertical",
+          command: [program],
+          environment,
+          cwd,
+        });
+        await verify(split.paneId, []);
+        await closeWindow(client, win.windowId);
+        if (
+          meetsTmuxVersion(
+            await queryTmuxVersion(client),
+            EMPTY_WINDOW_MIN_VERSION,
+          )
+        ) {
+          const retained = await newWindow(client, {
+            sessionId: 0,
+            command: [program, ...args],
+            environment: { IFS: "literal" },
+            cwd,
+            keepOnExit: "always",
+          });
+          const { paneId } = retained;
+          await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+            kind: "status",
+            status: 0,
+          });
+          await verify(paneId, args);
+          await respawnPane(client, paneId, {
+            command: [program, ""],
+            environment: { IFS: "literal" },
+            cwd,
+          });
+          await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+            kind: "status",
+            status: 0,
+          });
+          await verify(paneId, [""]);
+          await closeWindow(client, retained.windowId);
+        }
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
     });
 
     it("keeps a failing program's diagnostic or refuses before allocating", async () => {
