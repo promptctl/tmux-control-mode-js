@@ -118,7 +118,7 @@ export type PaneScope =
 
 // [LAW:one-source-of-truth] Consumers reach for these factories, never for
 //   object literals, so the union's shape is the one canonical definition.
-/** Subscribe to all panes on the tmux server, including future sessions. Default scope. */
+/** Admit all pane output reaching this client. This never attaches to another session. */
 export const serverScope: PaneScope = Object.freeze({
   kind: "server",
 } as const);
@@ -150,7 +150,7 @@ export function paneScope(
 
 /** Options for `attachBytesSink`. */
 export interface AttachOptions {
-  /** Which panes to receive. Defaults to `serverScope` (every pane on the server). */
+  /** Which panes to receive. Defaults to all output reaching this client. */
   readonly scope?: PaneScope;
 }
 

@@ -150,6 +150,8 @@ function stripTrailingCR(s: string): string {
 // ---------------------------------------------------------------------------
 
 export interface LineSinkOptions extends AttachOptions {
+  /** Mark this pane's record incomplete, or all of this reader's panes for undefined. */
+  readonly onGap?: (paneId: number | undefined) => void;
   /** Require a preceding LF and a terminating LF observed by this reader without a gap. */
   readonly completeOnly?: boolean;
 }
@@ -160,8 +162,8 @@ export interface LineSinkOptions extends AttachOptions {
  * `onLine` is called once per completed line. `line` excludes the trailing
  * `\n` (and any preceding `\r`); `paneId` identifies the originating pane.
  *
- * `options.scope` defaults to `serverScope` (every pane on the server,
- * including future sessions). Pass `paneScope(id)`, `windowScope(id)`, or
+ * `options.scope` defaults to `serverScope` (all pane output reaching
+ * this client). Pass `paneScope(id)`, `windowScope(id)`, or
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
@@ -272,6 +274,16 @@ export function attachLineSink(
     },
   });
 
+  // [LAW:effects-at-boundaries] A cancelled reader still owes the decoder
+  // its reset before flush. Only decorate the public delivery.
+  const onGap = options?.onGap;
+  if (onGap) {
+    const reset = byteSink.gap;
+    byteSink.gap = (paneId) => {
+      reset(paneId);
+      onGap(paneId);
+    };
+  }
   return client.attachBytesSink(byteSink, options);
 }
 

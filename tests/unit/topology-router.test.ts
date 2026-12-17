@@ -1018,15 +1018,20 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
         end() {},
       });
       const custom = trace(router);
-      const stop = attachLineSink(router, ({ line }) => stopped.push(line));
-      if (survives) attachLineSink(router, ({ line }) => active.push(line));
+      const stop = attachLineSink(router, ({ line }) => stopped.push(line), {
+        onGap: () => stopped.push("gap"),
+      });
+      if (survives)
+        attachLineSink(router, ({ line }) => active.push(line), {
+          onGap: (id) => active.push("gap " + id),
+        });
       write(router, 5, "PRE");
       router.handleNotification({ type: "pause", paneId: 5 });
       router.handleNotification({ type: "continue", paneId: 5 });
       write(router, 5, "POST\n");
       expect(custom.events).toEqual(["5:PRE", "end"]);
       expect(stopped).toEqual([]);
-      expect(active).toEqual(survives ? ["POST"] : []);
+      expect(active).toEqual(survives ? ["gap 5", "POST"] : []);
     },
   );
 

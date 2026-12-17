@@ -700,13 +700,22 @@ also exports them. This example logs lines from a connected
 ```ts
 import { attachLineSink } from "@promptctl/tmux-control-mode-js/browser";
 
-const stop = attachLineSink(client, ({ paneId, line }) => {
-  console.log(paneId, line);
+const stop = attachLineSink(client, ({ paneId, line }) => console.log(paneId, line), {
+  onGap(id) {
+    console.warn("Incomplete log", id === undefined ? "all panes" : id);
+  },
 });
 
 // Release this reader without closing the shared client.
 window.addEventListener("pagehide", stop, { once: true });
 ```
+
+`onGap` marks known interruptions in delivery order, even between complete
+lines. A number identifies the affected pane. `undefined` covers the entire
+reader, including on connection replacement. When output is disabled for
+the whole client, the default `serverScope` sees one such break and narrower
+scopes can receive individual pane IDs. Scopes filter output available on
+this connection. Silence alone says nothing about continuity.
 
 Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
 If tmux pauses the pane or the connection changes between chunks, the
@@ -768,8 +777,8 @@ A pane in a window linked to two sessions is delivered once to each matching ses
 How it works: the library tracks, per pane, the number of attachments whose
 scope admits it (`paneScope` + `windowScope` + `sessionScope` + `serverScope`).
 When that count crosses 0 ↔ 1 it issues `refresh-client -A <pane>:pause` /
-`:continue`. A `serverScope` sink admits every pane, so attaching one keeps
-everything live.
+`:continue`. A `serverScope` sink keeps all available output enabled on
+this client.
 
 - **Default off** — without the option the client behaves exactly as before and
   issues no pause/continue traffic.

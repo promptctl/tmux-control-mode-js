@@ -84,6 +84,41 @@ function out(paneId: number, bytes: number[] | Uint8Array): PaneOutputMessage {
 // ---------------------------------------------------------------------------
 
 describe("attachLineSink (unit)", () => {
+  it("marks every reader's break between lines and within a character", () => {
+    const c = new FakeClient();
+    function record(completeOnly: boolean) {
+      const log: (string | number | undefined)[] = [];
+      const stop = attachLineSink(c, (e) => log.push(e.line), {
+        completeOnly,
+        onGap: (id) => log.push(id),
+      });
+      return { log, stop };
+    }
+    const all = record(false),
+      strict = record(true);
+    c.deliver(out(1, Buffer.from("first\nbefore\n")));
+    c.gap(1);
+    c.deliver(out(1, Buffer.from("suffix\nnext\npartial\xc3", "latin1")));
+    c.deliver(out(2, Buffer.from("intact")));
+    c.gap(1);
+    c.deliver(out(1, [0xa9, 10]));
+    c.deliver(out(2, Buffer.from(" line\n")));
+    strict.stop();
+    c.gap();
+    all.stop();
+    expect(all.log).toEqual([
+      "first",
+      "before",
+      1,
+      "suffix",
+      "next",
+      1,
+      "�",
+      "intact line",
+      undefined,
+    ]);
+    expect(strict.log).toEqual(["before", 1, "next", 1]);
+  });
   it("requires each reader to see both boundaries for this pane", () => {
     const c = new FakeClient();
     const log: string[] = [],
