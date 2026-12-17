@@ -38,7 +38,8 @@ import { TmuxClient, type TmuxClientOptions } from "./client.js";
 // Attaching (never `new-session`) is what keeps the watcher from adding a
 // session the user can see; it is also why a server with no sessions cannot
 // be watched — there is nothing to attach to.
-const WATCH_CLIENT_FLAGS = "ignore-size,no-detach-on-destroy";
+const SESSION_FLAGS = "ignore-size";
+const WATCH_CLIENT_FLAGS = SESSION_FLAGS + ",no-detach-on-destroy";
 
 /**
  * The `TmuxClient` options a watcher spawned with {@link watchServerArgs} is
@@ -94,12 +95,14 @@ export interface ConnectOptions extends SpawnOptions {
 // await it. Both attach with the same process flags and sizing policy.
 export function spawnWatcher({
   targetSession,
+  onSessionEnd,
   ...spawn
-}: ConnectOptions): TmuxClient {
-  return new TmuxClient(
-    spawnTmux(watchServerArgs(targetSession), spawn),
-    watchServerOptions,
-  );
+}: WatcherOptions): TmuxClient {
+  const args =
+    onSessionEnd === "server-default"
+      ? attach(targetSession, ["-f", SESSION_FLAGS])
+      : watchServerArgs(targetSession);
+  return new TmuxClient(spawnTmux(args, spawn), watchServerOptions);
 }
 
 async function ready(client: TmuxClient): Promise<TmuxClient> {
@@ -121,9 +124,15 @@ export async function connect({
   return ready(new TmuxClient(spawnTmux(attach(targetSession), spawn)));
 }
 
+export interface WatcherOptions extends ConnectOptions {
+  /** Leave session destruction to tmux's detach-on-destroy policy instead
+   * of asking to move to another session. */
+  readonly onSessionEnd?: "switch" | "server-default";
+}
+
 /** Attach a watcher excluded from sizing, with output on demand. */
 export async function connectWatcher(
-  options: ConnectOptions = {},
+  options: WatcherOptions = {},
 ): Promise<TmuxClient> {
   return ready(spawnWatcher(options));
 }

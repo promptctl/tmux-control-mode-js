@@ -180,6 +180,7 @@ export type {
 export {
   connect,
   connectWatcher,
+  type WatcherOptions,
   type ConnectOptions,
   watchServerArgs,
   watchServerOptions,

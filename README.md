@@ -468,6 +468,47 @@ phase and cause. Renderer failure ends the watch. After a failed capture,
 the next write can trigger another attempt. A fresh picture restores screen
 contents, but cannot recover a missing stretch of the log.
 
+## Follow a pane in another session
+
+Choose one location from the server you searched. `followPane` verifies
+that session, window and pane together. It uses one attachment even when
+the window has several links. Your original client stays where it is.
+
+```ts
+import { connectWatcher, paneLocations, readServer } from "@promptctl/tmux-control-mode-js";
+import { followPane } from "@promptctl/tmux-control-mode-js/pane-text";
+
+const [hit] = paneLocations(await readServer(client), paneId);
+if (!hit) throw new Error("Pane disappeared");
+const view = await followPane(hit, {
+  open: connectWatcher, // same default server as client
+  onText: (state) => console.log(state),
+  onLine: ({ line }) => console.log(line),
+  onGap: () => console.warn("Log interrupted"),
+});
+// When finished
+view.dispose();
+```
+
+For another socket use `open: target => connectWatcher({ ...target, socketPath })`.
+The follow closes the client returned by `open`, including on setup failure.
+To borrow an existing connection in the chosen session, pass `connection`
+in place of `open`. The caller keeps ownership. Use `watchPaneText` directly
+when a remote snapshot is enough.
+
+Setup rejects a stale location. Wait for `live` before acting on rows.
+The optional line reader accepts `completeOnly`. When membership becomes
+uncertain the reader marks a break and waits for verification. Losing the
+selected link ends the follow with `gone`, even if the pane survives elsewhere.
+Connection loss ends it with `disconnected`. Choose a new hit after reconnect
+because another server can reuse all three IDs.
+
+The extra watcher counts as a client, changes recent session use, clears
+current-window alerts and can run attach hooks. It stays out of sizing.
+The follow requests `onSessionEnd: "server-default"` so tmux decides
+whether to detach. If tmux moves the watcher, the follow ends. Standalone
+`connectWatcher` still requests a switch by default.
+
 ## A live pane with your own renderer
 
 Use `/pane-stream` on a ready connection for a pane in the attached session.
@@ -494,7 +535,7 @@ const pane = watchPane(client, paneId, {
 pane.dispose();
 ```
 
-Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. To follow a remote pane, explicitly choose a location and call focusPane. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. Explicitly disabled output has no resume notification, so the preview stays acquiring until the next write triggers a fresh picture.
+Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. Use followPane for a remote text view or focusPane to move this client. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. Explicitly disabled output has no resume notification, so the preview stays acquiring until the next write triggers a fresh picture.
 
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The

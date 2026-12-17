@@ -1,6 +1,6 @@
 import { watchServer, paneLocations } from "../../server-tree.js";
 import { deliver } from "../../deliver.js";
-import type { TmuxEventMap } from "../../browser.js";
+import type { TmuxEventMap, PaneLocation } from "../../browser.js";
 import {
   PaneStream,
   type PaneStreamErrorPhase,
@@ -43,6 +43,7 @@ export function preparePaneWatch(
   connection: PaneConnection,
   target: PaneId | number,
   lines?: number,
+  selection?: { location: PaneLocation; covered: (active: boolean) => void },
 ) {
   const pane = terminalPane(target);
   const paneId = paneNumber(pane);
@@ -150,11 +151,19 @@ export function preparePaneWatch(
     }
     // A session switch, unlink or pane move can be reversed before the next report.
     // Invalidate immediately even when both snapshots look identical.
-    function switched() {
+    function switched(event?: TmuxEventMap["session-changed"]) {
+      suspend();
+      publish(
+        selection && event && event.sessionId !== selection.location.sessionId
+          ? "gone"
+          : "acquiring",
+      );
+    }
+    function suspend() {
       windowId = undefined;
       coverage = undefined;
       stream.suspendCoverage();
-      publish("acquiring");
+      selection?.covered(false);
     }
     if (onAvailability) {
       connection.on("session-changed", switched);
@@ -177,6 +186,21 @@ export function preparePaneWatch(
         if (state.status === "current") {
           const locations = paneLocations(state, paneId);
           windowId = locations[0]?.windowId;
+          // [LAW:one-source-of-truth] Admit text and lines from the same
+          // tree. Moving a pane can preserve both its ID and its session.
+          if (
+            selection &&
+            (state.sessionId !== selection.location.sessionId ||
+              !locations.some(
+                (l) =>
+                  l.sessionId === state.sessionId &&
+                  l.windowId === selection.location.windowId,
+              ))
+          ) {
+            suspend();
+            publish("gone");
+            return;
+          }
           const next = locations.some((l) => l.sessionId === state.sessionId)
             ? "live"
             : locations.length
@@ -185,13 +209,12 @@ export function preparePaneWatch(
           if (next ? next === coverage : last === "gone") return;
           stream.suspendCoverage();
           coverage = next;
+          if (selection) selection.covered(true);
           if (next) stream.attach(renderer);
           else publish("gone");
           return;
         }
-        windowId = undefined;
-        coverage = undefined;
-        stream.suspendCoverage();
+        suspend();
         publish(state.status === "waiting" ? "disconnected" : "acquiring");
         if (state.status === "error") report(state.error, "seed");
       });

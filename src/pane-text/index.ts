@@ -1,3 +1,11 @@
+import {
+  paneScope,
+  type PaneLocation,
+  type LineHandler,
+  type LineSinkOptions,
+} from "../browser.js";
+import { lineDecoder } from "../line-sink.js";
+import { resourceId } from "../protocol/targets.js";
 import { deliver } from "../deliver.js";
 import {
   preparePaneWatch,
@@ -31,7 +39,16 @@ export function watchPaneText(
   paneId: number,
   listener: (state: PaneTextState) => void,
 ): PaneWatch {
-  const pane = preparePaneWatch(connection, paneId, 0);
+  return observe(connection, paneId, listener);
+}
+
+function observe(
+  connection: PaneConnection,
+  paneId: number,
+  listener: (state: PaneTextState) => void,
+  selection?: Parameters<typeof preparePaneWatch>[3],
+): PaneWatch {
+  const pane = preparePaneWatch(connection, paneId, 0, selection);
   const terminal = createScreen();
   let coverage: Coverage | undefined;
   let disposed = false;
@@ -132,4 +149,136 @@ export function watchPaneText(
     throw cause;
   }
   return { dispose };
+}
+
+type Source =
+  | { readonly connection: PaneConnection }
+  | {
+      readonly open: (target: {
+        targetSession: number;
+        onSessionEnd: "server-default";
+      }) => Promise<PaneConnection & { close(): void | Promise<void> }>;
+    };
+
+export type FollowPaneOptions = Source & {
+  readonly onText: (state: PaneTextState) => void;
+} & (
+    | {
+        readonly onLine?: never;
+        readonly onGap?: never;
+        readonly completeOnly?: never;
+      }
+    | ({ readonly onLine: LineHandler } & Pick<
+        LineSinkOptions,
+        "onGap" | "completeOnly"
+      >)
+  );
+
+function transcript(
+  connection: PaneConnection,
+  paneId: number,
+  options: FollowPaneOptions,
+) {
+  if (!options.onLine) return;
+  // This reader's history is tied to one verified interval.
+  // An unrelated pane reader on this client keeps its prefix.
+  const decoder = lineDecoder(options.onLine, options);
+  const stop = connection.attachBytesSink(decoder, {
+    scope: paneScope(paneId),
+  });
+  return {
+    stop,
+    interrupt() {
+      deliver([decoder.gap], paneId);
+      stop();
+    },
+  };
+}
+
+/**
+ * Follow one location until it goes away or this connection ends.
+ * Supply a borrowed connection or open a dedicated one owned by the follow.
+ */
+export async function followPane(
+  location: PaneLocation,
+  options: FollowPaneOptions,
+): Promise<PaneWatch> {
+  const { sessionId, windowId, paneId } = location;
+  resourceId("session", sessionId);
+  resourceId("window", windowId);
+  resourceId("pane", paneId);
+  let connection: PaneConnection;
+  let release: (() => Promise<void>) | undefined;
+  if ("open" in options) {
+    const owned = await options.open({
+      targetSession: sessionId,
+      onSessionEnd: "server-default",
+    });
+    connection = owned;
+    release = async () => owned.close();
+  } else connection = options.connection;
+  let view: PaneWatch | undefined;
+  let log: ReturnType<typeof transcript>;
+  let disposed = false;
+  let started = false;
+  const report = (state: PaneTextState) => deliver([options.onText], state);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    view?.dispose();
+    log?.stop();
+    void release?.().catch((cause) =>
+      report({ status: "error", phase: "cleanup", cause }),
+    );
+  }
+
+  // [LAW:no-ambient-temporal-coupling] A link can disappear between a
+  // lookup and an attach. The watch's own tree verifies the first location
+  // and every subsequent one, before admitting either kind of output.
+  try {
+    return await new Promise<PaneWatch>((resolve, reject) => {
+      function receive(state: PaneTextState) {
+        if (disposed) return;
+        if (
+          state.status === "gone" ||
+          state.status === "disconnected" ||
+          (state.status === "error" && (!started || state.phase === "renderer"))
+        ) {
+          dispose();
+          if (!started) {
+            reject(
+              state.status === "error"
+                ? state.cause
+                : new Error("Selected pane location is " + state.status),
+            );
+            return;
+          }
+        }
+        report(state);
+      }
+      view = observe(connection, paneId, receive, {
+        location: { sessionId, windowId, paneId },
+        covered(active) {
+          if (disposed) return;
+          if (!active) {
+            const previous = log;
+            log = undefined;
+            previous?.interrupt();
+            return;
+          }
+          try {
+            log = transcript(connection, paneId, options);
+            started = true;
+            resolve({ dispose });
+          } catch (cause) {
+            receive({ status: "error", phase: "renderer", cause });
+          }
+        },
+      });
+      if (disposed) view.dispose();
+    });
+  } catch (cause) {
+    dispose();
+    throw cause;
+  }
 }

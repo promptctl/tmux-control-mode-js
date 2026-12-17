@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Terminal } from "@xterm/headless";
 import { layoutString } from "../../helpers/layout.js";
 import {
+  followPane,
   watchPaneText,
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
@@ -1924,6 +1925,36 @@ describe("public watchPane", () => {
     );
     return client;
   }
+  it("ends the selected pane before replacement output can reuse its IDs", async () => {
+    const client = previewClient();
+    const states: string[] = [];
+    const lines: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: (s) => states.push(s.status),
+        onLine: (e) => lines.push(e.line),
+        onGap: () => lines.push("gap"),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    expect(states.at(-1)).toBe("live");
+    client.injectOutput(PANE_ID, Buffer.from("before\npartial"));
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+    client.injectOutput(PANE_ID, Buffer.from("after\n"));
+    await vi.runAllTimersAsync();
+    expect(lines).toEqual(["before", "gap"]);
+    expect(states.at(-1)).toBe("disconnected");
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+    watch.dispose();
+  });
   it("withholds obsolete main rows after a gap in an alternate program", async () => {
     const screen = { alternate: false, text: "old main" };
     const client = previewClient(screen);

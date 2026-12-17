@@ -184,11 +184,20 @@ export function attachLineSink(
   onLine: LineHandler,
   options?: LineSinkOptions,
 ): () => void {
+  const sink = lineDecoder(onLine, options, getOrCreateRegistry(client));
+  return client.attachBytesSink(sink, options);
+}
+
+/** A reader with a private delivery history unless its scope shares one. */
+export function lineDecoder(
+  onLine: LineHandler,
+  options?: LineSinkOptions,
+  registry: LineRegistry = new Map(),
+): Required<BytesSink> {
+  const key = scopeKey(options?.scope ?? serverScope);
   // [LAW:one-source-of-truth] A shared decoder knows the text, only this
   // reader knows which pane boundaries it has observed.
   const known = options?.completeOnly ? new Set<number>() : undefined;
-  const registry = getOrCreateRegistry(client);
-  const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
   const byteSink = decoderSink({
@@ -284,7 +293,7 @@ export function attachLineSink(
       onGap(paneId);
     };
   }
-  return client.attachBytesSink(byteSink, options);
+  return byteSink;
 }
 
 // Re-export `serverScope` so a caller that only imports from this module has
