@@ -373,72 +373,97 @@ describe("PaneStream — live rendition across captures", () => {
     }
   });
 
-  it("defaults the pen when a changed alternate option makes a restore ambiguous", async () => {
-    const { client, stream } = makeStream({
-      capture: "R",
-      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
-    });
-    const term = new Terminal({ allowProposedApi: true });
-    try {
-      attachTerminal(stream, term);
-      await flushTicks();
-      client.injectOutput(
-        PANE_ID,
-        bytes.encode("\x1b[31m\x1b[?1049h\x1b[?1049l\x1b[32m"),
-      );
-      client.setExecuteResponse((cmd) => {
-        if (cmd.startsWith("display-message"))
-          return seedStateLine({
-            cursor_x: 1,
-            pane_height: 2,
-            "alternate-screen": 0,
-            alternate_saved_x: 1,
-          });
-        return cmd.includes("capture-pane") ? "R\n" : "";
+  it.each([
+    { afterRestore: "", expected: -1 },
+    { afterRestore: "\x1b[0;32m", expected: 2 },
+  ])(
+    "reconciles a restore across an option change (foreground $expected)",
+    async ({ afterRestore, expected }) => {
+      const { client, stream } = makeStream({
+        capture: "R",
+        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
       });
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049l"));
-      printAfterNextBegin(client, bytes.encode("Z"));
-      await stream.reseed();
-      await draw(term, "");
-      const line = term.buffer.active.getLine(0);
-      expect(line?.translateToString(true)).toBe("RZ");
-      expect(line?.getCell(1)?.isFgDefault()).toBe(true);
-    } finally {
-      stream.dispose();
-      term.dispose();
-    }
-  });
+      const term = new Terminal({ allowProposedApi: true });
+      try {
+        attachTerminal(stream, term);
+        await flushTicks();
+        client.injectOutput(
+          PANE_ID,
+          bytes.encode("\x1b[31m\x1b[?1049h\x1b[?1049l\x1b[32m"),
+        );
+        client.setExecuteResponse((cmd) => {
+          if (cmd.startsWith("display-message"))
+            return seedStateLine({
+              cursor_x: 1,
+              pane_height: 2,
+              "alternate-screen": 0,
+              alternate_saved_x: 1,
+            });
+          return cmd.includes("capture-pane") ? "R\n" : "";
+        });
+        client.injectOutput(
+          PANE_ID,
+          bytes.encode("\x1b[?1049l" + afterRestore),
+        );
+        printAfterNextBegin(client, bytes.encode("Z"));
+        await stream.reseed();
+        await draw(term, "");
+        const line = term.buffer.active.getLine(0);
+        expect(line?.translateToString(true)).toBe("RZ");
+        expect(line?.getCell(1)?.getFgColor()).toBe(expected);
+      } finally {
+        stream.dispose();
+        term.dispose();
+      }
+    },
+  );
 
-  it("does not reopen an expired DCS at the capture boundary", async () => {
-    const { client, stream } = makeStream({
-      capture: "\x1b[31mR",
-      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
-    });
-    const term = new Terminal({ allowProposedApi: true });
-    const now = vi.spyOn(Date, "now").mockReturnValue(0);
-    try {
-      attachTerminal(stream, term);
-      await flushTicks();
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1bPz"));
-      now.mockReturnValue(5001);
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[32mG"));
-      client.setExecuteResponse((cmd) => {
-        if (cmd.startsWith("display-message"))
-          return seedStateLine({ cursor_x: 2, pane_height: 2 });
-        return cmd.includes("capture-pane") ? "\x1b[31mR\x1b[32mG\n" : "";
+  it.each([
+    {
+      during: "live output",
+      repaint: false,
+      resumed: "\x1b[32mG",
+      expected: 2,
+    },
+    { during: "a seeded DCS", repaint: true, resumed: "G", expected: -1 },
+  ])(
+    "recovers when a DCS expires during $during",
+    async ({ repaint, resumed, expected }) => {
+      const { client, stream } = makeStream({
+        capture: "\x1b[31mR",
+        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
       });
-      printAfterNextBegin(client, bytes.encode("Z"));
-      await stream.reseed();
-      await draw(term, "");
-      const line = term.buffer.active.getLine(0);
-      expect(line?.translateToString(true)).toBe("RGZ");
-      expect(line?.getCell(2)?.getFgColor()).toBe(2);
-    } finally {
-      stream.dispose();
-      term.dispose();
-      now.mockRestore();
-    }
-  });
+      const term = new Terminal({ allowProposedApi: true });
+      const now = vi.spyOn(Date, "now").mockReturnValue(0);
+      try {
+        attachTerminal(stream, term);
+        await flushTicks();
+        client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1bPz"));
+        if (repaint) await stream.reseed();
+        const captures = client.capturePaneCount();
+        client.setExecuteResponse((cmd) => {
+          if (cmd.startsWith("display-message"))
+            return seedStateLine({ cursor_x: 2, pane_height: 2 });
+          return cmd.includes("capture-pane")
+            ? "\x1b[31mR\x1b[0m" + resumed + "\n"
+            : "";
+        });
+        printAfterNextBegin(client, bytes.encode("Z"));
+        now.mockReturnValue(5001);
+        client.injectOutput(PANE_ID, bytes.encode(resumed));
+        await flushTicks();
+        await draw(term, "");
+        expect(client.capturePaneCount()).toBe(captures + 1);
+        const line = term.buffer.active.getLine(0);
+        expect(line?.translateToString(true)).toBe("RGZ");
+        expect(line?.getCell(2)?.getFgColor()).toBe(expected);
+      } finally {
+        stream.dispose();
+        term.dispose();
+        now.mockRestore();
+      }
+    },
+  );
 
   it("keeps the ordinary main save when the captured alternate entry is cursorless", async () => {
     const { client, stream } = makeStream({

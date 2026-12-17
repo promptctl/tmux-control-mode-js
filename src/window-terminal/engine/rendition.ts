@@ -90,7 +90,8 @@ function applyColor(
   return 0;
 }
 
-function applySgr(attributes: Attributes, parts: readonly string[]): void {
+function applySgr(attributes: Attributes, parts: readonly string[]): boolean {
+  let reset = false;
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     const [parameter, mode, ...values] = part.split(":");
@@ -120,6 +121,7 @@ function applySgr(attributes: Attributes, parts: readonly string[]): void {
       i += applyColor(attributes, code, mode, parts.slice(i + 1, i + 4));
     } else if (code === 0) {
       attributes.clear();
+      reset = true;
     } else if (code === 21) {
       attributes.set(4, "4:2");
     } else if (code === 6) {
@@ -135,12 +137,13 @@ function applySgr(attributes: Attributes, parts: readonly string[]): void {
         attributes.delete(attribute);
     }
   }
+  return reset;
 }
 
 // [LAW:types-are-the-program] A checkpoint owns rendition and parser state
 // at one point in the input stream, even after more bytes arrive.
 export interface RenditionCheckpoint {
-  readonly attributes: ReadonlyMap<number, string>;
+  readonly pen: Pen;
   readonly alternateScreen: boolean;
   readonly alternateEnabled: boolean;
   readonly alternateSave: AlternateSave | undefined;
@@ -151,23 +154,34 @@ export interface RenditionCheckpoint {
   readonly expiresAt: number | undefined;
 }
 
+// A restored pen depends on the option ruling at that restore. A full reset
+// starts a new pen and discards the dependency.
+interface Pen {
+  readonly attributes: ReadonlyMap<number, string>;
+  readonly restore: number;
+}
+
+const DEFAULT_PEN: Pen = { attributes: new Map(), restore: 0 };
+
 export interface RenditionChunk {
   readonly data: Uint8Array;
   readonly receivedAt: number;
 }
 
 interface CursorSave {
-  readonly attributes: ReadonlyMap<number, string>;
+  readonly pen: Pen;
   readonly atHome: boolean;
 }
+
+const HOME_SAVE: CursorSave = { pen: DEFAULT_PEN, atHome: true };
 
 // The grid reports whether a cursor was saved. Its rendition can still be
 // unknown when the save preceded observation.
 interface AlternateSave {
-  readonly attributes: ReadonlyMap<number, string> | undefined;
+  readonly pen: Pen | undefined;
 }
 
-const UNOBSERVED_RETURN: AlternateSave = { attributes: undefined };
+const UNOBSERVED_RETURN: AlternateSave = { pen: undefined };
 
 export interface RenditionContext {
   readonly alternateScreen: boolean;
@@ -189,7 +203,7 @@ export function renditionScreen({
   alternateSave,
 }: RenditionCheckpoint): RenditionScreen {
   return alternateScreen
-    ? { kind: "alternate", returnAttributes: alternateSave?.attributes }
+    ? { kind: "alternate", returnAttributes: alternateSave?.pen?.attributes }
     : NORMAL;
 }
 
@@ -250,6 +264,7 @@ export class RenditionTracker {
   private state: ParseState = "ground";
   private parameters = "";
   private attributes: Attributes = new Map();
+  private penRestore = 0;
   private saved: CursorSave | undefined;
   private alternateSave: AlternateSave | undefined;
   private alternateEnabled = true;
@@ -263,6 +278,7 @@ export class RenditionTracker {
     this.parameters = "";
     this.expiresAt = undefined;
     this.attributes.clear();
+    this.penRestore = 0;
     this.saved = undefined;
     this.alternateSave = context?.alternateSaved
       ? UNOBSERVED_RETURN
@@ -272,9 +288,8 @@ export class RenditionTracker {
   }
 
   // [LAW:one-source-of-truth] The capture confirms tmux's active buffer,
-  // saved-cursor existence and option at the cutoff. An option change only
-  // changes how we interpret later bytes. A different active buffer can
-  // mean an unobserved restore, so we have no reliable pen in that case.
+  // saved-cursor existence and option at the cutoff. A changed option can
+  // invalidate pens that depended on a restore since the last capture.
   reconcileCapture(
     context: RenditionContext,
     cutoff: RenditionCheckpoint,
@@ -282,32 +297,26 @@ export class RenditionTracker {
     trailing: readonly RenditionChunk[],
   ): RenditionCheckpoint {
     const sameBuffer = cutoff.alternateScreen === context.alternateScreen;
-    const sameOption = cutoff.alternateEnabled === context.alternateEnabled;
-    const restores = cutoff.wireScreen?.alternateRestores ?? 0;
-    const ambiguousRestore = !sameOption && restores !== this.restoresAtCapture;
-    this.restoresAtCapture = restores;
-    if (
-      sameProcess &&
-      sameBuffer &&
-      sameOption &&
-      (cutoff.alternateSave !== undefined) === context.alternateSaved
-    )
-      return cutoff;
-
+    const confirmedThrough =
+      cutoff.alternateEnabled === context.alternateEnabled
+        ? Infinity
+        : this.restoresAtCapture;
+    this.restoresAtCapture = cutoff.wireScreen?.alternateRestores ?? 0;
     this.reset(context);
     this.currentWireScreen = cutoff.wireScreen;
     if (sameProcess && sameBuffer) {
       this.state = cutoff.parseState;
       this.parameters = cutoff.parameters;
       this.expiresAt = cutoff.expiresAt;
-      // A 1049 reset can restore a saved pen even while tmux is on main.
-      // The changed option leaves that restore's outcome unobserved.
-      if (!ambiguousRestore) {
-        this.attributes = new Map(cutoff.attributes);
+      if (cutoff.pen.restore <= confirmedThrough) this.usePen(cutoff.pen);
+      if (cutoff.saved && cutoff.saved.pen.restore <= confirmedThrough)
         this.saved = cutoff.saved;
-        if (context.alternateSaved && cutoff.alternateSave)
-          this.alternateSave = cutoff.alternateSave;
-      }
+      if (
+        context.alternateSaved &&
+        cutoff.alternateSave?.pen &&
+        cutoff.alternateSave.pen.restore <= confirmedThrough
+      )
+        this.alternateSave = cutoff.alternateSave;
     }
     const checkpoint = this.snapshot();
     for (const { data, receivedAt } of trailing) this.feed(data, receivedAt);
@@ -328,13 +337,22 @@ export class RenditionTracker {
   }
 
   checkpoint(now: number): RenditionCheckpoint {
-    this.expireString(now);
-    return this.snapshot();
+    const snapshot = this.snapshot();
+    return this.stringExpired(now)
+      ? {
+          ...snapshot,
+          pen: DEFAULT_PEN,
+          saved: HOME_SAVE,
+          parseState: "ground",
+          parameters: "",
+          expiresAt: undefined,
+        }
+      : snapshot;
   }
 
   private snapshot(): RenditionCheckpoint {
     return {
-      attributes: new Map(this.attributes),
+      pen: this.snapshotPen(),
       alternateScreen: this.alternateScreen,
       alternateEnabled: this.alternateEnabled,
       alternateSave: this.alternateSave,
@@ -346,10 +364,24 @@ export class RenditionTracker {
     };
   }
 
+  private snapshotPen(): Pen {
+    return { attributes: new Map(this.attributes), restore: this.penRestore };
+  }
+
+  private usePen(pen: Pen = DEFAULT_PEN): void {
+    this.attributes = new Map(pen.attributes);
+    this.penRestore = pen.restore;
+  }
+
   // [HOT-PATH] Ground skips print runs without decoding or allocating.
   // Captured ANSI rows are already Latin-1 and use the same control grammar.
-  feed(data: Uint8Array | string, now: number): void {
-    this.expireString(now);
+  feed(data: Uint8Array | string, now: number): boolean {
+    const expired = this.stringExpired(now);
+    if (expired) {
+      this.expiresAt = undefined;
+      this.state = "ground";
+      this.resetPen();
+    }
     const text = typeof data === "string";
     let offset = 0;
     while (offset < data.length) {
@@ -357,7 +389,7 @@ export class RenditionTracker {
         const start = text
           ? data.indexOf(ESC, offset)
           : data.indexOf(0x1b, offset);
-        if (start === -1) return;
+        if (start === -1) break;
         this.state = "escape";
         offset = start + 1;
         continue;
@@ -366,13 +398,11 @@ export class RenditionTracker {
       offset++;
       this.control(byte, now);
     }
+    return expired;
   }
 
-  private expireString(now: number): void {
-    if (this.expiresAt === undefined || now < this.expiresAt) return;
-    this.expiresAt = undefined;
-    this.state = "ground";
-    this.resetPen();
+  private stringExpired(now: number): boolean {
+    return this.expiresAt !== undefined && now >= this.expiresAt;
   }
 
   private control(byte: number, now: number): void {
@@ -450,7 +480,8 @@ export class RenditionTracker {
 
   private resetPen(): void {
     this.attributes.clear();
-    this.saved = { attributes: new Map(), atHome: true };
+    this.penRestore = 0;
+    this.saved = HOME_SAVE;
   }
 
   private escape(byte: number, now: number): void {
@@ -460,7 +491,7 @@ export class RenditionTracker {
         this.save();
         break;
       case 0x38: // DECRC
-        this.attributes = new Map(this.saved?.attributes);
+        this.usePen(this.saved?.pen);
         break;
       case 0x50: // DCS
         this.startString("dcs-enter", now);
@@ -509,43 +540,44 @@ export class RenditionTracker {
           this.switchBuffer(final === 0x68, mode === 1049);
       }
     } else if (final === 0x6d) {
-      applySgr(this.attributes, parts);
+      if (applySgr(this.attributes, parts)) this.penRestore = 0;
     } else if (final === 0x73) {
       this.save(); // SCOSC
     } else {
-      this.attributes = new Map(this.saved?.attributes); // SCORC
+      this.usePen(this.saved?.pen); // SCORC
     }
   }
 
   private save(): void {
-    this.saved = { attributes: new Map(this.attributes), atHome: false };
+    this.saved = { pen: this.snapshotPen(), atHome: false };
   }
 
   // tmux keeps the alternate return rendition apart from the program's
   // ordinary save. Repeated entry leaves the first return state in place.
   private switchBuffer(enter: boolean, cursor: boolean): void {
     const enteringFromMain = enter && !this.alternateScreen;
+    const restores = this.currentWireScreen?.alternateRestores ?? 0;
+    const restoring = !enter && cursor;
     if (this.alternateEnabled) {
       this.alternateScreen = enter;
       if (enteringFromMain && (cursor || this.alternateSave))
-        this.alternateSave = { attributes: new Map(this.attributes) };
-      else if (!enter && cursor && this.alternateSave)
-        this.attributes = new Map(this.alternateSave.attributes);
+        this.alternateSave = { pen: this.snapshotPen() };
+      else if (restoring && this.alternateSave)
+        this.usePen(this.alternateSave.pen);
     }
+    if (restoring) this.penRestore = restores + 1;
     this.currentWireScreen = {
       screen: enter
         ? {
             kind: "alternate",
             returnAttributes:
               cursor && enteringFromMain && this.alternateEnabled
-                ? this.alternateSave?.attributes
+                ? this.alternateSave?.pen?.attributes
                 : undefined,
           }
         : NORMAL,
       resets: this.currentWireScreen?.resets ?? 0,
-      alternateRestores:
-        (this.currentWireScreen?.alternateRestores ?? 0) +
-        Number(!enter && cursor),
+      alternateRestores: restoring ? restores + 1 : restores,
     };
   }
 }

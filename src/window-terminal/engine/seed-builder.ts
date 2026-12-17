@@ -157,7 +157,8 @@ export function buildSeed(
       cursor.place +
       modes(state) +
       (observed
-        ? renditionEscape(observed.attributes) + renditionContinuation(observed)
+        ? renditionEscape(observed.pen.attributes) +
+          renditionContinuation(observed)
         : `${ESC}[0m`),
   );
 
@@ -278,7 +279,7 @@ function preamble(
   s: SeedState,
   { observed, renderedScreen }: SeedRendition,
 ): string {
-  const mainSave = observed?.alternateSave?.attributes;
+  const mainSave = observed?.alternateSave?.pen?.attributes;
   const renderedAlternate = renderedScreen?.kind === "alternate";
   const reuseAlternate =
     renderedAlternate && mainSave === renderedScreen.returnAttributes;
@@ -297,7 +298,7 @@ function preamble(
   // known saved position. Otherwise keep the renderer's saved coordinates.
   const updateSave =
     (saved?.atHome ? `${ESC}[?6l${ESC}[H` : `${ESC}8`) +
-    (saved ? renditionEscape(saved.attributes) : `${ESC}[0m`) +
+    (saved ? renditionEscape(saved.pen.attributes) : `${ESC}[0m`) +
     `${ESC}7`;
   return (
     "\x18" + // CAN: cancel any partial renderer control before drawing

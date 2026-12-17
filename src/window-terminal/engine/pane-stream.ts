@@ -792,7 +792,7 @@ export class PaneStream implements ReseedTarget {
     // can still change the pen. Observe it before deciding where it draws.
     const previousWireScreen = this.rendition.wireScreen;
     const receivedAt = Date.now();
-    this.rendition.feed(data, receivedAt);
+    const stringExpired = this.rendition.feed(data, receivedAt);
 
     // Activity accounting (no allocation: number arithmetic + getters).
     this.currentLastByteAt = receivedAt;
@@ -814,6 +814,12 @@ export class PaneStream implements ReseedTarget {
     }
 
     if (this.blockedUntil === "write") this.blockedUntil = undefined;
+    if (stringExpired && !this.snapshotOnly && this.sink) {
+      // tmux recovered silently. A repaint closes the renderer's stale
+      // control string, using a snapshot that already holds this output.
+      this.markSeedStale();
+      this.boundary ??= "refresh";
+    }
     // [LAW:single-enforcer] Never append to an interrupted picture, even
     // after a refused capture. An in-flight capture already owns this byte.
     if (
