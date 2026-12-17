@@ -312,7 +312,8 @@ import { readServer, watchServer } from "@promptctl/tmux-control-mode-js/browser
 
 // One complete reply, no subscription. A failed or incomplete read rejects.
 const snapshot = await readServer(client);
-console.log(snapshot.sessionId, snapshot.sessions);
+const quiet = snapshot.sessions.filter(s => s.otherClientCount === 0);
+console.log("No other clients", quiet.map(s => s.name));
 
 // For continuous observation, the current state has the same shape.
 
@@ -320,6 +321,7 @@ const server = watchServer(client, (state) => {
   if (state.status === "error") console.error(state.error);
   if (state.status !== "current") return;
   for (const session of state.sessions) {
+    console.log(session.name, session.otherClientCount, "other clients");
     for (const window of session.windows) {
       console.log(session.name, window.index, window.name, window.panes);
     }
@@ -329,7 +331,15 @@ const server = watchServer(client, (state) => {
 await server.dispose();
 ~~~
 
-A picker can remember its own selection and offer every link to one search hit. A separate human terminal may be attached elsewhere. Selecting a window or pane can change the selection other clients see in the same session or window.
+Each `ObservedSession` gives the full `clientCount`. As before, `attached`
+means at least one client, including this one. `otherClientCount` excludes
+only the tmux client that supplied this tree, in the session identified by
+`state.sessionId`. Several consumers sharing that client count once. A
+separate watcher counts as another client, even if your application opened
+it. Subtract your own additional attachments in their respective sessions
+if you track them. Other clients can be automation or human terminals.
+
+A picker can remember its own selection and offer every link to one search hit. Selecting a window or pane can change the selection other clients see in the same session or window.
 
 ~~~ts
 import { currentLocation, uniquePanes, paneLocations, focusPane } from "@promptctl/tmux-control-mode-js";
@@ -437,6 +447,79 @@ as tmux exits, even before the transport closes.
   reports its own socket.
 - `topology-error` is each client's own: it reports that client's pane table.
 
+## Follow visible pane text
+
+Follow a prompt, progress indicator or full-screen program with a ready
+connection and a numeric pane ID. No terminal emulator, DOM or MobX model
+is needed.
+
+```ts
+import { watchPaneText } from "@promptctl/tmux-control-mode-js/pane-text";
+
+const view = watchPaneText(client, paneId, (state) => {
+  if (state.status === "live") console.log(state.rows[0]);
+  else if (state.status === "error") console.error(state.phase, state.cause);
+  else console.log(state.status);
+});
+// When finished
+view.dispose(); // client stays open
+```
+
+Rows come directly from tmux. Soft wraps start another row, blank rows
+are empty strings and trailing ASCII spaces are stripped, just as in
+`readPaneText(client, paneId, { joinWrapped: false })`. Each sample costs a
+round trip. Output during a read schedules one more read. This can skip
+intermediate pictures. Use `attachLineSink` for a log of emitted lines.
+
+Only `live` means the pane is covered by this connection and its picture has
+been read. A `snapshot-only` picture has rows but the pane is outside the
+attached session. Treat any earlier rows as stale while `acquiring`, including
+after known output loss, or when `disconnected` or `gone`. Errors carry a
+phase and cause. Closing the connection ends observation. After a failed capture,
+the next write can trigger another attempt. A fresh picture restores screen
+contents, but cannot recover a missing stretch of the log.
+
+## Follow a pane in another session
+
+Choose one location from the server you searched. `followPane` verifies
+that session, window and pane together. It uses one attachment even when
+the window has several links. Your original client stays where it is.
+
+```ts
+import { connectWatcher, paneLocations, readServer } from "@promptctl/tmux-control-mode-js";
+import { followPane } from "@promptctl/tmux-control-mode-js/pane-text";
+
+const [hit] = paneLocations(await readServer(client), paneId);
+if (!hit) throw new Error("Pane disappeared");
+const view = await followPane(hit, {
+  open: connectWatcher, // same default server as client
+  onText: (state) => console.log(state),
+  onLine: ({ line }) => console.log(line),
+  onGap: () => console.warn("Log interrupted"),
+});
+// When finished
+view.dispose();
+```
+
+For another socket use `open: target => connectWatcher({ ...target, socketPath })`.
+The follow closes the client returned by `open`, including on setup failure.
+To borrow an existing connection in the chosen session, pass `connection`
+in place of `open`. The caller keeps ownership. Use `watchPaneText` directly
+when a remote snapshot is enough.
+
+Setup rejects a stale location. Wait for `live` before acting on rows.
+The optional line reader accepts `completeOnly`. When membership becomes
+uncertain the reader marks a break and waits for verification. Losing the
+selected link ends the follow with `gone`, even if the pane survives elsewhere.
+Connection loss ends it with `disconnected`. Choose a new hit after reconnect
+because another server can reuse all three IDs.
+
+The extra watcher counts as a client, changes recent session use, clears
+current-window alerts and can run attach hooks. It stays out of sizing.
+The follow requests `onSessionEnd: "server-default"` so tmux decides
+whether to detach. If tmux moves the watcher, the follow ends. Standalone
+`connectWatcher` still requests a switch by default.
+
 ## A live pane with your own renderer
 
 Use `/pane-stream` on a ready connection for a pane in the attached session.
@@ -463,7 +546,7 @@ const pane = watchPane(client, paneId, {
 pane.dispose();
 ```
 
-Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. To follow a remote pane, explicitly choose a location and call focusPane. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. Explicitly disabled output has no resume notification, so the preview stays acquiring until the next write triggers a fresh picture.
+Pass the optional onAvailability callback to watchPane or mountPaneTerminal for a session-aware preview. It follows the server tree on this connection. It reports acquiring until a picture arrives, live for a pane linked into this session, snapshot-only for a remote picture, gone for a missing pane and disconnected during connection loss. Use followPane for a remote text view or focusPane to move this client. On return the viewer replaces its picture, including on the first uncertain write, because tmux can deliver bytes already visible in a capture. A failed refresh reports through onError. After a pause the preview waits for continue. After disabling output, use PaneAction.On or clearFlags with no-output to resume. The library takes a fresh picture once all observed restrictions have lifted, even for a quiet pane. A remote snapshot can be read while live output is disabled.
 
 The seed restores terminal state including the cursor, followed by bytes
 written after capture. Apply each replacement at its reported size. The
@@ -669,13 +752,22 @@ also exports them. This example logs lines from a connected
 ```ts
 import { attachLineSink } from "@promptctl/tmux-control-mode-js/browser";
 
-const stop = attachLineSink(client, ({ paneId, line }) => {
-  console.log(paneId, line);
+const stop = attachLineSink(client, ({ paneId, line }) => console.log(paneId, line), {
+  onGap(id) {
+    console.warn("Incomplete log", id === undefined ? "all panes" : id);
+  },
 });
 
 // Release this reader without closing the shared client.
 window.addEventListener("pagehide", stop, { once: true });
 ```
+
+`onGap` marks known interruptions in delivery order, even between complete
+lines. A number identifies the affected pane. `undefined` covers the entire
+reader, including on connection replacement. When output is disabled for
+the whole client, the default `serverScope` sees one such break and narrower
+scopes can receive individual pane IDs. Scopes filter output available on
+this connection. Silence alone says nothing about continuity.
 
 Chunks containing `"he"` and `"llo\n"` produce one line, `"hello"`.
 If tmux pauses the pane or the connection changes between chunks, the
@@ -737,8 +829,8 @@ A pane in a window linked to two sessions is delivered once to each matching ses
 How it works: the library tracks, per pane, the number of attachments whose
 scope admits it (`paneScope` + `windowScope` + `sessionScope` + `serverScope`).
 When that count crosses 0 ↔ 1 it issues `refresh-client -A <pane>:pause` /
-`:continue`. A `serverScope` sink admits every pane, so attaching one keeps
-everything live.
+`:continue`. A `serverScope` sink keeps all available output enabled on
+this client.
 
 - **Default off** — without the option the client behaves exactly as before and
   issues no pause/continue traffic.

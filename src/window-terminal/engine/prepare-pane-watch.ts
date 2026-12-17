@@ -1,6 +1,6 @@
 import { watchServer, paneLocations } from "../../server-tree.js";
 import { deliver } from "../../deliver.js";
-import type { TmuxEventMap } from "../../browser.js";
+import type { TmuxEventMap, PaneLocation } from "../../browser.js";
 import {
   PaneStream,
   type PaneStreamErrorPhase,
@@ -43,66 +43,37 @@ export function preparePaneWatch(
   connection: PaneConnection,
   target: PaneId | number,
   lines?: number,
+  selection?: { location: PaneLocation; covered: (active: boolean) => void },
 ) {
   const pane = terminalPane(target);
   const paneId = paneNumber(pane);
   const history = parseHistory(lines);
   if (connection.connectionState.status !== "ready")
     throw new Error("Watch a pane on a ready tmux connection");
-  return { history, paneId, attach };
+  return { history, paneId, attach, track };
 
   function attach({
     sink,
     onError,
     onAvailability,
-  }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">): PaneWatch {
+  }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">) {
     const report = (cause: unknown, phase: PaneWatchPhase) =>
       deliver([() => onError(cause, phase)], undefined);
-    // [LAW:no-ambient-temporal-coupling] A zoom immediately undone may
-    // never change the sampled size. Compare the preview cell across successive layouts.
     const stream = new PaneStream({
       client: connection,
       paneId,
       historyLines: history,
     });
-    let previous: PaneRect | undefined;
-    let windowId: number | undefined;
-    const layout = (event: TmuxEventMap["layout-change"]) => {
-      const view = layoutPanes(event);
-      if (view.kind === "malformed")
-        return report(new Error(view.reason), "layout");
-      const rect = view.panes.find((cell) => cell.id === pane)?.rect;
-      if (!rect) {
-        leftWindow(event);
-        return;
-      }
-      const changed = !previous || cellResized(previous, rect);
-      previous = rect;
-      if (changed) stream.resized();
-    };
-    connection.on("layout-change", layout);
     stream.on("error", ({ cause, phase }) => report(cause, phase));
-
-    let observer: ReturnType<typeof watchServer> | undefined;
-    function dispose() {
-      if (stream.state === "disposed") return;
-      connection.off("layout-change", layout);
-      if (onAvailability) {
-        connection.off("session-changed", switched);
-        connection.off("window-close", leftWindow);
-        connection.off("unlinked-window-close", leftWindow);
-      }
-      void observer?.dispose().catch((cause) => report(cause, "cleanup"));
-      stream.dispose((cause) => report(cause, "cleanup"));
-    }
     // [LAW:no-silent-failure] A failed renderer cannot apply the rest of
     // the update. Stop its own watch and report the error to its owner.
     function failed(cause: unknown) {
-      dispose();
+      watch.dispose();
       report(cause, "renderer");
     }
     const visible = sink.isVisible?.bind(sink);
     let coverage: "live" | "snapshot-only" | undefined;
+    let seeded = false;
     let last: PaneAvailability | undefined;
     function publish(state: PaneAvailability) {
       if (onAvailability && last !== state && stream.state !== "disposed") {
@@ -121,7 +92,7 @@ export function preparePaneWatch(
       seed(bytes, trailing) {
         try {
           sink.seed(bytes, trailing);
-          if (coverage) publish(coverage);
+          seeded = true;
         } catch (error) {
           failed(error);
         }
@@ -144,24 +115,121 @@ export function preparePaneWatch(
           }
         }),
     };
+
+    if (onAvailability) {
+      stream.on("state-changed", (state) => {
+        // [LAW:no-ambient-temporal-coupling] A capture already due for
+        // replacement is drawn while still seeding. Only a settled stream
+        // with a real picture can advertise coverage.
+        if (state === "live" && seeded && coverage) publish(coverage);
+        if (state !== "live") seeded = false;
+        if (state === "seeding" && coverage) publish("acquiring");
+      });
+    }
+    const watch = track({
+      report,
+      onAvailability: onAvailability && publish,
+      resized: () => stream.resized(),
+      suspendView() {
+        coverage = undefined;
+        stream.suspendCoverage();
+      },
+      activate(next) {
+        coverage = next;
+        stream.attach(renderer, next === "snapshot-only");
+      },
+      stop: () => stream.dispose((cause) => report(cause, "cleanup")),
+    });
+    return watch;
+  }
+
+  // [LAW:single-enforcer] The same layout and membership evidence governs
+  // a text sample and an ANSI terminal. Each owns its own picture.
+  function track({
+    report,
+    onAvailability,
+    resized,
+    suspendView,
+    activate,
+    stop,
+  }: {
+    report: PaneWatchOptions["onError"];
+    onAvailability:
+      | ((state: Exclude<PaneAvailability, "live" | "snapshot-only">) => void)
+      | undefined;
+    resized(): void;
+    suspendView(): void;
+    activate(coverage: "live" | "snapshot-only"): void;
+    stop(): void;
+  }): PaneWatch {
+    let disposed = false;
+    let coverage: "live" | "snapshot-only" | undefined;
+    let last: PaneAvailability | undefined;
+    function publish(
+      state: Exclude<PaneAvailability, "live" | "snapshot-only">,
+    ) {
+      last = state;
+      onAvailability?.(state);
+    }
+    let previous: PaneRect | undefined;
+    let windowId: number | undefined;
+    const layout = (event: TmuxEventMap["layout-change"]) => {
+      const view = layoutPanes(event);
+      if (view.kind === "malformed")
+        return report(new Error(view.reason), "layout");
+      const rect = view.panes.find((cell) => cell.id === pane)?.rect;
+      if (!rect) {
+        leftWindow(event);
+        return;
+      }
+      if (windowId !== undefined && windowId !== event.windowId) {
+        switched();
+        return;
+      }
+      const changed = !previous || cellResized(previous, rect);
+      previous = rect;
+      if (changed) resized();
+    };
+    connection.on("layout-change", layout);
+    let observer: ReturnType<typeof watchServer> | undefined;
+    function releaseObserver() {
+      void observer?.dispose().catch((cause) => report(cause, "cleanup"));
+    }
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      connection.off("layout-change", layout);
+      if (onAvailability) {
+        connection.off("session-changed", switched);
+        connection.off("window-close", leftWindow);
+        connection.off("unlinked-window-close", leftWindow);
+      }
+      releaseObserver();
+      stop();
+    }
     function leftWindow(event: { windowId: number }) {
       if (event.windowId === windowId) switched();
     }
     // A session switch, unlink or pane move can be reversed before the next report.
     // Invalidate immediately even when both snapshots look identical.
-    function switched() {
+    function switched(event?: TmuxEventMap["session-changed"]) {
+      suspend();
+      publish(
+        selection && event && event.sessionId !== selection.location.sessionId
+          ? "gone"
+          : "acquiring",
+      );
+    }
+    function suspend() {
       windowId = undefined;
       coverage = undefined;
-      stream.suspendCoverage();
-      publish("acquiring");
+      suspendView();
+      selection?.covered(false);
     }
     if (onAvailability) {
       connection.on("session-changed", switched);
       connection.on("window-close", leftWindow);
       connection.on("unlinked-window-close", leftWindow);
-      stream.on("state-changed", (state) => {
-        if (state === "seeding" && coverage) publish("acquiring");
-      });
       observer = watchServer(connection, (state) => {
         // A tree refresh alone (e.g. a rename) does not interrupt output.
         if (state.status === "loading") {
@@ -171,25 +239,45 @@ export function preparePaneWatch(
         if (state.status === "current") {
           const locations = paneLocations(state, paneId);
           windowId = locations[0]?.windowId;
+          // [LAW:one-source-of-truth] Admit text and lines from the same
+          // tree. Moving a pane can preserve both its ID and its session.
+          if (
+            selection &&
+            (state.sessionId !== selection.location.sessionId ||
+              !locations.some(
+                (l) =>
+                  l.sessionId === state.sessionId &&
+                  l.windowId === selection.location.windowId,
+              ))
+          ) {
+            suspend();
+            publish("gone");
+            return;
+          }
           const next = locations.some((l) => l.sessionId === state.sessionId)
             ? "live"
             : locations.length
               ? "snapshot-only"
               : undefined;
           if (next ? next === coverage : last === "gone") return;
-          stream.suspendCoverage();
+          suspendView();
+          if (next && (coverage || last === "gone")) publish("acquiring");
+          if (disposed) return;
           coverage = next;
-          if (next) stream.attach(renderer);
+          if (selection) selection.covered(true);
+          if (next) activate(next);
           else publish("gone");
           return;
         }
-        windowId = undefined;
-        coverage = undefined;
-        stream.suspendCoverage();
+        suspend();
         publish(state.status === "waiting" ? "disconnected" : "acquiring");
         if (state.status === "error") report(state.error, "seed");
+        if (state.status === "waiting" && state.state.status === "closed")
+          dispose();
       });
-    } else stream.attach(renderer);
+      // An acquiring listener can close the connection inside watchServer.
+      if (disposed) releaseObserver();
+    } else activate("live");
     return { dispose };
   }
 }

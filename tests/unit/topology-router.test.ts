@@ -930,6 +930,94 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     },
   );
 
+  it.each([false, true])(
+    "places a pause before the initial listing, held prefix %s",
+    async (prefix) => {
+      const router = newRouter();
+      const { run, replies } = controlledRun();
+      const first = trace(router, sessionScope(1));
+      const other = trace(router, sessionScope(2));
+      router.onTransportReady(run);
+      if (prefix) write(router, 5, "PRE");
+      router.handleNotification({ type: "pause", paneId: 5 });
+      router.handleNotification({ type: "continue", paneId: 5 });
+      const second = trace(router, windowScope(2));
+      router.handleNotification({ type: "pause", paneId: 5 });
+      const late = trace(router, sessionScope(1));
+      for (const reply of replies) reply.resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      router.handleNotification({ type: "continue", paneId: 5 });
+      write(router, 5, "after");
+      expect(first.events).toEqual([
+        ...(prefix ? ["5:PRE"] : []),
+        "gap 5",
+        "5:after",
+      ]);
+      expect(second.events).toEqual(["gap 5", "5:after"]);
+      expect(late.events).toEqual(["5:after"]);
+      expect(other.events).toEqual([]);
+    },
+  );
+
+  it("marks a break for every current scope member even before its first line", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const early = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    const rows = makeOkResponse(["%5 @2 $1", "%6 @3 $2"]);
+    replies[0].resolve(rows);
+    await settle();
+    write(router, 5, "first\n");
+    const gaps: (number | undefined)[] = [];
+    const stop = attachLineSink(router, () => {}, {
+      scope: sessionScope(1),
+      onGap: (id) => gaps.push(id),
+    });
+    const window = trace(router, windowScope(2));
+    for (const r of replies.slice(1)) r.resolve(rows);
+    await settle();
+    router.handleNotification({ type: "pause", paneId: 5 });
+    router.handleNotification({ type: "continue", paneId: 5 });
+    router.handleNotification({ type: "output-disabled" });
+    expect(gaps).toEqual([5, 5]);
+    expect(early.events).toEqual(["5:first\n", "gap 5", "gap 5"]);
+    expect(window.events).toEqual(["gap 5", "gap 5"]);
+    early.stop();
+    window.stop();
+    stop();
+  });
+  it("places a client-wide break before output for panes first seen in the pending listing", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const first = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    router.handleNotification({ type: "output-disabled" });
+    const later = trace(router, windowScope(2));
+    router.handleNotification({ type: "output-enabled" });
+    write(router, 5, "after");
+    for (const reply of replies)
+      reply.resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
+    await settle();
+    expect(first.events.filter((e) => e !== "gap 6")).toEqual([
+      "gap 5",
+      "5:after",
+    ]);
+    expect(first.events).toContain("gap 6");
+    expect(later.events).toEqual(["5:after"]);
+  });
+  it("keeps both client-wide breaks around a held line", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const first = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    router.handleNotification({ type: "output-disabled" });
+    router.handleNotification({ type: "output-enabled" });
+    write(router, 5, "middle\n");
+    router.handleNotification({ type: "output-disabled" });
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(first.events).toEqual(["gap 5", "5:middle\n", "gap 5"]);
+  });
   it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();
@@ -1018,15 +1106,20 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
         end() {},
       });
       const custom = trace(router);
-      const stop = attachLineSink(router, ({ line }) => stopped.push(line));
-      if (survives) attachLineSink(router, ({ line }) => active.push(line));
+      const stop = attachLineSink(router, ({ line }) => stopped.push(line), {
+        onGap: () => stopped.push("gap"),
+      });
+      if (survives)
+        attachLineSink(router, ({ line }) => active.push(line), {
+          onGap: (id) => active.push("gap " + id),
+        });
       write(router, 5, "PRE");
       router.handleNotification({ type: "pause", paneId: 5 });
       router.handleNotification({ type: "continue", paneId: 5 });
       write(router, 5, "POST\n");
       expect(custom.events).toEqual(["5:PRE", "end"]);
       expect(stopped).toEqual([]);
-      expect(active).toEqual(survives ? ["POST"] : []);
+      expect(active).toEqual(survives ? ["gap 5", "POST"] : []);
     },
   );
 
@@ -1111,6 +1204,28 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     replies[1].resolve(rows);
     await settle();
     expect(session.events).toEqual(["5:ORIG", "5:PRE", "gap 5", "5:POST\n"]);
+  });
+
+  it("reports a refused continue when a viewer needs a paused pane", async () => {
+    const errors: Error[] = [];
+    const router = new TopologyRouter(
+      new DeliveryQueue(),
+      (e) => errors.push(e),
+      { idlePaneSuppression: true },
+    );
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%1 @1 $1"]));
+    await settle();
+    router.handleNotification({ type: "pause", paneId: 1 });
+    router.attachBytesSink(makeSink(), { scope: paneScope(1) });
+    const last = replies.at(-1);
+    expect(last?.cmd).toContain("%1:continue");
+    const cause = new Error("refused");
+    last?.reject(cause);
+    await settle();
+    expect(errors.map((e) => e.cause)).toEqual([cause]);
+    router.onTransportClose();
   });
 
   it("starts idle suppression afresh and sends nothing to the retired runner", async () => {

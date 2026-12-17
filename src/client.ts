@@ -832,9 +832,9 @@ export class TmuxClient
       // [LAW:single-enforcer] Normalize the inline notification before the
       // next wire message. Keep execute()'s original response intact.
       if (!flow) return;
-      for (const gap of flow.gaps) {
-        this.router.handleNotification(gap);
-        this.announce(gap);
+      for (const change of flow.changes) {
+        this.router.handleNotification(change);
+        this.announce(change);
       }
       for (const row of reply.output) {
         const event = flow.notices.get(row.replace(/\r+$/, ""));

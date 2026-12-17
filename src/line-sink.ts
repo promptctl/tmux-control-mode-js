@@ -150,6 +150,8 @@ function stripTrailingCR(s: string): string {
 // ---------------------------------------------------------------------------
 
 export interface LineSinkOptions extends AttachOptions {
+  /** Mark this pane's record incomplete, or all of this reader's panes for undefined. */
+  readonly onGap?: (paneId: number | undefined) => void;
   /** Require a preceding LF and a terminating LF observed by this reader without a gap. */
   readonly completeOnly?: boolean;
 }
@@ -160,8 +162,8 @@ export interface LineSinkOptions extends AttachOptions {
  * `onLine` is called once per completed line. `line` excludes the trailing
  * `\n` (and any preceding `\r`); `paneId` identifies the originating pane.
  *
- * `options.scope` defaults to `serverScope` (every pane on the server,
- * including future sessions). Pass `paneScope(id)`, `windowScope(id)`, or
+ * `options.scope` defaults to `serverScope` (all pane output reaching
+ * this client). Pass `paneScope(id)`, `windowScope(id)`, or
  * `sessionScope(id)` to narrow the subscription. Topology is dynamic — a
  * `sessionScope` consumer sees panes added to that session after attach.
  *
@@ -182,11 +184,20 @@ export function attachLineSink(
   onLine: LineHandler,
   options?: LineSinkOptions,
 ): () => void {
+  const sink = lineDecoder(onLine, options, getOrCreateRegistry(client));
+  return client.attachBytesSink(sink, options);
+}
+
+/** A reader with a private delivery history unless its scope shares one. */
+export function lineDecoder(
+  onLine: LineHandler,
+  options?: LineSinkOptions,
+  registry: LineRegistry = new Map(),
+): Required<BytesSink> {
+  const key = scopeKey(options?.scope ?? serverScope);
   // [LAW:one-source-of-truth] A shared decoder knows the text, only this
   // reader knows which pane boundaries it has observed.
   const known = options?.completeOnly ? new Set<number>() : undefined;
-  const registry = getOrCreateRegistry(client);
-  const key = scopeKey(options?.scope ?? serverScope);
   const consumer: LineConsumerRecord = { handler: onLine };
 
   const byteSink = decoderSink({
@@ -272,7 +283,17 @@ export function attachLineSink(
     },
   });
 
-  return client.attachBytesSink(byteSink, options);
+  // [LAW:effects-at-boundaries] A cancelled reader still owes the decoder
+  // its reset before flush. Only decorate the public delivery.
+  const onGap = options?.onGap;
+  if (onGap) {
+    const reset = byteSink.gap;
+    byteSink.gap = (paneId) => {
+      reset(paneId);
+      onGap(paneId);
+    };
+  }
+  return byteSink;
 }
 
 // Re-export `serverScope` so a caller that only imports from this module has

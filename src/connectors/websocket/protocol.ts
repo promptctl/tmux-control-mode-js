@@ -662,6 +662,10 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
     type: "output-disabled",
     paneId: m.optional("paneId", NUMBER),
   }),
+  "output-enabled": (m) => ({
+    type: "output-enabled",
+    paneId: m.optional("paneId", NUMBER),
+  }),
   pause: (m) => ({ type: "pause", paneId: m.read("paneId", NUMBER) }),
   continue: (m) => ({ type: "continue", paneId: m.read("paneId", NUMBER) }),
   "pane-mode-changed": (m) => ({
