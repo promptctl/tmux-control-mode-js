@@ -137,16 +137,18 @@ function applySgr(attributes: Attributes, parts: readonly string[]): void {
   }
 }
 
-// [LAW:types-are-the-program] A checkpoint owns complete rendition escapes and
-// the unfinished escape prefix at one point in the input stream.
+// [LAW:types-are-the-program] A checkpoint owns rendition and parser state
+// at one point in the input stream, even after more bytes arrive.
 export interface RenditionCheckpoint {
-  readonly active: string;
+  readonly attributes: ReadonlyMap<number, string>;
   readonly screen: RenditionScreen;
   readonly alternateEnabled: boolean;
   readonly alternateSaved: boolean;
+  readonly alternateAttributes: ReadonlyMap<number, string> | undefined;
   readonly saved: CursorSave | undefined;
   readonly wireScreen: WireScreen | undefined;
-  readonly pending: string;
+  readonly parseState: ParseState;
+  readonly parameters: string;
 }
 
 interface CursorSave {
@@ -211,6 +213,13 @@ const CONTINUATION: Readonly<Record<Exclude<ParseState, "csi">, string>> = {
   "dcs-escape": ESC + "Pz" + ESC,
 };
 
+export function renditionContinuation({
+  parseState,
+  parameters,
+}: RenditionCheckpoint): string {
+  return parseState === "csi" ? CSI + parameters : CONTINUATION[parseState];
+}
+
 // tmux input.c bounds CSI parameter bytes to a 64-byte buffer including NUL.
 const CSI_PARAMETER_LIMIT = 63;
 
@@ -221,7 +230,7 @@ export class RenditionTracker {
   private parameters = "";
   private attributes: Attributes = new Map();
   private saved: CursorSave | undefined;
-  private alternateAttributes: Attributes | undefined;
+  private alternateAttributes: ReadonlyMap<number, string> | undefined;
   private alternateEnabled = true;
   private alternateSaved = false;
   private currentScreen: RenditionScreen = NORMAL;
@@ -236,6 +245,43 @@ export class RenditionTracker {
     this.alternateEnabled = context?.alternateEnabled ?? true;
     this.alternateSaved = context?.alternateSaved ?? false;
     this.currentScreen = context?.alternateScreen ? ALTERNATE_UNKNOWN : NORMAL;
+  }
+
+  // [LAW:one-source-of-truth] The capture confirms tmux's active buffer,
+  // saved-cursor existence and option at the cutoff. An option change only
+  // changes how we interpret later bytes. A different active buffer can
+  // mean an unobserved restore, so we have no reliable pen in that case.
+  reconcileCapture(
+    context: RenditionContext,
+    observed: RenditionCheckpoint | undefined,
+    wireScreen: WireScreen | undefined,
+    trailing: readonly Uint8Array[],
+  ): RenditionCheckpoint {
+    const sameBuffer =
+      observed &&
+      (observed.screen.kind === "alternate") === context.alternateScreen;
+    if (
+      sameBuffer &&
+      observed.alternateEnabled === context.alternateEnabled &&
+      observed.alternateSaved === context.alternateSaved
+    )
+      return observed;
+
+    this.reset(context);
+    this.currentWireScreen = wireScreen;
+    if (sameBuffer) {
+      this.attributes = new Map(observed.attributes);
+      this.saved = observed.saved;
+      this.state = observed.parseState;
+      this.parameters = observed.parameters;
+      if (context.alternateSaved && observed.alternateSaved) {
+        this.alternateAttributes = observed.alternateAttributes;
+        this.currentScreen = observed.screen;
+      }
+    }
+    const checkpoint = this.checkpoint();
+    for (const chunk of trailing) this.feed(chunk);
+    return checkpoint;
   }
 
   get wireScreen(): WireScreen | undefined {
@@ -253,14 +299,15 @@ export class RenditionTracker {
 
   checkpoint(): RenditionCheckpoint {
     return {
-      active: this.active,
+      attributes: new Map(this.attributes),
       screen: this.currentScreen,
       alternateEnabled: this.alternateEnabled,
       alternateSaved: this.alternateSaved,
+      alternateAttributes: this.alternateAttributes,
       saved: this.saved,
       wireScreen: this.currentWireScreen,
-      pending:
-        this.state === "csi" ? CSI + this.parameters : CONTINUATION[this.state],
+      parseState: this.state,
+      parameters: this.parameters,
     };
   }
 

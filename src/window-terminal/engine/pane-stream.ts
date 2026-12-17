@@ -272,12 +272,11 @@ interface Begin {
 interface PaneCapture {
   readonly output: readonly string[];
   readonly state: SeedState;
-  readonly observed?: RenditionCheckpoint;
+  readonly rendition: RenditionCheckpoint;
 }
 
-interface CaptureReply extends Pick<PaneCapture, "output" | "state"> {
+interface CaptureReply extends PaneCapture {
   readonly begunAt: number;
-  readonly rendition: RenditionCheckpoint;
   // tmux resumed the pane after the capture ran: the capture misses what
   // tmux dropped while the pane was paused.
   readonly resumedAfter: boolean;
@@ -1007,19 +1006,14 @@ export class PaneStream implements ReseedTarget {
     trailing: readonly Uint8Array[],
   ): PaneCapture {
     const { output, state, rendition } = reply;
-    // [LAW:one-source-of-truth] A capture identifies its process and active
-    // screen at the cutoff. A mismatched observation provides no live pen.
-    const continuous =
-      this.renditionPid === state.pid &&
-      (rendition.screen.kind === "alternate") === state.alternateScreen &&
-      rendition.alternateEnabled === state.alternateEnabled &&
-      rendition.alternateSaved === state.alternateSaved;
-    if (!continuous) {
-      this.rendition.reset(state);
-      for (const chunk of trailing) this.rendition.feed(chunk);
-    }
+    const observed = this.rendition.reconcileCapture(
+      state,
+      this.renditionPid === state.pid ? rendition : undefined,
+      rendition.wireScreen,
+      trailing,
+    );
     this.renditionPid = state.pid;
-    return { output, state, observed: continuous ? rendition : undefined };
+    return { output, state, rendition: observed };
   }
 
   // [LAW:no-ambient-temporal-coupling] A renderer may detach or dispose
@@ -1038,21 +1032,16 @@ export class PaneStream implements ReseedTarget {
     };
     this.seedCycle = delivery;
     if (capture !== null) {
-      const { output, state, observed } = capture;
+      const { output, state, rendition } = capture;
       const picture = buildSeed(output, state, this.historyLines, {
-        observed,
+        observed: rendition,
         renderedScreen: this.renderedScreen,
       });
       sink.resize(picture.size.cols, picture.size.rows);
       if (this.seedCycle !== delivery) return;
       sink.seed(picture.captured, trailing);
       if (this.seedCycle !== delivery) return;
-      this.renderedScreen = state.alternateScreen
-        ? (observed?.screen ?? {
-            kind: "alternate",
-            returnAttributes: undefined,
-          })
-        : { kind: "normal" };
+      this.renderedScreen = rendition.screen;
       this.followWireScreen(wireAtCapture);
       this.followMainScreen(picture);
     }

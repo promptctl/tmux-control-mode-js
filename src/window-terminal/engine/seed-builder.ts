@@ -34,6 +34,7 @@ import {
 } from "../../pane-screen.js";
 import {
   renditionEscape,
+  renditionContinuation,
   RenditionTracker,
   type RenditionCheckpoint,
   type RenditionContext,
@@ -115,6 +116,7 @@ export function buildSeed(
   rendition: SeedRendition = {},
 ): Seed {
   const { size, historySize } = state;
+  const { observed } = rendition;
 
   const lines = screenLines(
     captureOutput,
@@ -154,8 +156,9 @@ export function buildSeed(
       cursorRendition +
       cursor.place +
       modes(state) +
-      (rendition.observed?.active ?? `${ESC}[0m`) +
-      (rendition.observed?.pending ?? ""),
+      (observed
+        ? renditionEscape(observed.attributes) + renditionContinuation(observed)
+        : `${ESC}[0m`),
   );
 
   return {
@@ -284,7 +287,7 @@ function preamble(
   // [LAW:no-ambient-temporal-coupling] A return and re-entry can both be
   // before the cutoff. Save the new main pen with the main buffer active.
   const switchScreen = s.alternateScreen
-    ? reuseAlternate
+    ? reuseAlternate || !s.alternateSaved
       ? `${ESC}[?47h`
       : (renderedAlternate ? `${ESC}[?1049l` : "") +
         (mainSave ? renditionEscape(mainSave) : `${ESC}[0m`) +

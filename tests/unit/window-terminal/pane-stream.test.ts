@@ -325,20 +325,32 @@ describe("PaneStream — live rendition across captures", () => {
     }
   });
 
-  it("keeps the observed pen when tmux ignores alternate mode", async () => {
+  it.each([
+    { name: "an ignored request", before: "\x1b[?1049h", enabled: 0 },
+    { name: "a changed option", before: "", enabled: 1 },
+  ])("keeps the observed pen through $name", async ({ before, enabled }) => {
     const { client, stream } = makeStream({
       capture: "R",
       state: seedStateLine({
         cursor_x: 1,
         pane_height: 2,
-        "alternate-screen": 0,
+        "alternate-screen": enabled,
       }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
       attachTerminal(stream, term);
       await flushTicks();
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049h\x1b[31m"));
+      client.injectOutput(PANE_ID, bytes.encode(before + "\x1b[31m"));
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 1,
+            pane_height: 2,
+            "alternate-screen": 0,
+          });
+        return cmd.includes("capture-pane") ? "R\n" : "";
+      });
       printAfterNextBegin(client, bytes.encode("Z"));
       await stream.reseed();
       await draw(term, "");
@@ -346,6 +358,39 @@ describe("PaneStream — live rendition across captures", () => {
       const line = term.buffer.active.getLine(0);
       expect(line?.translateToString(true)).toBe("RZ");
       expect(line?.getCell(1)?.getFgColor()).toBe(1);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("keeps the ordinary main save when the captured alternate entry is cursorless", async () => {
+    const { client, stream } = makeStream({
+      state: seedStateLine({ pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7M"));
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 3,
+            pane_height: 2,
+            alternate_on: 1,
+            alternate_saved_x: 0xffffffff,
+          });
+        return cmd.includes("capture-pane") ? "\x1b[32mALT\n" : "";
+      });
+      const seed = stream.reseed();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?47h\x1b[32mALT"));
+      printAfterNextBegin(client, bytes.encode("\x1b[?47l\x1b8Z"));
+      await seed;
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("Z");
+      expect(line?.getCell(0)?.getFgColor()).toBe(1);
     } finally {
       stream.dispose();
       term.dispose();
