@@ -303,8 +303,8 @@ it("refuses mixed or unknown retention before allocation", async () => {
       keepOnExit: "always",
     }),
   ).rejects.toThrow(RangeError);
-  // @ts-expect-error Exercise a JavaScript caller.
   await expect(
+    // @ts-expect-error Exercise a JavaScript caller.
     newWindow(client, { sessionId: 0, keepOnExit: "sometimes" }),
   ).rejects.toThrow(RangeError);
   expect(sent).toEqual([]);

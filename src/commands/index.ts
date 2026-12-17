@@ -12,6 +12,7 @@
 // subscription owner. Only a direct connection issues raw commands here.
 
 import type { Executor, TmuxConnection } from "../client.js";
+import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
   CommandResponse,
   NewWindowResult,
@@ -96,6 +97,7 @@ import { paneIdOf } from "../protocol/targets.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
 import {
   PROCESS_FIELDS,
+  type PaneExit,
   readProcessReport,
   type ProcessReport,
 } from "../protocol/pane-process.js";
@@ -120,6 +122,71 @@ export async function inspectPane(
   const report = row && readProcessReport(row.slice(1));
   if (!report) throw new TmuxReplyFormatError(command, output);
   return report;
+}
+
+/** Wait for a retained exit in this pane. Canceling leaves the process alone.
+ * A respawn replaces the evidence. Use a window you control for attribution. */
+export async function waitForPaneExit(
+  client: TmuxConnection,
+  paneId: number,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<PaneExit> {
+  signal?.throwIfAborted();
+  if (client.connectionState.status !== "ready")
+    throw new Error("Waiting for a pane exit requires a ready connection");
+  // [LAW:no-ambient-temporal-coupling] A retained result survives between
+  // inspections. Format subscriptions would lose panes outside this session.
+  return new Promise<PaneExit>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+      client.off("connection-state", transition);
+      client.off("exit", disconnected);
+      signal?.removeEventListener("abort", abort);
+    }
+    function fail(cause: unknown) {
+      stop();
+      reject(cause);
+    }
+    function abort() {
+      fail(signal?.reason);
+    }
+    function disconnected() {
+      fail(new Error("Connection ended while waiting for pane exit"));
+    }
+    function transition({ state }: ConnectionStateMessage) {
+      if (state.status !== "ready") disconnected();
+    }
+    function inspect() {
+      void inspectPane(client, paneId).then(
+        ({ status, exit }) => {
+          // [LAW:effects-at-boundaries] A canceled read still occupies its
+          // place in the connection's reply queue. Ignore its eventual result.
+          if (stopped) return;
+          if (status.state === "running") {
+            timer = setTimeout(inspect, 250);
+          } else if (status.state === "dead" && exit !== null) {
+            stop();
+            resolve(exit);
+          } else
+            fail(
+              new Error(
+                `Pane ${paneId} is ${status.state} without an available exit`,
+              ),
+            );
+        },
+        (cause) => {
+          if (!stopped) fail(cause);
+        },
+      );
+    }
+    client.on("connection-state", transition);
+    client.on("exit", disconnected);
+    signal?.addEventListener("abort", abort, { once: true });
+    inspect();
+  });
 }
 export type { NewWindowPlacement, PaneProcess, SplitOptions };
 

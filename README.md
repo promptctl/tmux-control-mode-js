@@ -122,6 +122,27 @@ if (report.status.state === "dead") {
 }
 ~~~
 
+To wait for a command, retain every exit on a window you control.
+
+~~~ts
+const job = await newWindow(client, { sessionId, command: "npm test", keepOnExit: "always" });
+const exit = await waitForPaneExit(client, job.paneId, {
+  signal: AbortSignal.timeout(120_000),
+});
+if (exit.kind === "status" && exit.status === 0) {
+  await closeWindow(client, job.windowId);
+} else {
+  console.log(exit, await readPaneText(client, job.paneId, { history: "all" }));
+}
+~~~
+
+`waitForPaneExit` inspects immediately, then 250 ms after each running
+reply on the same ready connection. It returns a status or signal. A missing
+pane, empty pane, unavailable exit, canceled wait or disconnect rejects.
+Canceling stops observation only. The caller still owns the window and
+connection. A respawn can replace the result before you see it, and retained
+history can contain earlier runs. Prefer a fresh window for each job.
+
 For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 
 While the pane has no process, tmux refuses an attach from a client that has

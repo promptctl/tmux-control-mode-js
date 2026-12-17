@@ -142,6 +142,7 @@ export {
   selectWindow,
   selectPane,
   inspectPane,
+  waitForPaneExit,
   type ProcessReport,
   type PaneExit,
   focusPane,

@@ -5,6 +5,7 @@ import {
   uniquePanes,
   paneLocations,
   inspectPane,
+  waitForPaneExit,
   readPaneText,
   readServer,
   connect,
@@ -222,10 +223,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
             ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
           "retained exit",
         );
-        expect((await inspectPane(client, paneId)).exit).toEqual({
+        const exit = (await inspectPane(client, paneId)).exit;
+        expect(exit).toEqual({
           kind: "status",
           status,
         });
+        expect(await waitForPaneExit(client, paneId)).toEqual(exit);
         expect(
           await readPaneText(client, paneId, { history: "all" }),
         ).toContain("early-message");
@@ -233,7 +236,36 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         expect(neighbor()).toBe(before);
         await closeWindow(client, windowId);
         await expect(inspectPane(client, paneId)).rejects.toThrow();
+        await expect(waitForPaneExit(client, paneId)).rejects.toThrow();
       }
+    });
+
+    it("canceling a wait leaves another waiter and the running pane alone", async ({
+      skip,
+    }) => {
+      if (
+        !meetsTmuxVersion(
+          await queryTmuxVersion(client),
+          EMPTY_WINDOW_MIN_VERSION,
+        )
+      )
+        return skip();
+      const { paneId, windowId } = await newWindow(client, {
+        sessionId: 0,
+        keepOnExit: "always",
+        command: "read answer; exit 3",
+      });
+      const cancel = new AbortController();
+      const first = waitForPaneExit(client, paneId, { signal: cancel.signal });
+      const second = waitForPaneExit(client, paneId, {
+        signal: AbortSignal.timeout(5000),
+      });
+      cancel.abort();
+      await expect(first).rejects.toBe(cancel.signal.reason);
+      expect((await inspectPane(client, paneId)).status.state).toBe("running");
+      await pressKey(client, paneId, "Enter");
+      await expect(second).resolves.toEqual({ kind: "status", status: 3 });
+      await closeWindow(client, windowId);
     });
 
     it("keeps a failing program's diagnostic or refuses before allocating", async () => {
