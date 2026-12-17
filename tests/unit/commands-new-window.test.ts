@@ -272,25 +272,49 @@ describe("respawnPane", () => {
   );
 });
 
-it("never continues setup on a replacement server", async () => {
+it.each([
+  ["new-window", 2],
+  ["set-option", 3],
+  ["respawn-pane", 4],
+] as const)(
+  "never carries a %s result across a reconnect",
+  async (step, count) => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
+    client.execute = (command) => {
+      const result = wire.execute(command);
+      if (command.startsWith(step)) {
+        client.setConnectionState({ status: "reconnecting", attempt: 1 });
+        client.setConnectionState({ status: "ready" });
+      }
+      return result;
+    };
+    await expect(
+      newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+    ).rejects.toMatchObject({
+      created: { windowId: 3, paneId: 7 },
+      cause: { message: "Connection ended during pane launch" },
+    });
+    expect(sent).toHaveLength(count);
+    expect(client.held().listeners).toEqual([]);
+  },
+);
+
+it("allows a queued probe to establish its first ready connection", async () => {
   const client = new FakeTmuxClient();
-  client.setConnectionState({ status: "ready" });
-  const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  const { client: wire } = fakeConnection(["@3\t%7\t"]);
   client.execute = (command) => {
-    const result = wire.execute(command);
-    if (command.startsWith("new-window")) {
-      client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    if (command === VERSION_PROBE) {
+      client.setConnectionState({ status: "connecting" });
       client.setConnectionState({ status: "ready" });
     }
-    return result;
+    return wire.execute(command);
   };
-  await expect(
-    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
-  ).rejects.toMatchObject({
-    created: { windowId: 3, paneId: 7 },
-    cause: { message: "Connection ended during pane launch" },
-  });
-  expect(sent).toHaveLength(2);
+  expect(
+    await newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).toEqual({ windowId: 3, paneId: 7 });
   expect(client.held().listeners).toEqual([]);
 });
 

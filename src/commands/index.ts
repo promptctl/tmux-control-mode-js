@@ -128,8 +128,11 @@ export async function inspectPane(
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
 // End its use on the first loss, even if ready returns before the next await.
 function onConnectionEnd(client: TmuxConnection, end: () => void) {
+  // A probe queued before the first ready belongs to that first link.
+  let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {
-    if (state.status !== "ready") end();
+    if (state.status === "ready") ready = true;
+    else if (ready) end();
   }
   client.on("connection-state", transition);
   client.on("exit", end);
@@ -328,8 +331,10 @@ export async function newWindow(
   return launch(client, "newWindow (retained exit)", floor, async (link) => {
     const created = await createResource(link, empty);
     try {
-      await link.execute(retainExit(created.paneId, retention));
-      await link.execute(start(created.paneId));
+      successfulReply(
+        await link.execute(retainExit(created.paneId, retention)),
+      );
+      successfulReply(await link.execute(start(created.paneId)));
       return created;
     } catch (cause) {
       throw new WindowSetupError(created, cause);
@@ -339,25 +344,31 @@ export async function newWindow(
 
 // [LAW:no-ambient-temporal-coupling] During WebSocket backoff execute()
 // queues work for the next server. Only issue commands on the probed link.
-async function launch<T>(
+async function launch<T extends NewWindowResult | CommandResponse>(
   client: TmuxConnection,
   feature: string,
   floor: TmuxVersion,
   run: (link: Executor) => Promise<T>,
 ): Promise<T> {
-  let ended = false;
+  let lost: Error | undefined;
   const dispose = onConnectionEnd(client, () => {
-    ended = true;
+    lost = new Error("Connection ended during pane launch");
   });
   try {
     await requireTmuxVersion(client, feature, floor);
-    return await run({
+    const result = await run({
       async execute(command) {
-        if (ended || client.connectionState.status !== "ready")
-          throw new Error("Connection ended during pane launch");
-        return successfulReply(await client.execute(command));
+        if (lost) throw lost;
+        return client.execute(command);
       },
     });
+    // [LAW:no-silent-failure] The last reply can arrive alongside a
+    // disconnect. Preserve the old receipt without claiming it is usable.
+    if (lost) {
+      if ("paneId" in result) throw new WindowSetupError(result, lost);
+      throw lost;
+    }
+    return result;
   } finally {
     dispose();
   }
@@ -421,7 +432,7 @@ export async function respawnPane(
     client,
     "respawnPane (respawn-pane with a control client attached)",
     RESPAWN_PANE_MIN_VERSION,
-    (link) => link.execute(command),
+    async (link) => successfulReply(await link.execute(command)),
   );
 }
 
