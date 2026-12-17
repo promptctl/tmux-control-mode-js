@@ -61,8 +61,14 @@ export const watchServerOptions: TmuxClientOptions = Object.freeze({
  * tmux ignores client flags it does not know; confirm them on the running
  * server with `(await getOwnClient(client)).flags`.
  */
-export function watchServerArgs(targetSession?: string | number): string[] {
-  return attach(targetSession, ["-f", WATCH_CLIENT_FLAGS]);
+export function watchServerArgs(
+  targetSession?: string | number,
+  onSessionEnd?: WatcherOptions["onSessionEnd"],
+): string[] {
+  return attach(targetSession, [
+    "-f",
+    onSessionEnd === "server-default" ? SESSION_FLAGS : WATCH_CLIENT_FLAGS,
+  ]);
 }
 
 // [LAW:domain-language] A name is exact, a number is a session ID.
@@ -98,10 +104,7 @@ export function spawnWatcher({
   onSessionEnd,
   ...spawn
 }: WatcherOptions): TmuxClient {
-  const args =
-    onSessionEnd === "server-default"
-      ? attach(targetSession, ["-f", SESSION_FLAGS])
-      : watchServerArgs(targetSession);
+  const args = watchServerArgs(targetSession, onSessionEnd);
   return new TmuxClient(spawnTmux(args, spawn), watchServerOptions);
 }
 

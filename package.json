@@ -84,8 +84,8 @@
       "default": "./dist/connectors/streams/node.js"
     },
     "./pane-text": {
-      "types": "./dist/pane-text/index.d.ts",
-      "default": "./dist/pane-text/index.js"
+      "types": "./dist/window-terminal/engine/pane-text.d.ts",
+      "default": "./dist/window-terminal/engine/pane-text.js"
     },
     "./pane-stream": {
       "types": "./dist/window-terminal/engine/watch-pane.d.ts",

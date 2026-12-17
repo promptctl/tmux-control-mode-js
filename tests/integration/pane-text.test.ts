@@ -4,6 +4,9 @@ import {
   setPaneAction,
   pressKey,
   readPaneText,
+  capturePaneScreen,
+  setFlags,
+  clearFlags,
 } from "@promptctl/tmux-control-mode-js";
 import {
   watchPaneText,
@@ -42,9 +45,13 @@ it.runIf(process.env.TMUX_INTEGRATION === "1")(
           (rows) => rows[0]?.trimEnd() === text,
           text,
         );
-        expect(rows.map((row) => row.replace(/ +$/, "")).join("\n")).toBe(
-          await readPaneText(client, id, { joinWrapped: false }),
-        );
+        const picture = await capturePaneScreen(client, id, {
+          format: "plain",
+        });
+        expect(rows).toEqual([
+          text,
+          ...Array<string>(picture.geometry.rows - 1).fill(""),
+        ]);
       }
       try {
         await compare("Proceed?");
@@ -68,6 +75,94 @@ it.runIf(process.env.TMUX_INTEGRATION === "1")(
         watch.dispose();
       }
       expect(await readPaneText(client, id)).toContain("recovered");
+    } finally {
+      client.close();
+      killTmuxServer(socket);
+    }
+  },
+);
+
+it.runIf(process.env.TMUX_INTEGRATION === "1")(
+  "reads a one-column pane across a split terminal control sequence",
+  async () => {
+    const socket = uniqueSocket("narrow");
+    const client = await attachSession(socket, uniqueName("narrow"), {
+      newSessionFlags: [
+        "-x",
+        "1",
+        "-y",
+        "4",
+        'stty -echo; printf "a\\r\\033["; read reply; printf "2Kbc"; read hold',
+      ],
+    });
+    try {
+      const id = await getPrimaryPaneId(client);
+      await waitForPaneText(client, id, "a");
+      const states: PaneTextState[] = [];
+      const view = watchPaneText(client, id, (s) => states.push(s));
+      try {
+        const rows = () => {
+          const s = states.at(-1);
+          return s?.status === "live" ? s.rows : [];
+        };
+        await readUntil(rows, (r) => r[0] === "a", "initial");
+        expect(rows()).toEqual(["a", "", "", ""]);
+        await pressKey(client, id, "Enter");
+        await readUntil(rows, (r) => r[0] === "b", "replacement");
+        expect(rows()).toEqual(["b", "c", "", ""]);
+      } finally {
+        view.dispose();
+      }
+    } finally {
+      client.close();
+      killTmuxServer(socket);
+    }
+  },
+);
+
+it
+  .runIf(process.env.TMUX_INTEGRATION === "1")
+  .each(["pause", "off", "flags", "overlap"])(
+  "waits out %s that began before attachment",
+  async (mode) => {
+    const socket = uniqueSocket("prior");
+    const client = await attachSession(socket, uniqueName("prior"), {
+      newSessionFlags: [
+        "stty -echo; printf before; read reply; printf after; read hold",
+      ],
+    });
+    try {
+      const id = await getPrimaryPaneId(client);
+      await waitForPaneText(client, id, "before");
+      if (mode === "pause" || mode === "overlap")
+        await setPaneAction(client, id, PaneAction.Pause);
+      if (mode === "off" || mode === "overlap")
+        await setPaneAction(client, id, PaneAction.Off);
+      if (mode === "flags") await setFlags(client, ["no-output"]);
+      const states: PaneTextState[] = [];
+      const view = watchPaneText(client, id, (s) => states.push(s));
+      try {
+        if (mode === "overlap")
+          await setPaneAction(client, id, PaneAction.Continue);
+        await client.execute("display-message -p barrier");
+        await client.execute("display-message -p ready");
+        expect(states.map((s) => s.status)).toEqual(["acquiring"]);
+        if (mode === "flags") await clearFlags(client, ["no-output"]);
+        else
+          await setPaneAction(
+            client,
+            id,
+            mode === "pause" ? PaneAction.Continue : PaneAction.On,
+          );
+        await pressKey(client, id, "Enter");
+        await readUntil(
+          () => states.at(-1),
+          (s) => s?.status === "live" && s.rows[0] === "beforeafter",
+          "resumed",
+        );
+      } finally {
+        view.dispose();
+      }
     } finally {
       client.close();
       killTmuxServer(socket);

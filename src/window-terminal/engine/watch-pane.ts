@@ -23,10 +23,5 @@ export function watchPane(
   paneId: number,
   options: PaneWatchOptions,
 ): PaneWatch {
-  const { dispose } = preparePaneWatch(
-    connection,
-    paneId,
-    options.history,
-  ).attach(options);
-  return { dispose };
+  return preparePaneWatch(connection, paneId, options.history).attach(options);
 }

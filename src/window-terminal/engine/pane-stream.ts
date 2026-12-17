@@ -27,6 +27,11 @@
 
 import type { Grid, TerminalSink } from "./terminal-sink.js";
 import {
+  observePaneFlow,
+  type OutputBlock,
+  type PaneFlowSink,
+} from "../../pane-output.js";
+import {
   buildSeed,
   parseGrid,
   parseSeedState,
@@ -38,7 +43,6 @@ import {
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`
 // (which pulls the Node-only transport and breaks browser bundlers).
 import type {
-  BytesSink,
   ClientSizeSurface,
   Outcome,
   SubscriptionSurface,
@@ -310,7 +314,7 @@ export class PaneStream implements ReseedTarget {
   private seedCycle: SeedCycle = { phase: "idle" };
   // A pause has a matching continue. Explicitly disabled output has no
   // resume notice, so only new bytes show that delivery has resumed.
-  private blockedUntil: "continue" | "write" | undefined;
+  private blockedUntil: OutputBlock;
   // The size the newest capture was taken at, which its state line states;
   // null before the first and after a failed capture, which took no size.
   // [LAW:one-source-of-truth] The only size the stream holds. tmux's size
@@ -379,9 +383,10 @@ export class PaneStream implements ReseedTarget {
     this.historyLines = opts.historyLines ?? 2000;
     this.activityThrottleMs = opts.activityThrottleMs ?? 100;
 
+    let block: () => OutputBlock = () => undefined;
     this.onReconnected = () => {
       // A pause belonged to the connection that carried it.
-      this.blockedUntil = undefined;
+      this.blockedUntil = block();
       // The pane moved while we were disconnected: the cache and any
       // capture-pane in flight are pre-reconnect pictures, so the
       // ReseedScheduler's upcoming reseed() (or the next attach()) captures
@@ -408,7 +413,11 @@ export class PaneStream implements ReseedTarget {
     // [LAW:locality-or-seam] One attachment, one disposer. `BytesSink` via
     //   `attachBytesSink` is the pane-byte subscription surface; `reconnected`
     //   and `subscription-changed` are non-byte events and stay on the emitter.
-    const paneSink: BytesSink = {
+    const paneSink: PaneFlowSink = {
+      [observePaneFlow]: (read) => {
+        block = read;
+        this.blockedUntil = read();
+      },
       write: (msg) => this.handlePaneBytes(msg.data),
       gap: () => {
         if (!this.blockedUntil) this.interrupt("write");
@@ -451,7 +460,7 @@ export class PaneStream implements ReseedTarget {
     };
     this.onContinue = (ev) => {
       if (ev.paneId !== this.paneId) return;
-      this.blockedUntil = undefined;
+      this.blockedUntil = block();
       this.resumed();
     };
     this.client.on("pause", this.onPause);

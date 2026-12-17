@@ -1975,8 +1975,54 @@ describe("public watchPane", () => {
     watch.dispose();
     expect(rows).toEqual(["old main", "alternate", "fresh main"]);
   });
-  it("retires queued screen bytes on a gap and requires a new parsed picture", async () => {
+  it("withdraws selected coverage on a destination layout before the source layout", async () => {
     const client = previewClient();
+    const log: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: () => {},
+        onLine: ({ line }) => log.push(line),
+        onGap: () => log.push("gap"),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("prefix"));
+    client.injectLayoutChange(
+      9,
+      layoutString("80x24,0,0,7"),
+      layoutString("80x24,0,0,7"),
+      "",
+    );
+    client.injectOutput(PANE_ID, Buffer.from("suffix\n"));
+    expect(log).toEqual(["gap"]);
+    watch.dispose();
+    await vi.runAllTimersAsync();
+  });
+  it("reports failed release on a borrowed client", async () => {
+    const client = previewClient();
+    const states: PaneTextState[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      { connection: client, onText: (s) => states.push(s) },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    const refused = new Error("unsubscribe failed");
+    vi.spyOn(client, "unsubscribe").mockRejectedValueOnce(refused);
+    watch.dispose();
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)).toEqual({
+      status: "error",
+      phase: "cleanup",
+      cause: refused,
+    });
+  });
+  it("coalesces reads, retries on output and retires stale replies across a gap", async () => {
+    const screen = { alternate: false, text: "picture" };
+    const client = previewClient(screen);
     const states: PaneTextState[] = [];
     const watch = watchPaneText(client, PANE_ID, (s) => states.push(s));
     expect(states).toEqual([{ status: "acquiring" }]);
@@ -1988,11 +2034,28 @@ describe("public watchPane", () => {
     expect(current()).toBe("picture");
     client.injectOutput(PANE_ID, Buffer.from("uncertain"));
     await vi.runAllTimersAsync();
-    const borrowed = Buffer.from("\r\x1b[2Knew");
-    client.injectOutput(PANE_ID, borrowed);
-    borrowed.fill(0);
+    const reads = () =>
+      client.commands().filter((c) => c.startsWith("capture-pane -p -t"))
+        .length;
+    const before = reads();
+    screen.text = "new";
+    for (const s of ["1", "2", "3"])
+      client.injectOutput(PANE_ID, Buffer.from(s));
+    expect(reads()).toBe(before + 1);
+    await vi.runAllTimersAsync();
+    expect(reads()).toBe(before + 2);
+    expect(current()).toBe("new");
+    client.setExecuteFailure((cmd) =>
+      cmd.startsWith("capture-pane -p -t") ? new Error("text refused") : null,
+    );
+    client.injectOutput(PANE_ID, Buffer.from("4"));
+    await vi.runAllTimersAsync();
+    expect(current()).toBe("error");
+    client.setExecuteFailure(() => null);
+    client.injectOutput(PANE_ID, Buffer.from("5"));
     await vi.runAllTimersAsync();
     expect(current()).toBe("new");
+    screen.text = "stale";
     client.injectOutput(PANE_ID, Buffer.from(" stale"));
     client.injectGap(PANE_ID);
     expect(current()).toBe("acquiring");
@@ -2006,6 +2069,7 @@ describe("public watchPane", () => {
       { status: "error", phase: "seed" },
     ]);
     client.setExecuteFailure(() => null);
+    screen.text = "picture";
     client.injectOutput(PANE_ID, Buffer.from("retry"));
     await vi.runAllTimersAsync();
     expect(current()).toBe("picture");

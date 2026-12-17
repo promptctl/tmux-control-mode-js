@@ -6,7 +6,7 @@
 // - "peerDependencies" is exactly EXPECTED_PEERS, each `optional: true` in
 //   "peerDependenciesMeta". The peers serve opt-in subpaths (xterm.js for the
 //   window-terminal renderer, React for its React shell, MobX and
-//   @xterm/headless for ./pane-text and ./mobx); a consumer of any other subpath must not be
+//   @xterm/headless for ./mobx); a consumer of any other subpath must not be
 //   asked to install them. Adding a peer is a
 //   release decision, so it must edit EXPECTED_PEERS here.
 // - "peerDependenciesMeta" names no package that is not a peer.

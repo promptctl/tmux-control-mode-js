@@ -77,6 +77,10 @@ export function preparePaneWatch(
         leftWindow(event);
         return;
       }
+      if (windowId !== undefined && windowId !== event.windowId) {
+        switched();
+        return;
+      }
       const changed = !previous || cellResized(previous, rect);
       previous = rect;
       if (changed) stream.resized();
@@ -217,8 +221,10 @@ export function preparePaneWatch(
         suspend();
         publish(state.status === "waiting" ? "disconnected" : "acquiring");
         if (state.status === "error") report(state.error, "seed");
+        if (state.status === "waiting" && state.state.status === "closed")
+          dispose();
       });
     } else stream.attach(renderer);
-    return { dispose, refresh: () => stream.resized() };
+    return { dispose };
   }
 }

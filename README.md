@@ -449,9 +449,9 @@ as tmux exits, even before the transport closes.
 
 ## Follow visible pane text
 
-Install the optional `@xterm/headless` peer to follow a prompt, progress
-indicator or full-screen program from Node. Use a ready client and a numeric
-pane ID. No DOM or MobX model is needed.
+Follow a prompt, progress indicator or full-screen program with a ready
+connection and a numeric pane ID. No terminal emulator, DOM or MobX model
+is needed.
 
 ```ts
 import { watchPaneText } from "@promptctl/tmux-control-mode-js/pane-text";
@@ -465,16 +465,17 @@ const view = watchPaneText(client, paneId, (state) => {
 view.dispose(); // client stays open
 ```
 
-Each picture contains physical rows, including blank rows. Empty cells are
-spaces. Soft wraps start another row, as in `readPaneText(client, paneId,
-{ joinWrapped: false })` with trailing spaces preserved. Updates can combine
-several writes. Use `attachLineSink` for a log of emitted lines.
+Rows come directly from tmux. Soft wraps start another row, blank rows
+are empty strings and trailing ASCII spaces are stripped, just as in
+`readPaneText(client, paneId, { joinWrapped: false })`. Each sample costs a
+round trip. Output during a read schedules one more read. This can skip
+intermediate pictures. Use `attachLineSink` for a log of emitted lines.
 
 Only `live` means the pane is covered by this connection and its picture has
-been drawn. A `snapshot-only` picture has rows but the pane is outside the
+been read. A `snapshot-only` picture has rows but the pane is outside the
 attached session. Treat any earlier rows as stale while `acquiring`, including
 after known output loss, or when `disconnected` or `gone`. Errors carry a
-phase and cause. Renderer failure ends the watch. After a failed capture,
+phase and cause. Closing the connection ends observation. After a failed capture,
 the next write can trigger another attempt. A fresh picture restores screen
 contents, but cannot recover a missing stretch of the log.
 

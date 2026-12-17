@@ -930,6 +930,33 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     },
   );
 
+  it("marks a break for every current scope member even before its first line", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const early = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    const rows = makeOkResponse(["%5 @2 $1", "%6 @3 $2"]);
+    replies[0].resolve(rows);
+    await settle();
+    write(router, 5, "first\n");
+    const gaps: (number | undefined)[] = [];
+    const stop = attachLineSink(router, () => {}, {
+      scope: sessionScope(1),
+      onGap: (id) => gaps.push(id),
+    });
+    const window = trace(router, windowScope(2));
+    for (const r of replies.slice(1)) r.resolve(rows);
+    await settle();
+    router.handleNotification({ type: "pause", paneId: 5 });
+    router.handleNotification({ type: "continue", paneId: 5 });
+    router.handleNotification({ type: "output-disabled" });
+    expect(gaps).toEqual([5, 5]);
+    expect(early.events).toEqual(["5:first\n", "gap 5", "gap 5"]);
+    expect(window.events).toEqual(["gap 5", "gap 5"]);
+    early.stop();
+    window.stop();
+    stop();
+  });
   it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();

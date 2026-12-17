@@ -94,6 +94,13 @@ export interface BytesSink {
   end(): void;
 }
 
+export interface PaneFlowSink extends BytesSink {
+  /** Internal pane viewers need outstanding flow control at attachment. */
+  [observePaneFlow]?(read: () => OutputBlock): void;
+}
+export const observePaneFlow = Symbol("observe pane flow");
+export type OutputBlock = "continue" | "write" | undefined;
+
 // ---------------------------------------------------------------------------
 // PaneScope — the membership contract
 // ---------------------------------------------------------------------------
@@ -220,8 +227,8 @@ export class PaneTopologyManager {
   /**
    * Enumerate every pane currently known to the topology.
    *
-   * The sole consumer is `PaneInterestTracker`, which needs the universe of
-   * panes to recompute admitting-attachment counts. Returns the live key
+   * Interest counts and client-wide interruptions both need the known panes.
+   * Returns the live key
    * iterator — callers must consume it synchronously (the tracker does), as a
    * concurrent topology mutation would invalidate it.
    */
@@ -620,10 +627,14 @@ export class SinkRegistry {
       yield* readers({ bucket, by: Math.min(cutoff, by) });
   }
 
-  /** Only the last recipients can have a partial stream to invalidate.
-   * [LAW:single-enforcer] As on a move, forget them when interrupted. */
-  scopedGap(paneId: number, by = this.lastSeq): void {
-    this.trackReaders(paneId, undefined, by);
+  /** Previous readers can still have a prefix. Current members also
+   * need the break even when they joined after the last write. */
+  scopedGap(paneId: number, by = this.lastSeq, meta?: PaneMeta): void {
+    const current = meta && this.scopedBuckets(meta);
+    this.trackReaders(paneId, current, by);
+    this.lastScoped.delete(paneId);
+    if (current)
+      for (const bucket of current) this.notifyGap(bucket, paneId, by);
   }
 
   /**

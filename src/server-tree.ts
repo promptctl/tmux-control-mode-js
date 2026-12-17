@@ -136,6 +136,7 @@ function tree(value: string): ServerSnapshot<ObservedSession> | undefined {
   const sessions: ObservedSession[] = [];
   for (const session of rows) {
     const clientCount = parseUint(session.extra[0]);
+    // [LAW:one-source-of-truth] The outer session in this report owns the reporting client.
     const self = Number(session.id === sessionId);
     if (clientCount === undefined || clientCount < self) return undefined;
     const windows: WindowInfo[] = [];

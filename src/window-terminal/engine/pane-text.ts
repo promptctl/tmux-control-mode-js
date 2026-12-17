@@ -3,18 +3,18 @@ import {
   type PaneLocation,
   type LineHandler,
   type LineSinkOptions,
-} from "../browser.js";
-import { lineDecoder } from "../line-sink.js";
-import { resourceId } from "../protocol/targets.js";
-import { deliver } from "../deliver.js";
+} from "../../browser.js";
+import { lineDecoder } from "../../line-sink.js";
+import { resourceId } from "../../protocol/targets.js";
+import { deliver } from "../../deliver.js";
 import {
   preparePaneWatch,
   type PaneAvailability,
   type PaneConnection,
   type PaneWatch,
   type PaneWatchPhase,
-} from "../window-terminal/engine/prepare-pane-watch.js";
-import { createScreen, readPicture } from "./screen.js";
+} from "./prepare-pane-watch.js";
+import { readPaneText } from "../../pane-screen.js";
 
 type Coverage = "live" | "snapshot-only";
 
@@ -27,11 +27,6 @@ export type PaneTextState =
       readonly phase: PaneWatchPhase;
       readonly cause: unknown;
     };
-
-interface Frame {
-  readonly size?: { cols: number; rows: number };
-  readonly chunks: Uint8Array[];
-}
 
 /** Follow physical rows over a ready, borrowed connection. Dispose to stop. */
 export function watchPaneText(
@@ -49,111 +44,81 @@ function observe(
   selection?: Parameters<typeof preparePaneWatch>[3],
 ): PaneWatch {
   const pane = preparePaneWatch(connection, paneId, 0, selection);
-  const terminal = createScreen();
-  let coverage: Coverage | undefined;
-  let disposed = false;
-  let size: Frame["size"];
-  let capturedAlternate = false;
-  const pending: Frame[] = [];
-  let writing = false;
+  interface Interval {
+    status: Coverage;
+    text?: string;
+  }
+  let interval: Interval | undefined;
+  let reading = false;
+  let pending = false;
   const publish = (state: PaneTextState) => deliver([listener], state);
 
-  // [LAW:no-ambient-temporal-coupling] Resize is synchronous, parsing is
-  // queued. Finish each batch at its original size. Only the last batch
-  // can describe the current pane, including all bytes behind its seed.
-  function draw() {
-    if (writing || disposed) return;
-    const frame = pending.shift();
-    try {
-      if (!frame) {
-        if (!coverage) return;
-        // An alternate capture contains no main buffer. On exit, wait for
-        // tmux instead of showing whatever main held before the capture.
-        if (capturedAlternate && terminal.buffer.active.type === "normal") {
-          watch.refresh();
-          return;
-        }
-        publish({ status: coverage, rows: readPicture(terminal).rows });
-        return;
-      }
-      writing = true;
-      if (frame.size) terminal.resize(frame.size.cols, frame.size.rows);
-      frame.chunks.forEach((chunk, i) => {
-        terminal.write(chunk, () => {
-          if (disposed) return;
-          if (frame.size && i === 0)
-            capturedAlternate = terminal.buffer.active.type === "alternate";
-          if (i === frame.chunks.length - 1) {
-            writing = false;
-            draw();
-          }
+  // [LAW:one-source-of-truth] tmux holds the physical rows even when a
+  // control sequence spans a capture. Bytes invalidate a sample, never
+  // reconstruct it. Keep at most one read and one pending refresh.
+  async function sample() {
+    if (!interval) return;
+    pending = true;
+    if (reading) return;
+    reading = true;
+    while (pending && interval) {
+      pending = false;
+      const current: Interval = interval;
+      try {
+        const text = await readPaneText(connection, paneId, {
+          joinWrapped: false,
         });
-      });
-    } catch (cause) {
-      dispose();
-      publish({ status: "error", phase: "renderer", cause });
+        if (current !== interval || current.text === text) continue;
+        current.text = text;
+        publish({ status: current.status, rows: text.split("\n") });
+      } catch (cause) {
+        if (current !== interval) continue;
+        current.text = undefined;
+        publish({ status: "error", phase: "seed", cause });
+      }
     }
+    reading = false;
   }
 
-  function dispose() {
-    if (disposed) return;
-    disposed = true;
-    pending.length = 0;
-    watch.dispose();
-    terminal.dispose();
-  }
-
-  function attach() {
-    return pane.attach({
-      sink: {
-        resize(cols, rows) {
-          size = { cols, rows };
-        },
-        seed(captured, trailing) {
-          pending.push({
-            size,
-            chunks: [captured, ...trailing].map(
-              (chunk) => new Uint8Array(chunk),
-            ),
-          });
-          draw();
-        },
-        write(bytes) {
-          const chunk = new Uint8Array(bytes);
-          const last = pending.at(-1);
-          if (last) last.chunks.push(chunk);
-          else pending.push({ chunks: [chunk] });
-          draw();
-        },
+  const watch = pane.attach({
+    sink: {
+      // The availability transition requests the first sample after a seed.
+      resize() {
+        /* tmux sizes its own rows */
       },
-      onAvailability(status) {
-        if (status === "live" || status === "snapshot-only") {
-          coverage = status;
-        } else {
-          coverage = undefined;
-          publish({ status });
-        }
+      seed() {
+        /* sample after the stream settles */
       },
-      onError(cause, phase) {
-        if (phase === "seed") coverage = undefined;
-        if (phase === "renderer") dispose();
-        publish({ status: "error", phase, cause });
+      write() {
+        if (interval?.status === "live") void sample();
       },
-    });
-  }
-  let watch: ReturnType<typeof attach>;
-  try {
-    watch = attach();
-  } catch (cause) {
-    terminal.dispose();
-    throw cause;
-  }
-  return { dispose };
+    },
+    onAvailability(status) {
+      if (status === "live" || status === "snapshot-only") {
+        interval = { status };
+        void sample();
+      } else {
+        interval = undefined;
+        publish({ status });
+      }
+    },
+    onError(cause, phase) {
+      if (phase === "seed" || phase === "renderer") interval = undefined;
+      publish({ status: "error", phase, cause });
+    },
+  });
+  return {
+    dispose() {
+      interval = undefined;
+      watch.dispose();
+    },
+  };
 }
 
 type Source =
-  | { readonly connection: PaneConnection }
+  | { readonly connection: PaneConnection; readonly open?: never }
   | {
+      readonly connection?: never;
       readonly open: (target: {
         targetSession: number;
         onSessionEnd: "server-default";
@@ -209,7 +174,9 @@ export async function followPane(
   resourceId("pane", paneId);
   let connection: PaneConnection;
   let release: (() => Promise<void>) | undefined;
-  if ("open" in options) {
+  if (options.open && options.connection)
+    throw new TypeError("Choose either open or connection");
+  if (options.open) {
     const owned = await options.open({
       targetSession: sessionId,
       onSessionEnd: "server-default",
@@ -220,6 +187,7 @@ export async function followPane(
   let view: PaneWatch | undefined;
   let log: ReturnType<typeof transcript>;
   let disposed = false;
+  let closed: Promise<void> | undefined;
   let started = false;
   const report = (state: PaneTextState) => deliver([options.onText], state);
   function dispose() {
@@ -227,7 +195,7 @@ export async function followPane(
     disposed = true;
     view?.dispose();
     log?.stop();
-    void release?.().catch((cause) =>
+    closed = release?.().catch((cause) =>
       report({ status: "error", phase: "cleanup", cause }),
     );
   }
@@ -238,7 +206,11 @@ export async function followPane(
   try {
     return await new Promise<PaneWatch>((resolve, reject) => {
       function receive(state: PaneTextState) {
-        if (disposed) return;
+        if (disposed) {
+          if (!release && state.status === "error" && state.phase === "cleanup")
+            report(state);
+          return;
+        }
         if (
           state.status === "gone" ||
           state.status === "disconnected" ||
@@ -279,6 +251,7 @@ export async function followPane(
     });
   } catch (cause) {
     dispose();
+    await closed;
     throw cause;
   }
 }

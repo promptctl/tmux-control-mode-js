@@ -21,6 +21,9 @@ import type {
 import { refreshClientPaneAction } from "./protocol/encoder.js";
 import {
   SinkRegistry,
+  observePaneFlow,
+  type PaneFlowSink,
+  type OutputBlock,
   PaneTopologyManager,
   PaneInterestTracker,
   TopologyEpochTracker,
@@ -84,6 +87,7 @@ interface Hold {
 //   construction, however the adapter announces it.
 interface LiveConnection {
   readonly phase: "live";
+  readonly flow: OutputFlow;
   readonly run: RunCommand;
   readonly located: Set<number>;
   readonly hold: Hold;
@@ -98,6 +102,33 @@ type Connection =
     };
 
 const NO_CONNECTION: Connection = { phase: "none" };
+
+// [LAW:one-source-of-truth] Continue ends a pause. Only actual output
+// confirms that Off or no-output has ended for a given pane. A client-wide
+// break reverses the default, so silent panes stay blocked independently.
+class OutputFlow {
+  readonly paused = new Set<number>();
+  private disabledByDefault = false;
+  private readonly exceptions = new Set<number>();
+
+  disable(id?: number) {
+    if (id === undefined) {
+      this.disabledByDefault = true;
+      this.exceptions.clear();
+    } else if (this.disabledByDefault) this.exceptions.delete(id);
+    else this.exceptions.add(id);
+  }
+  writing(id: number) {
+    if (this.disabledByDefault) this.exceptions.add(id);
+    else this.exceptions.delete(id);
+  }
+  block(id: number): OutputBlock {
+    if (this.paused.has(id)) return "continue";
+    return this.disabledByDefault !== this.exceptions.has(id)
+      ? "write"
+      : undefined;
+  }
+}
 
 /**
  * Reporting seam for a failed topology bootstrap.
@@ -283,6 +314,7 @@ export class TopologyRouter {
     if (this.connection.phase !== "live") {
       this.connection = {
         phase: "live",
+        flow: new OutputFlow(),
         run: runCommand,
         located: new Set(),
         hold: { events: [], last: new Map(), bytes: 0, refusedBytes: 0 },
@@ -387,9 +419,15 @@ export class TopologyRouter {
    * a topology bootstrap is triggered immediately (race-safe: the epoch tracker
    * ensures only the most-recent bootstrap result is applied).
    */
-  attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
+  attachBytesSink(sink: PaneFlowSink, options?: AttachOptions): () => void {
     return this.delivery.step(() => {
       const scope = options?.scope ?? serverScope;
+      if (scope.kind === "pane")
+        sink[observePaneFlow]?.(() =>
+          this.connection.phase === "live"
+            ? this.connection.flow.block(scope.paneId)
+            : undefined,
+        );
       const posted = this.posting(sink);
       const dispose = this.sinks.attach(posted, scope);
       // [LAW:dataflow-not-control-flow] Bootstrap trigger is driven by the data
@@ -480,6 +518,8 @@ export class TopologyRouter {
 
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
+    if (this.connection.phase === "live")
+      this.connection.flow.writing(payload.paneId);
     // [LAW:no-ambient-temporal-coupling] A listing can resume an idle
     // pane synchronously before its pending bytes have replayed. A reader
     // with pending output stays in replay order until the queue drains.
@@ -536,9 +576,14 @@ export class TopologyRouter {
     const conn = this.connection;
     const hold = conn.phase === "live" ? conn.hold : undefined;
     const last = hold?.last.get(paneId);
-    if (!hold || !last) return this.sinks.scopedGap(paneId);
+    if (!hold || !last)
+      return this.sinks.scopedGap(
+        paneId,
+        this.sinks.attachSeq(),
+        this.topology.get(paneId),
+      );
     if (last.data === null) return;
-    const gap = { paneId, data: null, attachedBy: last.attachedBy };
+    const gap = { paneId, data: null, attachedBy: this.sinks.attachSeq() };
     hold.events.push(gap);
     hold.last.set(paneId, gap);
     for (const reader of this.sinks.scopedReaders(paneId, last.attachedBy)) {
@@ -577,7 +622,7 @@ export class TopologyRouter {
         continue;
       }
       hold.last.delete(paneId);
-      if (data === null) this.sinks.scopedGap(paneId, attachedBy);
+      if (data === null) this.sinks.scopedGap(paneId, attachedBy, meta);
       else
         this.sinks.dispatch({ paneId, data }, meta, {
           kind: "replay",
@@ -628,11 +673,21 @@ export class TopologyRouter {
     msg: TmuxMessage | OutputDisabled,
   ): void => {
     switch (msg.type) {
+      case "continue":
+        if (this.connection.phase === "live")
+          this.connection.flow.paused.delete(msg.paneId);
+        break;
       case "pause":
       case "output-disabled":
+        if (this.connection.phase === "live") {
+          if (msg.type === "pause") this.connection.flow.paused.add(msg.paneId);
+          else this.connection.flow.disable(msg.paneId);
+        }
         if (msg.paneId === undefined) {
           this.sinks.directGap(undefined);
           const panes = new Set(this.sinks.scopedPaneIds());
+          if (this.sinks.hasTopologyDependentSinks())
+            for (const id of this.topology.paneIds()) panes.add(id);
           if (this.connection.phase === "live")
             for (const id of this.connection.hold.last.keys()) panes.add(id);
           for (const id of panes) this.interruptScoped(id);

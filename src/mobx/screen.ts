@@ -2,6 +2,7 @@
 // A pane's screen as text: tmux's picture of it, drawn into a headless
 // terminal that counts cells as tmux does, read only while observed.
 
+import headless from "@xterm/headless";
 import {
   compareStructural,
   computed,
@@ -12,13 +13,8 @@ import {
   type IAtom,
   type IComputedValue,
 } from "mobx";
-import {
-  createScreen,
-  readPicture,
-  type Picture,
-  type HeadlessTerminal,
-} from "../pane-text/screen.js";
 import { asError } from "../errors.js";
+import { countCellsAsTmux } from "../window-terminal/cells/tmux-cells.js";
 import {
   PaneStream,
   type TerminalConnection,
@@ -31,12 +27,25 @@ import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
 import { observedEntry } from "./observed-entry.js";
 import type { Cell } from "./placement.js";
 
+// @xterm/headless is CommonJS: Node gives it to an ES module whole, as its
+// default export.
+const { Terminal } = headless;
+type HeadlessTerminal = InstanceType<typeof Terminal>;
+
 /** What a screen needs from the model that draws it. */
 export interface ScreenHost {
   /** Whether the pane's output reaches the model, so the screen can be drawn. */
   shows(paneId: number): boolean;
   /** The screen's observation changed: reconcile once the current task's edits are done. */
   schedule(): void;
+}
+
+/** The screen's rows, and for each row the cell of each UTF-16 code unit. */
+// [LAW:one-source-of-truth] Read in one pass at one moment: a row's text
+//   and its cells cannot come from two reads of the terminal.
+interface Picture {
+  readonly rows: readonly string[];
+  readonly columns: readonly (readonly number[])[];
 }
 
 /**
@@ -224,7 +233,13 @@ class Drawing {
     changed: () => void,
     report: (failure: Error | undefined) => void,
   ) {
-    const terminal = createScreen();
+    const terminal = new Terminal({ scrollback: 0, allowProposedApi: true });
+    try {
+      countCellsAsTmux(terminal.unicode);
+    } catch (error) {
+      terminal.dispose();
+      throw error;
+    }
     terminal.onWriteParsed(changed);
     terminal.onResize(changed);
     this.terminal = terminal;
@@ -282,4 +297,32 @@ class Drawing {
     this.stream.dispose();
     this.terminal.dispose();
   }
+}
+
+// Each row's text, a cell's characters or a space for an empty one, and the
+// cell of each of its UTF-16 code units, as `indexOf` counts them.
+function readPicture(terminal: HeadlessTerminal): Picture {
+  const buffer = terminal.buffer.active;
+  const cell = buffer.getNullCell();
+  const rows: string[] = [];
+  const columns: number[][] = [];
+  for (let y = 0; y < terminal.rows; y++) {
+    const line = buffer.getLine(buffer.baseY + y);
+    if (line === undefined) {
+      throw new Error(`screen row ${y} is missing from the terminal buffer`);
+    }
+    let row = "";
+    const at: number[] = [];
+    for (let x = 0; x < line.length; x++) {
+      line.getCell(x, cell);
+      // The second cell of a wide character holds nothing of its own.
+      if (cell.getWidth() === 0) continue;
+      const chars = cell.getChars() || " ";
+      row += chars;
+      for (let units = chars.length; units > 0; units--) at.push(x);
+    }
+    rows.push(row);
+    columns.push(at);
+  }
+  return { rows, columns };
 }

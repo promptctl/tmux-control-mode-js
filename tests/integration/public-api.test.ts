@@ -12,6 +12,8 @@ import type {
   WatcherOptions,
 } from "@promptctl/tmux-control-mode-js";
 import {
+  PaneAction,
+  setPaneAction,
   currentLocation,
   uniquePanes,
   paneLocations,
@@ -644,8 +646,9 @@ else process.exitCode=Number(process.env.RESULT)
       const local = watchPaneText(client, hit.paneId, (s) => original.push(s));
       const remote: PaneTextState[] = [];
       const lines: (string | number | undefined)[] = [];
+      let observer: TmuxClient;
       const follow = await followPane(hit, {
-        open,
+        open: async (target) => (observer = await open(target)),
         onText: (s) => remote.push(s),
         onLine: (e) => lines.push(e.line),
         onGap: (id) => lines.push(id),
@@ -653,7 +656,7 @@ else process.exitCode=Number(process.env.RESULT)
       const live = (text: string) =>
         readUntil(
           () => remote.at(-1),
-          (s) => s?.status === "live" && s.rows[0].trimEnd() === text,
+          (s) => s?.status === "live" && s.rows.includes(text),
           text,
         );
       async function reply(word: string) {
@@ -684,6 +687,21 @@ else process.exitCode=Number(process.env.RESULT)
         await reply("blue");
         await live("reply:blue");
         expect(original.at(-1)?.status).toBe("snapshot-only");
+        await setPaneAction(observer!, hit.paneId, PaneAction.Pause);
+        await sendKeys(client, hit.paneId, "lost");
+        await pressKey(client, hit.paneId, "Enter");
+        await readUntil(
+          () => readPaneText(client, hit.paneId),
+          (text) => text.includes("reply:lost"),
+          "lost reply",
+        );
+        expect(remote.at(-1)?.status).toBe("acquiring");
+        await setPaneAction(observer!, hit.paneId, PaneAction.Continue);
+        await live("reply:lost");
+        expect(lines).toEqual([
+          expect.stringContaining("reply:blue"),
+          hit.paneId,
+        ]);
         run("link-window", "-d", "-s", "@2", "-t", "work:5");
         await readUntil(
           () => original.at(-1),
@@ -691,14 +709,17 @@ else process.exitCode=Number(process.env.RESULT)
           "linked here too",
         );
         await reply("green");
+        await live("reply:green");
+        expect(lines.at(-1)).toContain("reply:green");
         run("unlink-window", "-t", "work:5");
         await readUntil(
           () => original.at(-1),
           (s) => s?.status === "snapshot-only",
           "other link removed",
         );
-        await live("reply:blue");
+        await live("reply:green");
         await reply("red");
+        await live("reply:red");
         run("link-window", "-d", "-s", "@2", "-t", "work:5");
         await readUntil(
           () => original.at(-1),
