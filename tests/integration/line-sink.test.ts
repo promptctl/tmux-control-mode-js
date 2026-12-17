@@ -124,10 +124,14 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
 
       await withSecondClient(socketName, name, async (independent) => {
         const uninterrupted: string[] = [];
+        const serverBreaks: (number | undefined)[] = [];
+        const stopServer = attachLineSink(c, () => {}, {
+          onGap: (id) => serverBreaks.push(id),
+        });
         const release = attachLineSink(
           independent,
           (e) => uninterrupted.push(e.line),
-          { scope: paneScope(paneId) },
+          { scope: paneScope(paneId), onGap: () => uninterrupted.push("gap") },
         );
         const lines: { paneId: number; line: string }[] = [];
         const stop = attachLineSink(c, (line) => lines.push(line), {
@@ -137,6 +141,7 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         const stopMatching = attachLineSink(c, (e) => matches.push(e.line), {
           scope: paneScope(paneId),
           completeOnly: true,
+          onGap: (id) => matches.push("gap " + id),
         });
         const bytes: (string | number)[] = [];
         let ends = 0;
@@ -195,11 +200,13 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         await c.execute("send-keys -t %" + paneId + " READY C-j");
         await readUntil(
           () => matches,
-          (ms) => ms.length > 0,
+          (ms) => ms.includes("READY"),
           "complete marker",
         );
         stopMatching();
-        expect(matches).toEqual(["READY"]);
+        stopServer();
+        expect(serverBreaks).toEqual([mode === "flags" ? undefined : paneId]);
+        expect(matches).toEqual(["gap " + paneId, "READY"]);
         expect(lines).toHaveLength(2);
         expect(lines).toContainEqual({ paneId, line: "POST" });
         expect(lines).toContainEqual({
@@ -213,6 +220,7 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
           "independent output",
         );
         release();
+        expect(uninterrupted).not.toContain("gap");
       });
     },
     60000,

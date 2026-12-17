@@ -820,7 +820,9 @@ describe("pane streams across a reconnect", () => {
     const lifecycle: string[] = [];
     client.on("reconnected", () => lifecycle.push("reconnected"));
     const collect: LineHandler = ({ line }) => lines.push(line);
-    const stopFirst = attachLineSink(client, collect);
+    const stopFirst = attachLineSink(client, collect, {
+      onGap: (id) => lifecycle.push("line gap " + String(id)),
+    });
     const stopSecond = attachLineSink(client, ({ line }) => second.push(line));
     client.attachBytesSink(
       createTextStreamSink((s) => text.push(s)),
@@ -860,6 +862,7 @@ describe("pane streams across a reconnect", () => {
     expect(lifecycle).toEqual([
       "write",
       "write",
+      "line gap undefined",
       "gap",
       "reconnected",
       "write",

@@ -141,10 +141,9 @@ function applySgr(attributes: Attributes, parts: readonly string[]): void {
 // at one point in the input stream, even after more bytes arrive.
 export interface RenditionCheckpoint {
   readonly attributes: ReadonlyMap<number, string>;
-  readonly screen: RenditionScreen;
+  readonly alternateScreen: boolean;
   readonly alternateEnabled: boolean;
-  readonly alternateSaved: boolean;
-  readonly alternateAttributes: ReadonlyMap<number, string> | undefined;
+  readonly alternateSave: AlternateSave | undefined;
   readonly saved: CursorSave | undefined;
   readonly wireScreen: WireScreen | undefined;
   readonly parseState: ParseState;
@@ -155,6 +154,14 @@ interface CursorSave {
   readonly attributes: ReadonlyMap<number, string>;
   readonly atHome: boolean;
 }
+
+// The grid reports whether a cursor was saved. Its rendition can still be
+// unknown when the save preceded observation.
+interface AlternateSave {
+  readonly attributes: ReadonlyMap<number, string> | undefined;
+}
+
+const UNOBSERVED_RETURN: AlternateSave = { attributes: undefined };
 
 export interface RenditionContext {
   readonly alternateScreen: boolean;
@@ -170,10 +177,15 @@ export type RenditionScreen =
     };
 
 const NORMAL: RenditionScreen = { kind: "normal" };
-const ALTERNATE_UNKNOWN: RenditionScreen = {
-  kind: "alternate",
-  returnAttributes: undefined,
-};
+
+export function renditionScreen({
+  alternateScreen,
+  alternateSave,
+}: RenditionCheckpoint): RenditionScreen {
+  return alternateScreen
+    ? { kind: "alternate", returnAttributes: alternateSave?.attributes }
+    : NORMAL;
+}
 
 // [LAW:types-are-the-program] The last buffer selection a renderer sees on
 // the wire can differ from tmux's screen. RIS clears both renderer buffers
@@ -230,10 +242,9 @@ export class RenditionTracker {
   private parameters = "";
   private attributes: Attributes = new Map();
   private saved: CursorSave | undefined;
-  private alternateAttributes: ReadonlyMap<number, string> | undefined;
+  private alternateSave: AlternateSave | undefined;
   private alternateEnabled = true;
-  private alternateSaved = false;
-  private currentScreen: RenditionScreen = NORMAL;
+  private alternateScreen = false;
   private currentWireScreen: WireScreen | undefined;
 
   reset(context?: RenditionContext): void {
@@ -241,10 +252,11 @@ export class RenditionTracker {
     this.parameters = "";
     this.attributes.clear();
     this.saved = undefined;
-    this.alternateAttributes = undefined;
+    this.alternateSave = context?.alternateSaved
+      ? UNOBSERVED_RETURN
+      : undefined;
     this.alternateEnabled = context?.alternateEnabled ?? true;
-    this.alternateSaved = context?.alternateSaved ?? false;
-    this.currentScreen = context?.alternateScreen ? ALTERNATE_UNKNOWN : NORMAL;
+    this.alternateScreen = context?.alternateScreen ?? false;
   }
 
   // [LAW:one-source-of-truth] The capture confirms tmux's active buffer,
@@ -253,31 +265,28 @@ export class RenditionTracker {
   // mean an unobserved restore, so we have no reliable pen in that case.
   reconcileCapture(
     context: RenditionContext,
-    observed: RenditionCheckpoint | undefined,
-    wireScreen: WireScreen | undefined,
+    cutoff: RenditionCheckpoint,
+    sameProcess: boolean,
     trailing: readonly Uint8Array[],
   ): RenditionCheckpoint {
-    const sameBuffer =
-      observed &&
-      (observed.screen.kind === "alternate") === context.alternateScreen;
+    const sameBuffer = cutoff.alternateScreen === context.alternateScreen;
     if (
+      sameProcess &&
       sameBuffer &&
-      observed.alternateEnabled === context.alternateEnabled &&
-      observed.alternateSaved === context.alternateSaved
+      cutoff.alternateEnabled === context.alternateEnabled &&
+      (cutoff.alternateSave !== undefined) === context.alternateSaved
     )
-      return observed;
+      return cutoff;
 
     this.reset(context);
-    this.currentWireScreen = wireScreen;
-    if (sameBuffer) {
-      this.attributes = new Map(observed.attributes);
-      this.saved = observed.saved;
-      this.state = observed.parseState;
-      this.parameters = observed.parameters;
-      if (context.alternateSaved && observed.alternateSaved) {
-        this.alternateAttributes = observed.alternateAttributes;
-        this.currentScreen = observed.screen;
-      }
+    this.currentWireScreen = cutoff.wireScreen;
+    if (sameProcess && sameBuffer) {
+      this.attributes = new Map(cutoff.attributes);
+      this.saved = cutoff.saved;
+      this.state = cutoff.parseState;
+      this.parameters = cutoff.parameters;
+      if (context.alternateSaved && cutoff.alternateSave)
+        this.alternateSave = cutoff.alternateSave;
     }
     const checkpoint = this.checkpoint();
     for (const chunk of trailing) this.feed(chunk);
@@ -300,10 +309,9 @@ export class RenditionTracker {
   checkpoint(): RenditionCheckpoint {
     return {
       attributes: new Map(this.attributes),
-      screen: this.currentScreen,
+      alternateScreen: this.alternateScreen,
       alternateEnabled: this.alternateEnabled,
-      alternateSaved: this.alternateSaved,
-      alternateAttributes: this.alternateAttributes,
+      alternateSave: this.alternateSave,
       saved: this.saved,
       wireScreen: this.currentWireScreen,
       parseState: this.state,
@@ -465,28 +473,23 @@ export class RenditionTracker {
   // tmux keeps the alternate return rendition apart from the program's
   // ordinary save. Repeated entry leaves the first return state in place.
   private switchBuffer(enter: boolean, cursor: boolean): void {
-    const from = this.currentScreen;
+    const enteringFromMain = enter && !this.alternateScreen;
     if (this.alternateEnabled) {
-      if (enter && from.kind === "normal") {
-        this.alternateAttributes = new Map(this.attributes);
-        this.alternateSaved ||= cursor;
-        this.currentScreen = {
-          kind: "alternate",
-          returnAttributes: this.alternateSaved
-            ? this.alternateAttributes
-            : undefined,
-        };
-      } else if (!enter) {
-        this.currentScreen = NORMAL;
-        if (cursor && this.alternateSaved)
-          this.attributes = new Map(this.alternateAttributes);
-      }
+      this.alternateScreen = enter;
+      if (enteringFromMain && (cursor || this.alternateSave))
+        this.alternateSave = { attributes: new Map(this.attributes) };
+      else if (!enter && cursor && this.alternateSave)
+        this.attributes = new Map(this.alternateSave.attributes);
     }
     this.currentWireScreen = {
       screen: enter
-        ? cursor && from.kind === "normal" && this.alternateEnabled
-          ? this.currentScreen
-          : ALTERNATE_UNKNOWN
+        ? {
+            kind: "alternate",
+            returnAttributes:
+              cursor && enteringFromMain && this.alternateEnabled
+                ? this.alternateSave?.attributes
+                : undefined,
+          }
         : NORMAL,
       resets: this.currentWireScreen?.resets ?? 0,
     };

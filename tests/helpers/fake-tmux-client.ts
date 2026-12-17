@@ -72,6 +72,7 @@ interface FakeReconnectedMessage {
 
 /** The tmux notifications a window terminal follows, beyond pane bytes and sizes. */
 export type FakeNotification =
+  | TmuxEventMap["topology-error"]
   | LayoutChangeMessage
   | WindowPaneChangedMessage
   | WindowAddMessage

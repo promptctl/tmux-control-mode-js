@@ -6,6 +6,7 @@ import {
   readServer,
   watchServer,
   type ServerState,
+  type ServerSnapshot,
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { deferred } from "../helpers/deferred.js";
@@ -13,13 +14,13 @@ import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 
 const row = (...fields: (string | number)[]) => fields.join("\t") + "\t";
 const pane = (id: number) => row("P", id, 1, 0, 80, 24, "a\\tb|cafÃ©");
-function listing(name: string, moved = false) {
+function listing(name: string, moved = false, clients = 2) {
   const shared = row("W", 5, 0, 1, name, 0) + pane(1);
   return (
     row(2, "S", 1, "one", 0) +
     shared +
     (moved ? "" : row("W", 7, 1, 0, "source", 0) + pane(3)) +
-    row("S", 2, "two", 2, "W", 5, 3, 0, name, 0) +
+    row("S", 2, "two", clients, "W", 5, 3, 0, name, 0) +
     pane(1) +
     row("W", 9, 5, 1, "target", 1) +
     pane(2) +
@@ -46,6 +47,22 @@ it("reads the same linked tree without holding resources or accepting a partial 
   const read = readServer(client);
   client.seeds.shift()!(ok(listing("A")));
   const result = await read;
+  expect(result.sessions).toMatchObject([
+    { attached: false, clientCount: 0, otherClientCount: 0 },
+    { attached: true, clientCount: 2, otherClientCount: 1 },
+  ]);
+  const saved: ServerSnapshot = {
+    ...result,
+    sessions: result.sessions.map(({ id, name, attached, windows }) => ({
+      id,
+      name,
+      attached,
+      windows,
+    })),
+  };
+  expect(currentLocation(saved)).toEqual(currentLocation(result));
+  expect(uniquePanes(saved)).toEqual(uniquePanes(result));
+  expect(paneLocations(saved, 1)).toEqual(paneLocations(result, 1));
   expect(
     currentLocation({
       ...result,
@@ -79,6 +96,18 @@ it("reads the same linked tree without holding resources or accepting a partial 
   client.seeds.shift()!(ok(listing("A")));
   await vi.runAllTimersAsync();
   expect(states.at(-1)).toEqual(result);
+  const report = (count: number) =>
+    client.injectSubscriptionChanged(
+      client.subscriptionNamed(""),
+      -1,
+      listing("A", false, count),
+    );
+  report(1);
+  expect(states.at(-1)).toMatchObject({
+    sessions: [{}, { attached: true, clientCount: 1, otherClientCount: 0 }],
+  });
+  report(0);
+  expect(states.at(-1)?.status).toBe("error");
   const done = watch.dispose();
   await vi.runAllTimersAsync();
   await done;

@@ -8,8 +8,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Terminal } from "@xterm/headless";
 import { layoutString } from "../../helpers/layout.js";
+import {
+  followPane,
+  watchPaneText,
+  type PaneTextState,
+} from "@promptctl/tmux-control-mode-js/pane-text";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+import {
+  observePaneFlow,
+  type PaneFlowSink,
+} from "../../../src/pane-output.js";
 import { draw, drawnSeed, rowsOf } from "../../helpers/drawn-terminal.js";
 import { deferred } from "../../helpers/deferred.js";
 import {
@@ -2412,17 +2421,270 @@ describe("public watchPane", () => {
     },
   );
 
-  function previewClient() {
+  function previewClient(screen = { alternate: false, text: "picture" }) {
     const client = readyClient();
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
         ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
         : cmd.startsWith("display-message")
-          ? seedStateLine()
-          : "picture",
+          ? seedStateLine({ alternate_on: Number(screen.alternate) })
+          : screen.text,
     );
     return client;
   }
+  it("recovers a renderer and a text reader attached during disabled output", async () => {
+    const client = previewClient();
+    const attach = client.attachBytesSink.bind(client);
+    let blocked = true;
+    vi.spyOn(client, "attachBytesSink").mockImplementation(
+      (sink: PaneFlowSink, opts) => {
+        sink[observePaneFlow]?.(() => (blocked ? "write" : undefined));
+        return attach(sink, opts);
+      },
+    );
+    const sink = new RecordingSink();
+    const watch = watchPane(client, PANE_ID, {
+      sink,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const states: string[] = [];
+    const view = watchPaneText(client, PANE_ID, (s) => states.push(s.status));
+    await vi.runAllTimersAsync();
+    expect(states).toEqual(["acquiring"]);
+    expect(sink.seeds).toHaveLength(0);
+    blocked = false;
+    client.injectOutput(PANE_ID, Buffer.from("new"));
+    await vi.runAllTimersAsync();
+    expect(sink.seeds).toHaveLength(1);
+    expect(states).toEqual(["acquiring", "live"]);
+    view.dispose();
+    watch.dispose();
+  });
+  it("retires the tree when the first acquiring listener closes the client", async () => {
+    const client = previewClient();
+    const view = watchPaneText(client, PANE_ID, (s) => {
+      if (s.status === "acquiring")
+        client.setConnectionState({ status: "closed", reason: "disposed" });
+    });
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+    view.dispose();
+  });
+  it("ends the selected pane before replacement output can reuse its IDs", async () => {
+    const client = previewClient();
+    const states: string[] = [];
+    const lines: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: (s) => states.push(s.status),
+        onLine: (e) => lines.push(e.line),
+        onGap: () => lines.push("gap"),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    expect(states.at(-1)).toBe("live");
+    client.injectOutput(PANE_ID, Buffer.from("before\npartial"));
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    client.setConnectionState({ status: "ready" });
+    client.injectOutput(PANE_ID, Buffer.from("after\n"));
+    await vi.runAllTimersAsync();
+    expect(lines).toEqual(["before", "gap"]);
+    expect(states.at(-1)).toBe("disconnected");
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+    watch.dispose();
+  });
+  it("withholds obsolete main rows after a gap in an alternate program", async () => {
+    const screen = { alternate: false, text: "old main" };
+    const client = previewClient(screen);
+    const rows: string[] = [];
+    const watch = watchPaneText(client, PANE_ID, (s) => {
+      if (s.status === "live") rows.push(s.rows[0].trimEnd());
+    });
+    await vi.runAllTimersAsync();
+    client.injectGap(PANE_ID);
+    screen.alternate = true;
+    screen.text = "alternate";
+    client.injectOutput(PANE_ID, Buffer.from("resume"));
+    await vi.runAllTimersAsync();
+    screen.alternate = false;
+    screen.text = "fresh main";
+    client.injectOutput(PANE_ID, Buffer.from("\x1b[?1049l"));
+    await vi.runAllTimersAsync();
+    watch.dispose();
+    expect(rows).toEqual(["old main", "alternate", "fresh main"]);
+  });
+  it("withdraws selected coverage on a destination layout before the source layout", async () => {
+    const client = previewClient();
+    const log: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: () => {},
+        onLine: ({ line }) => log.push(line),
+        onGap: () => log.push("gap"),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("prefix"));
+    client.injectLayoutChange(
+      9,
+      layoutString("80x24,0,0,7"),
+      layoutString("80x24,0,0,7"),
+      "",
+    );
+    client.injectOutput(PANE_ID, Buffer.from("suffix\n"));
+    expect(log).toEqual(["gap"]);
+    watch.dispose();
+    await vi.runAllTimersAsync();
+  });
+  it("releases a borrowed client when the byte attachment is refused", async () => {
+    const client = previewClient();
+    const error = new Error("attachment refused");
+    vi.spyOn(client, "attachBytesSink").mockImplementation(() => {
+      throw error;
+    });
+    await expect(
+      followPane(
+        { sessionId: 0, windowId: 0, paneId: PANE_ID },
+        { connection: client, onText: () => {} },
+      ),
+    ).rejects.toBe(error);
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+  });
+  it("reports failure to resume the selected pane on an owned connection", async () => {
+    const client = previewClient();
+    const states: PaneTextState[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        open: async () => client,
+        onText: (s) => states.push(s),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectGap(PANE_ID);
+    const error = Object.assign(new Error("continue refused"), {
+      paneId: PANE_ID,
+    });
+    client.injectNotification({ type: "topology-error", error });
+    expect(states.at(-1)).toEqual({
+      status: "error",
+      phase: "subscribe",
+      cause: error,
+    });
+    view.dispose();
+    await vi.runAllTimersAsync();
+  });
+  it("reports failed release on a borrowed client", async () => {
+    const client = previewClient();
+    const states: PaneTextState[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      { connection: client, onText: (s) => states.push(s) },
+    );
+    await vi.runAllTimersAsync();
+    const watch = await pending;
+    const refused = new Error("unsubscribe failed");
+    vi.spyOn(client, "unsubscribe").mockRejectedValueOnce(refused);
+    watch.dispose();
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)).toEqual({
+      status: "error",
+      phase: "cleanup",
+      cause: refused,
+    });
+  });
+  it("coalesces reads, retries on output and retires stale replies across a gap", async () => {
+    const screen = { alternate: false, text: "picture" };
+    const client = previewClient(screen);
+    const states: PaneTextState[] = [];
+    const watch = watchPaneText(client, PANE_ID, (s) => states.push(s));
+    expect(states).toEqual([{ status: "acquiring" }]);
+    await vi.runAllTimersAsync();
+    const current = () => {
+      const s = states.at(-1);
+      return s?.status === "live" ? s.rows[0].trimEnd() : s?.status;
+    };
+    expect(current()).toBe("picture");
+    expect(
+      client.commands().filter((c) => c.startsWith("capture-pane")),
+    ).toHaveLength(1);
+    client.injectOutput(PANE_ID, Buffer.from("uncertain"));
+    await vi.runAllTimersAsync();
+    const reads = () =>
+      client.commands().filter((c) => c.startsWith("capture-pane -p -t"))
+        .length;
+    const before = reads();
+    screen.text = "new";
+    for (const s of ["1", "2", "3"])
+      client.injectOutput(PANE_ID, Buffer.from(s));
+    expect(reads()).toBe(before + 1);
+    await vi.runAllTimersAsync();
+    expect(reads()).toBe(before + 2);
+    expect(current()).toBe("new");
+    client.setExecuteFailure((cmd) =>
+      cmd.startsWith("capture-pane -p -t") ? new Error("text refused") : null,
+    );
+    client.injectOutput(PANE_ID, Buffer.from("4"));
+    await vi.runAllTimersAsync();
+    expect(current()).toBe("error");
+    client.setExecuteFailure(() => null);
+    client.injectOutput(PANE_ID, Buffer.from("5"));
+    await vi.runAllTimersAsync();
+    expect(current()).toBe("new");
+    screen.text = "stale";
+    client.injectOutput(PANE_ID, Buffer.from(" stale"));
+    client.injectGap(PANE_ID);
+    expect(current()).toBe("acquiring");
+    const afterGap = states.length;
+    client.setExecuteFailure((cmd) =>
+      cmd.includes("capture-pane") ? new Error("failed") : null,
+    );
+    client.injectOutput(PANE_ID, Buffer.from("lost"));
+    await vi.runAllTimersAsync();
+    expect(states.slice(afterGap)).toMatchObject([
+      { status: "error", phase: "seed" },
+    ]);
+    client.setExecuteFailure(() => null);
+    screen.text = "picture";
+    client.injectOutput(PANE_ID, Buffer.from("retry"));
+    await vi.runAllTimersAsync();
+    expect(current()).toBe("picture");
+    client.injectOutput(PANE_ID, Buffer.from("late"));
+    client.setConnectionState({ status: "reconnecting", attempt: 1 });
+    expect(current()).toBe("disconnected");
+    const count = states.length;
+    watch.dispose();
+    await vi.runAllTimersAsync();
+    expect(states).toHaveLength(count);
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+  });
+
   it("replaces the picture when a link disappears and returns between snapshots", async () => {
     const client = previewClient();
     const sink = new RecordingSink();

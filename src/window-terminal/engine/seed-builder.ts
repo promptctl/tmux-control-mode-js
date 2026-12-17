@@ -278,9 +278,7 @@ function preamble(
   s: SeedState,
   { observed, renderedScreen }: SeedRendition,
 ): string {
-  const screen = observed?.screen;
-  const mainSave =
-    screen?.kind === "alternate" ? screen.returnAttributes : undefined;
+  const mainSave = observed?.alternateSave?.attributes;
   const renderedAlternate = renderedScreen?.kind === "alternate";
   const reuseAlternate =
     renderedAlternate && mainSave === renderedScreen.returnAttributes;

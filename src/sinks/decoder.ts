@@ -6,7 +6,9 @@ import type { BytesSink } from "../pane-output.js";
 const reset = Symbol("reset before flush");
 type Decoder = BytesSink & { [reset]?: BytesSink["gap"] };
 
-export function decoderSink(sink: Required<BytesSink>): Decoder {
+export function decoderSink(
+  sink: Required<BytesSink>,
+): Required<BytesSink> & Decoder {
   return { ...sink, [reset]: sink.gap };
 }
 

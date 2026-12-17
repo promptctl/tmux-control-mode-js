@@ -1,0 +1,322 @@
+import {
+  paneScope,
+  type PaneLocation,
+  type TmuxEventMap,
+  type LineHandler,
+  type LineSinkOptions,
+} from "../../browser.js";
+import {
+  observePaneFlow,
+  type PaneFlowSink,
+  type OutputBlock,
+} from "../../pane-output.js";
+import { lineDecoder } from "../../line-sink.js";
+import { resourceId } from "../../protocol/targets.js";
+import { deliver } from "../../deliver.js";
+import {
+  preparePaneWatch,
+  type PaneAvailability,
+  type PaneConnection,
+  type PaneWatch,
+  type PaneWatchPhase,
+} from "./prepare-pane-watch.js";
+import { readPaneText } from "../../pane-screen.js";
+import { watchReports } from "../../watch-format.js";
+import { PANE_REPORT_FORMAT } from "./pane-stream.js";
+
+type Coverage = "live" | "snapshot-only";
+
+// [LAW:types-are-the-program] A previous picture is never today's rows.
+export type PaneTextState =
+  | { readonly status: Coverage; readonly rows: readonly string[] }
+  | { readonly status: Exclude<PaneAvailability, Coverage> }
+  | {
+      readonly status: "error";
+      readonly phase: PaneWatchPhase;
+      readonly cause: unknown;
+    };
+
+/** Follow physical rows over a ready, borrowed connection. Dispose to stop. */
+export function watchPaneText(
+  connection: PaneConnection,
+  paneId: number,
+  listener: (state: PaneTextState) => void,
+): PaneWatch {
+  return observe(connection, paneId, listener);
+}
+
+function observe(
+  connection: PaneConnection,
+  paneId: number,
+  listener: (state: PaneTextState) => void,
+  selection?: Parameters<typeof preparePaneWatch>[3],
+): PaneWatch {
+  const pane = preparePaneWatch(connection, paneId, 0, selection);
+  interface Interval {
+    status: Coverage;
+    text?: string;
+  }
+  let interval: Interval | undefined;
+  let reading = false;
+  let pending = false;
+  const publish = (state: PaneTextState) => deliver([listener], state);
+
+  // [LAW:one-source-of-truth] tmux holds the physical rows even when a
+  // control sequence spans a capture. Bytes invalidate a sample, never
+  // reconstruct it. Keep at most one read and one pending refresh.
+  async function sample() {
+    if (!interval) return;
+    pending = true;
+    if (reading) return;
+    reading = true;
+    while (pending && interval) {
+      pending = false;
+      const current: Interval = interval;
+      try {
+        const text = await readPaneText(connection, paneId, {
+          joinWrapped: false,
+        });
+        if (current !== interval || current.text === text) continue;
+        current.text = text;
+        publish({ status: current.status, rows: text.split("\n") });
+      } catch (cause) {
+        if (current !== interval) continue;
+        current.text = undefined;
+        publish({ status: "error", phase: "seed", cause });
+      }
+    }
+    reading = false;
+  }
+
+  // [LAW:decomposition] Only live coverage requires a stream. A remote
+  // snapshot is readable even while output on this client is disabled.
+  let coverage: Coverage | undefined;
+  let block: () => OutputBlock = () => undefined;
+  let waiting = false;
+  function refresh() {
+    if (!coverage || (coverage === "live" && (waiting || block()))) return;
+    interval ??= { status: coverage };
+    void sample();
+  }
+  function resume(event: { paneId?: number }) {
+    if (event.paneId !== undefined && event.paneId !== paneId) return;
+    waiting = false;
+    if (coverage === "live") refresh();
+  }
+  const sink: PaneFlowSink = {
+    [observePaneFlow](read) {
+      block = read;
+    },
+    write: resume,
+    gap() {
+      waiting = true;
+      if (interval?.status !== "live") return;
+      interval = undefined;
+      publish({ status: "acquiring" });
+    },
+    end() {
+      /* The membership watch owns teardown. */
+    },
+  };
+  function refused({ error }: TmuxEventMap["topology-error"]) {
+    if (error.paneId === paneId)
+      publish({ status: "error", phase: "subscribe", cause: error });
+  }
+  // Attaching can trigger a synchronous continue. Register its listener
+  // first and start the subscriptions only once the sink has a disposer.
+  connection.on("topology-error", refused);
+  let detach: () => void;
+  try {
+    detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
+  } catch (error) {
+    connection.off("topology-error", refused);
+    throw error;
+  }
+  // [LAW:one-source-of-truth] A silent respawn clears the grid and
+  // border status changes the rows inside the same layout cell. tmux
+  // reports both even when the byte stream is quiet.
+  const reports = watchReports(
+    connection,
+    "%" + paneId,
+    PANE_REPORT_FORMAT,
+    (state) => {
+      if (state.status === "value" && state.report.paneId === paneId) refresh();
+      if (state.status === "error")
+        publish({ status: "error", phase: "subscribe", cause: state.cause });
+    },
+  );
+  connection.on("continue", resume);
+  connection.on("output-enabled", resume);
+  return pane.track({
+    activate(status) {
+      coverage = status;
+      refresh();
+    },
+    suspendView() {
+      coverage = undefined;
+      interval = undefined;
+      waiting = false;
+    },
+    resized: refresh,
+    onAvailability(status) {
+      publish({ status });
+    },
+    report(cause, phase) {
+      publish({ status: "error", phase, cause });
+    },
+    stop() {
+      interval = undefined;
+      coverage = undefined;
+      connection.off("continue", resume);
+      connection.off("output-enabled", resume);
+      connection.off("topology-error", refused);
+      void reports
+        .dispose()
+        .catch((cause) =>
+          publish({ status: "error", phase: "cleanup", cause }),
+        );
+      detach();
+    },
+  });
+}
+
+type Source =
+  | { readonly connection: PaneConnection; readonly open?: never }
+  | {
+      readonly connection?: never;
+      readonly open: (target: {
+        targetSession: number;
+        onSessionEnd: "server-default";
+      }) => Promise<PaneConnection & { close(): void | Promise<void> }>;
+    };
+
+export type FollowPaneOptions = Source & {
+  readonly onText: (state: PaneTextState) => void;
+} & (
+    | {
+        readonly onLine?: never;
+        readonly onGap?: never;
+        readonly completeOnly?: never;
+      }
+    | ({ readonly onLine: LineHandler } & Pick<
+        LineSinkOptions,
+        "onGap" | "completeOnly"
+      >)
+  );
+
+function transcript(
+  connection: PaneConnection,
+  paneId: number,
+  options: FollowPaneOptions,
+) {
+  if (!options.onLine) return;
+  // This reader's history is tied to one verified interval.
+  // An unrelated pane reader on this client keeps its prefix.
+  const decoder = lineDecoder(options.onLine, options);
+  const stop = connection.attachBytesSink(decoder, {
+    scope: paneScope(paneId),
+  });
+  return {
+    stop,
+    interrupt() {
+      deliver([decoder.gap], paneId);
+      stop();
+    },
+  };
+}
+
+/**
+ * Follow one location until it goes away or this connection ends.
+ * Supply a borrowed connection or open a dedicated one owned by the follow.
+ */
+export async function followPane(
+  location: PaneLocation,
+  options: FollowPaneOptions,
+): Promise<PaneWatch> {
+  const { sessionId, windowId, paneId } = location;
+  resourceId("session", sessionId);
+  resourceId("window", windowId);
+  resourceId("pane", paneId);
+  let connection: PaneConnection;
+  let release: (() => Promise<void>) | undefined;
+  if (options.open && options.connection)
+    throw new TypeError("Choose either open or connection");
+  if (options.open) {
+    const owned = await options.open({
+      targetSession: sessionId,
+      onSessionEnd: "server-default",
+    });
+    connection = owned;
+    release = async () => owned.close();
+  } else connection = options.connection;
+  let view: PaneWatch | undefined;
+  let log: ReturnType<typeof transcript>;
+  let disposed = false;
+  let closed: Promise<void> | undefined;
+  let started = false;
+  const report = (state: PaneTextState) => deliver([options.onText], state);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    view?.dispose();
+    log?.stop();
+    closed = release?.().catch((cause) =>
+      report({ status: "error", phase: "cleanup", cause }),
+    );
+  }
+
+  // [LAW:no-ambient-temporal-coupling] A link can disappear between a
+  // lookup and an attach. The watch's own tree verifies the first location
+  // and every subsequent one, before admitting either kind of output.
+  try {
+    return await new Promise<PaneWatch>((resolve, reject) => {
+      function receive(state: PaneTextState) {
+        if (disposed) {
+          if (!release && state.status === "error" && state.phase === "cleanup")
+            report(state);
+          return;
+        }
+        if (
+          state.status === "gone" ||
+          state.status === "disconnected" ||
+          (state.status === "error" && (!started || state.phase === "renderer"))
+        ) {
+          dispose();
+          if (!started) {
+            reject(
+              state.status === "error"
+                ? state.cause
+                : new Error("Selected pane location is " + state.status),
+            );
+            return;
+          }
+        }
+        report(state);
+      }
+      view = observe(connection, paneId, receive, {
+        location: { sessionId, windowId, paneId },
+        covered(active) {
+          if (disposed) return;
+          if (!active) {
+            const previous = log;
+            log = undefined;
+            previous?.interrupt();
+            return;
+          }
+          try {
+            log = transcript(connection, paneId, options);
+            started = true;
+            resolve({ dispose });
+          } catch (cause) {
+            receive({ status: "error", phase: "renderer", cause });
+          }
+        },
+      });
+      if (disposed) view.dispose();
+    });
+  } catch (cause) {
+    dispose();
+    await closed;
+    throw cause;
+  }
+}

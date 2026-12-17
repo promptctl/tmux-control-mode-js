@@ -180,6 +180,7 @@ export type {
 export {
   connect,
   connectWatcher,
+  type WatcherOptions,
   type ConnectOptions,
   watchServerArgs,
   watchServerOptions,
@@ -213,4 +214,5 @@ export {
   type PaneInfo,
   type WindowInfo,
   type SessionInfo,
+  type ObservedSession,
 } from "./server-tree.js";

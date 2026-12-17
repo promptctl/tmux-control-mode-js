@@ -1,9 +1,21 @@
+import {
+  followPane,
+  watchPaneText,
+  type PaneTextState,
+} from "@promptctl/tmux-control-mode-js/pane-text";
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import { mkdtempSync, writeFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import type {
+  TmuxClient,
+  WatcherOptions,
+} from "@promptctl/tmux-control-mode-js";
 import {
+  PaneAction,
+  setPaneAction,
+  setFlags,
+  clearFlags,
   currentLocation,
   uniquePanes,
   paneLocations,
@@ -11,6 +23,9 @@ import {
   waitForPaneExit,
   readPaneText,
   readServer,
+  watchServer,
+  type ObservedSession,
+  type ServerState,
   connect,
   connectWatcher,
   selectSession,
@@ -557,6 +572,245 @@ else process.exitCode=Number(process.env.RESULT)
       await expect(
         connect({ socketPath: uniqueSocket("missing") }),
       ).rejects.toThrow(/server|connect/);
+    });
+
+    it("excludes only the observing client as attachments change", async () => {
+      run("new-session", "-ds", "other", "sleep 60");
+      let current: ServerState<ObservedSession> | undefined;
+      const tree = watchServer(client, (s) => {
+        current = s;
+      });
+      async function check(self: number, names: string[]) {
+        await readUntil(
+          attachments,
+          (actual) => actual.join() === names.join(),
+          "list-clients " + names.join(),
+        );
+        const expected = ["work", "other"].map((name, id) => {
+          const count = names.filter((n) => n === name).length;
+          return {
+            name,
+            attached: count > 0,
+            clientCount: count,
+            otherClientCount: count - Number(id === self),
+          };
+        });
+        const snapshot = await readServer(client);
+        expect(snapshot.sessionId).toBe(self);
+        expect(snapshot.sessions).toMatchObject(expected);
+        const report = await readUntil(
+          () => current,
+          (s) =>
+            s?.status === "current" &&
+            s.sessionId === self &&
+            s.sessions.every(
+              (row) => row.clientCount === expected[row.id].clientCount,
+            ),
+          "watch attachments",
+        );
+        expect(report).toMatchObject({ sessions: expected });
+      }
+      try {
+        await check(0, ["work"]);
+        const peer = await connectWatcher({ socketPath, targetSession: 0 });
+        try {
+          await check(0, ["work", "work"]);
+          await selectSession(peer, 1);
+          await check(0, ["other", "work"]);
+          await selectSession(client, 1);
+          await check(1, ["other", "other"]);
+        } finally {
+          peer.close();
+        }
+        await check(1, ["other"]);
+      } finally {
+        await tree.dispose();
+      }
+    }, 20000);
+
+    const attachments = () =>
+      run("list-clients", "-F", "#{session_name}").split("\n").sort();
+    const open = (options: WatcherOptions) =>
+      connectWatcher({ socketPath, ...options });
+
+    it("follows only the chosen remote link and releases the extra attachment", async () => {
+      run("new-session", "-ds", "other", "sleep 60");
+      run(
+        "new-window",
+        "-d",
+        "-t",
+        "other:",
+        'stty -echo; printf "Proceed?"; while read word; do printf "\\r\\033[2Kreply:%s\\n" "$word"; done',
+      );
+      const saved = currentLocation(await readServer(client));
+      const [hit] = paneLocations(await readServer(client), 2);
+      const original: PaneTextState[] = [];
+      await setFlags(client, ["no-output"]);
+      const local = watchPaneText(client, hit.paneId, (s) => original.push(s));
+      const remote: PaneTextState[] = [];
+      const lines: (string | number | undefined)[] = [];
+      let observer: TmuxClient;
+      const follow = await followPane(hit, {
+        open: async (target) => (observer = await open(target)),
+        onText: (s) => remote.push(s),
+        onLine: (e) => lines.push(e.line),
+        onGap: (id) => lines.push(id),
+      });
+      const live = (text: string) =>
+        readUntil(
+          () => remote.at(-1),
+          (s) => s?.status === "live" && s.rows.includes(text),
+          text,
+        );
+      async function reply(word: string) {
+        await sendKeys(client, hit.paneId, word);
+        await pressKey(client, hit.paneId, "Enter");
+        await readUntil(
+          () => lines,
+          (log) =>
+            log.some(
+              (line) =>
+                typeof line === "string" && line.includes("reply:" + word),
+            ),
+          word,
+        );
+      }
+      try {
+        await readUntil(
+          () => original.at(-1),
+          (s) => s?.status === "snapshot-only",
+          "remote snapshot",
+        );
+        await clearFlags(client, ["no-output"]);
+        await live("Proceed?");
+        expect(attachments()).toEqual(["other", "work"]);
+        expect((await readServer(client)).sessions).toMatchObject([
+          { otherClientCount: 0 },
+          { otherClientCount: 1 },
+        ]);
+        await reply("blue");
+        await live("reply:blue");
+        expect(original.at(-1)?.status).toBe("snapshot-only");
+        await setPaneAction(observer!, hit.paneId, PaneAction.Pause);
+        await sendKeys(client, hit.paneId, "lost");
+        await pressKey(client, hit.paneId, "Enter");
+        await readUntil(
+          () => readPaneText(client, hit.paneId),
+          (text) => text.includes("reply:lost"),
+          "lost reply",
+        );
+        expect(remote.at(-1)?.status).toBe("acquiring");
+        await setPaneAction(observer!, hit.paneId, PaneAction.Continue);
+        await live("reply:lost");
+        expect(lines).toEqual([
+          expect.stringContaining("reply:blue"),
+          hit.paneId,
+        ]);
+        run("link-window", "-d", "-s", "@2", "-t", "work:5");
+        await readUntil(
+          () => original.at(-1),
+          (s) => s?.status === "live",
+          "linked here too",
+        );
+        await reply("green");
+        await live("reply:green");
+        expect(lines.at(-1)).toContain("reply:green");
+        run("unlink-window", "-t", "work:5");
+        await readUntil(
+          () => original.at(-1),
+          (s) => s?.status === "snapshot-only",
+          "other link removed",
+        );
+        await live("reply:green");
+        await reply("red");
+        await live("reply:red");
+        run("link-window", "-d", "-s", "@2", "-t", "work:5");
+        await readUntil(
+          () => original.at(-1),
+          (s) => s?.status === "live",
+          "linked again",
+        );
+        run("unlink-window", "-t", "other:1");
+        await readUntil(
+          () => remote.at(-1)?.status,
+          (s) => s === "gone",
+          "chosen link lost",
+        );
+        expect(
+          lines
+            .filter((line) => typeof line === "string")
+            .map((line) => line.slice(line.indexOf("reply:"))),
+        ).toEqual(["reply:blue", "reply:green", "reply:red"]);
+        expect(lines.at(-1)).toBe(hit.paneId);
+        expect(currentLocation(await readServer(client))).toEqual(saved);
+        expect(
+          run("display-message", "-p", "-t", "other:", "#{window_id}"),
+        ).toBe("@1");
+        await readUntil(
+          attachments,
+          (names) => names.length === 1,
+          "owned watcher released",
+        );
+        await expect(
+          followPane(hit, { open, onText: () => {} }),
+        ).rejects.toThrow(/gone/);
+        await readUntil(
+          attachments,
+          (names) => names.length === 1,
+          "failed setup released",
+        );
+        await expect(
+          followPane(hit, { connection: client, onText: () => {} }),
+        ).rejects.toThrow(/gone/);
+      } finally {
+        follow.dispose();
+        local.dispose();
+      }
+      expect(await current()).toBe("$0 @0 %0");
+    }, 15000);
+
+    it("leaves a borrowed client usable and ends a dedicated watch with its session", async () => {
+      const home = currentLocation(await readServer(client))!;
+      const borrowed = await followPane(home, {
+        connection: client,
+        onText: () => {},
+      });
+      borrowed.dispose();
+      run("new-session", "-ds", "other", "sleep 60");
+      const [hit] = paneLocations(await readServer(client), 1);
+      const states: PaneTextState[] = [];
+      const session = await followPane(hit, {
+        open,
+        onText: (s) => states.push(s),
+      });
+      expect(attachments()).toEqual(["other", "work"]);
+      session.dispose();
+      session.dispose();
+      await readUntil(
+        attachments,
+        (names) => names.length === 1,
+        "disposed watcher released",
+      );
+      const again = await followPane(hit, {
+        open,
+        onText: (s) => states.push(s),
+      });
+      try {
+        run("kill-session", "-t", "=other");
+        await readUntil(
+          () => states.at(-1)?.status,
+          (s) => s === "disconnected" || s === "gone",
+          "observation ended",
+        );
+        await readUntil(
+          attachments,
+          (names) => names.length === 1,
+          "no migrated watcher",
+        );
+        expect(await current()).toBe("$0 @0 %0");
+      } finally {
+        again.dispose();
+      }
     });
 
     it("follows a link after rename and renumber, without partially switching on a stale hit", async () => {

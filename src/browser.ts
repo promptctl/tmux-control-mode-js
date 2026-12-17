@@ -200,4 +200,5 @@ export {
   type PaneInfo,
   type WindowInfo,
   type SessionInfo,
+  type ObservedSession,
 } from "./server-tree.js";

@@ -38,19 +38,29 @@ export interface SessionInfo {
   readonly windows: WindowInfo[];
 }
 
-export type ServerState =
+/** Counts in the same report as this connection's current session ID. */
+export interface ObservedSession extends SessionInfo {
+  readonly clientCount: number;
+  /** Excludes exactly the reporting tmux client, including on shared bridges. */
+  readonly otherClientCount: number;
+}
+
+export type ServerState<S extends SessionInfo = SessionInfo> =
   | Extract<FormatState, { status: "waiting" | "error" }>
   | { readonly status: "loading" }
   | {
       readonly status: "current";
       readonly sessionId: number;
-      readonly sessions: SessionInfo[];
+      readonly sessions: S[];
     };
 
-export type ServerSnapshot = Extract<ServerState, { status: "current" }>;
+export type ServerSnapshot<S extends SessionInfo = SessionInfo> = Extract<
+  ServerState<S>,
+  { status: "current" }
+>;
 
 // [LAW:one-source-of-truth] Both delivery paths require one complete record.
-function snapshot(output: readonly string[]): ServerSnapshot {
+function snapshot(output: readonly string[]): ServerSnapshot<ObservedSession> {
   const result = output.length === 1 ? tree(output[0]) : undefined;
   if (!result) throw new TmuxReplyFormatError(command, output);
   return result;
@@ -58,7 +68,7 @@ function snapshot(output: readonly string[]): ServerSnapshot {
 
 export async function readServer(
   client: Pick<TmuxConnection, "execute">,
-): Promise<ServerSnapshot> {
+): Promise<ServerSnapshot<ObservedSession>> {
   return snapshot(successfulReply(await client.execute(command)).output);
 }
 
@@ -116,17 +126,19 @@ const format =
   recordFormat(["end"]);
 const command = displayMessageFormat(format);
 
-function tree(value: string): ServerSnapshot | undefined {
+function tree(value: string): ServerSnapshot<ObservedSession> | undefined {
   const fields = recordFields(value);
   if (fields?.pop() !== "end") return undefined;
   const sessionId = parseUint(fields[0]);
   const rows = listingRows(fields.slice(1), details);
   if (sessionId === undefined || !rows?.some((s) => s.id === sessionId))
     return undefined;
-  const sessions: SessionInfo[] = [];
+  const sessions: ObservedSession[] = [];
   for (const session of rows) {
-    const attached = parseUint(session.extra[0]);
-    if (attached === undefined) return undefined;
+    const clientCount = parseUint(session.extra[0]);
+    // [LAW:one-source-of-truth] The outer session in this report owns the reporting client.
+    const self = Number(session.id === sessionId);
+    if (clientCount === undefined || clientCount < self) return undefined;
     const windows: WindowInfo[] = [];
     for (const link of session.windows) {
       const name = readFreeText(link.extra[0]);
@@ -161,7 +173,9 @@ function tree(value: string): ServerSnapshot | undefined {
     sessions.push({
       id: session.id,
       name: session.name,
-      attached: attached > 0,
+      attached: clientCount > 0,
+      clientCount,
+      otherClientCount: clientCount - self,
       windows: windows.sort((a, b) => a.index - b.index),
     });
   }
@@ -180,15 +194,16 @@ const changes = [
 /** Follow a complete server tree over the caller's connection, without owning it. */
 export function watchServer(
   client: TmuxConnection & SubscriptionSurface,
-  observe: (state: ServerState) => void,
+  observe: (state: ServerState<ObservedSession>) => void,
 ): Watch {
   let revision = 0;
-  const listener = (state: ServerState) => deliver([observe], state);
+  const listener = (state: ServerState<ObservedSession>) =>
+    deliver([observe], state);
 
   // [LAW:no-ambient-temporal-coupling] Every report, disconnect or
   // invalidation retires the preceding seed, including a late failure.
   async function seed(start: number) {
-    let result: ServerSnapshot;
+    let result: ServerSnapshot<ObservedSession>;
     try {
       result = await readServer(client);
     } catch (error) {

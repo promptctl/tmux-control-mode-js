@@ -413,6 +413,7 @@ function describeFailure(fact: ConnectionFact): string | null {
       return null;
     // Intentional flow control, accounted for by the pane readers.
     case "output-disabled":
+    case "output-enabled":
       return null;
     case "protocol-error":
       return fact.kind === "terminator"

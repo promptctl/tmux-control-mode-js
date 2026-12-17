@@ -94,6 +94,16 @@ export interface BytesSink {
   end(): void;
 }
 
+export interface PaneFlowSink extends BytesSink {
+  /** Internal pane viewers need outstanding flow control at attachment. */
+  [observePaneFlow]?(read: () => OutputBlock): void;
+}
+// A public viewer and its connection can load different package copies.
+export const observePaneFlow = Symbol.for(
+  "@promptctl/tmux-control-mode-js/observePaneFlow",
+);
+export type OutputBlock = "continue" | "write" | undefined;
+
 // ---------------------------------------------------------------------------
 // PaneScope — the membership contract
 // ---------------------------------------------------------------------------
@@ -118,7 +128,7 @@ export type PaneScope =
 
 // [LAW:one-source-of-truth] Consumers reach for these factories, never for
 //   object literals, so the union's shape is the one canonical definition.
-/** Subscribe to all panes on the tmux server, including future sessions. Default scope. */
+/** Admit all pane output reaching this client. This never attaches to another session. */
 export const serverScope: PaneScope = Object.freeze({
   kind: "server",
 } as const);
@@ -150,7 +160,7 @@ export function paneScope(
 
 /** Options for `attachBytesSink`. */
 export interface AttachOptions {
-  /** Which panes to receive. Defaults to `serverScope` (every pane on the server). */
+  /** Which panes to receive. Defaults to all output reaching this client. */
   readonly scope?: PaneScope;
 }
 
@@ -220,8 +230,8 @@ export class PaneTopologyManager {
   /**
    * Enumerate every pane currently known to the topology.
    *
-   * The sole consumer is `PaneInterestTracker`, which needs the universe of
-   * panes to recompute admitting-attachment counts. Returns the live key
+   * Interest counts and client-wide interruptions both need the known panes.
+   * Returns the live key
    * iterator — callers must consume it synchronously (the tracker does), as a
    * concurrent topology mutation would invalidate it.
    */
@@ -620,10 +630,21 @@ export class SinkRegistry {
       yield* readers({ bucket, by: Math.min(cutoff, by) });
   }
 
-  /** Only the last recipients can have a partial stream to invalidate.
-   * [LAW:single-enforcer] As on a move, forget them when interrupted. */
-  scopedGap(paneId: number, by = this.lastSeq): void {
-    this.trackReaders(paneId, undefined, by);
+  /** Previous readers can still have a prefix. Current members also
+   * need the break even when they joined after the last write. */
+  scopedGap(
+    paneId: number,
+    by = this.lastSeq,
+    meta?: PaneMeta,
+    notified?: ReadonlySet<BytesSink>,
+  ): void {
+    const current = meta && this.scopedBuckets(meta);
+    this.trackReaders(paneId, current, by);
+    this.lastScoped.delete(paneId);
+    if (current)
+      for (const bucket of current)
+        for (const sink of readers({ bucket, by }))
+          if (!notified?.has(sink)) sink.gap?.(paneId);
   }
 
   /**
