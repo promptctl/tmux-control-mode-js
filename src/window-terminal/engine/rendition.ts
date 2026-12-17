@@ -27,6 +27,25 @@ const RESET_ATTRIBUTES: Readonly<Record<number, readonly number[]>> = {
 
 type Attributes = Map<number, string>;
 
+// tmux input_split accepts up to 23 parameters, whose scalars fit in an int.
+function scalar(value: string): number | undefined {
+  const n = parseUint(value);
+  return n !== undefined && n <= 0x7fffffff ? n : undefined;
+}
+
+function scalarOrMissing(value: string): boolean {
+  return value === "" || scalar(value) !== undefined;
+}
+
+function csiParameters(value: string): readonly string[] | undefined {
+  if (!/^[0-9:;]*$/.test(value)) return;
+  const parts = value.split(";");
+  return parts.length < 24 &&
+    parts.every((part) => part.includes(":") || scalarOrMissing(part))
+    ? parts
+    : undefined;
+}
+
 export function renditionEscape(
   attributes: ReadonlyMap<number, string>,
 ): string {
@@ -55,33 +74,37 @@ function applyColor(
   if (mode === 5) {
     const index = components[0];
     if (colorByte(index))
-      attributes.set(channel, [channel, mode, index].join(";"));
+      attributes.set(channel, [channel, mode, Number(index)].join(";"));
     // tmux treats an omitted or out-of-range palette entry as default for
     // foreground and background. Underline colour has its own reset (59).
     else if (channel !== UNDERLINE_COLOR) attributes.delete(channel);
     return 1;
   }
   if (mode === 2 && components.length === 3 && components.every(colorByte)) {
-    attributes.set(channel, [channel, mode, ...components].join(";"));
+    attributes.set(
+      channel,
+      [channel, mode, ...components.map(Number)].join(";"),
+    );
     return 3;
   }
   return 0;
 }
 
-function applySgr(attributes: Attributes, parameters: string): void {
-  const parts = parameters.split(";");
+function applySgr(attributes: Attributes, parts: readonly string[]): void {
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     const [parameter, mode, ...values] = part.split(":");
-    const code = parameter === "" ? 0 : parseUint(parameter);
+    const code = part === "" ? 0 : scalar(parameter);
     if (code === undefined) continue;
 
     if (mode !== undefined) {
-      const type = parseUint(mode);
+      if (values.length > 5 || ![mode, ...values].every(scalarOrMissing))
+        continue;
+      const type = scalar(mode);
       if (colorChannel(code) && values.length > 0) {
         // ISO RGB optionally carries a colour-space field ahead of R, G, B.
         const components =
-          type === 2 && values.length > 3 ? values.slice(1, 4) : values;
+          type === 2 && values.length !== 3 ? values.slice(1, 4) : values;
         applyColor(attributes, code, type, components);
       } else if (
         code === 4 &&
@@ -93,7 +116,7 @@ function applySgr(attributes: Attributes, parameters: string): void {
         else attributes.set(4, "4:" + type);
       }
     } else if (colorChannel(code)) {
-      const mode = parseUint(parts[++i] ?? "");
+      const mode = scalar(parts[++i] ?? "");
       i += applyColor(attributes, code, mode, parts.slice(i + 1, i + 4));
     } else if (code === 0) {
       attributes.clear();
@@ -102,11 +125,11 @@ function applySgr(attributes: Attributes, parameters: string): void {
     } else if (code === 6) {
       attributes.set(5, "5");
     } else if (DIRECT.has(code)) {
-      attributes.set(code, part);
+      attributes.set(code, String(code));
     } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
-      attributes.set(FOREGROUND, part);
+      attributes.set(FOREGROUND, String(code));
     } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
-      attributes.set(BACKGROUND, part);
+      attributes.set(BACKGROUND, String(code));
     } else {
       for (const attribute of RESET_ATTRIBUTES[code] ?? [])
         attributes.delete(attribute);
@@ -119,9 +142,22 @@ function applySgr(attributes: Attributes, parameters: string): void {
 export interface RenditionCheckpoint {
   readonly active: string;
   readonly screen: RenditionScreen;
-  readonly saved: ReadonlyMap<number, string> | undefined;
+  readonly alternateEnabled: boolean;
+  readonly alternateSaved: boolean;
+  readonly saved: CursorSave | undefined;
   readonly wireScreen: WireScreen | undefined;
   readonly pending: string;
+}
+
+interface CursorSave {
+  readonly attributes: ReadonlyMap<number, string>;
+  readonly atHome: boolean;
+}
+
+export interface RenditionContext {
+  readonly alternateScreen: boolean;
+  readonly alternateEnabled: boolean;
+  readonly alternateSaved: boolean;
 }
 
 export type RenditionScreen =
@@ -153,10 +189,27 @@ type ParseState =
   | "csi-ignore"
   | "osc"
   | "string"
+  | "dcs-enter"
   | "dcs-header"
   | "dcs-intermediate"
   | "dcs"
   | "dcs-escape";
+
+// Recreate string consumption without replaying skipped payload or its effects.
+// The DCS final and OSC number are unhandled by the renderer.
+const CONTINUATION: Readonly<Record<Exclude<ParseState, "csi">, string>> = {
+  ground: "",
+  escape: ESC,
+  intermediate: ESC + " ",
+  "csi-ignore": CSI + " ?",
+  osc: ESC + "]999;",
+  string: ESC + "^",
+  "dcs-enter": ESC + "P",
+  "dcs-header": ESC + "P0",
+  "dcs-intermediate": ESC + "P ",
+  dcs: ESC + "Pz",
+  "dcs-escape": ESC + "Pz" + ESC,
+};
 
 // tmux input.c bounds CSI parameter bytes to a 64-byte buffer including NUL.
 const CSI_PARAMETER_LIMIT = 63;
@@ -167,28 +220,22 @@ export class RenditionTracker {
   private state: ParseState = "ground";
   private parameters = "";
   private attributes: Attributes = new Map();
-  private saved: Attributes | undefined;
+  private saved: CursorSave | undefined;
   private alternateAttributes: Attributes | undefined;
-  private alternateCursor = false;
+  private alternateEnabled = true;
+  private alternateSaved = false;
   private currentScreen: RenditionScreen = NORMAL;
   private currentWireScreen: WireScreen | undefined;
 
-  reset(alternate = false): void {
+  reset(context?: RenditionContext): void {
     this.state = "ground";
     this.parameters = "";
     this.attributes.clear();
     this.saved = undefined;
     this.alternateAttributes = undefined;
-    this.alternateCursor = false;
-    this.currentScreen = alternate ? ALTERNATE_UNKNOWN : NORMAL;
-  }
-
-  get screen(): RenditionScreen {
-    return this.currentScreen;
-  }
-
-  get cursorSave(): ReadonlyMap<number, string> | undefined {
-    return this.saved;
+    this.alternateEnabled = context?.alternateEnabled ?? true;
+    this.alternateSaved = context?.alternateSaved ?? false;
+    this.currentScreen = context?.alternateScreen ? ALTERNATE_UNKNOWN : NORMAL;
   }
 
   get wireScreen(): WireScreen | undefined {
@@ -208,14 +255,12 @@ export class RenditionTracker {
     return {
       active: this.active,
       screen: this.currentScreen,
+      alternateEnabled: this.alternateEnabled,
+      alternateSaved: this.alternateSaved,
       saved: this.saved,
       wireScreen: this.currentWireScreen,
       pending:
-        this.state === "csi"
-          ? CSI + this.parameters
-          : this.state === "escape"
-            ? ESC
-            : "",
+        this.state === "csi" ? CSI + this.parameters : CONTINUATION[this.state],
     };
   }
 
@@ -269,10 +314,20 @@ export class RenditionTracker {
     )
       return;
     // The header can be cancelled. Once in the payload, CAN and SUB are data.
-    if (this.state === "dcs-header" || this.state === "dcs-intermediate") {
+    if (
+      this.state === "dcs-enter" ||
+      this.state === "dcs-header" ||
+      this.state === "dcs-intermediate"
+    ) {
       if (byte >= 0x40) this.state = "dcs";
       else if (byte < 0x30) this.state = "dcs-intermediate";
-      else if (this.state === "dcs-intermediate") this.state = "string";
+      else if (
+        this.state === "dcs-intermediate" ||
+        byte === 0x3a ||
+        (byte >= 0x3c && this.state !== "dcs-enter")
+      )
+        this.state = "string";
+      else this.state = "dcs-header";
       return;
     }
     if (this.state === "escape") {
@@ -296,13 +351,13 @@ export class RenditionTracker {
     this.state = "ground";
     switch (byte) {
       case 0x37: // DECSC
-        this.saved = new Map(this.attributes);
+        this.save();
         break;
       case 0x38: // DECRC
-        this.attributes = new Map(this.saved);
+        this.attributes = new Map(this.saved?.attributes);
         break;
       case 0x50: // DCS
-        this.state = "dcs-header";
+        this.state = "dcs-enter";
         break;
       case 0x5b: // CSI
         this.parameters = "";
@@ -319,7 +374,7 @@ export class RenditionTracker {
         break;
       case 0x63: // RIS
         this.attributes.clear();
-        this.saved = new Map();
+        this.saved = { attributes: new Map(), atHome: true };
         this.currentWireScreen = {
           screen: NORMAL,
           resets: (this.currentWireScreen?.resets ?? 0) + 1,
@@ -332,51 +387,60 @@ export class RenditionTracker {
 
   private csi(final: number): void {
     const parameters = this.parameters;
-    if (final === 0x6d && /^[0-9:;]*$/.test(parameters)) {
-      applySgr(this.attributes, parameters);
-    } else if (final === 0x73 && /^0*$/.test(parameters)) {
-      // SCOSC
-      this.saved = new Map(this.attributes);
-    } else if (final === 0x75 && /^0*$/.test(parameters)) {
-      // SCORC
-      this.attributes = new Map(this.saved);
-    } else if (
-      (final === 0x68 || final === 0x6c) &&
-      parameters.startsWith("?")
-    ) {
-      for (const parameter of parameters.slice(1).split(";")) {
-        const mode = parseUint(parameter);
+    const privateMode = parameters.startsWith("?");
+    if (
+      privateMode
+        ? final !== 0x68 && final !== 0x6c
+        : final !== 0x6d && final !== 0x73 && final !== 0x75
+    )
+      return;
+    const parts = csiParameters(privateMode ? parameters.slice(1) : parameters);
+    if (parts === undefined) return;
+    if (privateMode) {
+      for (const parameter of parts) {
+        const mode = scalar(parameter);
         if (mode === 47 || mode === 1047 || mode === 1049)
           this.switchBuffer(final === 0x68, mode === 1049);
       }
+    } else if (final === 0x6d) {
+      applySgr(this.attributes, parts);
+    } else if (final === 0x73) {
+      this.save(); // SCOSC
+    } else {
+      this.attributes = new Map(this.saved?.attributes); // SCORC
     }
+  }
+
+  private save(): void {
+    this.saved = { attributes: new Map(this.attributes), atHome: false };
   }
 
   // tmux keeps the alternate return rendition apart from the program's
   // ordinary save. Repeated entry leaves the first return state in place.
   private switchBuffer(enter: boolean, cursor: boolean): void {
     const from = this.currentScreen;
-    if (enter) {
-      if (this.currentScreen.kind === "normal") {
+    if (this.alternateEnabled) {
+      if (enter && from.kind === "normal") {
         this.alternateAttributes = new Map(this.attributes);
-        this.alternateCursor ||= cursor;
+        this.alternateSaved ||= cursor;
         this.currentScreen = {
           kind: "alternate",
-          returnAttributes: this.alternateCursor
+          returnAttributes: this.alternateSaved
             ? this.alternateAttributes
             : undefined,
         };
+      } else if (!enter) {
+        this.currentScreen = NORMAL;
+        if (cursor && this.alternateSaved)
+          this.attributes = new Map(this.alternateAttributes);
       }
-    } else {
-      this.currentScreen = NORMAL;
-      if (cursor && this.alternateCursor)
-        this.attributes = new Map(this.alternateAttributes);
     }
     this.currentWireScreen = {
-      screen:
-        enter && (!cursor || from.kind === "alternate")
-          ? ALTERNATE_UNKNOWN
-          : this.currentScreen,
+      screen: enter
+        ? cursor && from.kind === "normal" && this.alternateEnabled
+          ? this.currentScreen
+          : ALTERNATE_UNKNOWN
+        : NORMAL,
       resets: this.currentWireScreen?.resets ?? 0,
     };
   }

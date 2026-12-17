@@ -10,7 +10,7 @@ import { Terminal } from "@xterm/headless";
 import { layoutString } from "../../helpers/layout.js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { draw, drawnSeed } from "../../helpers/drawn-terminal.js";
+import { draw, drawnSeed, rowsOf } from "../../helpers/drawn-terminal.js";
 import { deferred } from "../../helpers/deferred.js";
 import {
   paneReport,
@@ -169,6 +169,24 @@ describe("PaneStream — live rendition across captures", () => {
       colors: [1],
     },
     {
+      name: "a DCS split in the payload",
+      before: "\x1bPz",
+      after: "PAYLOAD\x1b\\A",
+      colors: [1],
+    },
+    {
+      name: "an OSC split in the payload",
+      before: "\x1b]2;title",
+      after: "tail\x07A",
+      colors: [1],
+    },
+    {
+      name: "an invalid DCS header followed by SGR",
+      before: "\x1bP:q\x1b[32m",
+      after: "A",
+      colors: [2],
+    },
+    {
       name: "a cancelled DCS header before a reset",
       before: "\x1bP\x18\x1b[39m",
       after: "A",
@@ -187,8 +205,20 @@ describe("PaneStream — live rendition across captures", () => {
       colors: [-1],
     },
     {
-      name: "cursor save and restore with explicit zero parameters",
-      before: "\x1b[0s\x1b[39m\x1b[0u",
+      name: "cursor save and restore with ignored parameters",
+      before: "\x1b[1s\x1b[39m\x1b[2u",
+      after: "A",
+      colors: [1],
+    },
+    {
+      name: "an overlong RGB colon parameter",
+      before: "\x1b[38:2::1:2:3:4:5m",
+      after: "A",
+      colors: [1],
+    },
+    {
+      name: "a CSI rejected for an overflowing parameter",
+      before: "\x1b[32;2147483648m",
       after: "A",
       colors: [1],
     },
@@ -225,6 +255,164 @@ describe("PaneStream — live rendition across captures", () => {
       }
     },
   );
+
+  it("rebuilds an idle alternate capture when a fresh renderer attaches", async () => {
+    const { client, stream } = makeStream({
+      capture: "MAIN",
+      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    const fresh = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b[?1049h\x1b[32m"));
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 3,
+            pane_height: 2,
+            alternate_on: 1,
+          });
+        return cmd.includes("capture-pane") ? "\x1b[32mALT\n" : "";
+      });
+      await stream.reseed();
+      const captures = client.capturePaneCount();
+      stream.detach();
+      attachTerminal(stream, fresh);
+      await draw(fresh, "");
+      expect(client.capturePaneCount()).toBe(captures);
+      expect(fresh.buffer.active.type).toBe("alternate");
+
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049lZ"));
+      await draw(fresh, "");
+      expect(fresh.buffer.active.getLine(0)?.getCell(0)?.getFgColor()).toBe(1);
+    } finally {
+      stream.dispose();
+      term.dispose();
+      fresh.dispose();
+    }
+  });
+
+  it("uses the default when a cold alternate return pen is unobserved", async () => {
+    const { client, stream } = makeStream({
+      capture: "\x1b[31mALT",
+      state: seedStateLine({ cursor_x: 3, pane_height: 2, alternate_on: 1 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[32mG\x1b[?1049l"));
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 1,
+            pane_height: 2,
+            alternate_saved_x: 1,
+          });
+        return cmd.includes("capture-pane") ? "R\n" : "";
+      });
+      printAfterNextBegin(client, bytes.encode("Z"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RZ");
+      expect(line?.getCell(1)?.isFgDefault()).toBe(true);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("keeps the observed pen when tmux ignores alternate mode", async () => {
+    const { client, stream } = makeStream({
+      capture: "R",
+      state: seedStateLine({
+        cursor_x: 1,
+        pane_height: 2,
+        "alternate-screen": 0,
+      }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049h\x1b[31m"));
+      printAfterNextBegin(client, bytes.encode("Z"));
+      await stream.reseed();
+      await draw(term, "");
+      expect(term.buffer.active.type).toBe("normal");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RZ");
+      expect(line?.getCell(1)?.getFgColor()).toBe(1);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("restores tmux's independent ordinary save on repaint after alternate exit", async () => {
+    const { client, stream } = makeStream({
+      capture: "BASE",
+      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(
+        PANE_ID,
+        bytes.encode("\x1b[31m\x1b7\x1b[32m\x1b[?1049h\x1b[?1049l"),
+      );
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 4,
+            pane_height: 2,
+            alternate_saved_x: 4,
+          });
+        return cmd.includes("capture-pane") ? "BASE\n" : "";
+      });
+      printAfterNextBegin(client, bytes.encode("\x1b8Z"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("BASEZ");
+      expect(line?.getCell(4)?.getFgColor()).toBe(1);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("recreates the home save when a buffered RIS is covered by a capture", async () => {
+    const { client, stream } = makeStream({
+      state: seedStateLine({ cursor_x: 10, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7"));
+      client.setExecuteResponse((cmd) =>
+        cmd.startsWith("display-message")
+          ? seedStateLine({ pane_height: 2 })
+          : "",
+      );
+      const seed = stream.reseed();
+      client.injectOutput(PANE_ID, bytes.encode("\x1bc"));
+      printAfterNextBegin(client, bytes.encode("\x1b8Z"));
+      await seed;
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("Z");
+      expect(line?.getCell(0)?.isFgDefault()).toBe(true);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
 
   it.each([false, true])(
     "keeps the program's saved rendition through repaint (buffered save: %s)",
@@ -356,9 +544,9 @@ describe("PaneStream — live rendition across captures", () => {
     try {
       attachTerminal(stream, term);
       await flushTicks();
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m"));
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7\x1b[31m"));
       client.injectGap(PANE_ID);
-      printAfterNextBegin(client, bytes.encode("A"));
+      printAfterNextBegin(client, bytes.encode("\x1b8A"));
       client.injectOutput(PANE_ID, bytes.encode("\x00"));
       await flushTicks();
       await draw(term, "");
@@ -720,23 +908,25 @@ describe("PaneStream — state machine", () => {
     expect(drawn.cursor).toEqual({ col: 0, row: 1 });
   });
 
-  it("seed preamble opens with ?1049l for main-screen pane (alternate_on=0)", async () => {
-    // Regression: the original preamble emitted nothing for alternate_on=0,
-    // so a reseed on a terminal still in alt screen drew content into the
-    // wrong buffer. The seed now opens with ?1049l (exit alt screen), so the
-    // content lands in the main buffer even on a reconnect reseed. What the
-    // clear after it does is seed-builder.test's to check.
+  it("draws a main-screen capture when the renderer starts in alternate", async () => {
     const { stream } = makeStream({
       capture: "row-0\nrow-1",
-      // alternate_on=0, cursor visible, no insert/keypad, autowrap, 3 rows
       state: seedStateLine({ pane_height: 3 }),
     });
-    const sink = new RecordingSink();
-    stream.attach(sink);
-    await flushTicks();
-    expect(stream.state).toBe("live");
-    const text = sink.seedTexts[0] ?? "";
-    expect(text.startsWith("\x1b[?1049l")).toBe(true);
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      await draw(term, "\x1b[?1049h\x1bPz");
+      expect(term.buffer.active.type).toBe("alternate");
+      attachTerminal(stream, term);
+      await flushTicks();
+      await draw(term, "");
+      expect(stream.state).toBe("live");
+      expect(term.buffer.active.type).toBe("normal");
+      expect(rowsOf(term)).toEqual(["row-0", "row-1", ""]);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
   });
 
   it("restores main from the first normal report, and watches another alternate capture", async () => {

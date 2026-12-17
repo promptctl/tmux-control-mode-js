@@ -209,7 +209,7 @@ type Unsubscribe = () => void;
  *   [LAW:single-enforcer] `markSeedStale` and `resized` are the only `then`
  *   writes.
  *
- * Distinct, orthogonal axes deliberately kept separate: `lastSeed` (the cached
+ * Distinct, orthogonal axes deliberately kept separate: `lastCapture` (the cached
  * picture a re-attach replays) and `ReseedScheduler.currentRun` (the
  * cross-stream sweep guard, one per client). Neither is a capture *phase*.
  */
@@ -269,9 +269,13 @@ interface Begin {
 }
 
 /** A capture's reply, parsed, with where its `%begin` fell. */
-interface CaptureReply {
+interface PaneCapture {
   readonly output: readonly string[];
   readonly state: SeedState;
+  readonly observed?: RenditionCheckpoint;
+}
+
+interface CaptureReply extends Pick<PaneCapture, "output" | "state"> {
   readonly begunAt: number;
   readonly rendition: RenditionCheckpoint;
   // tmux resumed the pane after the capture ran: the capture misses what
@@ -301,12 +305,12 @@ export class PaneStream implements ReseedTarget {
 
   private currentState: PaneStreamState = "idle";
   private sink: PaneSink | null = null;
-  // The pane's picture as of a capture nothing has followed — kept so a
+  // The captured rows and state as of a capture nothing has followed, so a
   // re-attach can hand the new sink that picture WITHOUT a fresh capture-pane
   // round-trip (re-mount churn on an idle pane → exactly one capture). Set
   // inside seed(); cleared by every byte and by anything else that moves the
   // pane (reconnect, `%pause`, `%continue`, a resize).
-  private lastSeed: Seed | null = null;
+  private lastCapture: PaneCapture | null = null;
   // [LAW:single-enforcer] One in-flight capture-pane RPC per stream at a time,
   // plus its staleness, as a single value (see {@link SeedCycle}). attach() and
   // reseed() short-circuit while the phase is not `idle` (the resolution will
@@ -333,7 +337,6 @@ export class PaneStream implements ReseedTarget {
   private renditionPid: number | null | undefined;
   // The renderer can be a capture behind the observed bytes while seeding.
   private renderedScreen: RenditionScreen | undefined;
-  private renderedSave: ReadonlyMap<number, string> | undefined;
 
   // Activity accounting. Updated synchronously on every byte event.
   // The flush emits a frozen snapshot at most every `activityThrottleMs`.
@@ -569,7 +572,7 @@ export class PaneStream implements ReseedTarget {
 
   // The newest picture is not the pane's now: see `resized`.
   private retake(): void {
-    this.lastSeed = null;
+    this.lastCapture = null;
     if (this.seedCycle.phase === "idle") void this.reseed();
     else if (this.seedCycle.then === "draw") {
       this.seedCycle.then = "draw-then-retake";
@@ -616,12 +619,16 @@ export class PaneStream implements ReseedTarget {
       return;
     }
 
-    if (this.lastSeed !== null) {
-      // Re-attach fast path. Synchronous: hand the new sink the cached
-      // payload and flip straight to live. No capture-pane is issued, and no
-      // byte has arrived since the capture (any byte clears the cache), so
-      // `trailing` is empty — the cached snapshot is the whole picture.
-      this.present(sink, this.lastSeed, [], false, this.rendition.wireScreen);
+    if (this.lastCapture !== null) {
+      // Build the repaint for the new renderer from the cached capture.
+      // Any later pane byte clears the cache, so there are no trailing bytes.
+      this.present(
+        sink,
+        this.lastCapture,
+        [],
+        false,
+        this.rendition.wireScreen,
+      );
       return;
     }
 
@@ -640,7 +647,6 @@ export class PaneStream implements ReseedTarget {
     if (this.sink === null && this.currentState === "detached") return;
     this.sink = null;
     this.renderedScreen = undefined;
-    this.renderedSave = undefined;
     this.forgetDrawnMain();
     if (this.seedCycle.phase === "presenting")
       this.seedCycle = { phase: "idle" };
@@ -735,7 +741,7 @@ export class PaneStream implements ReseedTarget {
    * takes one capture.
    */
   private resumed(): void {
-    this.lastSeed = null;
+    this.lastCapture = null;
     this.forgetDrawnMain();
     if (this.seedCycle.phase === "capturing") this.seedCycle.continues += 1;
     else void this.reseed();
@@ -772,7 +778,7 @@ export class PaneStream implements ReseedTarget {
     // its capture; any byte moves the pane past it, in every state, so the
     // next attach() captures afresh instead of replaying an older screen. A
     // single property write, allocation-free, so the [HOT-PATH] rule holds.
-    this.lastSeed = null;
+    this.lastCapture = null;
 
     // [LAW:no-ambient-temporal-coupling] Arm the throttled flush before
     // writing so a sink that disposes during write can cancel it.
@@ -799,7 +805,6 @@ export class PaneStream implements ReseedTarget {
 
     if (this.currentState === "live") {
       this.followWireScreen(previousWireScreen);
-      this.renderedSave = this.rendition.cursorSave;
       // sink is non-null in 'live' by construction (attach assigns it
       // before transitioning). Trust the state machine.
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -876,7 +881,7 @@ export class PaneStream implements ReseedTarget {
    * when `idle`.
    */
   private markSeedStale(): void {
-    this.lastSeed = null;
+    this.lastCapture = null;
     this.forgetDrawnMain();
     if (this.seedCycle.phase === "capturing") {
       this.seedCycle.then = "drop";
@@ -958,26 +963,29 @@ export class PaneStream implements ReseedTarget {
       return;
     }
     if (this.boundary === "refresh") this.boundary = undefined;
-    const picture = reply && this.buildPicture(reply, trailing);
+    const capture = reply && this.acceptCapture(reply, trailing);
     // Cache for the next attach() — a re-attach reuses this without a fresh
     // capture-pane round-trip. A failed capture is no picture, so it is never
     // cached and the next attach is the natural recovery point. Bytes behind
     // the capture already moved the pane past the snapshot, so only a capture
     // nothing followed, and the pane did not change size after, is the
     // current picture.
-    this.lastSeed =
-      trailing.length === 0 && cycle.then === "draw" ? picture : null;
+    this.lastCapture =
+      trailing.length === 0 && cycle.then === "draw" ? capture : null;
     // The newest capture's size and process. A failed capture took none, and
     // the sink then holds bytes of no known size: any report differs from
     // null and takes the pane again.
-    this.captured = picture && { size: picture.size, pid: picture.pid };
+    this.captured = capture && {
+      size: capture.state.size,
+      pid: capture.state.pid,
+    };
     // Bytes before the cutoff were skipped in favor of captured rows. An
     // alternate capture cannot vouch for any changes those bytes made to main.
     if (reply && reply.begunAt > 0) this.forgetDrawnMain();
     // The seed seam just succeeded (past the stale-drop guard above), so any
     // outstanding seed failure is moot — clear it so lastError stops
     // reporting a recovered transient failure.
-    if (picture !== null) this.clearError("seed");
+    if (capture !== null) this.clearError("seed");
 
     // If no sink is attached at resolution (e.g. detach() after the RPC was
     // issued), the cache above will serve the next attach() — no extra
@@ -987,40 +995,38 @@ export class PaneStream implements ReseedTarget {
 
     this.present(
       liveSink,
-      picture,
+      capture,
       trailing,
       cycle.then === "draw-then-retake",
       reply?.rendition.wireScreen,
     );
   }
 
-  private buildPicture(
+  private acceptCapture(
     reply: CaptureReply,
     trailing: readonly Uint8Array[],
-  ): Seed {
-    const { state, rendition } = reply;
+  ): PaneCapture {
+    const { output, state, rendition } = reply;
     // [LAW:one-source-of-truth] A capture identifies its process and active
     // screen at the cutoff. A mismatched observation provides no live pen.
     const continuous =
       this.renditionPid === state.pid &&
-      (rendition.screen.kind === "alternate") === state.alternateScreen;
+      (rendition.screen.kind === "alternate") === state.alternateScreen &&
+      rendition.alternateEnabled === state.alternateEnabled &&
+      rendition.alternateSaved === state.alternateSaved;
     if (!continuous) {
-      this.rendition.reset(state.alternateScreen);
+      this.rendition.reset(state);
       for (const chunk of trailing) this.rendition.feed(chunk);
     }
     this.renditionPid = state.pid;
-    return buildSeed(reply.output, state, this.historyLines, {
-      observed: continuous ? rendition : undefined,
-      renderedScreen: this.renderedScreen,
-      renderedSave: this.renderedSave,
-    });
+    return { output, state, observed: continuous ? rendition : undefined };
   }
 
   // [LAW:no-ambient-temporal-coupling] A renderer may detach or dispose
   // synchronously from any callback. Only the same attachment can finish.
   private present(
     sink: PaneSink,
-    picture: Seed | null,
+    capture: PaneCapture | null,
     trailing: readonly Uint8Array[],
     retake: boolean,
     wireAtCapture: WireScreen | undefined,
@@ -1028,15 +1034,25 @@ export class PaneStream implements ReseedTarget {
     const delivery: Presenting = {
       phase: "presenting",
       then: retake ? "draw-then-retake" : "draw",
-      buffer: picture ? [] : trailing.slice(),
+      buffer: capture ? [] : trailing.slice(),
     };
     this.seedCycle = delivery;
-    if (picture !== null) {
+    if (capture !== null) {
+      const { output, state, observed } = capture;
+      const picture = buildSeed(output, state, this.historyLines, {
+        observed,
+        renderedScreen: this.renderedScreen,
+      });
       sink.resize(picture.size.cols, picture.size.rows);
       if (this.seedCycle !== delivery) return;
       sink.seed(picture.captured, trailing);
       if (this.seedCycle !== delivery) return;
-      this.renderedScreen = this.rendition.screen;
+      this.renderedScreen = state.alternateScreen
+        ? (observed?.screen ?? {
+            kind: "alternate",
+            returnAttributes: undefined,
+          })
+        : { kind: "normal" };
       this.followWireScreen(wireAtCapture);
       this.followMainScreen(picture);
     }
@@ -1047,7 +1063,6 @@ export class PaneStream implements ReseedTarget {
     }
     if (this.seedCycle !== delivery) return;
     this.followWireScreen(wireAtCapture);
-    this.renderedSave = this.rendition.cursorSave;
     this.seedCycle = { phase: "idle" };
     if (delivery.then === "draw-then-retake") void this.reseed();
     else this.setState("live");

@@ -64,7 +64,7 @@ export interface TerminalSink {
    * replaces only the alternate viewport, preserving the renderer's main
    * buffer for the program's live exit. Each element of `trailing` is the
    * same raw byte stream `write()` carries, so the renderer is the single
-   * decoding authority; the library never interprets the captured grid bytes.
+   * authority for decoding text.
    *
    * `captured` is the active screen as of the capture. Earlier output may
    * have changed the inactive main buffer. Keep its state across seed writes.

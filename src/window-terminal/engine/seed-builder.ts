@@ -16,7 +16,7 @@
 //   leaves a part testable with plain strings — no client, no async, no state.
 // [LAW:effects-at-boundaries] Pure: replies in, one value out. Every effect
 //   (the RPCs that produce the inputs, the sink.seed() that consumes the
-//   output, the lastSeed cache) stays in PaneStream at the boundary.
+//   output, the capture cache) stays in PaneStream at the boundary.
 
 import { latin1ToBytes } from "../../protocol/byte-codec.js";
 import { displayMessageFormat, tmuxEscape } from "../../protocol/encoder.js";
@@ -36,6 +36,7 @@ import {
   renditionEscape,
   RenditionTracker,
   type RenditionCheckpoint,
+  type RenditionContext,
   type RenditionScreen,
 } from "./rendition.js";
 export { parseGrid } from "../../pane-screen.js";
@@ -43,7 +44,6 @@ export { parseGrid } from "../../pane-screen.js";
 /**
  * The replayable snapshot of a pane: the raw seed bytes, which leave the
  * cursor where tmux had it, and the size and process they were captured at.
- * Also the shape PaneStream caches for re-attach.
  */
 export interface Seed {
   readonly captured: Uint8Array;
@@ -70,7 +70,7 @@ export type SeedCursor =
  * The pane state a capture cannot carry, as tmux reported it with the capture
  * (see `parseSeedState`). Coordinates and scroll-region rows are 0-indexed.
  */
-export interface SeedState {
+export interface SeedState extends RenditionContext {
   readonly cursor: SeedCursor;
   readonly size: Grid;
   /**
@@ -80,7 +80,6 @@ export interface SeedState {
   readonly pid: number | null;
   /** Scrollback line count (`history_size`). */
   readonly historySize: number;
-  readonly alternateScreen: boolean;
   readonly dead: boolean;
   readonly cursorVisible: boolean;
   readonly insertMode: boolean;
@@ -107,7 +106,6 @@ export interface SeedState {
 interface SeedRendition {
   readonly observed?: RenditionCheckpoint;
   readonly renderedScreen?: RenditionScreen;
-  readonly renderedSave?: ReadonlyMap<number, string>;
 }
 
 export function buildSeed(
@@ -275,37 +273,33 @@ function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
 //   seed; the state selects only the screen buffer and the modes.
 function preamble(
   s: SeedState,
-  { observed, renderedScreen, renderedSave }: SeedRendition,
+  { observed, renderedScreen }: SeedRendition,
 ): string {
   const screen = observed?.screen;
   const mainSave =
     screen?.kind === "alternate" ? screen.returnAttributes : undefined;
   const renderedAlternate = renderedScreen?.kind === "alternate";
   const reuseAlternate =
-    renderedAlternate &&
-    (!mainSave || mainSave === renderedScreen.returnAttributes);
+    renderedAlternate && mainSave === renderedScreen.returnAttributes;
   // [LAW:no-ambient-temporal-coupling] A return and re-entry can both be
   // before the cutoff. Save the new main pen with the main buffer active.
   const switchScreen = s.alternateScreen
     ? reuseAlternate
       ? `${ESC}[?47h`
       : (renderedAlternate ? `${ESC}[?1049l` : "") +
-        (mainSave ? renditionEscape(mainSave) : "") +
+        (mainSave ? renditionEscape(mainSave) : `${ESC}[0m`) +
         `${ESC}[?1049h`
     : `${ESC}[?1049l`;
-  const reuseSave = s.alternateScreen
-    ? reuseAlternate
-    : renderedScreen?.kind === "normal";
   const saved = observed?.saved;
-  // Re-establish the observed saved rendition at the renderer's saved cursor
-  // when the snapshot covered the application's save. The true saved cursor
-  // for a skipped operation is outside the capture's metadata.
+  // tmux's ordinary save is independent of its alternate return, while the
+  // renderer's save slot may have been used for either. Only RIS supplies a
+  // known saved position. Otherwise keep the renderer's saved coordinates.
   const updateSave =
-    saved && (!reuseSave || renderedSave !== saved)
-      ? `${ESC}8${renditionEscape(saved)}${ESC}7`
-      : "";
+    (saved?.atHome ? `${ESC}[?6l${ESC}[H` : `${ESC}8`) +
+    (saved ? renditionEscape(saved.attributes) : `${ESC}[0m`) +
+    `${ESC}7`;
   return (
-    (observed?.pending ? "\x18" : "") + // CAN: end the partial control before drawing
+    "\x18" + // CAN: cancel any partial renderer control before drawing
     switchScreen +
     updateSave +
     CLEAR +
@@ -364,6 +358,8 @@ const STATE_FIELDS = {
   pane_width: "dimension",
   pane_pid: "pid",
   pane_dead: "flag",
+  "alternate-screen": "flag",
+  alternate_saved_x: "count",
 } as const satisfies Record<string, keyof typeof READ>;
 
 export type SeedStateField = keyof typeof STATE_FIELDS;
@@ -445,6 +441,9 @@ export function parseSeedState(line: string): SeedState | null {
     pid: f.pane_pid,
     historySize: f.history_size,
     alternateScreen: f.alternate_on,
+    alternateEnabled: f["alternate-screen"],
+    // tmux uses UINT_MAX for an unset alternate-screen cursor.
+    alternateSaved: f.alternate_saved_x !== 0xffffffff,
     dead: f.pane_dead,
     cursorVisible: f.cursor_flag,
     insertMode: f.insert_flag,
