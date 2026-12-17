@@ -65,11 +65,10 @@ export function preparePaneWatch(
       historyLines: history,
     });
     stream.on("error", ({ cause, phase }) => report(cause, phase));
-    let watch: PaneWatch | undefined;
     // [LAW:no-silent-failure] A failed renderer cannot apply the rest of
     // the update. Stop its own watch and report the error to its owner.
     function failed(cause: unknown) {
-      watch?.dispose();
+      watch.dispose();
       report(cause, "renderer");
     }
     const visible = sink.isVisible?.bind(sink);
@@ -127,7 +126,7 @@ export function preparePaneWatch(
         if (state === "seeding" && coverage) publish("acquiring");
       });
     }
-    watch = track({
+    const watch = track({
       report,
       onAvailability: onAvailability && publish,
       resized: () => stream.resized(),
