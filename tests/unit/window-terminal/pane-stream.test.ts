@@ -373,6 +373,73 @@ describe("PaneStream — live rendition across captures", () => {
     }
   });
 
+  it("defaults the pen when a changed alternate option makes a restore ambiguous", async () => {
+    const { client, stream } = makeStream({
+      capture: "R",
+      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(
+        PANE_ID,
+        bytes.encode("\x1b[31m\x1b[?1049h\x1b[?1049l\x1b[32m"),
+      );
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 1,
+            pane_height: 2,
+            "alternate-screen": 0,
+            alternate_saved_x: 1,
+          });
+        return cmd.includes("capture-pane") ? "R\n" : "";
+      });
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049l"));
+      printAfterNextBegin(client, bytes.encode("Z"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RZ");
+      expect(line?.getCell(1)?.isFgDefault()).toBe(true);
+    } finally {
+      stream.dispose();
+      term.dispose();
+    }
+  });
+
+  it("does not reopen an expired DCS at the capture boundary", async () => {
+    const { client, stream } = makeStream({
+      capture: "\x1b[31mR",
+      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+    });
+    const term = new Terminal({ allowProposedApi: true });
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    try {
+      attachTerminal(stream, term);
+      await flushTicks();
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1bPz"));
+      now.mockReturnValue(5001);
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[32mG"));
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({ cursor_x: 2, pane_height: 2 });
+        return cmd.includes("capture-pane") ? "\x1b[31mR\x1b[32mG\n" : "";
+      });
+      printAfterNextBegin(client, bytes.encode("Z"));
+      await stream.reseed();
+      await draw(term, "");
+      const line = term.buffer.active.getLine(0);
+      expect(line?.translateToString(true)).toBe("RGZ");
+      expect(line?.getCell(2)?.getFgColor()).toBe(2);
+    } finally {
+      stream.dispose();
+      term.dispose();
+      now.mockRestore();
+    }
+  });
+
   it("keeps the ordinary main save when the captured alternate entry is cursorless", async () => {
     const { client, stream } = makeStream({
       state: seedStateLine({ pane_height: 2 }),
@@ -611,6 +678,26 @@ describe("PaneStream — live rendition across captures", () => {
     } finally {
       stream.dispose();
       term.dispose();
+    }
+  });
+
+  it("finishes a snapshot-only repaint across a gap in its resize callback", async () => {
+    const { client, stream } = makeStream({ capture: "snapshot" });
+    const seed = vi.fn();
+    try {
+      stream.attach(
+        {
+          resize: () => client.injectGap(PANE_ID),
+          seed,
+          write: vi.fn(),
+        },
+        true,
+      );
+      await flushTicks();
+      expect(seed).toHaveBeenCalledOnce();
+      expect(stream.state).toBe("live");
+    } finally {
+      stream.dispose();
     }
   });
 

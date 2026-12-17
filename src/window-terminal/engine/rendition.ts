@@ -148,6 +148,12 @@ export interface RenditionCheckpoint {
   readonly wireScreen: WireScreen | undefined;
   readonly parseState: ParseState;
   readonly parameters: string;
+  readonly expiresAt: number | undefined;
+}
+
+export interface RenditionChunk {
+  readonly data: Uint8Array;
+  readonly receivedAt: number;
 }
 
 interface CursorSave {
@@ -193,6 +199,7 @@ export function renditionScreen({
 export interface WireScreen {
   readonly screen: RenditionScreen;
   readonly resets: number;
+  readonly alternateRestores: number;
 }
 
 type ParseState =
@@ -234,6 +241,8 @@ export function renditionContinuation({
 
 // tmux input.c bounds CSI parameter bytes to a 64-byte buffer including NUL.
 const CSI_PARAMETER_LIMIT = 63;
+// tmux input_start_timer gives control strings five seconds to terminate.
+const CONTROL_STRING_TIMEOUT_MS = 5000;
 
 // [LAW:decomposition] This is a projection of the terminal stream onto
 // rendition. The pane grid, cursor and screen contents belong to tmux.
@@ -246,10 +255,13 @@ export class RenditionTracker {
   private alternateEnabled = true;
   private alternateScreen = false;
   private currentWireScreen: WireScreen | undefined;
+  private restoresAtCapture = 0;
+  private expiresAt: number | undefined;
 
   reset(context?: RenditionContext): void {
     this.state = "ground";
     this.parameters = "";
+    this.expiresAt = undefined;
     this.attributes.clear();
     this.saved = undefined;
     this.alternateSave = context?.alternateSaved
@@ -267,13 +279,17 @@ export class RenditionTracker {
     context: RenditionContext,
     cutoff: RenditionCheckpoint,
     sameProcess: boolean,
-    trailing: readonly Uint8Array[],
+    trailing: readonly RenditionChunk[],
   ): RenditionCheckpoint {
     const sameBuffer = cutoff.alternateScreen === context.alternateScreen;
+    const sameOption = cutoff.alternateEnabled === context.alternateEnabled;
+    const restores = cutoff.wireScreen?.alternateRestores ?? 0;
+    const ambiguousRestore = !sameOption && restores !== this.restoresAtCapture;
+    this.restoresAtCapture = restores;
     if (
       sameProcess &&
       sameBuffer &&
-      cutoff.alternateEnabled === context.alternateEnabled &&
+      sameOption &&
       (cutoff.alternateSave !== undefined) === context.alternateSaved
     )
       return cutoff;
@@ -281,15 +297,20 @@ export class RenditionTracker {
     this.reset(context);
     this.currentWireScreen = cutoff.wireScreen;
     if (sameProcess && sameBuffer) {
-      this.attributes = new Map(cutoff.attributes);
-      this.saved = cutoff.saved;
       this.state = cutoff.parseState;
       this.parameters = cutoff.parameters;
-      if (context.alternateSaved && cutoff.alternateSave)
-        this.alternateSave = cutoff.alternateSave;
+      this.expiresAt = cutoff.expiresAt;
+      // A 1049 reset can restore a saved pen even while tmux is on main.
+      // The changed option leaves that restore's outcome unobserved.
+      if (!ambiguousRestore) {
+        this.attributes = new Map(cutoff.attributes);
+        this.saved = cutoff.saved;
+        if (context.alternateSaved && cutoff.alternateSave)
+          this.alternateSave = cutoff.alternateSave;
+      }
     }
-    const checkpoint = this.checkpoint();
-    for (const chunk of trailing) this.feed(chunk);
+    const checkpoint = this.snapshot();
+    for (const { data, receivedAt } of trailing) this.feed(data, receivedAt);
     return checkpoint;
   }
 
@@ -306,7 +327,12 @@ export class RenditionTracker {
     return background === undefined ? "" : CSI + background + "m";
   }
 
-  checkpoint(): RenditionCheckpoint {
+  checkpoint(now: number): RenditionCheckpoint {
+    this.expireString(now);
+    return this.snapshot();
+  }
+
+  private snapshot(): RenditionCheckpoint {
     return {
       attributes: new Map(this.attributes),
       alternateScreen: this.alternateScreen,
@@ -316,12 +342,14 @@ export class RenditionTracker {
       wireScreen: this.currentWireScreen,
       parseState: this.state,
       parameters: this.parameters,
+      expiresAt: this.expiresAt,
     };
   }
 
   // [HOT-PATH] Ground skips print runs without decoding or allocating.
   // Captured ANSI rows are already Latin-1 and use the same control grammar.
-  feed(data: Uint8Array | string): void {
+  feed(data: Uint8Array | string, now: number): void {
+    this.expireString(now);
     const text = typeof data === "string";
     let offset = 0;
     while (offset < data.length) {
@@ -336,13 +364,21 @@ export class RenditionTracker {
       }
       const byte = text ? data.charCodeAt(offset) : data[offset];
       offset++;
-      this.control(byte);
+      this.control(byte, now);
     }
   }
 
-  private control(byte: number): void {
+  private expireString(now: number): void {
+    if (this.expiresAt === undefined || now < this.expiresAt) return;
+    this.expiresAt = undefined;
+    this.state = "ground";
+    this.resetPen();
+  }
+
+  private control(byte: number, now: number): void {
     if (this.state === "dcs-escape") {
       this.state = byte === 0x5c ? "ground" : "dcs";
+      if (this.state === "ground") this.expiresAt = undefined;
       return;
     }
     if (this.state === "dcs") {
@@ -351,6 +387,7 @@ export class RenditionTracker {
     }
     if (byte === 0x1b) {
       this.state = "escape";
+      this.expiresAt = undefined;
       return;
     }
     if (
@@ -359,6 +396,7 @@ export class RenditionTracker {
       (byte === 0x07 && this.state === "osc")
     ) {
       this.state = "ground";
+      this.expiresAt = undefined;
       return;
     }
     if (
@@ -386,7 +424,7 @@ export class RenditionTracker {
       return;
     }
     if (this.state === "escape") {
-      this.escape(byte);
+      this.escape(byte, now);
     } else if (this.state === "intermediate") {
       if (byte >= 0x30) this.state = "ground";
     } else if (byte >= 0x40) {
@@ -402,7 +440,20 @@ export class RenditionTracker {
     }
   }
 
-  private escape(byte: number): void {
+  private startString(
+    state: "dcs-enter" | "osc" | "string",
+    now: number,
+  ): void {
+    this.state = state;
+    this.expiresAt = now + CONTROL_STRING_TIMEOUT_MS;
+  }
+
+  private resetPen(): void {
+    this.attributes.clear();
+    this.saved = { attributes: new Map(), atHome: true };
+  }
+
+  private escape(byte: number, now: number): void {
     this.state = "ground";
     switch (byte) {
       case 0x37: // DECSC
@@ -412,27 +463,27 @@ export class RenditionTracker {
         this.attributes = new Map(this.saved?.attributes);
         break;
       case 0x50: // DCS
-        this.state = "dcs-enter";
+        this.startString("dcs-enter", now);
         break;
       case 0x5b: // CSI
         this.parameters = "";
         this.state = "csi";
         break;
       case 0x5d: // OSC
-        this.state = "osc";
+        this.startString("osc", now);
         break;
       case 0x58: // SOS
       case 0x5e: // PM
       case 0x5f: // APC
       case 0x6b: // tmux rename string
-        this.state = "string";
+        this.startString("string", now);
         break;
       case 0x63: // RIS
-        this.attributes.clear();
-        this.saved = { attributes: new Map(), atHome: true };
+        this.resetPen();
         this.currentWireScreen = {
           screen: NORMAL,
           resets: (this.currentWireScreen?.resets ?? 0) + 1,
+          alternateRestores: this.currentWireScreen?.alternateRestores ?? 0,
         };
         break;
       default:
@@ -492,6 +543,9 @@ export class RenditionTracker {
           }
         : NORMAL,
       resets: this.currentWireScreen?.resets ?? 0,
+      alternateRestores:
+        (this.currentWireScreen?.alternateRestores ?? 0) +
+        Number(!enter && cursor),
     };
   }
 }

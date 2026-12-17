@@ -128,7 +128,7 @@ export function buildSeed(
   let shift = SI;
   let upperRows = "";
   for (const line of lines.slice(0, cursor.index)) {
-    gridRendition.feed(line);
+    gridRendition.feed(line, 0);
     const shiftAt = Math.max(line.lastIndexOf(SI), line.lastIndexOf(SO));
     if (shiftAt >= 0) shift = line[shiftAt];
     // A scrolling line feed fills the new row with the current background.
