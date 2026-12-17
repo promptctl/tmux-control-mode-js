@@ -8,6 +8,7 @@
 // version-gated commands.
 
 import { describe, it, expect } from "vitest";
+import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
@@ -33,7 +34,9 @@ function fakeConnection(
   sent: string[];
 } {
   const sent: string[] = [];
-  const client: Pick<TmuxConnection, "execute"> = {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  Object.assign(client, {
     execute: (command: string): Promise<CommandResponse> => {
       sent.push(command);
       return Promise.resolve({
@@ -43,8 +46,8 @@ function fakeConnection(
         success: true,
       });
     },
-  };
-  return { client: client as TmuxConnection, sent };
+  });
+  return { client, sent };
 }
 
 it("never splits the active pane when the required numeric ID is absent or raw", async () => {
@@ -71,6 +74,7 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
   [{ command: "a\0b" }, "PaneProcess.command"],
   [{ command: [""] }, "PaneProcess.command"],
   [{ command: ["run", "a\0b"] }, "PaneProcess.command"],
+  [{ command: ["run", "\ud800"] }, "PaneProcess.command"],
   [{ environment: { "": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A=B": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A\0B": "v" } }, "PaneProcess.environment name"],
@@ -268,16 +272,50 @@ describe("respawnPane", () => {
   );
 });
 
+it("never continues setup on a replacement server", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
+  client.execute = (command) => {
+    const result = wire.execute(command);
+    if (command.startsWith("new-window")) {
+      client.setConnectionState({ status: "reconnecting", attempt: 1 });
+      client.setConnectionState({ status: "ready" });
+    }
+    return result;
+  };
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).rejects.toMatchObject({
+    created: { windowId: 3, paneId: 7 },
+    cause: { message: "Connection ended during pane launch" },
+  });
+  expect(sent).toHaveLength(2);
+  expect(client.held().listeners).toEqual([]);
+});
+
+it.each(["display-message", "respawn-pane"])(
+  "rejects a refused %s even if the adapter returns a reply",
+  async (prefix) => {
+    const { client } = fakeConnection([]);
+    const execute = client.execute;
+    client.execute = async (command) => ({
+      ...(await execute(command)),
+      success: !command.startsWith(prefix),
+    });
+    await expect(
+      respawnPane(client, 7, { command: ["tool"] }),
+    ).rejects.toMatchObject({ name: "TmuxCommandError" });
+  },
+);
+
 it("hands the allocated window to the caller when setup fails", async () => {
   const { client, sent } = fakeConnection(["@3\t%7\t"]);
   const cause = new Error("option refused");
   const execute = client.execute;
-  const broken = {
-    ...client,
-    execute: (cmd: string) =>
-      cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd),
-  };
-  const error: unknown = await newWindow(broken, {
+  client.execute = (cmd: string) =>
+    cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd);
+  const error: unknown = await newWindow(client, {
     sessionId: 0,
     keepOnFailure: true,
     command: "run",

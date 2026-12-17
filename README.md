@@ -108,7 +108,9 @@ removed. The legacy `keepOnFailure: true` means `"failed"`. Use only one
 spelling. Read the pane's state with `listPanes`. Older tmux versions
 reject the request before creation. If setup fails after creation,
 `WindowSetupError` carries `cause` and `created`. Use
-`closeWindow(client, error.created.windowId)` to remove that window.
+`closeWindow(client, error.created.windowId)` to remove that window on the
+original server. If the connection drops during setup, verify ownership
+before cleanup. A replacement server can reuse the same IDs.
 Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. When inspecting a retained failure, include history because tmux's exit banner can push the diagnostic off the visible screen. Remove the window only if you own it.
 
 ~~~ts

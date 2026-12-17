@@ -37,6 +37,7 @@ import {
   rename,
   closeResource,
   prepareRespawn,
+  exitRetention,
   retainExit,
   switchClient,
   selectWindow as encodeSelectWindow,
@@ -124,6 +125,20 @@ export async function inspectPane(
   return report;
 }
 
+// [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
+// End its use on the first loss, even if ready returns before the next await.
+function onConnectionEnd(client: TmuxConnection, end: () => void) {
+  function transition({ state }: ConnectionStateMessage) {
+    if (state.status !== "ready") end();
+  }
+  client.on("connection-state", transition);
+  client.on("exit", end);
+  return () => {
+    client.off("connection-state", transition);
+    client.off("exit", end);
+  };
+}
+
 /** Wait for a retained exit in this pane. Canceling leaves the process alone.
  * A respawn replaces the evidence. Use a window you control for attribution. */
 export async function waitForPaneExit(
@@ -142,8 +157,7 @@ export async function waitForPaneExit(
     function stop() {
       stopped = true;
       clearTimeout(timer);
-      client.off("connection-state", transition);
-      client.off("exit", disconnected);
+      unlisten();
       signal?.removeEventListener("abort", abort);
     }
     function fail(cause: unknown) {
@@ -155,9 +169,6 @@ export async function waitForPaneExit(
     }
     function disconnected() {
       fail(new Error("Connection ended while waiting for pane exit"));
-    }
-    function transition({ state }: ConnectionStateMessage) {
-      if (state.status !== "ready") disconnected();
     }
     function inspect() {
       void inspectPane(client, paneId).then(
@@ -182,8 +193,7 @@ export async function waitForPaneExit(
         },
       );
     }
-    client.on("connection-state", transition);
-    client.on("exit", disconnected);
+    const unlisten = onConnectionEnd(client, disconnected);
     signal?.addEventListener("abort", abort, { once: true });
     inspect();
   });
@@ -308,15 +318,48 @@ export async function newWindow(
   if (!retention)
     return createResource(client, encodeNewWindow(options, options));
   const start = prepareRespawn(options);
-  const created = await newEmptyWindow(client, options);
+  const empty = encodeNewEmptyWindow(options);
+  const floor = meetsTmuxVersion(
+    EMPTY_WINDOW_MIN_VERSION,
+    RESPAWN_PANE_MIN_VERSION,
+  )
+    ? EMPTY_WINDOW_MIN_VERSION
+    : RESPAWN_PANE_MIN_VERSION;
+  return launch(client, "newWindow (retained exit)", floor, async (link) => {
+    const created = await createResource(link, empty);
+    try {
+      await link.execute(retainExit(created.paneId, retention));
+      await link.execute(start(created.paneId));
+      return created;
+    } catch (cause) {
+      throw new WindowSetupError(created, cause);
+    }
+  });
+}
+
+// [LAW:no-ambient-temporal-coupling] During WebSocket backoff execute()
+// queues work for the next server. Only issue commands on the probed link.
+async function launch<T>(
+  client: TmuxConnection,
+  feature: string,
+  floor: TmuxVersion,
+  run: (link: Executor) => Promise<T>,
+): Promise<T> {
+  let ended = false;
+  const dispose = onConnectionEnd(client, () => {
+    ended = true;
+  });
   try {
-    successfulReply(
-      await client.execute(retainExit(created.paneId, retention)),
-    );
-    successfulReply(await client.execute(start(created.paneId)));
-    return created;
-  } catch (cause) {
-    throw new WindowSetupError(created, cause);
+    await requireTmuxVersion(client, feature, floor);
+    return await run({
+      async execute(command) {
+        if (ended || client.connectionState.status !== "ready")
+          throw new Error("Connection ended during pane launch");
+        return successfulReply(await client.execute(command));
+      },
+    });
+  } finally {
+    dispose();
   }
 }
 
@@ -347,12 +390,12 @@ export async function newEmptyWindow(
   placement: NewWindowPlacement,
 ): Promise<NewWindowResult> {
   const command = encodeNewEmptyWindow(placement);
-  await requireTmuxVersion(
+  return launch(
     client,
     "newEmptyWindow (new-window -E)",
     EMPTY_WINDOW_MIN_VERSION,
+    (link) => createResource(link, command),
   );
-  return createResource(client, command);
 }
 
 /**
@@ -374,12 +417,12 @@ export async function respawnPane(
 ): Promise<CommandResponse> {
   // Rendered before the version probe, so a refused value sends nothing.
   const command = encodeRespawnPane(paneId, paneProcess);
-  await requireTmuxVersion(
+  return launch(
     client,
     "respawnPane (respawn-pane with a control client attached)",
     RESPAWN_PANE_MIN_VERSION,
+    (link) => link.execute(command),
   );
-  return client.execute(command);
 }
 
 // The directory the pane's foreground process is in now, which right after
@@ -518,7 +561,9 @@ export function clearFlags(
 export async function queryTmuxVersion(
   client: TmuxConnection,
 ): Promise<TmuxVersion> {
-  const response = await client.execute(displayMessageVersion());
+  const response = successfulReply(
+    await client.execute(displayMessageVersion()),
+  );
   if (response.output.length !== 1) {
     throw new TmuxReplyFormatError(displayMessageVersion(), response.output);
   }
@@ -679,7 +724,9 @@ export async function focusPane(
 
 export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
   /** Keep the pane after failure or after any exit (tmux 3.8+). Omit for tmux defaults. */
-  readonly keepOnExit?: "failed" | "always";
+  readonly keepOnExit?: keyof typeof exitRetention;
+  // [LAW:types-are-the-program] exception: a union would break consumers
+  // extending this interface. Enforce exclusivity at the call boundary.
   /** Legacy alternative to keepOnExit. True means "failed". */
   readonly keepOnFailure?: boolean;
 }
@@ -695,7 +742,10 @@ function windowRetention({ keepOnExit, keepOnFailure }: NewWindowOptions) {
   }
   if (keepOnFailure !== undefined)
     throw new RangeError("Choose either keepOnExit or keepOnFailure");
-  if (keepOnExit !== "always" && keepOnExit !== "failed")
+  if (
+    typeof keepOnExit !== "string" ||
+    !Object.hasOwn(exitRetention, keepOnExit)
+  )
     throw new RangeError("keepOnExit must be always or failed");
   return keepOnExit;
 }

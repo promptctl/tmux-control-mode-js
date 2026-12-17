@@ -58,6 +58,21 @@ it.each(["abort", "disconnect"])(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+it("cancels the scheduled inspection between reads", async () => {
+  vi.useFakeTimers();
+  const { client, first, execute } = waitingClient();
+  const controller = new AbortController();
+  const done = waitForPaneExit(client, 0, { signal: controller.signal });
+  first.resolve(processReply("0\t42\t\t"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vi.getTimerCount()).toBe(1);
+  controller.abort();
+  await expect(done).rejects.toBe(controller.signal.reason);
+  await vi.runAllTimersAsync();
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(client.held().listeners).toEqual([]);
+});
+
 it("refuses a pre-canceled wait and never invents a missing exit", async () => {
   const { client, first, execute } = waitingClient();
   await expect(
@@ -100,6 +115,7 @@ it("distinguishes a retained zero, a signal and an unavailable outcome", async (
     pid: 34,
   });
   await expect(inspect("%1", "1", "", "0", "")).rejects.toThrow();
+  await expect(inspect("%0", "1", "bad-pid", "0", "")).rejects.toThrow();
   await expect(inspect("%0", "1", "", "0", "term")).rejects.toThrow();
 });
 

@@ -30,11 +30,10 @@ export function readPaneProcess(
   pid: string,
 ): PaneProcessStatus | undefined {
   const isDead = readFlag(dead);
-  if (isDead === undefined) return undefined;
+  const running = readPanePid(pid);
+  if (isDead === undefined || running === undefined) return undefined;
   if (pid === "0") return { state: "empty" };
   if (isDead) return { state: "dead" };
-  const running = readPanePid(pid);
-  if (running === undefined) return undefined;
   return running === null
     ? { state: "empty" }
     : { state: "running", pid: running };

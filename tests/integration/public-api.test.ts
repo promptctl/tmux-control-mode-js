@@ -19,9 +19,8 @@ import {
   sendKeys,
   newWindow,
   closeWindow,
-  queryTmuxVersion,
+  checkTmuxVersion,
   EMPTY_WINDOW_MIN_VERSION,
-  meetsTmuxVersion,
   UnsupportedTmuxVersionError,
   listWindows,
 } from "@promptctl/tmux-control-mode-js";
@@ -53,6 +52,9 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
   () => {
     let socketPath: string;
     let client: TmuxClient;
+    const canRetain = async () =>
+      (await checkTmuxVersion(client, EMPTY_WINDOW_MIN_VERSION)).kind ===
+      "meets";
     const run = (...args: string[]) => tmux(socketPath, args);
     const current = async () =>
       (
@@ -199,12 +201,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     });
 
     it("retains immediate success and failure without changing a neighbor or focus", async () => {
-      if (
-        !meetsTmuxVersion(
-          await queryTmuxVersion(client),
-          EMPTY_WINDOW_MIN_VERSION,
-        )
-      ) {
+      if (!(await canRetain())) {
         await expect(
           newWindow(client, { sessionId: 0, keepOnExit: "always" }),
         ).rejects.toBeInstanceOf(UnsupportedTmuxVersionError);
@@ -219,7 +216,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         const { paneId, windowId } = await newWindow(client, {
           sessionId: 0,
           keepOnExit: "always",
-          command: `echo early-message; exit ${status}`,
+          command: `echo early-message; i=0; while [ "$i" -lt 100 ]; do echo line; i=$((i+1)); done; exit ${status}`,
         });
         await readUntil(
           () => listPanes(client),
@@ -233,6 +230,9 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
           status,
         });
         expect(await waitForPaneExit(client, paneId)).toEqual(exit);
+        expect(await readPaneText(client, paneId)).not.toContain(
+          "early-message",
+        );
         expect(
           await readPaneText(client, paneId, { history: "all" }),
         ).toContain("early-message");
@@ -244,16 +244,41 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       }
     });
 
+    it("keeps only failures with either failure-only spelling", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      for (const mode of [
+        { keepOnExit: "failed" as const },
+        { keepOnFailure: true },
+      ]) {
+        const success = await newWindow(client, {
+          sessionId: 0,
+          command: "exit 0",
+          ...mode,
+        });
+        await readUntil(
+          () => listPanes(client),
+          (ps) => ps.every((p) => p.paneId !== success.paneId),
+          "successful window removed",
+        );
+      }
+      const failed = await newWindow(client, {
+        sessionId: 0,
+        command: "exit 23",
+        keepOnExit: "failed",
+      });
+      expect(await waitForPaneExit(client, failed.paneId)).toEqual({
+        kind: "status",
+        status: 23,
+      });
+      await closeWindow(client, failed.windowId);
+    });
+
     it("canceling a wait leaves another waiter and the running pane alone", async ({
       skip,
     }) => {
-      if (
-        !meetsTmuxVersion(
-          await queryTmuxVersion(client),
-          EMPTY_WINDOW_MIN_VERSION,
-        )
-      )
-        return skip();
+      if (!(await canRetain())) return skip();
       const { paneId, windowId } = await newWindow(client, {
         sessionId: 0,
         keepOnExit: "always",
@@ -281,7 +306,8 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         program,
         `#!/usr/bin/env node
 console.log(JSON.stringify([process.cwd(),process.env.IFS,...process.argv.slice(2)]))
-if(process.env.HOLD_OPEN)process.stdin.resume()
+if(process.env.HOLD_OPEN==="1")process.stdin.resume()
+else process.exitCode=Number(process.env.RESULT)
 `,
         { mode: 0o755 },
       );
@@ -323,16 +349,11 @@ if(process.env.HOLD_OPEN)process.stdin.resume()
         });
         await verify(split.paneId, []);
         await closeWindow(client, win.windowId);
-        if (
-          meetsTmuxVersion(
-            await queryTmuxVersion(client),
-            EMPTY_WINDOW_MIN_VERSION,
-          )
-        ) {
+        if (await canRetain()) {
           const retained = await newWindow(client, {
             sessionId: 0,
             command: [program, ...args],
-            environment: { IFS: "literal" },
+            environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "0" },
             cwd,
             keepOnExit: "always",
           });
@@ -344,12 +365,12 @@ if(process.env.HOLD_OPEN)process.stdin.resume()
           await verify(paneId, args);
           await respawnPane(client, paneId, {
             command: [program, ""],
-            environment: { IFS: "literal" },
+            environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "9" },
             cwd,
           });
           await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
             kind: "status",
-            status: 0,
+            status: 9,
           });
           await verify(paneId, [""]);
           await closeWindow(client, retained.windowId);
@@ -360,10 +381,7 @@ if(process.env.HOLD_OPEN)process.stdin.resume()
     });
 
     it("keeps a failing program's diagnostic or refuses before allocating", async () => {
-      const supported = meetsTmuxVersion(
-        await queryTmuxVersion(client),
-        EMPTY_WINDOW_MIN_VERSION,
-      );
+      const supported = await canRetain();
       const result = newWindow(client, {
         sessionId: 0,
         command: "echo failed-launch; exit 7",

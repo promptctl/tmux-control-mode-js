@@ -349,6 +349,10 @@ function commandWords(command: PaneProcess["command"]): string[] {
   const words = Array.from(command, (word: unknown, index) => {
     if (typeof word !== "string")
       throw new RangeError("PaneProcess.command words must be strings");
+    // [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
+    // could select a different executable or file.
+    if (/[\uD800-\uDFFF]/u.test(word))
+      throw new RangeError("PaneProcess.command words must be valid Unicode");
     return index === 0 ? nonEmpty(field, word) : noNul(field, word);
   });
   if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
@@ -640,8 +644,13 @@ export function prepareRespawn(process: PaneProcess) {
   return (id: number) => `respawn-pane -t ${tmuxEscape(paneIdOf(id))}${args}`;
 }
 
-export function retainExit(paneId: number, mode: "always" | "failed"): string {
-  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit ${mode === "always" ? "on" : "failed"}`;
+// [LAW:one-source-of-truth] Public choices and their tmux spellings.
+export const exitRetention = { always: "on", failed: "failed" } as const;
+export function retainExit(
+  paneId: number,
+  mode: keyof typeof exitRetention,
+): string {
+  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit ${exitRetention[mode]}`;
 }
 
 export interface SplitPaneOptions extends PaneProcess {
