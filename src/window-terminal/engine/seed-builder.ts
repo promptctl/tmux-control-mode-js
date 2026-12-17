@@ -104,12 +104,17 @@ export interface SeedState {
  * @param historyLines — the scrollback depth the caller requested in the
  *   capture (`-S -<N>`); caps the padded history-row count.
  */
+interface SeedRendition {
+  readonly observed?: RenditionCheckpoint;
+  readonly renderedScreen?: RenditionScreen;
+  readonly renderedSave?: ReadonlyMap<number, string>;
+}
+
 export function buildSeed(
   captureOutput: readonly string[],
   state: SeedState,
   historyLines: number,
-  rendition?: RenditionCheckpoint,
-  renderedScreen?: RenditionScreen,
+  rendition: SeedRendition = {},
 ): Seed {
   const { size, historySize } = state;
 
@@ -142,7 +147,7 @@ export function buildSeed(
   // the single decoding authority. We never UTF-8-decode terminal data. The
   // mode escapes are ASCII, so they encode 1:1.
   const captured = latin1ToBytes(
-    preamble(state, rendition, renderedScreen) +
+    preamble(state, rendition) +
       upperRows +
       cursor.start +
       gridRendition.background +
@@ -151,8 +156,8 @@ export function buildSeed(
       cursorRendition +
       cursor.place +
       modes(state) +
-      (rendition?.active ?? `${ESC}[0m`) +
-      (rendition?.pending ?? ""),
+      (rendition.observed?.active ?? `${ESC}[0m`) +
+      (rendition.observed?.pending ?? ""),
   );
 
   return {
@@ -270,35 +275,41 @@ function cursorRow(s: SeedState, lines: readonly string[]): CursorRow {
 //   seed; the state selects only the screen buffer and the modes.
 function preamble(
   s: SeedState,
-  rendition: RenditionCheckpoint | undefined,
-  renderedScreen: RenditionScreen | undefined,
+  { observed, renderedScreen, renderedSave }: SeedRendition,
 ): string {
-  const screen = s.alternateScreen
-    ? enterAlternate(rendition?.screen, renderedScreen)
+  const screen = observed?.screen;
+  const mainSave =
+    screen?.kind === "alternate" ? screen.returnAttributes : undefined;
+  const renderedAlternate = renderedScreen?.kind === "alternate";
+  const reuseAlternate =
+    renderedAlternate &&
+    (!mainSave || mainSave === renderedScreen.returnAttributes);
+  // [LAW:no-ambient-temporal-coupling] A return and re-entry can both be
+  // before the cutoff. Save the new main pen with the main buffer active.
+  const switchScreen = s.alternateScreen
+    ? reuseAlternate
+      ? `${ESC}[?47h`
+      : (renderedAlternate ? `${ESC}[?1049l` : "") +
+        (mainSave ? renditionEscape(mainSave) : "") +
+        `${ESC}[?1049h`
     : `${ESC}[?1049l`;
+  const reuseSave = s.alternateScreen
+    ? reuseAlternate
+    : renderedScreen?.kind === "normal";
+  const saved = observed?.saved;
+  // Re-establish the observed saved rendition at the renderer's saved cursor
+  // when the snapshot covered the application's save. The true saved cursor
+  // for a skipped operation is outside the capture's metadata.
+  const updateSave =
+    saved && (!reuseSave || renderedSave !== saved)
+      ? `${ESC}8${renditionEscape(saved)}${ESC}7`
+      : "";
   return (
-    (rendition?.pending ? "\x18" : "") + // CAN: end the partial control before drawing
-    screen +
+    (observed?.pending ? "\x18" : "") + // CAN: end the partial control before drawing
+    switchScreen +
+    updateSave +
     CLEAR +
     mode(s.autowrap, `${ESC}[?7h`, `${ESC}[?7l`) // DECAWM
-  );
-}
-
-function enterAlternate(
-  captured: RenditionScreen | undefined,
-  rendered: RenditionScreen | undefined,
-): string {
-  const saved =
-    captured?.kind === "alternate" ? captured.returnAttributes : undefined;
-  // [LAW:no-ambient-temporal-coupling] A return and re-entry may both be
-  // covered by the snapshot. Save the new main pen on the main buffer.
-  const reenter = rendered?.kind === "alternate";
-  if (reenter && (!saved || saved === rendered.returnAttributes))
-    return `${ESC}[?47h`;
-  return (
-    (reenter ? `${ESC}[?1049l` : "") +
-    (saved ? renditionEscape(saved) : "") +
-    `${ESC}[?1049h`
   );
 }
 

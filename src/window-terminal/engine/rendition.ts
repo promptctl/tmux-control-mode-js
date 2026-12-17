@@ -46,19 +46,26 @@ function colorByte(value: string | undefined): boolean {
 
 // [LAW:parse-dont-validate] Parse an extended colour as one SGR operation.
 // The operands are colour components, not separately executed attributes.
-function color(
+function applyColor(
+  attributes: Attributes,
   channel: number,
-  mode: string | undefined,
+  mode: number | undefined,
   components: readonly string[],
-): string | undefined {
-  const length = mode === "5" ? 1 : mode === "2" ? 3 : 0;
-  if (
-    length === 0 ||
-    components.length !== length ||
-    !components.every(colorByte)
-  )
-    return undefined;
-  return [channel, mode, ...components].join(";");
+): number {
+  if (mode === 5) {
+    const index = components[0];
+    if (colorByte(index))
+      attributes.set(channel, [channel, mode, index].join(";"));
+    // tmux treats an omitted or out-of-range palette entry as default for
+    // foreground and background. Underline colour has its own reset (59).
+    else if (channel !== UNDERLINE_COLOR) attributes.delete(channel);
+    return 1;
+  }
+  if (mode === 2 && components.length === 3 && components.every(colorByte)) {
+    attributes.set(channel, [channel, mode, ...components].join(";"));
+    return 3;
+  }
+  return 0;
 }
 
 function applySgr(attributes: Attributes, parameters: string): void {
@@ -70,28 +77,24 @@ function applySgr(attributes: Attributes, parameters: string): void {
     if (code === undefined) continue;
 
     if (mode !== undefined) {
-      if (colorChannel(code)) {
+      const type = parseUint(mode);
+      if (colorChannel(code) && values.length > 0) {
         // ISO RGB optionally carries a colour-space field ahead of R, G, B.
         const components =
-          mode === "2" && values.length > 3 ? values.slice(1, 4) : values;
-        const value = color(code, mode, components);
-        if (value !== undefined) attributes.set(code, value);
+          type === 2 && values.length > 3 ? values.slice(1, 4) : values;
+        applyColor(attributes, code, type, components);
       } else if (
         code === 4 &&
-        /^(?:[0-5])$/.test(mode) &&
+        type !== undefined &&
+        type <= 5 &&
         values.length === 0
       ) {
-        if (mode === "0") attributes.delete(4);
-        else attributes.set(4, part);
+        if (type === 0) attributes.delete(4);
+        else attributes.set(4, "4:" + type);
       }
     } else if (colorChannel(code)) {
-      const mode = parts[++i];
-      const length = mode === "5" ? 1 : mode === "2" ? 3 : 0;
-      const value = color(code, mode, parts.slice(i + 1, i + 1 + length));
-      if (value !== undefined) {
-        attributes.set(code, value);
-        i += length;
-      }
+      const mode = parseUint(parts[++i] ?? "");
+      i += applyColor(attributes, code, mode, parts.slice(i + 1, i + 4));
     } else if (code === 0) {
       attributes.clear();
     } else if (code === 21) {
@@ -116,6 +119,8 @@ function applySgr(attributes: Attributes, parameters: string): void {
 export interface RenditionCheckpoint {
   readonly active: string;
   readonly screen: RenditionScreen;
+  readonly saved: ReadonlyMap<number, string> | undefined;
+  readonly wireScreen: WireScreen | undefined;
   readonly pending: string;
 }
 
@@ -132,6 +137,14 @@ const ALTERNATE_UNKNOWN: RenditionScreen = {
   returnAttributes: undefined,
 };
 
+// [LAW:types-are-the-program] The last buffer selection a renderer sees on
+// the wire can differ from tmux's screen. RIS clears both renderer buffers
+// while tmux resets only the active grid.
+export interface WireScreen {
+  readonly screen: RenditionScreen;
+  readonly resets: number;
+}
+
 type ParseState =
   | "ground"
   | "escape"
@@ -140,6 +153,8 @@ type ParseState =
   | "csi-ignore"
   | "osc"
   | "string"
+  | "dcs-header"
+  | "dcs-intermediate"
   | "dcs"
   | "dcs-escape";
 
@@ -156,6 +171,7 @@ export class RenditionTracker {
   private alternateAttributes: Attributes | undefined;
   private alternateCursor = false;
   private currentScreen: RenditionScreen = NORMAL;
+  private currentWireScreen: WireScreen | undefined;
 
   reset(alternate = false): void {
     this.state = "ground";
@@ -171,6 +187,14 @@ export class RenditionTracker {
     return this.currentScreen;
   }
 
+  get cursorSave(): ReadonlyMap<number, string> | undefined {
+    return this.saved;
+  }
+
+  get wireScreen(): WireScreen | undefined {
+    return this.currentWireScreen;
+  }
+
   get active(): string {
     return renditionEscape(this.attributes);
   }
@@ -184,6 +208,8 @@ export class RenditionTracker {
     return {
       active: this.active,
       screen: this.currentScreen,
+      saved: this.saved,
+      wireScreen: this.currentWireScreen,
       pending:
         this.state === "csi"
           ? CSI + this.parameters
@@ -242,6 +268,13 @@ export class RenditionTracker {
       byte > 0x7e
     )
       return;
+    // The header can be cancelled. Once in the payload, CAN and SUB are data.
+    if (this.state === "dcs-header" || this.state === "dcs-intermediate") {
+      if (byte >= 0x40) this.state = "dcs";
+      else if (byte < 0x30) this.state = "dcs-intermediate";
+      else if (this.state === "dcs-intermediate") this.state = "string";
+      return;
+    }
     if (this.state === "escape") {
       this.escape(byte);
     } else if (this.state === "intermediate") {
@@ -269,7 +302,7 @@ export class RenditionTracker {
         this.attributes = new Map(this.saved);
         break;
       case 0x50: // DCS
-        this.state = "dcs";
+        this.state = "dcs-header";
         break;
       case 0x5b: // CSI
         this.parameters = "";
@@ -285,7 +318,12 @@ export class RenditionTracker {
         this.state = "string";
         break;
       case 0x63: // RIS
-        this.reset();
+        this.attributes.clear();
+        this.saved = new Map();
+        this.currentWireScreen = {
+          screen: NORMAL,
+          resets: (this.currentWireScreen?.resets ?? 0) + 1,
+        };
         break;
       default:
         if (byte < 0x30) this.state = "intermediate";
@@ -296,19 +334,20 @@ export class RenditionTracker {
     const parameters = this.parameters;
     if (final === 0x6d && /^[0-9:;]*$/.test(parameters)) {
       applySgr(this.attributes, parameters);
-    } else if (parameters === "" && final === 0x73) {
+    } else if (final === 0x73 && /^0*$/.test(parameters)) {
       // SCOSC
       this.saved = new Map(this.attributes);
-    } else if (parameters === "" && final === 0x75) {
+    } else if (final === 0x75 && /^0*$/.test(parameters)) {
       // SCORC
       this.attributes = new Map(this.saved);
     } else if (
       (final === 0x68 || final === 0x6c) &&
       parameters.startsWith("?")
     ) {
-      for (const mode of parameters.slice(1).split(";")) {
-        if (mode === "47" || mode === "1047" || mode === "1049")
-          this.switchBuffer(final === 0x68, mode === "1049");
+      for (const parameter of parameters.slice(1).split(";")) {
+        const mode = parseUint(parameter);
+        if (mode === 47 || mode === 1047 || mode === 1049)
+          this.switchBuffer(final === 0x68, mode === 1049);
       }
     }
   }
@@ -316,6 +355,7 @@ export class RenditionTracker {
   // tmux keeps the alternate return rendition apart from the program's
   // ordinary save. Repeated entry leaves the first return state in place.
   private switchBuffer(enter: boolean, cursor: boolean): void {
+    const from = this.currentScreen;
     if (enter) {
       if (this.currentScreen.kind === "normal") {
         this.alternateAttributes = new Map(this.attributes);
@@ -332,5 +372,12 @@ export class RenditionTracker {
       if (cursor && this.alternateCursor)
         this.attributes = new Map(this.alternateAttributes);
     }
+    this.currentWireScreen = {
+      screen:
+        enter && (!cursor || from.kind === "alternate")
+          ? ALTERNATE_UNKNOWN
+          : this.currentScreen,
+      resets: this.currentWireScreen?.resets ?? 0,
+    };
   }
 }

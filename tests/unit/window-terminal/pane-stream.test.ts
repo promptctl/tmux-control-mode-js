@@ -168,6 +168,30 @@ describe("PaneStream — live rendition across captures", () => {
       after: "A",
       colors: [1],
     },
+    {
+      name: "a cancelled DCS header before a reset",
+      before: "\x1bP\x18\x1b[39m",
+      after: "A",
+      colors: [-1],
+    },
+    {
+      name: "a zero-padded RGB selector",
+      before: "\x1b[38;02;255;0;0m",
+      after: "A",
+      colors: [0xff0000],
+    },
+    {
+      name: "an omitted indexed foreground resetting to the default",
+      before: "\x1b[38;5m",
+      after: "A",
+      colors: [-1],
+    },
+    {
+      name: "cursor save and restore with explicit zero parameters",
+      before: "\x1b[0s\x1b[39m\x1b[0u",
+      after: "A",
+      colors: [1],
+    },
   ])(
     "uses the rendition at the matching begin ($name)",
     async ({ before, after, colors }) => {
@@ -202,7 +226,38 @@ describe("PaneStream — live rendition across captures", () => {
     },
   );
 
-  it("keeps the program's saved rendition available after a main-screen repaint", async () => {
+  it.each([false, true])(
+    "keeps the program's saved rendition through repaint (buffered save: %s)",
+    async (buffered) => {
+      const { client, stream } = makeStream({
+        capture: "BASE",
+        state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+      });
+      const term = new Terminal({ allowProposedApi: true });
+      try {
+        attachTerminal(stream, term);
+        await flushTicks();
+        const save = bytes.encode("\x1b[31m\x1b7\x1b[32m");
+        client.injectOutput(
+          PANE_ID,
+          buffered ? bytes.encode("\x1b[33m\x1b7") : save,
+        );
+        printAfterNextBegin(client, bytes.encode("\x1b8Z"));
+        const seed = stream.reseed();
+        if (buffered) client.injectOutput(PANE_ID, save);
+        await seed;
+        await draw(term, "");
+        const line = term.buffer.active.getLine(0);
+        expect(line?.translateToString(true)).toBe("BASEZ");
+        expect(line?.getCell(4)?.getFgColor()).toBe(1);
+      } finally {
+        stream.dispose();
+        term.dispose();
+      }
+    },
+  );
+
+  it("preserves the alternate return pen across a terminal reset", async () => {
     const { client, stream } = makeStream({
       capture: "BASE",
       state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
@@ -211,13 +266,32 @@ describe("PaneStream — live rendition across captures", () => {
     try {
       attachTerminal(stream, term);
       await flushTicks();
-      client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7\x1b[32m"));
-      printAfterNextBegin(client, bytes.encode("\x1b8Z"));
+      client.injectOutput(
+        PANE_ID,
+        bytes.encode("\x1b[31m\x1b[?1049h\x1bc\x1b[32m"),
+      );
+      await draw(term, "");
+      expect(term.buffer.active.type).toBe("normal");
+      client.setExecuteResponse((cmd) => {
+        if (cmd.startsWith("display-message"))
+          return seedStateLine({
+            cursor_x: 3,
+            pane_height: 2,
+            alternate_on: 1,
+          });
+        return cmd.includes("capture-pane") ? "\x1b[32mALT\n" : "";
+      });
+      printAfterNextBegin(client, bytes.encode("A"));
       await stream.reseed();
       await draw(term, "");
+      expect(term.buffer.active.type).toBe("alternate");
+      expect(term.buffer.active.getLine(0)?.getCell(3)?.getFgColor()).toBe(2);
+
+      client.injectOutput(PANE_ID, bytes.encode("\x1b[?1049lZ"));
+      await draw(term, "");
       const line = term.buffer.active.getLine(0);
-      expect(line?.translateToString(true)).toBe("BASEZ");
-      expect(line?.getCell(4)?.getFgColor()).toBe(1);
+      expect(line?.translateToString(true)).toBe("Z");
+      expect(line?.getCell(0)?.getFgColor()).toBe(1);
     } finally {
       stream.dispose();
       term.dispose();

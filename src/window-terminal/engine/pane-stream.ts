@@ -38,6 +38,7 @@ import {
   RenditionTracker,
   type RenditionCheckpoint,
   type RenditionScreen,
+  type WireScreen,
 } from "./rendition.js";
 // [LAW:one-way-deps] The window-terminal engine runs in the browser; it imports
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`
@@ -332,6 +333,7 @@ export class PaneStream implements ReseedTarget {
   private renditionPid: number | null | undefined;
   // The renderer can be a capture behind the observed bytes while seeding.
   private renderedScreen: RenditionScreen | undefined;
+  private renderedSave: ReadonlyMap<number, string> | undefined;
 
   // Activity accounting. Updated synchronously on every byte event.
   // The flush emits a frozen snapshot at most every `activityThrottleMs`.
@@ -619,7 +621,7 @@ export class PaneStream implements ReseedTarget {
       // payload and flip straight to live. No capture-pane is issued, and no
       // byte has arrived since the capture (any byte clears the cache), so
       // `trailing` is empty — the cached snapshot is the whole picture.
-      this.present(sink, this.lastSeed, [], false);
+      this.present(sink, this.lastSeed, [], false, this.rendition.wireScreen);
       return;
     }
 
@@ -638,6 +640,7 @@ export class PaneStream implements ReseedTarget {
     if (this.sink === null && this.currentState === "detached") return;
     this.sink = null;
     this.renderedScreen = undefined;
+    this.renderedSave = undefined;
     this.forgetDrawnMain();
     if (this.seedCycle.phase === "presenting")
       this.seedCycle = { phase: "idle" };
@@ -758,6 +761,7 @@ export class PaneStream implements ReseedTarget {
 
     // [LAW:no-ambient-temporal-coupling] A buffered or visually skipped byte
     // can still change the pen. Observe it before deciding where it draws.
+    const previousWireScreen = this.rendition.wireScreen;
     this.rendition.feed(data);
 
     // Activity accounting (no allocation: number arithmetic + getters).
@@ -794,7 +798,8 @@ export class PaneStream implements ReseedTarget {
     }
 
     if (this.currentState === "live") {
-      this.renderedScreen = this.rendition.screen;
+      this.followWireScreen(previousWireScreen);
+      this.renderedSave = this.rendition.cursorSave;
       // sink is non-null in 'live' by construction (attach assigns it
       // before transitioning). Trust the state machine.
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -985,6 +990,7 @@ export class PaneStream implements ReseedTarget {
       picture,
       trailing,
       cycle.then === "draw-then-retake",
+      reply?.rendition.wireScreen,
     );
   }
 
@@ -1003,13 +1009,11 @@ export class PaneStream implements ReseedTarget {
       for (const chunk of trailing) this.rendition.feed(chunk);
     }
     this.renditionPid = state.pid;
-    return buildSeed(
-      reply.output,
-      state,
-      this.historyLines,
-      continuous ? rendition : undefined,
-      this.renderedScreen,
-    );
+    return buildSeed(reply.output, state, this.historyLines, {
+      observed: continuous ? rendition : undefined,
+      renderedScreen: this.renderedScreen,
+      renderedSave: this.renderedSave,
+    });
   }
 
   // [LAW:no-ambient-temporal-coupling] A renderer may detach or dispose
@@ -1019,6 +1023,7 @@ export class PaneStream implements ReseedTarget {
     picture: Seed | null,
     trailing: readonly Uint8Array[],
     retake: boolean,
+    wireAtCapture: WireScreen | undefined,
   ): void {
     const delivery: Presenting = {
       phase: "presenting",
@@ -1031,6 +1036,8 @@ export class PaneStream implements ReseedTarget {
       if (this.seedCycle !== delivery) return;
       sink.seed(picture.captured, trailing);
       if (this.seedCycle !== delivery) return;
+      this.renderedScreen = this.rendition.screen;
+      this.followWireScreen(wireAtCapture);
       this.followMainScreen(picture);
     }
     // Array iteration includes any chunks appended by a synchronous write.
@@ -1039,10 +1046,18 @@ export class PaneStream implements ReseedTarget {
       sink.write(chunk);
     }
     if (this.seedCycle !== delivery) return;
-    this.renderedScreen = this.rendition.screen;
+    this.followWireScreen(wireAtCapture);
+    this.renderedSave = this.rendition.cursorSave;
     this.seedCycle = { phase: "idle" };
     if (delivery.then === "draw-then-retake") void this.reseed();
     else this.setState("live");
+  }
+
+  private followWireScreen(previous: WireScreen | undefined): void {
+    const current = this.rendition.wireScreen;
+    if (current === undefined || current === previous) return;
+    this.renderedScreen = current.screen;
+    if (current.resets !== (previous?.resets ?? 0)) this.forgetDrawnMain();
   }
 
   private forgetDrawnMain(): void {
