@@ -15,10 +15,13 @@
 import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
 import { Terminal } from "@xterm/headless";
-import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import {
+  capturePaneScreen,
+  paneScope,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
-import { drawnSeed, rowsOf } from "../helpers/drawn-terminal.js";
+import { draw, drawnSeed, rowsOf } from "../helpers/drawn-terminal.js";
 import {
   uniqueSocket,
   uniqueName,
@@ -117,6 +120,120 @@ describe.skipIf(!RUN_INTEGRATION)(
       await previewAcrossSessions(socket, client, client);
     }, 20000);
 
+    it("keeps live rendition through a resize and an unpainted reset", async () => {
+      const program = [
+        "stty -echo",
+        "printf START-",
+        "read step",
+        "printf '\\033[31;44mA'",
+        "read step",
+        "printf B",
+        "read step",
+        "printf '\\033[39m'",
+        "read step",
+        "printf C",
+        "read step",
+      ].join("; ");
+      client = await attachSession(socket, uniqueName("rendition"), {
+        newSessionFlags: ["-x", "24", "-y", "5", "sh", "-c", program],
+      });
+      const connection = client;
+      const paneId = await getPrimaryPaneId(connection);
+      await waitForPaneText(connection, paneId, "START-");
+      const term = new Terminal({ allowProposedApi: true });
+      const errors: unknown[] = [];
+      let drawnWidth = 0;
+      const watch = watchPane(connection, paneId, {
+        onError: (cause) => errors.push(cause),
+        sink: {
+          resize: (cols, rows) => term.resize(cols, rows),
+          seed(captured, trailing) {
+            const width = term.cols;
+            term.write(captured, () => {
+              drawnWidth = width;
+            });
+            for (const chunk of trailing) term.write(chunk);
+          },
+          write: (data) => term.write(data),
+        },
+      });
+      const row = (terminal: Terminal) =>
+        terminal.buffer.active.getLine(terminal.buffer.active.baseY);
+      const colors = (terminal: Terminal) =>
+        [6, 7, 8].map((col) => {
+          const cell = row(terminal)?.getCell(col);
+          return [cell?.getFgColor(), cell?.getBgColor()];
+        });
+      const expectText = (text: string) =>
+        readUntil(
+          () => row(term)?.translateToString(true).trimEnd(),
+          (line) => line === text,
+          "view did not draw " + text,
+        );
+      const resize = async (width: number) => {
+        await connection.execute("resize-window -x " + width + " -y 5");
+        await readUntil(
+          () => drawnWidth,
+          (actual) => actual === width,
+          "resized seed was not drawn",
+        );
+      };
+      try {
+        await expectText("START-");
+        await pressKey(connection, paneId, "Enter");
+        await expectText("START-A");
+        await resize(28);
+        await pressKey(connection, paneId, "Enter");
+        await expectText("START-AB");
+
+        let reset = "";
+        const decoder = new TextDecoder();
+        const unwatchReset = connection.attachBytesSink(
+          {
+            write({ data }) {
+              reset += decoder.decode(data, { stream: true });
+            },
+            end() {},
+          },
+          { scope: paneScope(paneId) },
+        );
+        try {
+          await pressKey(connection, paneId, "Enter");
+          await readUntil(
+            () => reset,
+            (text) => text.includes("\x1b[39m"),
+            "pane did not reset its foreground",
+          );
+        } finally {
+          unwatchReset();
+        }
+        await resize(32);
+        await pressKey(connection, paneId, "Enter");
+        await expectText("START-ABC");
+
+        const capture = await capturePaneScreen(connection, paneId);
+        const oracle = new Terminal({
+          ...capture.geometry,
+          allowProposedApi: true,
+        });
+        try {
+          await draw(oracle, capture.lines[0]);
+          expect(colors(oracle)).toEqual([
+            [1, 4],
+            [1, 4],
+            [-1, 4],
+          ]);
+          expect(colors(term)).toEqual(colors(oracle));
+        } finally {
+          oracle.dispose();
+        }
+      } finally {
+        watch.dispose();
+        term.dispose();
+      }
+      expect(errors).toEqual([]);
+    });
+
     it.each([
       { warm: false, retained: false },
       { warm: true, retained: false },
@@ -133,7 +250,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           "printf '\\033[3;5H\\033[?1049h\\033[2;4HALT-VIEW\\033[4;2H'",
           "read hold",
           "printf '\\033[?1049l'",
-          ...(retained ? [] : ["read hold"]),
+          ...(retained ? [] : ["read hold", "printf Z", "read hold"]),
         ].join("; ");
         client = await attachSession(socket, uniqueName("alternate"), {
           newSessionFlags: ["-x", "24", "-y", "5", "sh", "-c", program],
@@ -250,6 +367,19 @@ describe.skipIf(!RUN_INTEGRATION)(
           expect(restored.cursor).toEqual(
             position.output[0].split(" ").map(Number),
           );
+          if (warm) {
+            const [col, row] = restored.cursor;
+            await pressKey(client, paneId, "Enter");
+            const liveCell = await readUntil(
+              () =>
+                term.buffer.active
+                  .getLine(term.buffer.active.baseY + row)
+                  ?.getCell(col),
+              (cell) => cell?.getChars() === "Z",
+              "plain output was not drawn after main-screen recovery",
+            );
+            expect(liveCell?.getFgColor()).toBe(1);
+          }
         } finally {
           watch.dispose();
           term.dispose();

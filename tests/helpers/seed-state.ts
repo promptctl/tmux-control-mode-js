@@ -41,6 +41,8 @@ export function seedStateLine(
     pane_width: 80,
     pane_pid: SEED_PANE_PID,
     pane_dead: 0,
+    "alternate-screen": 1,
+    alternate_saved_x: fields.alternate_on ? 0 : 0xffffffff,
     ...fields,
   };
   return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
