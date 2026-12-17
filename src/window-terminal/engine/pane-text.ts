@@ -4,6 +4,11 @@ import {
   type LineHandler,
   type LineSinkOptions,
 } from "../../browser.js";
+import {
+  observePaneFlow,
+  type PaneFlowSink,
+  type OutputBlock,
+} from "../../pane-output.js";
 import { lineDecoder } from "../../line-sink.js";
 import { resourceId } from "../../protocol/targets.js";
 import { deliver } from "../../deliver.js";
@@ -80,39 +85,64 @@ function observe(
     reading = false;
   }
 
-  const watch = pane.attach({
-    sink: {
-      // The availability transition requests the first sample after a seed.
-      resize() {
-        /* tmux sizes its own rows */
-      },
-      seed() {
-        /* sample after the stream settles */
-      },
-      write() {
-        if (interval?.status === "live") void sample();
-      },
+  // [LAW:decomposition] Only live coverage requires a stream. A remote
+  // snapshot is readable even while output on this client is disabled.
+  let coverage: Coverage | undefined;
+  let block: () => OutputBlock = () => undefined;
+  let waiting = false;
+  function refresh() {
+    if (!coverage || (coverage === "live" && (waiting || block()))) return;
+    interval ??= { status: coverage };
+    void sample();
+  }
+  function resume(event: { paneId?: number }) {
+    if (event.paneId !== undefined && event.paneId !== paneId) return;
+    waiting = false;
+    if (coverage === "live") refresh();
+  }
+  const sink: PaneFlowSink = {
+    [observePaneFlow](read) {
+      block = read;
     },
-    onAvailability(status) {
-      if (status === "live" || status === "snapshot-only") {
-        interval = { status };
-        void sample();
-      } else {
-        interval = undefined;
-        publish({ status });
-      }
-    },
-    onError(cause, phase) {
-      if (phase === "seed" || phase === "renderer") interval = undefined;
-      publish({ status: "error", phase, cause });
-    },
-  });
-  return {
-    dispose() {
+    write: resume,
+    gap() {
+      waiting = true;
+      if (interval?.status !== "live") return;
       interval = undefined;
-      watch.dispose();
+      publish({ status: "acquiring" });
+    },
+    end() {
+      /* The membership watch owns teardown. */
     },
   };
+  const detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
+  connection.on("continue", resume);
+  connection.on("output-enabled", resume);
+  return pane.track({
+    activate(status) {
+      coverage = status;
+      refresh();
+    },
+    suspendView() {
+      coverage = undefined;
+      interval = undefined;
+      waiting = false;
+    },
+    resized: refresh,
+    onAvailability(status) {
+      publish({ status });
+    },
+    report(cause, phase) {
+      publish({ status: "error", phase, cause });
+    },
+    stop() {
+      interval = undefined;
+      coverage = undefined;
+      connection.off("continue", resume);
+      connection.off("output-enabled", resume);
+      detach();
+    },
+  });
 }
 
 type Source =

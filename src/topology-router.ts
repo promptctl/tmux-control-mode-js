@@ -1,4 +1,4 @@
-import type { OutputDisabled } from "./emitter.js";
+import type { OutputChange } from "./emitter.js";
 // src/topology-router.ts
 // TopologyRouter — the shared substrate component for pane-output routing.
 //
@@ -64,10 +64,11 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 // their total, capped at HELD_BYTES_LIMIT.
 interface HeldEvent {
   readonly paneId: number;
-  readonly attachedBy: number;
+  attachedBy: number;
   // [LAW:types-are-the-program] A gap has no data, distinct from a
-  // zero-length write. At most one gap per retained chunk.
+  // zero-length write. Consecutive breaks for one pane coalesce.
   readonly data: Uint8Array | null;
+  readonly notified?: ReadonlySet<BytesSink>;
 }
 interface Hold {
   events: HeldEvent[];
@@ -103,30 +104,34 @@ type Connection =
 
 const NO_CONNECTION: Connection = { phase: "none" };
 
-// [LAW:one-source-of-truth] Continue ends a pause. Only actual output
-// confirms that Off or no-output has ended for a given pane. A client-wide
-// break reverses the default, so silent panes stay blocked independently.
+// [LAW:one-source-of-truth] A pause, pane Off and the client flag
+// overlap. Undoing one must never grant coverage through another.
 class OutputFlow {
   readonly paused = new Set<number>();
-  private disabledByDefault = false;
-  private readonly exceptions = new Set<number>();
+  private readonly off = new Set<number>();
+  private noOutput = false;
 
-  disable(id?: number) {
-    if (id === undefined) {
-      this.disabledByDefault = true;
-      this.exceptions.clear();
-    } else if (this.disabledByDefault) this.exceptions.delete(id);
-    else this.exceptions.add(id);
-  }
-  writing(id: number) {
-    if (this.disabledByDefault) this.exceptions.add(id);
-    else this.exceptions.delete(id);
+  change({ type, paneId }: OutputChange) {
+    const disabled = type === "output-disabled";
+    if (paneId === undefined) this.noOutput = disabled;
+    else if (disabled) this.off.add(paneId);
+    else this.off.delete(paneId);
   }
   block(id: number): OutputBlock {
     if (this.paused.has(id)) return "continue";
-    return this.disabledByDefault !== this.exceptions.has(id)
-      ? "write"
-      : undefined;
+    return this.noOutput || this.off.has(id) ? "write" : undefined;
+  }
+
+  // Only IDs known before requesting a full listing can be retired by it.
+  retireMissing() {
+    const ids = new Set([...this.paused, ...this.off]);
+    return (listing: PaneTopologyManager) => {
+      for (const id of ids) {
+        if (listing.get(id)) continue;
+        this.paused.delete(id);
+        this.off.delete(id);
+      }
+    };
   }
 }
 
@@ -272,11 +277,23 @@ export class TopologyRouter {
   //   client's pauses are moot, so teardown-time continues simply do not fire.
   private sendPaneAction(paneId: number, action: PaneAction): void {
     if (this.connection.phase !== "live") return;
-    const run = this.connection.run;
-    // Fire-and-forget: a rejection means the pane already went away, which is
-    // fine for a best-effort suppression action. [LAW:no-silent-failure] does
-    // not apply — there is no downstream that depends on this succeeding.
-    void run(refreshClientPaneAction(paneId, action)).catch(() => undefined);
+    const conn = this.connection;
+    void this.delivery.settle(
+      () => conn.run(refreshClientPaneAction(paneId, action)),
+      (reply) => {
+        // [LAW:no-silent-failure] A viewer waiting for a real continue
+        // cannot recover from a refusal on a still-live connection.
+        if (
+          this.connection !== conn ||
+          reply.ok ||
+          action !== "continue" ||
+          !conn.flow.paused.has(paneId) ||
+          isTargetGone(reply.error, "pane")
+        )
+          return;
+        this.reportError(topologyError("continue of %" + paneId, reply.error));
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -518,8 +535,6 @@ export class TopologyRouter {
 
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
-    if (this.connection.phase === "live")
-      this.connection.flow.writing(payload.paneId);
     // [LAW:no-ambient-temporal-coupling] A listing can resume an idle
     // pane synchronously before its pending bytes have replayed. A reader
     // with pending output stays in replay order until the queue drains.
@@ -569,24 +584,35 @@ export class TopologyRouter {
     hold.last.set(payload.paneId, held);
   }
 
-  // [LAW:no-ambient-temporal-coupling] An immediate reset would let a held
-  // prefix replay *after* its gap. Keep the break in arrival order but
-  // only if that pane has retained bytes since the previous break.
+  // [LAW:no-ambient-temporal-coupling] Order a gap after the held
+  // prefix, even when placement is still pending at the first pause.
   private interruptScoped(paneId: number): void {
     const conn = this.connection;
-    const hold = conn.phase === "live" ? conn.hold : undefined;
-    const last = hold?.last.get(paneId);
-    if (!hold || !last)
-      return this.sinks.scopedGap(
-        paneId,
-        this.sinks.attachSeq(),
-        this.topology.get(paneId),
-      );
-    if (last.data === null) return;
-    const gap = { paneId, data: null, attachedBy: this.sinks.attachSeq() };
+    const by = this.sinks.attachSeq();
+    const meta = this.topology.get(paneId);
+    if (conn.phase !== "live") return this.sinks.scopedGap(paneId, by, meta);
+    const { hold } = conn;
+    const last = hold.last.get(paneId);
+    if (
+      !last &&
+      (meta || !conn.inFlight.size || !this.sinks.hasTopologyDependentSinks())
+    )
+      return this.sinks.scopedGap(paneId, by, meta);
+    if (last?.data === null) {
+      // A reader joining between two pauses must hear the later one.
+      last.attachedBy = by;
+      return;
+    }
+    // Previous recipients need the break immediately if no bytes precede
+    // it in the hold. A pending listing can reveal additional recipients.
+    const notified = last
+      ? undefined
+      : new Set(this.sinks.scopedReaders(paneId, by));
+    if (notified?.size) this.sinks.scopedGap(paneId, by);
+    const gap = { paneId, data: null, attachedBy: by, notified };
     hold.events.push(gap);
     hold.last.set(paneId, gap);
-    for (const reader of this.sinks.scopedReaders(paneId, last.attachedBy)) {
+    for (const reader of this.sinks.scopedReaders(paneId, by)) {
       const pending = this.deferred.get(reader) ?? new Set<number>();
       pending.add(paneId);
       this.deferred.set(reader, pending);
@@ -622,7 +648,8 @@ export class TopologyRouter {
         continue;
       }
       hold.last.delete(paneId);
-      if (data === null) this.sinks.scopedGap(paneId, attachedBy, meta);
+      if (data === null)
+        this.sinks.scopedGap(paneId, attachedBy, meta, event.notified);
       else
         this.sinks.dispatch({ paneId, data }, meta, {
           kind: "replay",
@@ -665,23 +692,26 @@ export class TopologyRouter {
    * [LAW:single-enforcer] All topology mutations go through here. Transport
    *   adapters do not touch the topology table or the epoch tracker directly.
    */
-  handleNotification(msg: TmuxMessage | OutputDisabled): void {
+  handleNotification(msg: TmuxMessage | OutputChange): void {
     this.delivery.step(this.routeNotification, msg);
   }
 
   private readonly routeNotification = (
-    msg: TmuxMessage | OutputDisabled,
+    msg: TmuxMessage | OutputChange,
   ): void => {
     switch (msg.type) {
       case "continue":
         if (this.connection.phase === "live")
           this.connection.flow.paused.delete(msg.paneId);
         break;
+      case "output-enabled":
+        if (this.connection.phase === "live") this.connection.flow.change(msg);
+        break;
       case "pause":
       case "output-disabled":
         if (this.connection.phase === "live") {
           if (msg.type === "pause") this.connection.flow.paused.add(msg.paneId);
-          else this.connection.flow.disable(msg.paneId);
+          else this.connection.flow.change(msg);
         }
         if (msg.paneId === undefined) {
           this.sinks.directGap(undefined);
@@ -792,12 +822,13 @@ export class TopologyRouter {
     // [LAW:single-enforcer] A full listing supersedes every earlier
     // query. None can place held output or delay a new locate now.
     const gen = this.epoch.startBootstrap();
+    const retireMissing = conn.flow.retireMissing();
     conn.inFlight.clear();
     const command = `list-panes -a -F '${PANE_LIST_FORMAT}'`;
     // [LAW:no-ambient-temporal-coupling] The reply is an entry point: it
     //   settles as one step, so no sink or listener runs mid-settle.
     await this.query(conn, command, (reply) =>
-      this.settleBootstrap(gen, command, reply),
+      this.settleBootstrap(gen, command, reply, retireMissing),
     );
   }
 
@@ -805,6 +836,7 @@ export class TopologyRouter {
     gen: number,
     command: string,
     reply: Outcome<CommandResponse>,
+    retireMissing: (listing: PaneTopologyManager) => void,
   ): void {
     try {
       // A failed reply takes the same path as a reply that does not parse.
@@ -820,6 +852,7 @@ export class TopologyRouter {
         return;
       }
       this.topology.seed(parseListReply(command, r.output, parsePaneListLine));
+      retireMissing(this.topology);
       // [LAW:single-enforcer] A bootstrap sent before a move lists the moved
       //   pane in its old window; the epoch tracker hands back the layouts
       //   seen since it started, and their windows' refreshes already follow

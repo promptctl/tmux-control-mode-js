@@ -182,14 +182,13 @@ export function refreshClientPaneAction(
   return `refresh-client -A ${tmuxEscape(`${paneIdOf(paneId)}:${action}`)}`;
 }
 
-export interface OutputDisabled {
-  readonly type: "output-disabled";
-  readonly paneId?: number;
-}
+export type OutputChange =
+  | { readonly type: "output-disabled"; readonly paneId?: number }
+  | { readonly type: "output-enabled"; readonly paneId?: number };
 
 interface FlowReply {
   readonly notices: ReadonlyMap<string, PauseMessage | ContinueMessage>;
-  readonly gaps: readonly OutputDisabled[];
+  readonly changes: readonly OutputChange[];
 }
 
 // [LAW:single-enforcer] Direct and bridged commands meet as text at the
@@ -210,13 +209,15 @@ function flowReply(args: string): FlowReply | undefined {
   const words = args.trim().split(/\s+/);
   if (words[0] !== "-A" && words[0] !== "-f") return;
   const notices = new Map<string, PauseMessage | ContinueMessage>();
-  const gaps: OutputDisabled[] = [];
+  const changes: OutputChange[] = [];
   for (let i = 0; i < words.length; i += 2) {
     if (words[i] === "-f") {
       const flags = /^(["']?)([\w!,=-]+)\1$/.exec(words[i + 1]);
       if (!flags) return;
-      if (flags[2].split(",").includes("no-output"))
-        gaps.push({ type: "output-disabled" });
+      for (const flag of flags[2].split(",")) {
+        if (flag === "no-output") changes.push({ type: "output-disabled" });
+        if (flag === "!no-output") changes.push({ type: "output-enabled" });
+      }
       continue;
     }
     if (words[i] !== "-A") return;
@@ -226,13 +227,15 @@ function flowReply(args: string): FlowReply | undefined {
     if (paneId === undefined || !isResourceId(paneId)) return;
     const action = arg[3];
     if (action === PaneAction.Off)
-      gaps.push({ type: "output-disabled", paneId });
+      changes.push({ type: "output-disabled", paneId });
+    if (action === PaneAction.On)
+      changes.push({ type: "output-enabled", paneId });
     // [LAW:parse-dont-validate] Older tmux can return an inline pause
     // or continue. Only a matching action can make a row a notice.
     if (action === PaneAction.Pause || action === PaneAction.Continue)
       notices.set(`%${action} %${paneId}`, { type: action, paneId });
   }
-  return { notices, gaps };
+  return { notices, changes };
 }
 
 // [LAW:one-source-of-truth] capture-pane wire format lives here only.

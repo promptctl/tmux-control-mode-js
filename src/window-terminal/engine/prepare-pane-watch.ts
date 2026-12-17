@@ -50,7 +50,7 @@ export function preparePaneWatch(
   const history = parseHistory(lines);
   if (connection.connectionState.status !== "ready")
     throw new Error("Watch a pane on a ready tmux connection");
-  return { history, paneId, attach };
+  return { history, paneId, attach, track };
 
   function attach({
     sink,
@@ -59,51 +59,17 @@ export function preparePaneWatch(
   }: Pick<PaneWatchOptions, "sink" | "onError" | "onAvailability">) {
     const report = (cause: unknown, phase: PaneWatchPhase) =>
       deliver([() => onError(cause, phase)], undefined);
-    // [LAW:no-ambient-temporal-coupling] A zoom immediately undone may
-    // never change the sampled size. Compare the preview cell across successive layouts.
     const stream = new PaneStream({
       client: connection,
       paneId,
       historyLines: history,
     });
-    let previous: PaneRect | undefined;
-    let windowId: number | undefined;
-    const layout = (event: TmuxEventMap["layout-change"]) => {
-      const view = layoutPanes(event);
-      if (view.kind === "malformed")
-        return report(new Error(view.reason), "layout");
-      const rect = view.panes.find((cell) => cell.id === pane)?.rect;
-      if (!rect) {
-        leftWindow(event);
-        return;
-      }
-      if (windowId !== undefined && windowId !== event.windowId) {
-        switched();
-        return;
-      }
-      const changed = !previous || cellResized(previous, rect);
-      previous = rect;
-      if (changed) stream.resized();
-    };
-    connection.on("layout-change", layout);
     stream.on("error", ({ cause, phase }) => report(cause, phase));
-
-    let observer: ReturnType<typeof watchServer> | undefined;
-    function dispose() {
-      if (stream.state === "disposed") return;
-      connection.off("layout-change", layout);
-      if (onAvailability) {
-        connection.off("session-changed", switched);
-        connection.off("window-close", leftWindow);
-        connection.off("unlinked-window-close", leftWindow);
-      }
-      void observer?.dispose().catch((cause) => report(cause, "cleanup"));
-      stream.dispose((cause) => report(cause, "cleanup"));
-    }
+    let watch: PaneWatch | undefined;
     // [LAW:no-silent-failure] A failed renderer cannot apply the rest of
     // the update. Stop its own watch and report the error to its owner.
     function failed(cause: unknown) {
-      dispose();
+      watch?.dispose();
       report(cause, "renderer");
     }
     const visible = sink.isVisible?.bind(sink);
@@ -150,6 +116,98 @@ export function preparePaneWatch(
           }
         }),
     };
+
+    if (onAvailability) {
+      stream.on("state-changed", (state) => {
+        // [LAW:no-ambient-temporal-coupling] A capture already due for
+        // replacement is drawn while still seeding. Only a settled stream
+        // with a real picture can advertise coverage.
+        if (state === "live" && seeded && coverage) publish(coverage);
+        if (state !== "live") seeded = false;
+        if (state === "seeding" && coverage) publish("acquiring");
+      });
+    }
+    watch = track({
+      report,
+      onAvailability: onAvailability && publish,
+      resized: () => stream.resized(),
+      suspendView() {
+        coverage = undefined;
+        stream.suspendCoverage();
+      },
+      activate(next) {
+        coverage = next;
+        stream.attach(renderer, next === "snapshot-only");
+      },
+      stop: () => stream.dispose((cause) => report(cause, "cleanup")),
+    });
+    return watch;
+  }
+
+  // [LAW:single-enforcer] The same layout and membership evidence governs
+  // a text sample and an ANSI terminal. Each owns its own picture.
+  function track({
+    report,
+    onAvailability,
+    resized,
+    suspendView,
+    activate,
+    stop,
+  }: {
+    report: PaneWatchOptions["onError"];
+    onAvailability:
+      | ((state: Exclude<PaneAvailability, "live" | "snapshot-only">) => void)
+      | undefined;
+    resized(): void;
+    suspendView(): void;
+    activate(coverage: "live" | "snapshot-only"): void;
+    stop(): void;
+  }): PaneWatch {
+    let disposed = false;
+    let coverage: "live" | "snapshot-only" | undefined;
+    let last: PaneAvailability | undefined;
+    function publish(
+      state: Exclude<PaneAvailability, "live" | "snapshot-only">,
+    ) {
+      last = state;
+      onAvailability?.(state);
+    }
+    let previous: PaneRect | undefined;
+    let windowId: number | undefined;
+    const layout = (event: TmuxEventMap["layout-change"]) => {
+      const view = layoutPanes(event);
+      if (view.kind === "malformed")
+        return report(new Error(view.reason), "layout");
+      const rect = view.panes.find((cell) => cell.id === pane)?.rect;
+      if (!rect) {
+        leftWindow(event);
+        return;
+      }
+      if (windowId !== undefined && windowId !== event.windowId) {
+        switched();
+        return;
+      }
+      const changed = !previous || cellResized(previous, rect);
+      previous = rect;
+      if (changed) resized();
+    };
+    connection.on("layout-change", layout);
+    let observer: ReturnType<typeof watchServer> | undefined;
+    function releaseObserver() {
+      void observer?.dispose().catch((cause) => report(cause, "cleanup"));
+    }
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      connection.off("layout-change", layout);
+      if (onAvailability) {
+        connection.off("session-changed", switched);
+        connection.off("window-close", leftWindow);
+        connection.off("unlinked-window-close", leftWindow);
+      }
+      releaseObserver();
+      stop();
+    }
     function leftWindow(event: { windowId: number }) {
       if (event.windowId === windowId) switched();
     }
@@ -166,21 +224,13 @@ export function preparePaneWatch(
     function suspend() {
       windowId = undefined;
       coverage = undefined;
-      stream.suspendCoverage();
+      suspendView();
       selection?.covered(false);
     }
     if (onAvailability) {
       connection.on("session-changed", switched);
       connection.on("window-close", leftWindow);
       connection.on("unlinked-window-close", leftWindow);
-      stream.on("state-changed", (state) => {
-        // [LAW:no-ambient-temporal-coupling] A capture already due for
-        // replacement is drawn while still seeding. Only a settled stream
-        // with a real picture can advertise coverage.
-        if (state === "live" && seeded && coverage) publish(coverage);
-        if (state !== "live") seeded = false;
-        if (state === "seeding" && coverage) publish("acquiring");
-      });
       observer = watchServer(connection, (state) => {
         // A tree refresh alone (e.g. a rename) does not interrupt output.
         if (state.status === "loading") {
@@ -211,10 +261,12 @@ export function preparePaneWatch(
               ? "snapshot-only"
               : undefined;
           if (next ? next === coverage : last === "gone") return;
-          stream.suspendCoverage();
+          suspendView();
+          if (next && (coverage || last === "gone")) publish("acquiring");
+          if (disposed) return;
           coverage = next;
           if (selection) selection.covered(true);
-          if (next) stream.attach(renderer);
+          if (next) activate(next);
           else publish("gone");
           return;
         }
@@ -224,7 +276,9 @@ export function preparePaneWatch(
         if (state.status === "waiting" && state.state.status === "closed")
           dispose();
       });
-    } else stream.attach(renderer);
+      // An acquiring listener can close the connection inside watchServer.
+      if (disposed) releaseObserver();
+    } else activate("live");
     return { dispose };
   }
 }

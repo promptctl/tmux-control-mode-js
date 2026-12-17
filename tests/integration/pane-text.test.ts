@@ -144,9 +144,6 @@ it
       try {
         if (mode === "overlap")
           await setPaneAction(client, id, PaneAction.Continue);
-        await client.execute("display-message -p barrier");
-        await client.execute("display-message -p ready");
-        expect(states.map((s) => s.status)).toEqual(["acquiring"]);
         if (mode === "flags") await clearFlags(client, ["no-output"]);
         else
           await setPaneAction(
@@ -154,6 +151,11 @@ it
             id,
             mode === "pause" ? PaneAction.Continue : PaneAction.On,
           );
+        await readUntil(
+          () => states.at(-1),
+          (s) => s?.status === "live" && s.rows[0] === "before",
+          "quiet pane after enabling output",
+        );
         await pressKey(client, id, "Enter");
         await readUntil(
           () => states.at(-1),

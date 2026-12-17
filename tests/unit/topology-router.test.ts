@@ -930,6 +930,35 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     },
   );
 
+  it.each([false, true])(
+    "places a pause before the initial listing, held prefix %s",
+    async (prefix) => {
+      const router = newRouter();
+      const { run, replies } = controlledRun();
+      const first = trace(router, sessionScope(1));
+      const other = trace(router, sessionScope(2));
+      router.onTransportReady(run);
+      if (prefix) write(router, 5, "PRE");
+      router.handleNotification({ type: "pause", paneId: 5 });
+      router.handleNotification({ type: "continue", paneId: 5 });
+      const second = trace(router, windowScope(2));
+      router.handleNotification({ type: "pause", paneId: 5 });
+      const late = trace(router, sessionScope(1));
+      for (const reply of replies) reply.resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      router.handleNotification({ type: "continue", paneId: 5 });
+      write(router, 5, "after");
+      expect(first.events).toEqual([
+        ...(prefix ? ["5:PRE"] : []),
+        "gap 5",
+        "5:after",
+      ]);
+      expect(second.events).toEqual(["gap 5", "5:after"]);
+      expect(late.events).toEqual(["5:after"]);
+      expect(other.events).toEqual([]);
+    },
+  );
+
   it("marks a break for every current scope member even before its first line", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();
@@ -1143,6 +1172,28 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     replies[1].resolve(rows);
     await settle();
     expect(session.events).toEqual(["5:ORIG", "5:PRE", "gap 5", "5:POST\n"]);
+  });
+
+  it("reports a refused continue when a viewer needs a paused pane", async () => {
+    const errors: Error[] = [];
+    const router = new TopologyRouter(
+      new DeliveryQueue(),
+      (e) => errors.push(e),
+      { idlePaneSuppression: true },
+    );
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%1 @1 $1"]));
+    await settle();
+    router.handleNotification({ type: "pause", paneId: 1 });
+    router.attachBytesSink(makeSink(), { scope: paneScope(1) });
+    const last = replies.at(-1);
+    expect(last?.cmd).toContain("%1:continue");
+    const cause = new Error("refused");
+    last?.reject(cause);
+    await settle();
+    expect(errors.map((e) => e.cause)).toEqual([cause]);
+    router.onTransportClose();
   });
 
   it("starts idle suppression afresh and sends nothing to the retired runner", async () => {

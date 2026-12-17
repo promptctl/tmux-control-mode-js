@@ -15,6 +15,10 @@ import {
 } from "@promptctl/tmux-control-mode-js/pane-text";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+import {
+  observePaneFlow,
+  type PaneFlowSink,
+} from "../../../src/pane-output.js";
 import { draw, drawnSeed } from "../../helpers/drawn-terminal.js";
 import { deferred } from "../../helpers/deferred.js";
 import {
@@ -1925,6 +1929,51 @@ describe("public watchPane", () => {
     );
     return client;
   }
+  it("recovers a renderer and a text reader attached during disabled output", async () => {
+    const client = previewClient();
+    const attach = client.attachBytesSink.bind(client);
+    let blocked = true;
+    vi.spyOn(client, "attachBytesSink").mockImplementation(
+      (sink: PaneFlowSink, opts) => {
+        sink[observePaneFlow]?.(() => (blocked ? "write" : undefined));
+        return attach(sink, opts);
+      },
+    );
+    const sink = new RecordingSink();
+    const watch = watchPane(client, PANE_ID, {
+      sink,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const states: string[] = [];
+    const view = watchPaneText(client, PANE_ID, (s) => states.push(s.status));
+    await vi.runAllTimersAsync();
+    expect(states).toEqual(["acquiring"]);
+    expect(sink.seeds).toHaveLength(0);
+    blocked = false;
+    client.injectOutput(PANE_ID, Buffer.from("new"));
+    await vi.runAllTimersAsync();
+    expect(sink.seeds).toHaveLength(1);
+    expect(states).toEqual(["acquiring", "live"]);
+    view.dispose();
+    watch.dispose();
+  });
+  it("retires the tree when the first acquiring listener closes the client", async () => {
+    const client = previewClient();
+    const view = watchPaneText(client, PANE_ID, (s) => {
+      if (s.status === "acquiring")
+        client.setConnectionState({ status: "closed", reason: "disposed" });
+    });
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+    view.dispose();
+  });
   it("ends the selected pane before replacement output can reuse its IDs", async () => {
     const client = previewClient();
     const states: string[] = [];
@@ -2032,6 +2081,9 @@ describe("public watchPane", () => {
       return s?.status === "live" ? s.rows[0].trimEnd() : s?.status;
     };
     expect(current()).toBe("picture");
+    expect(
+      client.commands().filter((c) => c.startsWith("capture-pane")),
+    ).toHaveLength(1);
     client.injectOutput(PANE_ID, Buffer.from("uncertain"));
     await vi.runAllTimersAsync();
     const reads = () =>

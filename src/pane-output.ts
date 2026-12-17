@@ -98,7 +98,10 @@ export interface PaneFlowSink extends BytesSink {
   /** Internal pane viewers need outstanding flow control at attachment. */
   [observePaneFlow]?(read: () => OutputBlock): void;
 }
-export const observePaneFlow = Symbol("observe pane flow");
+// A public viewer and its connection can load different package copies.
+export const observePaneFlow = Symbol.for(
+  "@promptctl/tmux-control-mode-js/observePaneFlow",
+);
 export type OutputBlock = "continue" | "write" | undefined;
 
 // ---------------------------------------------------------------------------
@@ -629,12 +632,19 @@ export class SinkRegistry {
 
   /** Previous readers can still have a prefix. Current members also
    * need the break even when they joined after the last write. */
-  scopedGap(paneId: number, by = this.lastSeq, meta?: PaneMeta): void {
+  scopedGap(
+    paneId: number,
+    by = this.lastSeq,
+    meta?: PaneMeta,
+    notified?: ReadonlySet<BytesSink>,
+  ): void {
     const current = meta && this.scopedBuckets(meta);
     this.trackReaders(paneId, current, by);
     this.lastScoped.delete(paneId);
     if (current)
-      for (const bucket of current) this.notifyGap(bucket, paneId, by);
+      for (const bucket of current)
+        for (const sink of readers({ bucket, by }))
+          if (!notified?.has(sink)) sink.gap?.(paneId);
   }
 
   /**

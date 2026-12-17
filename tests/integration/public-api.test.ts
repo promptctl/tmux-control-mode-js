@@ -14,6 +14,8 @@ import type {
 import {
   PaneAction,
   setPaneAction,
+  setFlags,
+  clearFlags,
   currentLocation,
   uniquePanes,
   paneLocations,
@@ -643,6 +645,7 @@ else process.exitCode=Number(process.env.RESULT)
       const saved = currentLocation(await readServer(client));
       const [hit] = paneLocations(await readServer(client), 2);
       const original: PaneTextState[] = [];
+      await setFlags(client, ["no-output"]);
       const local = watchPaneText(client, hit.paneId, (s) => original.push(s));
       const remote: PaneTextState[] = [];
       const lines: (string | number | undefined)[] = [];
@@ -678,6 +681,7 @@ else process.exitCode=Number(process.env.RESULT)
           (s) => s?.status === "snapshot-only",
           "remote snapshot",
         );
+        await clearFlags(client, ["no-output"]);
         await live("Proceed?");
         expect(attachments()).toEqual(["other", "work"]);
         expect((await readServer(client)).sessions).toMatchObject([

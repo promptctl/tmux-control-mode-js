@@ -29,8 +29,8 @@ import type {
   ReconnectedMessage,
   TopologyErrorMessage,
 } from "./connection-state.js";
-import type { OutputDisabled } from "./protocol/encoder.js";
-export type { OutputDisabled };
+import type { OutputChange } from "./protocol/encoder.js";
+export type { OutputChange };
 import type { CrossSessionLayoutMessage } from "./cross-session-layout.js";
 
 /**
@@ -59,7 +59,7 @@ export type EmitterTmuxMessage = Exclude<TmuxMessage, PaneOutputMessage>;
  * it up automatically via mapped type.
  */
 export type SyntheticEmitterMessage =
-  | OutputDisabled
+  | OutputChange
   | ConnectionStateMessage
   | ReconnectedMessage
   | ProtocolErrorMessage
@@ -96,6 +96,7 @@ const SYNTHETIC_EVENT_SUBJECTS = {
   "connection-state": "lifecycle",
   reconnected: "lifecycle",
   "output-disabled": "reply-stream",
+  "output-enabled": "reply-stream",
   "protocol-error": "reply-stream",
   "unsolicited-response": "reply-stream",
   "unguarded-line": "reply-stream",
@@ -146,8 +147,12 @@ export function isTmuxMessage(ev: EmitterMessage): ev is EmitterTmuxMessage {
 // pane bytes in wire order, just like a tmux pause.
 export function routesPaneOutput(
   event: EmitterMessage,
-): event is EmitterTmuxMessage | OutputDisabled {
-  return isTmuxMessage(event) || event.type === "output-disabled";
+): event is EmitterTmuxMessage | OutputChange {
+  return (
+    isTmuxMessage(event) ||
+    event.type === "output-disabled" ||
+    event.type === "output-enabled"
+  );
 }
 
 /**

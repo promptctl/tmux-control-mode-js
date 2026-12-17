@@ -312,9 +312,10 @@ export class PaneStream implements ReseedTarget {
   // live in `startSeedCycle` (start), `seed()` (resolution), `markSeedStale`
   // and `resized`.
   private seedCycle: SeedCycle = { phase: "idle" };
-  // A pause has a matching continue. Explicitly disabled output has no
-  // resume notice, so only new bytes show that delivery has resumed.
+  // Continue or an acknowledged enable can restore coverage. For an
+  // unclassified gap, the first new byte is enough to request a picture.
   private blockedUntil: OutputBlock;
+  private snapshotOnly = false;
   // The size the newest capture was taken at, which its state line states;
   // null before the first and after a failed capture, which took no size.
   // [LAW:one-source-of-truth] The only size the stream holds. tmux's size
@@ -367,7 +368,7 @@ export class PaneStream implements ReseedTarget {
   private readonly onReconnected: (ev: TmuxEventMap["reconnected"]) => void;
   private readonly boundFlushActivity: () => void;
   private readonly onPause: (ev: TmuxEventMap["pause"]) => void;
-  private readonly onContinue: (ev: TmuxEventMap["continue"]) => void;
+  private readonly onContinue: (ev: { paneId?: number }) => void;
   private readonly onBegin: (ev: TmuxEventMap["begin"]) => void;
 
   // [LAW:one-source-of-truth] The byte path's only attach point. Set once in
@@ -459,12 +460,14 @@ export class PaneStream implements ReseedTarget {
       this.interrupt("continue");
     };
     this.onContinue = (ev) => {
-      if (ev.paneId !== this.paneId) return;
+      if (ev.paneId !== undefined && ev.paneId !== this.paneId) return;
+      if (ev.paneId === undefined && !this.blockedUntil) return;
       this.blockedUntil = block();
       this.resumed();
     };
     this.client.on("pause", this.onPause);
     this.client.on("continue", this.onContinue);
+    this.client.on("output-enabled", this.onContinue);
 
     // A `begin` arrives in tmux's order with the pane bytes, and no byte
     // falls inside a reply block, so the buffer's length when it arrives is
@@ -552,6 +555,7 @@ export class PaneStream implements ReseedTarget {
   // capture in flight. Only the recovery signal differs.
   private interrupt(until: "continue" | "write"): void {
     this.blockedUntil = until;
+    if (this.snapshotOnly) return;
     this.boundary ??= "refresh";
     this.markSeedStale();
     if (this.sink) this.setState("seeding");
@@ -583,13 +587,14 @@ export class PaneStream implements ReseedTarget {
    *   respawn.
    * - **Capture in flight** — waits for it; its resolution seeds this sink.
    */
-  attach(sink: PaneSink): void {
+  attach(sink: PaneSink, snapshotOnly = false): void {
     if (this.currentState === "disposed") return;
     if (this.sink !== null) {
       // Already attached. Treat as no-op rather than silently swap, which
       // would orphan the previous sink's lifecycle.
       return;
     }
+    this.snapshotOnly = snapshotOnly;
     this.sink = sink;
     // Reset attach-scoped activity counter so consumers see "since I started
     // looking", not "since the universe began."
@@ -673,6 +678,7 @@ export class PaneStream implements ReseedTarget {
 
     this.client.off("pause", this.onPause);
     this.client.off("continue", this.onContinue);
+    this.client.off("output-enabled", this.onContinue);
     this.client.off("begin", this.onBegin);
     // [LAW:no-silent-failure] A public mount retains its error callback
     // after the stream's listeners detach.
@@ -821,8 +827,8 @@ export class PaneStream implements ReseedTarget {
    *   then, so no capture taken is whole, and `%continue` takes the pane.
    */
   private startSeedCycle(): Promise<void> {
-    if (this.blockedUntil) {
-      this.setState("seeding");
+    if (this.blockedUntil && !this.snapshotOnly) {
+      this.interrupt(this.blockedUntil);
       return Promise.resolve();
     }
     const cycle: Capturing = {
@@ -837,7 +843,7 @@ export class PaneStream implements ReseedTarget {
     // attachment. The cycle must own those bytes before announcing it.
     this.setState("seeding");
     if (this.seedCycle !== cycle) return Promise.resolve();
-    if (!this.blockedUntil) return this.seed(cycle);
+    if (this.snapshotOnly || !this.blockedUntil) return this.seed(cycle);
     this.seedCycle = { phase: "idle" };
     return Promise.resolve();
   }
@@ -894,7 +900,7 @@ export class PaneStream implements ReseedTarget {
 
     // A capture taken while tmux has the pane paused misses what tmux dropped:
     // drop it and stay seeding. `%continue` reseeds.
-    if (this.blockedUntil) return;
+    if (this.blockedUntil && !this.snapshotOnly) return;
 
     // Stale mid-flight: the pane moved between RPC issue and now (see
     // `markSeedStale`), or tmux resumed it after the capture ran (see
