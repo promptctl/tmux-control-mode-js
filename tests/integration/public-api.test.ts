@@ -35,7 +35,8 @@ import {
   newWindow,
   closeWindow,
   checkTmuxVersion,
-  EMPTY_WINDOW_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
+  RESPAWN_PANE_MIN_VERSION,
   UnsupportedTmuxVersionError,
   listWindows,
 } from "@promptctl/tmux-control-mode-js";
@@ -68,7 +69,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     let socketPath: string;
     let client: TmuxClient;
     const canRetain = async () =>
-      (await checkTmuxVersion(client, EMPTY_WINDOW_MIN_VERSION)).kind ===
+      (await checkTmuxVersion(client, RETAIN_EXIT_MIN_VERSION)).kind ===
       "meets";
     const run = (...args: string[]) => tmux(socketPath, args);
     const current = async () =>
@@ -259,6 +260,69 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       }
     });
 
+    it("uses the requested session's environment when the new window is linked", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      run("new-session", "-d", "-s", "linked", "-t", "work");
+      run("set-environment", "-t", "work", "LAUNCH_STATUS", "42");
+      run("set-environment", "-t", "linked", "LAUNCH_STATUS", "17");
+      const before = await current();
+      const job = await newWindow(client, {
+        sessionId: 1,
+        keepOnExit: "always",
+        command: 'exit "$LAUNCH_STATUS"',
+      });
+      expect(
+        await waitForPaneExit(client, job.paneId, {
+          signal: AbortSignal.timeout(5000),
+        }),
+      ).toEqual({ kind: "status", status: 17 });
+      expect(await current()).toBe(before);
+      await closeWindow(client, job.windowId);
+    });
+
+    it("keeps the launched pane when a hook makes a different pane active", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      run(
+        "set-hook",
+        "-t",
+        "work",
+        "after-new-window",
+        "split-window 'sleep 60'",
+      );
+      // Yield the command queue so tmux can reap the child before the
+      // split returns. A later untargeted set-option can hit %0 instead.
+      run("set-hook", "-t", "work", "after-split-window", "run-shell -d 0.1");
+      const before = await current();
+      const { paneId, windowId } = await newWindow(client, {
+        sessionId: 0,
+        command: "exit 23",
+        keepOnExit: "always",
+      });
+      expect(
+        await waitForPaneExit(client, paneId, {
+          signal: AbortSignal.timeout(5000),
+        }),
+      ).toEqual({ kind: "status", status: 23 });
+      expect(
+        run(
+          "list-panes",
+          "-t",
+          "@" + windowId,
+          "-F",
+          "#{pane_id} #{remain-on-exit}",
+        ).split("\n"),
+      ).toEqual(["%" + paneId + " on", expect.stringMatching(/^%\d+ off$/)]);
+      expect(run("show-options", "-pAv", "-t", "%0", "remain-on-exit")).toBe(
+        "off",
+      );
+      expect(await current()).toBe(before);
+      await closeWindow(client, windowId);
+    });
+
     it("keeps only failures with either failure-only spelling", async ({
       skip,
     }) => {
@@ -378,16 +442,21 @@ else process.exitCode=Number(process.env.RESULT)
             status: 0,
           });
           await verify(paneId, args);
-          await respawnPane(client, paneId, {
-            command: [program, ""],
-            environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "9" },
-            cwd,
-          });
-          await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
-            kind: "status",
-            status: 9,
-          });
-          await verify(paneId, [""]);
+          if (
+            (await checkTmuxVersion(client, RESPAWN_PANE_MIN_VERSION)).kind ===
+            "meets"
+          ) {
+            await respawnPane(client, paneId, {
+              command: [program, ""],
+              environment: { IFS: "literal", HOLD_OPEN: "0", RESULT: "9" },
+              cwd,
+            });
+            await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+              kind: "status",
+              status: 9,
+            });
+            await verify(paneId, [""]);
+          }
           await closeWindow(client, retained.windowId);
         }
       } finally {

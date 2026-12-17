@@ -18,6 +18,7 @@ import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
 import {
   PaneAction,
+  type NewWindowResult,
   type PauseMessage,
   type ContinueMessage,
 } from "./types.js";
@@ -428,7 +429,7 @@ export function newEmptyWindow(placement: NewWindowPlacement): string {
 // [LAW:one-source-of-truth] respawn-pane wire format lives here only. No -k:
 // a pane whose process is alive is refused by tmux, not killed.
 export function respawnPane(paneId: number, paneProcess: PaneProcess): string {
-  return prepareRespawn(paneProcess)(paneId);
+  return respawn(paneIdOf(paneId), paneProcessArgs(paneProcess));
 }
 
 // [LAW:parse-dont-validate] tmux splits `-B name:what:format` at the first two
@@ -622,14 +623,17 @@ export interface PaneLocation {
   readonly paneId: number;
 }
 
-// [LAW:no-ambient-temporal-coupling] tmux resolves a complete location
-// before changing focus. A linked window alone cannot name its session.
+// [LAW:one-source-of-truth] Linked windows share pane IDs. Include the
+// session so both focus and process environment come from the requested one.
+function paneAddress(sessionId: number, windowId: number, paneId: number) {
+  return `${sessionIdOf(sessionId)}:${windowIdOf(windowId)}.${paneIdOf(paneId)}`;
+}
+
 export function switchClient(sessionId: number, target?: PaneLocation): string {
-  const session = sessionIdOf(sessionId);
   const at =
     target === undefined
-      ? session
-      : `${session}:${windowIdOf(target.windowId)}.${paneIdOf(target.paneId)}`;
+      ? sessionIdOf(sessionId)
+      : paneAddress(sessionId, target.windowId, target.paneId);
   return `switch-client -E -t ${tmuxEscape(at)}`;
 }
 export function selectWindow(windowId: number, sessionId?: number): string {
@@ -640,20 +644,47 @@ export function selectPane(paneId: number): string {
   return `select-pane -t ${tmuxEscape(paneIdOf(paneId))}`;
 }
 
-// [LAW:no-ambient-temporal-coupling] Validate and freeze the process before
-// creating an empty window. Only its new pane ID is unknown at that point.
-export function prepareRespawn(process: PaneProcess) {
-  const args = paneProcessArgs(process);
-  return (id: number) => `respawn-pane -t ${tmuxEscape(paneIdOf(id))}${args}`;
+function respawn(target: string, args: string) {
+  return `respawn-pane -t ${tmuxEscape(target)}${args}`;
 }
 
 // [LAW:one-source-of-truth] Public choices and their tmux spellings.
 export const exitRetention = { always: "on", failed: "failed" } as const;
-export function retainExit(
-  paneId: number,
+// [LAW:no-ambient-temporal-coupling] Validate and freeze placement and
+// process arguments before the version probe, whichever launch tmux supports.
+export function prepareRetainedWindow(
+  options: NewWindowPlacement & PaneProcess,
   mode: keyof typeof exitRetention,
-): string {
-  return `set-option -p -t ${paneIdOf(paneId)} remain-on-exit ${exitRetention[mode]}`;
+) {
+  const { sessionId, select } = options;
+  const placement = { sessionId, select };
+  const args = paneProcessArgs(options);
+  const option = `remain-on-exit ${exitRetention[mode]}`;
+  const retain = (id: number, quiet = false) =>
+    `set-option -p${quiet ? "q" : ""} -t ${paneIdOf(id)} ${option}`;
+  return {
+    empty: newEmptyWindow(placement),
+    retain,
+    start: ({ windowId, paneId }: NewWindowResult) =>
+      respawn(paneAddress(sessionId, windowId, paneId), args),
+    // [LAW:no-ambient-temporal-coupling] On 3.6–3.7, -E is unavailable
+    // and respawn can crash the server. Install the window default before
+    // forking: a hook can yield while the child exits. -o refuses to
+    // overwrite an explicit option installed by an after-new-window hook.
+    temporary: `${newWindowIn(placement)} -- /bin/cat -u`,
+    split({ windowId, paneId }: NewWindowResult) {
+      const split = splitWindow({
+        target: paneAddress(sessionId, windowId, paneId),
+        vertical: true,
+      });
+      // Ask tmux to leave only the minimum space for the temporary pane.
+      return `set-option -wo -t ${windowIdOf(windowId)} ${option} ; ${split} -l 100% ${createdIds}${args}`;
+    },
+    finish(temporary: NewWindowResult, paneId: number) {
+      // A successful process may already be gone in failure-only mode.
+      return `${retain(paneId, mode === "failed")} ; set-option -wu -t ${windowIdOf(temporary.windowId)} remain-on-exit ; ${closeResource("pane", temporary.paneId)}`;
+    },
+  };
 }
 
 export interface SplitPaneOptions extends PaneProcess {
