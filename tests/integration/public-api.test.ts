@@ -19,6 +19,9 @@ import {
   waitForPaneExit,
   readPaneText,
   readServer,
+  watchServer,
+  type ObservedSession,
+  type ServerState,
   connect,
   connectWatcher,
   selectSession,
@@ -567,6 +570,60 @@ else process.exitCode=Number(process.env.RESULT)
       ).rejects.toThrow(/server|connect/);
     });
 
+    it("excludes only the observing client as attachments change", async () => {
+      run("new-session", "-ds", "other", "sleep 60");
+      let current: ServerState<ObservedSession> | undefined;
+      const tree = watchServer(client, (s) => {
+        current = s;
+      });
+      async function check(self: number, names: string[]) {
+        await readUntil(
+          attachments,
+          (actual) => actual.join() === names.join(),
+          "list-clients " + names.join(),
+        );
+        const expected = ["work", "other"].map((name, id) => {
+          const count = names.filter((n) => n === name).length;
+          return {
+            name,
+            attached: count > 0,
+            clientCount: count,
+            otherClientCount: count - Number(id === self),
+          };
+        });
+        const snapshot = await readServer(client);
+        expect(snapshot.sessionId).toBe(self);
+        expect(snapshot.sessions).toMatchObject(expected);
+        const report = await readUntil(
+          () => current,
+          (s) =>
+            s?.status === "current" &&
+            s.sessionId === self &&
+            s.sessions.every(
+              (row) => row.clientCount === expected[row.id].clientCount,
+            ),
+          "watch attachments",
+        );
+        expect(report).toMatchObject({ sessions: expected });
+      }
+      try {
+        await check(0, ["work"]);
+        const peer = await connectWatcher({ socketPath, targetSession: 0 });
+        try {
+          await check(0, ["work", "work"]);
+          await selectSession(peer, 1);
+          await check(0, ["other", "work"]);
+          await selectSession(client, 1);
+          await check(1, ["other", "other"]);
+        } finally {
+          peer.close();
+        }
+        await check(1, ["other"]);
+      } finally {
+        await tree.dispose();
+      }
+    }, 20000);
+
     const attachments = () =>
       run("list-clients", "-F", "#{session_name}").split("\n").sort();
     const open = (options: WatcherOptions) =>
@@ -620,6 +677,10 @@ else process.exitCode=Number(process.env.RESULT)
         );
         await live("Proceed?");
         expect(attachments()).toEqual(["other", "work"]);
+        expect((await readServer(client)).sessions).toMatchObject([
+          { otherClientCount: 0 },
+          { otherClientCount: 1 },
+        ]);
         await reply("blue");
         await live("reply:blue");
         expect(original.at(-1)?.status).toBe("snapshot-only");

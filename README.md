@@ -312,7 +312,8 @@ import { readServer, watchServer } from "@promptctl/tmux-control-mode-js/browser
 
 // One complete reply, no subscription. A failed or incomplete read rejects.
 const snapshot = await readServer(client);
-console.log(snapshot.sessionId, snapshot.sessions);
+const quiet = snapshot.sessions.filter(s => s.otherClientCount === 0);
+console.log("No other clients", quiet.map(s => s.name));
 
 // For continuous observation, the current state has the same shape.
 
@@ -320,6 +321,7 @@ const server = watchServer(client, (state) => {
   if (state.status === "error") console.error(state.error);
   if (state.status !== "current") return;
   for (const session of state.sessions) {
+    console.log(session.name, session.otherClientCount, "other clients");
     for (const window of session.windows) {
       console.log(session.name, window.index, window.name, window.panes);
     }
@@ -329,7 +331,15 @@ const server = watchServer(client, (state) => {
 await server.dispose();
 ~~~
 
-A picker can remember its own selection and offer every link to one search hit. A separate human terminal may be attached elsewhere. Selecting a window or pane can change the selection other clients see in the same session or window.
+Each `ObservedSession` gives the full `clientCount`. As before, `attached`
+means at least one client, including this one. `otherClientCount` excludes
+only the tmux client that supplied this tree, in the session identified by
+`state.sessionId`. Several consumers sharing that client count once. A
+separate watcher counts as another client, even if your application opened
+it. Subtract your own additional attachments in their respective sessions
+if you track them. Other clients can be automation or human terminals.
+
+A picker can remember its own selection and offer every link to one search hit. Selecting a window or pane can change the selection other clients see in the same session or window.
 
 ~~~ts
 import { currentLocation, uniquePanes, paneLocations, focusPane } from "@promptctl/tmux-control-mode-js";
