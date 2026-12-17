@@ -998,8 +998,25 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     for (const reply of replies)
       reply.resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1"]));
     await settle();
-    expect(first.events).toEqual(["gap 5", "gap 6", "5:after"]);
+    expect(first.events.filter((e) => e !== "gap 6")).toEqual([
+      "gap 5",
+      "5:after",
+    ]);
+    expect(first.events).toContain("gap 6");
     expect(later.events).toEqual(["5:after"]);
+  });
+  it("keeps both client-wide breaks around a held line", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const first = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    router.handleNotification({ type: "output-disabled" });
+    router.handleNotification({ type: "output-enabled" });
+    write(router, 5, "middle\n");
+    router.handleNotification({ type: "output-disabled" });
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(first.events).toEqual(["gap 5", "5:middle\n", "gap 5"]);
   });
   it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();

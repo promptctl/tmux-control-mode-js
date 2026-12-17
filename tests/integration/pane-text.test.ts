@@ -1,5 +1,8 @@
 import { it, expect } from "vitest";
+import { runningTmuxVersion } from "../helpers/running-tmux.js";
 import {
+  RESPAWN_PANE_MIN_VERSION,
+  meetsTmuxVersion,
   PaneAction,
   setPaneAction,
   pressKey,
@@ -120,40 +123,40 @@ it.runIf(process.env.TMUX_INTEGRATION === "1")(
   },
 );
 
-it.runIf(process.env.TMUX_INTEGRATION === "1")(
-  "withdraws a visible prompt after a silent respawn",
-  async () => {
-    const socket = uniqueSocket("respawn");
-    const client = await attachSession(socket, uniqueName("quiet"), {
-      newSessionFlags: ["printf 'Proceed?'; sleep 60"],
+it.runIf(
+  process.env.TMUX_INTEGRATION === "1" &&
+    meetsTmuxVersion(runningTmuxVersion(), RESPAWN_PANE_MIN_VERSION),
+)("withdraws a visible prompt after a silent respawn", async () => {
+  const socket = uniqueSocket("respawn");
+  const client = await attachSession(socket, uniqueName("quiet"), {
+    newSessionFlags: ["printf 'Proceed?'; sleep 60"],
+  });
+  try {
+    const id = await getPrimaryPaneId(client);
+    let current: PaneTextState | undefined;
+    const view = watchPaneText(client, id, (s) => {
+      current = s;
     });
     try {
-      const id = await getPrimaryPaneId(client);
-      let current: PaneTextState | undefined;
-      const view = watchPaneText(client, id, (s) => {
-        current = s;
-      });
-      try {
-        await readUntil(
-          () => current,
-          (s) => s?.status === "live" && s.rows[0] === "Proceed?",
-          "initial prompt",
-        );
-        await client.execute("respawn-pane -k -t %" + id + " 'sleep 60'");
-        await readUntil(
-          () => current,
-          (s) => s?.status === "live" && s.rows.every((row) => row === ""),
-          "cleared screen",
-        );
-      } finally {
-        view.dispose();
-      }
+      await readUntil(
+        () => current,
+        (s) => s?.status === "live" && s.rows[0] === "Proceed?",
+        "initial prompt",
+      );
+      await client.execute("respawn-pane -k -t %" + id + " 'sleep 60'");
+      await readUntil(
+        () => current,
+        (s) => s?.status === "live" && s.rows.every((row) => row === ""),
+        "cleared screen",
+      );
     } finally {
-      client.close();
-      killTmuxServer(socket);
+      view.dispose();
     }
-  },
-);
+  } finally {
+    client.close();
+    killTmuxServer(socket);
+  }
+});
 
 it
   .runIf(process.env.TMUX_INTEGRATION === "1")

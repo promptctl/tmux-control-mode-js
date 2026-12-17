@@ -590,6 +590,18 @@ export class TopologyRouter {
       return;
     }
     hold.bytes += size;
+    // The first byte identifies a previously unknown pane. Place its
+    // earlier break now, before another client-wide break can replace it.
+    const gap = hold.clientGap;
+    if (gap && !gap.covered.has(payload.paneId)) {
+      gap.covered.add(payload.paneId);
+      if (!hold.last.has(payload.paneId))
+        hold.events.push({
+          paneId: payload.paneId,
+          data: null,
+          attachedBy: gap.by,
+        });
+    }
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
     const held = {

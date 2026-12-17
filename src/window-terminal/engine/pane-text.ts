@@ -118,6 +118,20 @@ function observe(
       /* The membership watch owns teardown. */
     },
   };
+  function refused({ error }: TmuxEventMap["topology-error"]) {
+    if (error.paneId === paneId)
+      publish({ status: "error", phase: "subscribe", cause: error });
+  }
+  // Attaching can trigger a synchronous continue. Register its listener
+  // first and start the subscriptions only once the sink has a disposer.
+  connection.on("topology-error", refused);
+  let detach: () => void;
+  try {
+    detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
+  } catch (error) {
+    connection.off("topology-error", refused);
+    throw error;
+  }
   // [LAW:one-source-of-truth] A silent respawn clears the grid and
   // border status changes the rows inside the same layout cell. tmux
   // reports both even when the byte stream is quiet.
@@ -131,12 +145,6 @@ function observe(
         publish({ status: "error", phase: "subscribe", cause: state.cause });
     },
   );
-  function refused({ error }: TmuxEventMap["topology-error"]) {
-    if (error.paneId === paneId)
-      publish({ status: "error", phase: "subscribe", cause: error });
-  }
-  connection.on("topology-error", refused);
-  const detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
   connection.on("continue", resume);
   connection.on("output-enabled", resume);
   return pane.track({

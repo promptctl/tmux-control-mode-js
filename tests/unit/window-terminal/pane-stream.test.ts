@@ -2050,6 +2050,24 @@ describe("public watchPane", () => {
     watch.dispose();
     await vi.runAllTimersAsync();
   });
+  it("releases a borrowed client when the byte attachment is refused", async () => {
+    const client = previewClient();
+    const error = new Error("attachment refused");
+    vi.spyOn(client, "attachBytesSink").mockImplementation(() => {
+      throw error;
+    });
+    await expect(
+      followPane(
+        { sessionId: 0, windowId: 0, paneId: PANE_ID },
+        { connection: client, onText: () => {} },
+      ),
+    ).rejects.toBe(error);
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+  });
   it("reports failure to resume the selected pane on an owned connection", async () => {
     const client = previewClient();
     const states: PaneTextState[] = [];
