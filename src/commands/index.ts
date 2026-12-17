@@ -36,9 +36,8 @@ import {
   resize,
   rename,
   closeResource,
-  prepareRespawn,
+  prepareRetainedWindow,
   exitRetention,
-  retainExit,
   switchClient,
   selectWindow as encodeSelectWindow,
   selectPane as encodeSelectPane,
@@ -81,6 +80,7 @@ import {
   REQUEST_REPORT_MIN_VERSION,
   QUERY_CLIPBOARD_MIN_VERSION,
   PANE_CWD_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
   EMPTY_WINDOW_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
   parseTmuxVersionValue,
@@ -315,31 +315,36 @@ export async function newWindow(
   client: TmuxConnection,
   options: NewWindowOptions,
 ): Promise<NewWindowResult> {
-  // [LAW:no-ambient-temporal-coupling] Only a retained launch needs a
-  // process-free window. Install the option before the process can exit.
   const retention = windowRetention(options);
   if (!retention)
     return createResource(client, encodeNewWindow(options, options));
-  const start = prepareRespawn(options);
-  const empty = encodeNewEmptyWindow(options);
-  const floor = meetsTmuxVersion(
-    EMPTY_WINDOW_MIN_VERSION,
-    RESPAWN_PANE_MIN_VERSION,
-  )
-    ? EMPTY_WINDOW_MIN_VERSION
-    : RESPAWN_PANE_MIN_VERSION;
-  return launch(client, "newWindow (retained exit)", floor, async (link) => {
-    const created = await createResource(link, empty);
-    try {
-      successfulReply(
-        await link.execute(retainExit(created.paneId, retention)),
+  const plan = prepareRetainedWindow(options, retention);
+  return launch(
+    client,
+    "newWindow (retained exit)",
+    RETAIN_EXIT_MIN_VERSION,
+    async (link, version) => {
+      const canRespawn =
+        meetsTmuxVersion(version, EMPTY_WINDOW_MIN_VERSION) &&
+        meetsTmuxVersion(version, RESPAWN_PANE_MIN_VERSION);
+      const created = await createResource(
+        link,
+        canRespawn ? plan.empty : plan.temporary,
       );
-      successfulReply(await link.execute(start(created.paneId)));
-      return created;
-    } catch (cause) {
-      throw new WindowSetupError(created, cause);
-    }
-  });
+      try {
+        if (!canRespawn) {
+          const job = await createResource(link, plan.split(created));
+          successfulReply(await link.execute(plan.finish(created, job.paneId)));
+          return job;
+        }
+        successfulReply(await link.execute(plan.retain(created.paneId)));
+        successfulReply(await link.execute(plan.start(created)));
+        return created;
+      } catch (cause) {
+        throw new WindowSetupError(created, cause);
+      }
+    },
+  );
 }
 
 // [LAW:no-ambient-temporal-coupling] During WebSocket backoff execute()
@@ -348,20 +353,23 @@ async function launch<T extends NewWindowResult | CommandResponse>(
   client: TmuxConnection,
   feature: string,
   floor: TmuxVersion,
-  run: (link: Executor) => Promise<T>,
+  run: (link: Executor, version: TmuxVersion) => Promise<T>,
 ): Promise<T> {
   let lost: Error | undefined;
   const dispose = onConnectionEnd(client, () => {
     lost = new Error("Connection ended during pane launch");
   });
   try {
-    await requireTmuxVersion(client, feature, floor);
-    const result = await run({
-      async execute(command) {
-        if (lost) throw lost;
-        return client.execute(command);
+    const version = await requireTmuxVersion(client, feature, floor);
+    const result = await run(
+      {
+        async execute(command) {
+          if (lost) throw lost;
+          return client.execute(command);
+        },
       },
-    });
+      version,
+    );
     // [LAW:no-silent-failure] The last reply can arrive alongside a
     // disconnect. Preserve the old receipt without claiming it is usable.
     if (lost) {
@@ -662,7 +670,7 @@ async function requireTmuxVersion(
   client: TmuxConnection,
   feature: string,
   required: TmuxVersion,
-): Promise<void> {
+): Promise<TmuxVersion> {
   const check = await checkTmuxVersion(client, required);
   if (check.kind === "short") {
     throw new UnsupportedTmuxVersionError(
@@ -671,6 +679,7 @@ async function requireTmuxVersion(
       check.actual,
     );
   }
+  return check.version;
 }
 
 // `-r` was added in tmux 3.5; on 3.2-3.4 tmux would answer with a raw
@@ -734,7 +743,7 @@ export async function focusPane(
 }
 
 export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
-  /** Keep the pane after failure or after any exit (tmux 3.8+). Omit for tmux defaults. */
+  /** Keep the pane after failure or after any exit (tmux 3.6+). Omit for tmux defaults. */
   readonly keepOnExit?: keyof typeof exitRetention;
   // [LAW:types-are-the-program] exception: a union would break consumers
   // extending this interface. Enforce exclusivity at the call boundary.

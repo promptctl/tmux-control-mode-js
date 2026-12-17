@@ -387,11 +387,30 @@ it("refuses mixed or unknown retention before allocation", async () => {
 });
 
 it("refuses retention on older servers before opening a window", async () => {
-  const { client, sent } = fakeConnection([], "3.7");
+  const { client, sent } = fakeConnection([], "3.5");
   await expect(
     newWindow(client, { sessionId: 0, keepOnExit: "always" }),
-  ).rejects.toMatchObject({ name: "UnsupportedTmuxVersionError" });
+  ).rejects.toMatchObject({
+    name: "UnsupportedTmuxVersionError",
+    required: { major: 3, minor: 6 },
+  });
   expect(sent).toEqual([VERSION_PROBE]);
+});
+
+it("returns the temporary window's cleanup IDs if a 3.6 launch cannot split", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"], "3.6");
+  const execute = client.execute;
+  const cause = new Error("no space for new pane");
+  client.execute = (command) =>
+    command.includes("split-window") ? Promise.reject(cause) : execute(command);
+  await expect(
+    newWindow(client, {
+      sessionId: 4,
+      keepOnExit: "always",
+      command: ["tool"],
+    }),
+  ).rejects.toMatchObject({ cause, created: { windowId: 3, paneId: 7 } });
+  expect(sent).toEqual([VERSION_PROBE, `${NEW_WINDOW} -- /bin/cat -u`]);
 });
 
 it("returns cleanup IDs on a refused retained respawn", async () => {

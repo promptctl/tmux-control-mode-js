@@ -41,6 +41,7 @@ actually called:
 - `newWindow(client, { sessionId, cwd })` with a directory that does not exist starts the pane in `$HOME` rather than rejecting, except on tmux **3.3**, where a spawn bug leaves it in the tmux server's own cwd (while `$PWD` still says `$HOME`).
 - `paneCwd(client, paneId)` — needs tmux **3.7+**. It reads the directory the pane's foreground process is in, so straight after `newWindow()` it returns the requested cwd with symlinks resolved (on macOS, `/tmp/x` reads back as `/private/tmp/x`), or tmux's fallback (`$HOME`, or `/` when that is missing too) when that directory is missing. A shell whose startup files `cd` elsewhere can move it before the read. When tmux cannot read the cwd (a dead pane, or a child that has not taken its pty yet) it rejects with `PaneCwdUnavailableError`. Before 3.7, tmux forks the pane before the child changes directory, so an early read can return the server's own cwd; on those versions `paneCwd` rejects with `UnsupportedTmuxVersionError` instead of guessing.
 - `setWindowSize` / `clearWindowSize`, and so the window terminal's default `{ window: "box" }` sizing, need tmux **3.3+**. tmux 3.2 reads `refresh-client -C` only as the client's overall size and answers `bad size argument`. A window terminal in box sizing sends the overall size alongside, which tmux 3.2 does apply, so every box size resizes the session's windows and reports `declare-size` on `onError` once; pass `{ window: "tmux", font: 14, fit: "both" }` there.
+- `newWindow` with exit retention needs tmux **3.6+**. Ordinary launches keep their existing minimum.
 - `newEmptyWindow(client, { sessionId })` — needs tmux **3.8+** (`new-window -E`; tmux 3.7 rejects the flag as unknown). On older tmux it rejects with `UnsupportedTmuxVersionError` and opens no window.
 - `respawnPane(client, paneId, ...)` — needs tmux **3.8+**. Before 3.8, respawning a pane while a control client is attached (which every connection of this library is) can crash the tmux server, ending every session on it; tmux 3.8 fixed it (issue 5498 in its CHANGES). On older tmux it rejects with `UnsupportedTmuxVersionError` and leaves the pane as it was. A raw `respawn-pane` sent through `execute()` is not gated.
 - Each of the calls above that needs a newer tmux rejects with `UnrecognizedTmuxVersionError` (carrying the raw reply) when the running tmux reports a version that is not a tmux version shape — e.g. OpenBSD base's `openbsd-7.4` — rather than guessing whether the feature is there.
@@ -101,7 +102,7 @@ pattern, another session's id or a client. `environment` is for the window's
 process alone: the session's environment is not changed.
 
 A successful launch confirms creation. The shell can still fail. By default
-tmux decides whether to keep the window. On tmux 3.8+, pass
+tmux decides whether to keep the window. On tmux 3.6+, pass
 `keepOnExit: "failed"` to keep failures or `keepOnExit: "always"` to inspect
 even an immediate success. Each retained window stays on the server until
 removed. The legacy `keepOnFailure: true` means `"failed"`. Use only one
@@ -111,6 +112,14 @@ reject the request before creation. If setup fails after creation,
 `closeWindow(client, error.created.windowId)` to remove that window on the
 original server. If the connection drops during setup, verify ownership
 before cleanup. A replacement server can reuse the same IDs.
+
+On tmux 3.6 and 3.7, the process starts in a vertical split that replaces a
+temporary pane. The window needs room to split, and the process may see a
+smaller height at startup. Retention applies to the new window during setup,
+then only to the returned pane. A pane created by a hook in that window can
+also be retained if it exits during setup. If a hook already set a window-local
+`remain-on-exit`, setup fails before starting the command.
+
 Use inspectPane for a point-in-time process report. The status identifies running, empty or dead. A null exit means no exit information is available. A vanished pane rejects the read. When inspecting a retained failure, include history because tmux's exit banner can push the diagnostic off the visible screen. Remove the window only if you own it.
 
 ~~~ts
