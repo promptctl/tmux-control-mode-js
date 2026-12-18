@@ -152,6 +152,7 @@ export {
   pressKey,
   type NamedKey,
   sendKeys,
+  sendToPaneOnly,
   sendKeyBytes,
   splitWindow,
   PaneAction,

@@ -306,7 +306,20 @@ separately (`cross-session-layout-change`).
 
 ## Resource IDs
 
-Use sendKeys for literal text, sendKeyBytes for bytes and pressKey for Enter, Escape, Tab, Backspace, Delete, arrow names (Up, Down, Left, Right), Home, End, PageUp, PageDown, Ctrl+C, Ctrl+D or Ctrl+Z. Acknowledgement means tmux accepted input. Observe the program's output separately to tell what it did.
+To answer one prompt after inspecting it, keep the watcher selection.
+
+~~~ts
+await sendToPaneOnly(hit, "yes", { enter: true });
+~~~
+
+This sends literal UTF-8 including any control characters. `enter` appends
+a carriage return. tmux checks the link and pane together before sending.
+The operation rejects if the pane moved, is synchronized, is in a mode
+such as copy mode, or cannot accept input. It leaves synchronization
+untouched. Success means tmux accepted the input. Observe the response
+to know whether the application acted.
+
+For ordinary tmux behavior including synchronized input, use sendKeys for literal text, sendKeyBytes for bytes and pressKey for Enter, Escape, Tab, Backspace, Delete, arrow names (Up, Down, Left, Right), Home, End, PageUp, PageDown, Ctrl+C, Ctrl+D or Ctrl+Z.
 
 ~~~ts
 const stop = attachLineSink(client, ({ line }) => console.log(line), { scope: paneScope(paneId) });

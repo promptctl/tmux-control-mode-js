@@ -41,6 +41,7 @@ import {
   listPanes,
   pressKey,
   sendKeys,
+  sendToPaneOnly,
   newWindow,
   startCommand,
   closeWindow,
@@ -57,6 +58,7 @@ import {
   unlinkWindow as browserUnlink,
   respawnPane,
   pressKey as browserKey,
+  sendToPaneOnly as browserInput,
   focusPane,
   splitPane,
   resizePane,
@@ -73,7 +75,13 @@ import {
   selectWindow,
   selectPane,
 } from "@promptctl/tmux-control-mode-js/browser";
-import { uniqueSocket, tmux, readUntil } from "../helpers/integration.js";
+import {
+  uniqueSocket,
+  tmux,
+  readUntil,
+  rawInputCapture,
+  hexBytes,
+} from "../helpers/integration.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 
 describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
@@ -99,6 +107,64 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     afterEach(() => {
       client?.close();
       killTmuxServer(socketPath);
+    });
+
+    it("delivers an answer only to the saved pane and refuses changed targets", async ({
+      onTestFinished,
+    }) => {
+      const a = rawInputCapture();
+      const b = rawInputCapture();
+      onTestFinished(a.dispose);
+      onTestFinished(b.dispose);
+      run("new-window", "-d", a.command);
+      run("split-window", "-t", "%1", b.command);
+      for (const pane of ["%1", "%2"]) {
+        await readUntil(
+          () =>
+            run("display-message", "-p", "-t", pane, "#{pane_current_command}"),
+          (value) => value === "cat",
+          "raw reader",
+        );
+      }
+      run("new-session", "-ds", "review", "sleep 60");
+      run("link-window", "-d", "-s", "@1", "-t", "review:2");
+      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
+      onTestFinished(() => watcher.close());
+      const links = paneLocations(await readServer(watcher), 1);
+      const hit = links.find((p) => p.sessionId === 0)!;
+      const review = links.find((p) => p.sessionId === 1)!;
+      const text = "雪; #{pane_id} Enter\x03";
+      await browserInput(hit, text);
+      await sendToPaneOnly(hit, "yes", { enter: true });
+      for (const pane of ["%1", "%2"])
+        run("set-option", "-p", "-t", pane, "synchronize-panes", "on");
+      await expect(
+        sendToPaneOnly(hit, "blocked", { enter: true }),
+      ).rejects.toThrow(/synchronized/);
+      expect(
+        run("display-message", "-p", "-t", "%1", "#{pane_synchronized}"),
+      ).toBe("1");
+      for (const pane of ["%1", "%2"])
+        run("set-option", "-p", "-t", pane, "synchronize-panes", "off");
+      run("copy-mode", "-t", "%1");
+      await expect(sendToPaneOnly(hit, "", { enter: true })).rejects.toThrow();
+      run("send-keys", "-X", "-t", "%1", "cancel");
+      await unlinkWindow(review);
+      await expect(sendToPaneOnly(review, "unlinked")).rejects.toThrow();
+      run("move-pane", "-d", "-s", "%1", "-t", "%0");
+      await expect(sendToPaneOnly(hit, "moved")).rejects.toThrow();
+      const [live] = paneLocations(await readServer(watcher), 1);
+      watcher.close();
+      await expect(sendToPaneOnly(live, "closed")).rejects.toThrow(
+        /original watcher/,
+      );
+      // Wait for a later byte on each pty before asserting absence.
+      await sendKeys(client, 1, "!");
+      await sendKeys(client, 2, "?");
+      await readUntil(a.hex, (h) => h.endsWith("21"), "first delimiter");
+      await readUntil(b.hex, (h) => h.endsWith("3f"), "second delimiter");
+      expect(a.hex()).toBe(hexBytes(Buffer.from(text + "yes\r!")));
+      expect(b.hex()).toBe("3f");
     });
 
     it("sends literal input and named keys without changing selection", async () => {
