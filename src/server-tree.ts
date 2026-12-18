@@ -116,11 +116,12 @@ function locate(
   const open = originOf(tree);
   if (open && [session, window, pane].some((row) => originOf(row) !== open))
     throw new TypeError("Pane records belong to a different watcher");
-  return selection(tree, {
+  const location = {
     sessionId: session.id,
     windowId: window.id,
     paneId: pane.id,
-  });
+  };
+  return selection(tree, location) ?? location;
 }
 
 /** The active location on the connection that supplied this snapshot. */

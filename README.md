@@ -449,6 +449,11 @@ autorun(() => {
   tie), or `none`. tmux follows a terminal's focus with `focus-events` on.
   `focus.cell` is the cell of the client's terminal where the focused pane's
   top left is; `panesOnScreen` are the panes the clients on terminals show.
+  `focus.location` freezes the reported terminal's session, window and pane
+  for a preview. It is absent until the terminal view and listing agree on
+  a unique link, or while a switch awaits a new report. A terminal with
+  independent pane selection (`active-pane`) has no location in a split
+  window. The client and pane objects themselves stay live.
 - **Screens and output.** `pane.content` is a pane's screen as text (`rows`,
   `find`) and its output. A screen starts from one capture of what tmux
   shows, follows the pane's output, and counts cells as tmux does. The same
@@ -476,6 +481,40 @@ autorun(() => {
   its reason: the core client's, a tmux older than 3.4 (`tmux-version`), or a
   startup read that failed (`startup`). A closed model reads every value as
   `undefined`. `server.dispose()` closes it.
+
+### Preview the pane focused when a shortcut fired
+
+Keep focus observed while the shortcut is available. Save the location
+before asking for confirmation. If the selected link disappears or the
+watcher loses its server, let the caller handle the failed preview.
+
+~~~ts
+import { autorun } from "mobx";
+import { watchServer } from "@promptctl/tmux-control-mode-js/mobx";
+import { followPane } from "@promptctl/tmux-control-mode-js/pane-text";
+
+const server = watchServer();
+const stop = autorun(() => {
+  const focus = server.focus;
+  setShortcutEnabled(focus?.kind === "client" && !!focus.location);
+});
+try {
+  await waitForShortcut();
+  const focus = server.focus;
+  const saved = focus?.kind === "client" ? focus.location : undefined;
+  if (saved && await confirmPreview()) {
+    const preview = await followPane(saved, { onText: render });
+    try {
+      await waitForDismissal();
+    } finally {
+      preview.dispose();
+    }
+  }
+} finally {
+  stop();
+  server.dispose();
+}
+~~~
 
 ### Diagnose a late observable
 

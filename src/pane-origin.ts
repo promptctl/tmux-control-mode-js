@@ -46,8 +46,9 @@ export function originOf(value: object) {
 export function selection(
   source: object,
   location: PaneLocation,
-): PaneLocation {
+): PaneSelection | undefined {
   const open = originOf(source);
-  if (open) selections.set(Object.freeze(location), open);
-  return location;
+  if (!open) return undefined;
+  selections.set(Object.freeze(location), open);
+  return location as PaneSelection;
 }

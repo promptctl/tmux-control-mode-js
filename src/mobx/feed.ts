@@ -166,6 +166,19 @@ export class Feed<V, Id extends number = number> {
   // Only a report or a read of the held generation can satisfy it.
   private readWanted = false;
   private readSent = false;
+  private readonly invalidated = observable.box(false);
+
+  /** The cached report is still useful for display, but a notification
+   * has contradicted it. A routine refresh alone does not do that. */
+  get awaitingReport(): boolean {
+    return this.invalidated.get();
+  }
+
+  invalidate(id: Id): void {
+    if (!this.held?.ids.includes(id)) return;
+    this.invalidated.set(true);
+    this.want([id]);
+  }
 
   /**
    * @param written Called after each report is written, with the feed.
@@ -453,6 +466,7 @@ export class Feed<V, Id extends number = number> {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
+    this.invalidated.set(false);
     for (const id of held.ids) this.boxes.get(id)?.set(values?.get(id));
     this.subscription.set({
       ...subscription,

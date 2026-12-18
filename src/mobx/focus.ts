@@ -3,6 +3,7 @@
 // each client.
 
 import type { ActivePane, Client, TerminalClient } from "./entities.js";
+import type { PaneSelection } from "../pane-origin.js";
 import type { Cell } from "./placement.js";
 
 /** A client the rule weighs, and what it looks at, undefined until reported. */
@@ -24,7 +25,13 @@ export type Choice<C, P extends object> =
  * Who is looking at the server: no focused client on a terminal, several, or
  * one, at the pane its window has active.
  */
-export type Focus = Choice<TerminalClient, ActivePane>;
+export type Focus = Choice<
+  TerminalClient,
+  ActivePane & {
+    /** A snapshot of this terminal's link, once its view and membership agree. */
+    readonly location?: PaneSelection;
+  }
+>;
 
 /**
  * Among the clients tmux flags as focused, the one with the latest input, and
@@ -111,6 +118,9 @@ export function sameFocus(a: Focus | undefined, b: Focus | undefined): boolean {
         a.client === b.client &&
         a.paneId === b.paneId &&
         a.pane === b.pane &&
+        // A session switch can leave the same pane in the same cell.
+        a.location?.sessionId === b.location?.sessionId &&
+        a.location?.windowId === b.location?.windowId &&
         sameCell(a.cell, b.cell)
       );
   }
