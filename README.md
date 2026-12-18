@@ -234,8 +234,14 @@ while the process runs or tmux is still collecting its exit after the
 terminal closes. It returns a status or signal. A missing
 pane, empty pane, unavailable exit, canceled wait or disconnect rejects.
 Canceling stops observation only. The caller still owns the window and
-connection. A respawn can replace the result before you see it, and retained
-history can contain earlier runs. Prefer a fresh window for each job.
+connection. A snapshot can report an empty or dead pane before tmux
+collects its exit. Use a cancellation signal to bound the wait.
+
+A job identifies a pane, not a particular lifetime of its process. If
+someone respawns the pane, its replacement can receive your input and
+provide the next exit status. Retained history can include earlier runs.
+Use a fresh window per job and discard the old result on respawn,
+including a failed respawn, which can leave a wait pending.
 
 For explicit setup, `newEmptyWindow` and `respawnPane` are also available.
 

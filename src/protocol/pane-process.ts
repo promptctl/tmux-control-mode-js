@@ -20,8 +20,8 @@ export function readPanePid(field: string): number | null | undefined {
  * The status `#{pane_dead}` and `#{pane_pid}` give together, or undefined
  * for a pair that names none. A pid of `0` means the pane never had a
  * process, whether tmux calls the pane dead (3.4) or not (3.7). Otherwise
- * `#{pane_dead}` says dead, and with it unset an empty pid (3.8) says the
- * pane never had a process.
+ * `#{pane_dead}` says dead. With it unset, an empty pid (3.8) can also
+ * occur between terminal EOF and the server collecting the exit status.
  */
 // [LAW:single-enforcer] The one place tmux's stand-ins for a pane with no
 //   process become a status: `listPanes()` and the `./mobx` model read it here.

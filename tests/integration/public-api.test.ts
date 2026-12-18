@@ -783,11 +783,12 @@ else process.exitCode=Number(process.env.RESULT)
         return;
       }
       const { paneId, windowId } = await result;
-      await readUntil(
-        () => listPanes(client),
-        (ps) =>
-          ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
-        "dead pane",
+      await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+        kind: "status",
+        status: 7,
+      });
+      expect(await listPanes(client)).toContainEqual(
+        expect.objectContaining({ paneId, process: { state: "dead" } }),
       );
       expect(
         new TextDecoder().decode((await capturePane(client, paneId)).bytes),
