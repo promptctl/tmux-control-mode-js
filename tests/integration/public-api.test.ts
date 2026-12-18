@@ -1037,6 +1037,62 @@ else process.exitCode=Number(process.env.RESULT)
       }
     });
 
+    it("unlinks only on the watcher that issued the selection without attaching", async () => {
+      const second = uniqueSocket("second");
+      const a = await connectWatcher({ socketPath });
+      try {
+        tmux(second, ["new-session", "-ds", "work", "sleep 60"]);
+        for (const socket of [socketPath, second]) {
+          tmux(socket, ["new-session", "-ds", "review", "sleep 60"]);
+          tmux(socket, ["link-window", "-d", "-s", "@0", "-t", "review:2"]);
+        }
+        const pick = async (watcher: typeof a) =>
+          paneLocations(await readServer(watcher), 0).find(
+            (p) => p.sessionId === 1,
+          )!;
+        const chosen = await pick(a);
+        const b = await connectWatcher({ socketPath: second });
+        try {
+          const other = await pick(b);
+          expect(chosen).toEqual(other);
+          run(
+            "set-hook",
+            "-g",
+            "client-attached",
+            "set-option -g @attached yes",
+          );
+          // @ts-expect-error A copy keeps coordinates only.
+          await expect(browserUnlink({ ...chosen })).rejects.toThrow(
+            /selection/,
+          );
+          await Promise.all([chosen].map(unlinkWindow));
+          expect(
+            paneLocations(await readServer(a), 0).map((p) => p.sessionId),
+          ).toEqual([0]);
+          expect(run("show-options", "-gqv", "@attached")).toBe("");
+          expect(await pick(b)).toEqual(other);
+          b.close();
+          await expect(browserUnlink(other)).rejects.toThrow(
+            /original watcher/,
+          );
+          expect(
+            tmux(second, [
+              "list-windows",
+              "-t",
+              "review",
+              "-F",
+              "#{window_id}",
+            ]),
+          ).toContain("@0");
+        } finally {
+          b.close();
+        }
+      } finally {
+        a.close();
+        killTmuxServer(second);
+      }
+    });
+
     it("unlinks the saved zero IDs and leaves the process and reused index alone", async () => {
       const receiver = await splitPane(client, {
         paneId: 0,

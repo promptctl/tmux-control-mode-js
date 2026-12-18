@@ -11,6 +11,7 @@
 // [LAW:single-enforcer] Shared connections expose their peer-aware
 // subscription owner. Only a direct connection issues raw commands here.
 
+import { selectedClient, type PaneSelection } from "../pane-origin.js";
 import type { Executor, TmuxConnection } from "../client.js";
 import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
@@ -832,11 +833,24 @@ export async function closeWindow(client: Executor, windowId: number) {
   return client.execute(closeResource("window", windowId));
 }
 
-/** Remove just this link on the supplied server. The window must survive elsewhere. */
+type WindowLink = Pick<PaneLocation, "sessionId" | "windowId">;
+type LinkClient = Pick<TmuxConnection, "connectionState" | "execute">;
+
+/** Remove just this link on its original watcher. The window must survive elsewhere. */
+export function unlinkWindow(selection: PaneSelection): Promise<void>;
+/** Resolve the IDs on the supplied server. */
+export function unlinkWindow(
+  client: LinkClient,
+  link: WindowLink,
+): Promise<void>;
 export async function unlinkWindow(
-  client: Pick<TmuxConnection, "connectionState" | "execute">,
-  { sessionId, windowId }: Pick<PaneLocation, "sessionId" | "windowId">,
+  client: LinkClient | PaneSelection,
+  link?: WindowLink,
 ): Promise<void> {
+  if (!("execute" in client))
+    return unlinkWindow(selectedClient(client), client);
+  if (!link) throw new TypeError("A connection requires a window link");
+  const { sessionId, windowId } = link;
   const command = encodeUnlinkWindow(sessionId, windowId);
   if (client.connectionState.status !== "ready")
     throw new Error("Unlinking a window requires a ready connection");

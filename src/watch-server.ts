@@ -4,7 +4,11 @@
 
 import { spawnTmux, type SpawnOptions } from "./transport/index.js";
 import { spawnEnvironment, spawnTmuxIn } from "./transport/spawn.js";
-import { bindOrigin, type FromWatcher } from "./pane-origin.js";
+import {
+  bindOrigin,
+  type FromWatcher,
+  type PreviewTarget,
+} from "./pane-origin.js";
 import { getServerPid } from "./commands/index.js";
 import { sessionIdOf } from "./protocol/targets.js";
 import { TmuxClient, type TmuxClientOptions } from "./client.js";
@@ -121,8 +125,9 @@ export function spawnWatcher(options: WatcherOptions) {
     // close() retires a selection even before the process has exited.
     if (client.startupState.status !== "ready")
       throw new Error("The original watcher is no longer connected");
+    return client;
   }
-  const watcher = bindOrigin(client, async (target) => {
+  async function open(target: PreviewTarget) {
     requireOrigin();
     const preview = await ready(
       spawnWatcherProcess({ ...launch, ...target }).client,
@@ -142,7 +147,8 @@ export function spawnWatcher(options: WatcherOptions) {
       preview.close();
       throw cause;
     }
-  });
+  }
+  const watcher = bindOrigin(client, { open, requireOrigin });
   return { watcher, launch };
 }
 

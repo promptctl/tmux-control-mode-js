@@ -75,14 +75,14 @@ function snapshot(
 ): ServerSnapshot<ObservedSession> {
   const result = output.length === 1 ? tree(output[0]) : undefined;
   if (!result) throw new TmuxReplyFormatError(command, output);
-  const open = originOf(client);
-  if (open) {
-    bindOrigin(result, open);
+  const origin = originOf(client);
+  if (origin) {
+    bindOrigin(result, origin);
     for (const session of result.sessions) {
-      bindOrigin(session, open);
+      bindOrigin(session, origin);
       for (const window of session.windows) {
-        bindOrigin(window, open);
-        for (const pane of window.panes) bindOrigin(pane, open);
+        bindOrigin(window, origin);
+        for (const pane of window.panes) bindOrigin(pane, origin);
       }
     }
   }
@@ -113,8 +113,8 @@ function locate(
   window: WindowInfo,
   pane: PaneInfo,
 ) {
-  const open = originOf(tree);
-  if (open && [session, window, pane].some((row) => originOf(row) !== open))
+  const origin = originOf(tree);
+  if (origin && [session, window, pane].some((row) => originOf(row) !== origin))
     throw new TypeError("Pane records belong to a different watcher");
   const location = {
     sessionId: session.id,

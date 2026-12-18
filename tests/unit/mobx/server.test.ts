@@ -996,7 +996,7 @@ describe("the model's values", () => {
   it("captures only a reported, unambiguous terminal link even if the pane stays the same", async () => {
     const { server, report } = await model();
     const open = vi.fn(async () => server.client);
-    bindOrigin(server.client, open);
+    bindOrigin(server.client, { open, requireOrigin: () => server.client });
     const seen: (number | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;
@@ -1063,7 +1063,10 @@ describe("the model's values", () => {
           ? { kind: "ok", output: [fields(...OWN, ...terminal(0, 24, 1))] }
           : undefined,
     });
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const location = () =>
       server.focus?.kind === "client" ? server.focus.location : undefined;
     const stop = autorun(() => void location());
@@ -1129,7 +1132,10 @@ describe("the model's values", () => {
           : undefined,
     });
     const onScreen = () => server.panesOnScreen?.map((pane) => pane.id);
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const location = () =>
       server.focus?.kind === "client" ? server.focus.location : undefined;
     // The new window's size and its pane's geometry are held before the
@@ -1282,7 +1288,10 @@ describe("the model's values", () => {
           : { kind: "ok", output: [output] };
       },
     });
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const focused: (number | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;
@@ -1699,12 +1708,19 @@ describe("the model's connection", () => {
 
   it("reads nothing and holds nothing once disposed", async () => {
     const { server, report } = await model();
+    const onClose: string[] = [];
+    const stopClose = autorun(() => {
+      if (server.connection.status === "closed")
+        onClose.push(server.client.startupState.status);
+    });
     const seen: (number | undefined)[] = [];
     const stop = autorun(() => void seen.push(server.sessions?.length));
     await settle();
     report("mobx-listing.1", LISTING);
 
     server.dispose();
+    stopClose();
+    expect(onClose).toEqual(["ended"]);
     expect(server.connection).toEqual({ status: "closed", reason: "disposed" });
     expect(server.held).toEqual({ subscriptions: [], panes: [] });
     expect(seen).toEqual([undefined, 0, 1, undefined]);
