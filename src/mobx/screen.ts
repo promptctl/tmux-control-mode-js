@@ -35,8 +35,7 @@ type HeadlessTerminal = InstanceType<typeof Terminal>;
 
 /** What a screen needs from the model that draws it. */
 export interface ScreenHost {
-  /** Whether the pane's output reaches the model, so the screen can be drawn. */
-  shows(paneId: number): boolean;
+  connectionFor(paneId: number): TerminalConnection | undefined;
   /** The screen's observation changed: reconcile once the current task's edits are done. */
   schedule(): void;
 }
@@ -65,8 +64,12 @@ export interface Screen {
 // could not start, which it tries again only once observed again.
 type Drawn =
   | { readonly kind: "idle" }
-  | { readonly kind: "drawing"; readonly drawing: Drawing }
-  | { readonly kind: "failed" };
+  | {
+      readonly kind: "drawing";
+      readonly connection: TerminalConnection;
+      readonly drawing: Drawing;
+    }
+  | { readonly kind: "failed"; readonly connection: TerminalConnection };
 
 /** A screen the model draws while it is observed. */
 export class PaneScreen implements Screen {
@@ -76,6 +79,7 @@ export class PaneScreen implements Screen {
   //   says whether to draw: `reconcile` alone starts it. It stops as the
   //   reconcile finds it unobserved, as its pane goes, or as the model closes.
   private observed = false;
+  private interrupted: TerminalConnection | undefined;
   private drawn: Drawn = { kind: "idle" };
   // The pane's cell in the last layout of its window tmux sent, drawn or
   // not, so a layout heard once a drawing starts tells whether it resized
@@ -143,13 +147,21 @@ export class PaneScreen implements Screen {
     return (this.answers.get(text) ?? this.answer(text)).get();
   }
 
-  /**
-   * Draw over `connection` while observed, and stop once not. Called by the
-   * model's reconcile, in an action.
-   */
-  reconcile(connection: TerminalConnection): void {
-    if (this.observed && this.drawn.kind === "idle") this.start(connection);
-    else if (!this.observed && this.drawn.kind !== "idle") this.stop();
+  lost(source: TerminalConnection): void {
+    if (this.drawn.kind === "idle" || this.drawn.connection !== source) return;
+    this.interrupted = source;
+    this.stop();
+    this.host.schedule();
+  }
+
+  /** A new source starts from a fresh capture. */
+  reconcile(): void {
+    const connection = this.observed
+      ? this.host.connectionFor(this.paneId)
+      : undefined;
+    if (this.drawn.kind !== "idle" && this.drawn.connection !== connection)
+      this.stop();
+    if (connection && this.drawn.kind === "idle") this.start(connection);
   }
 
   /**
@@ -201,9 +213,12 @@ export class PaneScreen implements Screen {
   }
 
   private read(sought: Iterable<string>): Picture | undefined {
-    if (!this.host.shows(this.paneId)) return undefined;
+    const connection = this.host.connectionFor(this.paneId);
+    if (!connection) return undefined;
     this.atom.reportObserved();
-    return this.drawn.kind === "drawing"
+    if (this.drawn.kind !== "idle" && this.drawn.connection !== connection)
+      this.host.schedule();
+    return this.drawn.kind === "drawing" && this.drawn.connection === connection
       ? this.drawn.drawing.read(sought)
       : undefined;
   }
@@ -216,15 +231,18 @@ export class PaneScreen implements Screen {
     try {
       this.drawn = {
         kind: "drawing",
+        connection,
         drawing: new Drawing(
           this.paneId,
           connection,
           () => this.atom.reportChanged(),
           report,
+          this.interrupted === connection,
         ),
       };
+      if (this.interrupted === connection) this.interrupted = undefined;
     } catch (error) {
-      this.drawn = { kind: "failed" };
+      this.drawn = { kind: "failed", connection };
       this.failureBox.set(asError(error));
     }
     this.atom.reportChanged();
@@ -251,6 +269,7 @@ class Drawing {
     connection: TerminalConnection,
     changed: () => void,
     report: (failure: Error | undefined) => void,
+    resumed: boolean,
   ) {
     const terminal = new Terminal({ scrollback: 0, allowProposedApi: true });
     let stream: PaneStream;
@@ -298,6 +317,7 @@ class Drawing {
       if (phase !== "seed") terminal.write("", update());
     });
     try {
+      if (resumed) stream.suspendCoverage();
       stream.attach(sink);
     } catch (error) {
       stream.dispose();

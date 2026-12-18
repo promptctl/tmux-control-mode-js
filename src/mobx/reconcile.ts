@@ -30,7 +30,8 @@ import {
 import { memo } from "./memo.js";
 import type { Owner } from "./records.js";
 import type { Registry } from "./registry.js";
-import type { HeldSubscription, Seam } from "./seam.js";
+import type { Sources } from "./sources.js";
+import type { HeldSubscription } from "./seam.js";
 import type { VariableName } from "./variable.js";
 
 // The model's core holds no Node or DOM types; the microtask queue is in
@@ -104,7 +105,7 @@ export class Reconciler implements FeedHub {
 
   constructor(
     private readonly client: Pick<TmuxClient, "request">,
-    private readonly seam: Seam,
+    private readonly sources: Sources,
     private readonly registry: Registry,
     private readonly lifecycle: { readonly live: boolean },
   ) {
@@ -118,10 +119,22 @@ export class Reconciler implements FeedHub {
         if (!listing.windows.has(windowId)) this.unreadLayouts.delete(windowId);
       }
     });
-    this.clients = new Feed(CLIENTS, this, (feed) => {
-      const listed = feed.get(0);
-      if (listed !== undefined) registry.pruneClients(listed);
-    });
+    this.clients = new Feed<ListedClients, 0>(
+      {
+        ...CLIENTS,
+        read: (value) => {
+          const clients = CLIENTS.read(value)?.get(0);
+          return clients && new Map([[0, this.sources.external(clients)]]);
+        },
+      },
+      this,
+      (feed) => {
+        const listed = feed.get(0);
+        if (listed !== undefined) {
+          registry.pruneClients(listed);
+        }
+      },
+    );
     this.fields = fieldFeeds(this);
     this.heldValue = computed(() => this.readHeld(), {
       equals: compareStructural,
@@ -184,8 +197,9 @@ export class Reconciler implements FeedHub {
         if (feed.idle) this.variables.delete(key);
       }
       for (const screen of this.registry.screens()) {
-        screen.reconcile(this.seam);
+        screen.reconcile();
       }
+      this.sources.reconcile();
       this.members.reportChanged();
     });
   }
@@ -250,9 +264,10 @@ export class Reconciler implements FeedHub {
     const feeds = this.feeds().flatMap(({ held }) =>
       held === undefined ? [] : [{ name: held.name, ids: held.ids }],
     );
+    const seams = this.sources.seams;
     return {
-      subscriptions: [...feeds, ...this.seam.subscriptions],
-      panes: this.seam.panes,
+      subscriptions: [...feeds, ...seams.flatMap((s) => s.subscriptions)],
+      panes: ascending(new Set(seams.flatMap((s) => s.panes))),
     };
   }
 
@@ -260,6 +275,7 @@ export class Reconciler implements FeedHub {
     this.members.reportObserved();
     if (!this.live) return new Map();
     const failures = new Map(this.feeds().flatMap((feed) => feed.failures));
+    for (const [key, error] of this.sources.failures) failures.set(key, error);
     for (const screen of this.registry.screens()) {
       const failure = screen.failure;
       if (failure !== undefined) {

@@ -139,7 +139,7 @@ export interface PaneContent {
   readonly screen: Screen;
   /**
    * Hand `sink` the pane's output, as tmux writes it, until the returned
-   * function is called.
+   * function is called or the source changes. Either ends the sink.
    */
   output(sink: BytesSink): () => void;
 }

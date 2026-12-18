@@ -415,7 +415,20 @@ autorun(() => {
   top left is; `panesOnScreen` are the panes the clients on terminals show.
 - **Screens and output.** `pane.content` is a pane's screen as text (`rows`,
   `find`) and its output. A screen starts from one capture of what tmux
-  shows, follows the pane's output, and counts cells as tmux does.
+  shows, follows the pane's output, and counts cells as tmux does. The same
+  expression works across sessions, including sessions created later.
+  Observing content outside the primary session opens a shared control client
+  for that session. Linked panes have one source. Releasing the last observer
+  and output sink closes the extra client.
+- **Attachment effects.** These clients stay out of `server.clients` and focus.
+  tmux still counts each attachment, runs existing attach hooks and may choose
+  the new client for commands that omit `-c`. Name the intended client when
+  switching one. The watchers leave window sizing to other clients.
+- **Losing a source.** A raw sink receives `end()` when its source changes.
+  A screen starts from a fresh capture on its next source. If an extra
+  client is detached or switched away, its content becomes `undefined` and
+  `server.failures` identifies the session (for example, `session $2`).
+  Release observation of that session's content and observe again to retry.
 - **Any format variable.** `pane.variable(parseVariableName("@my-option"))`
   reads `#{@my-option}` for a pane, and a window, session or client has the
   same. The value is the variable's text: an option holding `#()` runs no job.

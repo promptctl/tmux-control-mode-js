@@ -118,7 +118,10 @@ describe.skipIf(!RUN_INTEGRATION)(
             cb(chunk);
           }),
       };
-      server = new ServerModel(new TmuxClient(hearing, watchServerOptions));
+      server = new ServerModel(new TmuxClient(hearing, watchServerOptions), {
+        socketPath: inner,
+        env: ENV,
+      });
       return server;
     };
 
@@ -1130,23 +1133,187 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(model.held.panes).toEqual([]);
     });
 
-    it("has no screen or output for a pane outside its session", async () => {
-      const [a, b] = [uniqueName("a"), uniqueName("b")];
-      start(a);
-      start(b);
-      const other = paneIdOf(b);
-      const model = watch(a);
-      const read = () => ({
-        ownSession: model.ownSession?.name,
-        listed: model.pane(other) !== undefined,
-        content: model.pane(other)?.content,
+    function watchWhole(session: string): TmuxServer {
+      server = watchServer({
+        socketPath: inner,
+        targetSession: session,
+        env: ENV,
       });
+      return server;
+    }
+
+    const attached = (session: string) =>
+      Number(run("display-message", "-pt", session, "#{session_attached}"));
+
+    it("shares a watcher only while another session's screens or output need one", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a, "exec sleep 600");
+      start(b, "printf FIRST; exec sleep 600");
+      const id = paneIdOf(b);
+      run("split-window", "-d", "-t", b, "printf SECOND; exec sleep 600");
+      const size = () =>
+        run(
+          "display-message",
+          "-pt",
+          b,
+          "#{window_width}x#{window_height} #{pane_id}",
+        );
+      const before = size();
+      const model = watchWhole(a);
+      const lists: string[][] = [];
+      holds.push(
+        autorun(() => {
+          if (model.clients) lists.push(model.clients.map((c) => c.name));
+        }),
+      );
+      hold(() => model.focus);
+      await until(() => model.panes?.length, equalTo(3), "the panes", STARTUP);
+      expect(attached(b)).toBe(0);
+
+      const read = () =>
+        model.panes
+          ?.filter((p) => p.id !== paneId)
+          .map((p) => p.content?.screen.rows?.[0].trimEnd());
+      const paneId = paneIdOf(a);
+      const stop = autorun(() => void read());
       await until(
         read,
-        equalTo({ ownSession: a, listed: true, content: undefined }),
-        "the other session's pane, with no content",
+        equalTo(["FIRST", "SECOND"]),
+        "the other screens",
         STARTUP,
       );
+      expect(attached(b)).toBe(1);
+      expect(size()).toBe(before);
+      expect(model.focus).toEqual({ kind: "none" });
+      const output: string[] = [];
+      let ends = 0;
+      const release = model.pane(id)?.content?.output({
+        write: (chunk) => output.push(new TextDecoder().decode(chunk.data)),
+        end: () => {
+          ends++;
+        },
+      });
+      stop();
+      await until(() => model.held.panes, equalTo([id]), "only the sink");
+      await draw(id, "OUTPUT", "OUTPUT");
+      await readUntil(
+        () => output.join(""),
+        equalTo("OUTPUT"),
+        "the sink alone",
+      );
+      release?.();
+      await readUntil(() => attached(b), equalTo(0), "the last sink detached");
+      expect(ends).toBe(1);
+      expect(lists.length).toBeGreaterThan(0);
+      expect(lists.flat()).toEqual([]);
+      expect(model.held.panes).toEqual([]);
+    });
+
+    it("follows a new session and its layout, ending the stream when its client is detached", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a, "exec sleep 600");
+      const model = watchWhole(a);
+      const rows = () =>
+        model.panes?.find((p) => p.id !== main)?.content?.screen.rows;
+      const main = paneIdOf(a);
+      const observe = () => autorun(() => void rows());
+      const stop = observe();
+      await until(
+        () => model.ownSession?.name,
+        equalTo(a),
+        "the first session",
+        STARTUP,
+      );
+      start(b, "printf LATER; exec sleep 600");
+      const id = paneIdOf(b);
+      await until(
+        () => rows()?.[0].trimEnd(),
+        equalTo("LATER"),
+        "the new session",
+        STARTUP,
+      );
+      const session = run("display-message", "-pt", b, "#{session_id}");
+      run("resize-window", "-t", b, "-y", "18");
+      await until(() => rows()?.length, equalTo(18), "the new size", AT_ONCE);
+      run("resize-window", "-t", b, "-y", "30");
+      await until(
+        () => rows()?.length,
+        equalTo(30),
+        "the original size",
+        AT_ONCE,
+      );
+      let ends = 0;
+      const release = model.pane(id)?.content?.output({
+        write: () => undefined,
+        end: () => {
+          ends++;
+        },
+      });
+      const helper = run("list-clients", "-t", b, "-F", "#{client_name}");
+      run("detach-client", "-t", helper);
+      await until(
+        () => model.failures.has("session " + session),
+        equalTo(true),
+        "the detach",
+      );
+      expect(rows()).toBeUndefined();
+      expect(model.connection.status).toBe("ready");
+      expect(ends).toBe(1);
+      release?.();
+      expect(ends).toBe(1);
+      stop();
+      holds.push(observe());
+      await until(
+        () => rows()?.[0].trimEnd(),
+        equalTo("LATER"),
+        "the new watch",
+        STARTUP,
+      );
+      model.dispose();
+      await readUntil(() => attached(b), equalTo(0), "all watchers closed");
+    });
+
+    it("delivers a linked pane once and keeps unrelated control clients visible", async () => {
+      const [a, b] = [uniqueName("a"), uniqueName("b")];
+      start(a, "exec sleep 600");
+      start(b, "exec sleep 600");
+      const linked = paneIdOf(a);
+      const other = paneIdOf(b);
+      run("link-window", "-d", "-s", a, "-t", b + ":8");
+      const model = watchWhole(a);
+      const peer = watchServer({
+        socketPath: inner,
+        targetSession: a,
+        env: ENV,
+      });
+      try {
+        const read = () => model.pane(other)?.content?.screen.rows?.length;
+        hold(read);
+        hold(() => model.clients);
+        await until(read, equalTo(30), "the second session", STARTUP);
+        await until(
+          () => model.clients?.length,
+          equalTo(1),
+          "only the independent client",
+        );
+        expect(model.clients?.[0]?.session?.name).toBe(a);
+        const output: string[] = [];
+        const release = model.pane(linked)?.content?.output({
+          write: (c) => output.push(new TextDecoder().decode(c.data)),
+          end: () => undefined,
+        });
+        await draw(linked, "LINKED", "LINKED");
+        await draw(linked, "END", "END");
+        await readUntil(
+          () => output.join(""),
+          (text) => text.includes("END"),
+          "linked output",
+        );
+        release?.();
+        expect(output.join("")).toBe("LINKEDEND");
+      } finally {
+        peer.dispose();
+      }
     });
 
     it("sends commands as observation starts and stops, none while idle, and adds no hook or option", async () => {

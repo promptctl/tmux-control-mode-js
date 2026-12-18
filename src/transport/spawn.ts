@@ -187,4 +187,11 @@ function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
   return transport;
 }
 
+/** Freeze the process environment shared by a watcher's later attachments. */
+export function spawnEnvironment(
+  options: SpawnOptions,
+): Record<string, string | undefined> {
+  return { ...(options.env ?? process.env) };
+}
+
 export { spawnTmux };
