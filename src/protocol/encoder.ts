@@ -352,6 +352,13 @@ function environmentEntry(name: string, value: string): string {
   return `${name}=${noNul(`PaneProcess.environment value of ${name}`, value)}`;
 }
 
+// [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
+// could change a literal path or submit a different reply.
+function requireUnicode(field: string, value: string) {
+  if (/[\uD800-\uDFFF]/u.test(value))
+    throw new RangeError(`${field} must be valid Unicode`);
+}
+
 // [LAW:types-are-the-program] A string asks tmux for shell evaluation.
 // A vector always names one executable, even when it takes no arguments.
 function commandWords(command: PaneProcess["command"]): string[] {
@@ -365,10 +372,7 @@ function commandWords(command: PaneProcess["command"]): string[] {
   const words = Array.from(command, (word: unknown, index) => {
     if (typeof word !== "string")
       throw new RangeError("PaneProcess.command words must be strings");
-    // [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
-    // could select a different executable or file.
-    if (/[\uD800-\uDFFF]/u.test(word))
-      throw new RangeError("PaneProcess.command words must be valid Unicode");
+    requireUnicode("PaneProcess.command words", word);
     return index === 0 ? nonEmpty(field, word) : noNul(field, word);
   });
   if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
@@ -795,19 +799,49 @@ export function closeResource(kind: "pane" | "window", id: number): string {
   return `kill-${kind} -t ${kind === "pane" ? paneIdOf(id) : windowIdOf(id)}`;
 }
 
+// [LAW:no-ambient-temporal-coupling] Decide and act in one tmux queue.
+// if-shell tolerates a missing target. Check the resolved IDs as well.
+function guardedAction(
+  target: string,
+  condition: string,
+  action: string,
+): string {
+  return `if-shell -F -t ${tmuxEscape(target)} ${tmuxEscape(condition)} ${tmuxEscape(action)} 'display-message -p refused'`;
+}
+
+export function sendToPaneOnly(
+  { sessionId, windowId, paneId }: PaneLocation,
+  text: string,
+): string | null {
+  requireUnicode("Pane input", text);
+  const send = sendKeys(paneId, text);
+  if (!send) return null;
+  const session = sessionIdOf(sessionId);
+  const window = windowIdOf(windowId);
+  // A qualified %pane can resolve outside the named window. Inspect
+  // that window's actual panes, including pane-local option overrides.
+  const pane = paneIdOf(paneId);
+  const state =
+    "#{?pane_pid,1,0}/#{pane_dead}/#{pane_in_mode}/#{pane_input_off}/#{pane_synchronized}";
+  const member = `#{P:#{?#{==:#{pane_id},${pane}},${state},}}`;
+  const allowed = `#{==:#{session_id}/#{window_id}/${member},${session}/${window}/1/0/0/0/0}`;
+  return guardedAction(`${session}:${window}`, allowed, send);
+}
+
 export function unlinkWindow(sessionId: number, windowId: number): string {
   const session = sessionIdOf(sessionId);
   const window = windowIdOf(windowId);
-  const target = tmuxEscape(`${session}:${window}`);
-  // [LAW:no-ambient-temporal-coupling] Decide and unlink together in tmux.
+  const target = `${session}:${window}`;
   // A group synchronizes every member. Within a session, count one x for
-  // each matching index. if-shell can tolerate a missing target, so check
-  // the resolved target too. window_linked counts actual links, whereas
+  // each matching index. window_linked counts actual links, whereas
   // tmux 3.6's native unlink check also counts queued event references.
   const members = "#{?session_grouped,#{session_group_size},1}";
   const matches = `#{W:#{?#{==:#{window_id},${window}},x,}}`;
   const state = `#{session_id}/#{window_id}/#{window_linked}/${members}/${matches}`;
   const unique = `#{==:${state},${session}/${window}/1/1/x}`;
-  const unlink = tmuxEscape(`unlink-window -t ${target}`);
-  return `if-shell -F -t ${target} ${tmuxEscape(unique)} ${unlink} 'display-message -p refused'`;
+  return guardedAction(
+    target,
+    unique,
+    `unlink-window -t ${tmuxEscape(target)}`,
+  );
 }

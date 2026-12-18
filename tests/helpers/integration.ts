@@ -6,7 +6,7 @@
 // already armed first). Integration tests import these; they do not redeclare
 // them.
 
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -418,12 +418,14 @@ export async function readUntil<T>(
  * so no program's output buffering or terminal rendering stands between the
  * input and the assertion. The pane's command is `cat` once it is recording.
  */
-export function rawInputCapture(): { command: string; hex: () => string } {
-  const file = join(mkdtempSync(join(tmpdir(), "raw-input-")), "input");
+export function rawInputCapture() {
+  const dir = mkdtempSync(join(tmpdir(), "raw-input-"));
+  const file = join(dir, "input");
   writeFileSync(file, "");
   return {
-    command: `stty raw -echo; exec cat > '${file}'`,
+    command: ["/bin/sh", "-c", 'stty raw -echo; exec cat > "$1"', "sh", file],
     hex: () => hexBytes(readFileSync(file)),
+    dispose: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
 

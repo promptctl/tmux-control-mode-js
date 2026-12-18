@@ -31,12 +31,13 @@ describe.skipIf(!integration)("CollabBridge input → pane", () => {
   const socket = uniqueSocket("collab");
   const registry = new MirrorRegistry();
   const input = new CollabInput();
-  const capture = rawInputCapture();
+  let capture: ReturnType<typeof rawInputCapture>;
   let server: WebSocketServer;
   let wsBase: string;
   let paneId: number;
 
   beforeAll(async () => {
+    capture = rawInputCapture();
     // The browser's WebSocket, which Node has globally only from 22: ws's
     // client speaks the same API CollabBridge uses.
     vi.stubGlobal("WebSocket", WebSocket);
@@ -47,7 +48,7 @@ describe.skipIf(!integration)("CollabBridge input → pane", () => {
       "80",
       "-y",
       "24",
-      capture.command,
+      ...capture.command,
     ]);
     // The server's control clients attach where the demo's do.
     process.env.TMUX_DEMO_SOCKET = socket;
@@ -73,6 +74,7 @@ describe.skipIf(!integration)("CollabBridge input → pane", () => {
   });
 
   afterAll(() => {
+    capture.dispose();
     input.close();
     registry.close();
     server.close();

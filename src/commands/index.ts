@@ -59,6 +59,7 @@ import {
   pressKey as encodePressKey,
   type NamedKey,
   sendKeys as encodeSendKeys,
+  sendToPaneOnly as encodeSendToPaneOnly,
   sendKeyBytes as encodeSendKeyBytes,
   splitWindow as encodeSplitWindow,
   newWindow as encodeNewWindow,
@@ -500,6 +501,24 @@ export async function pressKey(
   key: NamedKey,
 ): Promise<CommandResponse> {
   return successfulReply(await client.execute(encodePressKey(paneId, key)));
+}
+
+/** Send literal UTF-8 to this selection only. Reject a possible broadcast. */
+export async function sendToPaneOnly(
+  selection: PaneSelection,
+  text: string,
+  { enter = false }: { enter?: boolean } = {},
+): Promise<void> {
+  const client = selectedClient(selection);
+  if (typeof text !== "string" || typeof enter !== "boolean")
+    throw new TypeError("Expected literal text and a boolean enter option");
+  const command = encodeSendToPaneOnly(selection, enter ? text + "\r" : text);
+  if (!command) return;
+  const { output } = successfulReply(await client.execute(command));
+  if (output.length)
+    throw new Error(
+      `Cannot send to pane ${selection.paneId}: missing link, unavailable input or synchronized panes`,
+    );
 }
 
 export function sendKeys(
