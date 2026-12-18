@@ -216,12 +216,17 @@ for a session. Closing a window with `closeWindow(client, windowId)` removes it
 from **all** linked sessions. Closing its last pane also closes the window.
 
 To remove a shared window from just one session, choose a link on the
-same ready connection. Only its session and window IDs matter.
+same ready connection. IDs are local to that server. If a client can
+reconnect, discard pending choices on disconnect and select again.
 
 ~~~ts
-const links = paneLocations(await readServer(client), paneId);
-const link = await choose(links);
-if (link) await unlinkWindow(client, link);
+const watcher = await connectWatcher();
+try {
+  const link = await choose(paneLocations(await readServer(watcher), paneId));
+  if (link) await unlinkWindow(watcher, link);
+} finally {
+  watcher.close();
+}
 ~~~
 
 `unlinkWindow` rejects a missing or final link, multiple links to that

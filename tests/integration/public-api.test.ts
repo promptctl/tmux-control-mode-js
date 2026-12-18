@@ -1038,13 +1038,11 @@ else process.exitCode=Number(process.env.RESULT)
     });
 
     it("unlinks the saved zero IDs and leaves the process and reused index alone", async () => {
-      run(
-        "respawn-pane",
-        "-k",
-        "-t",
-        "%0",
-        "stty raw -echo; printf READY; exec cat",
-      );
+      const receiver = await splitPane(client, {
+        paneId: 0,
+        orientation: "horizontal",
+        command: "stty raw -echo; printf READY; exec cat",
+      });
       run("new-window", "-d", "sleep 60");
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("link-window", "-d", "-s", "@0", "-t", "other:4");
@@ -1057,20 +1055,24 @@ else process.exitCode=Number(process.env.RESULT)
       const surviving = { sessionId: 1, windowId: 0, paneId: 0 };
       expect(paneLocations(await readServer(client), 0)).toEqual([surviving]);
       run("new-window", "-d", "-t", "renamed:7", "sleep 60");
-      const replacement = () =>
-        run("display-message", "-p", "-t", "renamed:7", "#{window_id}");
-      const before = replacement();
+      // Both windows still have removable links. Last-link protection
+      // alone cannot save either one if a stale target is misresolved.
+      run("new-session", "-d", "-s", "third", "sleep 60");
+      run("link-window", "-d", "-s", "@0", "-t", "third:4");
+      run("link-window", "-d", "-s", "renamed:7", "-t", "third:7");
+      const before = links();
       await expect(unlinkWindow(client, saved)).rejects.toThrow();
-      expect(replacement()).toBe(before);
+      expect(links()).toBe(before);
+      await unlinkWindow(client, { sessionId: 2, windowId: 0 });
       await expect(browserUnlink(client, surviving)).rejects.toThrow();
       await readUntil(
-        () => readPaneText(client, 0),
+        () => readPaneText(client, receiver.paneId),
         (s) => s.includes("READY"),
         "receiver ready",
       );
-      await sendKeys(client, 0, "still here");
+      await sendKeys(client, receiver.paneId, "still here");
       await readUntil(
-        () => readPaneText(client, 0),
+        () => readPaneText(client, receiver.paneId),
         (s) => s.includes("READYstill here"),
         "surviving process",
       );
@@ -1093,17 +1095,18 @@ else process.exitCode=Number(process.env.RESULT)
       );
     });
 
+    const links = () =>
+      run(
+        "list-windows",
+        "-a",
+        "-F",
+        "#{session_id}:#{window_index} #{window_id}",
+      );
+
     it("refuses to unlink duplicate indices or change other group members", async () => {
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("link-window", "-d", "-s", "@0", "-t", "other:4");
       run("link-window", "-d", "-s", "@0", "-t", "other:5");
-      const links = () =>
-        run(
-          "list-windows",
-          "-a",
-          "-F",
-          "#{session_id}:#{window_index} #{window_id}",
-        );
       async function refused() {
         const before = links();
         await expect(
