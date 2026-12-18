@@ -352,6 +352,13 @@ function environmentEntry(name: string, value: string): string {
   return `${name}=${noNul(`PaneProcess.environment value of ${name}`, value)}`;
 }
 
+// [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
+// could change a literal path or submit a different reply.
+function requireUnicode(field: string, value: string) {
+  if (/[\uD800-\uDFFF]/u.test(value))
+    throw new RangeError(`${field} must be valid Unicode`);
+}
+
 // [LAW:types-are-the-program] A string asks tmux for shell evaluation.
 // A vector always names one executable, even when it takes no arguments.
 function commandWords(command: PaneProcess["command"]): string[] {
@@ -365,10 +372,7 @@ function commandWords(command: PaneProcess["command"]): string[] {
   const words = Array.from(command, (word: unknown, index) => {
     if (typeof word !== "string")
       throw new RangeError("PaneProcess.command words must be strings");
-    // [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
-    // could select a different executable or file.
-    if (/[\uD800-\uDFFF]/u.test(word))
-      throw new RangeError("PaneProcess.command words must be valid Unicode");
+    requireUnicode("PaneProcess.command words", word);
     return index === 0 ? nonEmpty(field, word) : noNul(field, word);
   });
   if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
@@ -809,6 +813,7 @@ export function sendToPaneOnly(
   { sessionId, windowId, paneId }: PaneLocation,
   text: string,
 ): string | null {
+  requireUnicode("Pane input", text);
   const send = sendKeys(paneId, text);
   if (!send) return null;
   const session = sessionIdOf(sessionId);

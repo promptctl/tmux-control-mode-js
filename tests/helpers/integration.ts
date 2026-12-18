@@ -423,7 +423,7 @@ export function rawInputCapture() {
   const file = join(dir, "input");
   writeFileSync(file, "");
   return {
-    command: `stty raw -echo; exec cat > '${file}'`,
+    command: ["/bin/sh", "-c", 'stty raw -echo; exec cat > "$1"', "sh", file],
     hex: () => hexBytes(readFileSync(file)),
     dispose: () => rmSync(dir, { recursive: true, force: true }),
   };

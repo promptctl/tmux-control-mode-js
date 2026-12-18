@@ -116,8 +116,10 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       const b = rawInputCapture();
       onTestFinished(a.dispose);
       onTestFinished(b.dispose);
-      run("new-window", "-d", a.command);
-      run("split-window", "-t", "%1", b.command);
+      run("new-window", "-d", ...a.command);
+      run("split-window", "-t", "%1", ...b.command);
+      // The active pane stays unsynchronized while both readers opt in.
+      run("split-window", "-t", "%2", "sleep 60");
       for (const pane of ["%1", "%2"]) {
         await readUntil(
           () =>
@@ -135,17 +137,22 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       const review = links.find((p) => p.sessionId === 1)!;
       const text = "雪; #{pane_id} Enter\x03";
       await browserInput(hit, text);
+      await expect(
+        sendToPaneOnly(hit, "\ud83d", { enter: true }),
+      ).rejects.toThrow(/Unicode/);
       await sendToPaneOnly(hit, "yes", { enter: true });
       for (const pane of ["%1", "%2"])
         run("set-option", "-p", "-t", pane, "synchronize-panes", "on");
       await expect(
         sendToPaneOnly(hit, "blocked", { enter: true }),
       ).rejects.toThrow(/synchronized/);
-      expect(
-        run("display-message", "-p", "-t", "%1", "#{pane_synchronized}"),
-      ).toBe("1");
-      for (const pane of ["%1", "%2"])
+      await sendToPaneOnly(hit, "");
+      for (const pane of ["%1", "%2"]) {
+        expect(
+          run("display-message", "-p", "-t", pane, "#{pane_synchronized}"),
+        ).toBe("1");
         run("set-option", "-p", "-t", pane, "synchronize-panes", "off");
+      }
       run("copy-mode", "-t", "%1");
       await expect(sendToPaneOnly(hit, "", { enter: true })).rejects.toThrow();
       run("send-keys", "-X", "-t", "%1", "cancel");

@@ -313,7 +313,8 @@ await sendToPaneOnly(hit, "yes", { enter: true });
 ~~~
 
 This sends literal UTF-8 including any control characters. `enter` appends
-a carriage return. tmux checks the link and pane together before sending.
+a carriage return. Empty text without Enter sends nothing and skips
+the target check. tmux checks the link and pane together before sending.
 The operation rejects if the pane moved, is synchronized, is in a mode
 such as copy mode, or cannot accept input. It leaves synchronization
 untouched. Success means tmux accepted the input. Observe the response

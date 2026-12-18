@@ -450,10 +450,13 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
     ).toBe(active);
   });
 
-  it("input bytes typed into a pane reach its program byte-exact, a legacy mouse report included", async () => {
+  it("input bytes typed into a pane reach its program byte-exact, a legacy mouse report included", async ({
+    onTestFinished,
+  }) => {
     const { c, window } = await start();
     const capture = rawInputCapture();
-    q(socket, ["split-window", "-h", "-t", window, capture.command]);
+    onTestFinished(capture.dispose);
+    q(socket, ["split-window", "-h", "-t", window, ...capture.command]);
     const pane = q(socket, [
       "display-message",
       "-p",
