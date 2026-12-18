@@ -10,7 +10,7 @@ import { parseUint } from "./uint.js";
 /**
  * A `#{pane_pid}`: the pid, or null where tmux writes none. tmux before 3.8
  * writes `0`, which no process has, for a pane that never had one, and 3.8
- * writes nothing. A dead pane keeps its exited process's pid on 3.7.
+ * writes nothing. A dead pane keeps its last process's pid on 3.7.
  */
 export function readPanePid(field: string): number | null | undefined {
   return field === "" || field === "0" ? null : parseUint(field);

@@ -179,7 +179,7 @@ export class Pane {
     return this.model.fields.path.get(this.id);
   }
 
-  /** Whether its process runs, with its pid, has exited, or never was. */
+  /** The reported pane state. Terminal closure can precede process exit. */
   get process(): PaneProcessStatus | undefined {
     return this.model.fields.process.get(this.id)?.status;
   }
