@@ -10,12 +10,12 @@ import { deferred } from "../helpers/deferred.js";
 afterEach(() => {
   vi.useRealTimers();
 });
-function processReply(fields: string): CommandResponse {
+function processReply(fields: string, pending = "0"): CommandResponse {
   return {
     success: true,
     timestamp: 0,
     commandNumber: 1,
-    output: ["%0\t" + fields + "\t"],
+    output: ["%0\t" + pending + "\t" + fields + "\t"],
   };
 }
 function waitingClient() {
@@ -27,6 +27,20 @@ function waitingClient() {
     .mockReturnValueOnce(first.promise);
   return { client, first, execute };
 }
+
+it.each(["1\t42\t\t", "0\t\t\t"])(
+  "waits through terminal EOF before waitpid (%j)",
+  async (fields) => {
+    vi.useFakeTimers();
+    const { client, first, execute } = waitingClient();
+    const done = waitForPaneExit(client, 0);
+    execute.mockResolvedValue(processReply("1\t\t23\t"));
+    first.resolve(processReply(fields, "1"));
+    await vi.advanceTimersToNextTimerAsync();
+    await expect(done).resolves.toEqual({ kind: "status", status: 23 });
+    expect(client.held().listeners).toEqual([]);
+  },
+);
 
 it("picks up a retained signal after a running reply overtaken by exit", async () => {
   vi.useFakeTimers();
@@ -94,7 +108,7 @@ it("distinguishes a retained zero, a signal and an unavailable outcome", async (
             success: true,
             commandNumber: 1,
             timestamp: 0,
-            output: [fields.join("\t") + "\t"],
+            output: [[fields[0], "0", ...fields.slice(1)].join("\t") + "\t"],
           };
         },
       },

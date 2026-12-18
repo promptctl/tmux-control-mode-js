@@ -98,6 +98,7 @@ import {
 } from "../errors.js";
 
 import { paneIdOf } from "../protocol/targets.js";
+import { readFlag } from "../protocol/flag.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
 import {
   PROCESS_FIELDS,
@@ -114,18 +115,28 @@ export async function inspectPane(
   client: Executor,
   paneId: number,
 ): Promise<ProcessReport> {
+  return (await inspectProcess(client, paneId)).report;
+}
+
+async function inspectProcess(client: Executor, paneId: number) {
   const target = paneIdOf(paneId);
+  // [LAW:no-ambient-temporal-coupling] EOF on the pty can precede
+  // waitpid. During that gap tmux 3.6 reports dead and 3.8 reports
+  // empty. Both remember the tty until they record the retained exit.
+  const pending = "#{?pane_tty,#{?pane_dead_time,0,1},0}";
   const command = displayMessageFormat(
-    recordFormat(["#{pane_id}", ...PROCESS_FIELDS]),
+    recordFormat(["#{pane_id}", pending, ...PROCESS_FIELDS]),
     target,
   );
   const { output } = successfulReply(await client.execute(command));
   const row = output.length === 1 ? recordFields(output[0]) : undefined;
   if (!output.length || (row && row[0] !== target))
     throw new Error(`tmux could not resolve pane ${target}`);
-  const report = row && readProcessReport(row.slice(1));
-  if (!report) throw new TmuxReplyFormatError(command, output);
-  return report;
+  const awaitingExit = row && readFlag(row[1]);
+  const report = row && readProcessReport(row.slice(2));
+  if (!report || typeof awaitingExit !== "boolean")
+    throw new TmuxReplyFormatError(command, output);
+  return { report, awaitingExit };
 }
 
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
@@ -177,12 +188,12 @@ export async function waitForPaneExit(
       fail(new Error("Connection ended while waiting for pane exit"));
     }
     function inspect() {
-      void inspectPane(client, paneId).then(
-        ({ status, exit }) => {
+      void inspectProcess(client, paneId).then(
+        ({ report: { status, exit }, awaitingExit }) => {
           // [LAW:effects-at-boundaries] A canceled read still occupies its
           // place in the connection's reply queue. Ignore its eventual result.
           if (stopped) return;
-          if (status.state === "running") {
+          if (status.state === "running" || (exit === null && awaitingExit)) {
             timer = setTimeout(inspect, 250);
           } else if (status.state === "dead" && exit !== null) {
             stop();

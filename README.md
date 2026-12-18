@@ -201,8 +201,10 @@ try {
 }
 ~~~
 
-Keep the original job object. A copy or a job started on a plain connection
-needs an explicit preview source. The preview follows the launch link.
+Keep the original job object. Spreading a job copies its methods, including
+`closeWindow`, but loses the preview binding. For plain coordinates, extract
+`const { sessionId, windowId, paneId } = job`. A copy or a job started on a
+plain connection needs an explicit preview source. The preview follows the launch link.
 Removing it ends that view even if the window survives elsewhere.
 
 To share the same process for review, choose a destination session ID on
@@ -227,8 +229,9 @@ confirm the link before removing it. If the reply itself was lost, check
 the server before retrying.
 
 `job.wait()` uses `waitForPaneExit`, also available for an existing pane.
-It inspects immediately, then 250 ms after each running
-reply on the same ready connection. It returns a status or signal. A missing
+It inspects immediately, then every 250 ms on the same ready connection
+while the process runs or tmux is still collecting its exit after the
+terminal closes. It returns a status or signal. A missing
 pane, empty pane, unavailable exit, canceled wait or disconnect rejects.
 Canceling stops observation only. The caller still owns the window and
 connection. A respawn can replace the result before you see it, and retained
@@ -715,7 +718,7 @@ server PIDs, so the launcher must stay in one PID namespace. If a wrapper
 can switch hosts or containers, use a source pinned to the chosen host.
 `currentLocation` and
 `paneLocations` on its snapshots (including `watchServer` updates) return
-`PaneSelection` objects. Copying or serializing a selection keeps only IDs.
+`PaneSelection` objects. Copying or serializing these tree results keeps only IDs.
 
 For plain locations or custom transports, supply the source explicitly.
 Use `open: target => connectWatcher({ ...target, socketPath })` for the
