@@ -36,6 +36,7 @@ import {
   resize,
   rename,
   closeResource,
+  unlinkWindow as encodeUnlinkWindow,
   prepareRetainedWindow,
   exitRetention,
   switchClient,
@@ -829,4 +830,19 @@ export async function closePane(client: Executor, paneId: number) {
 /** Close the window across all of its links. */
 export async function closeWindow(client: Executor, windowId: number) {
   return client.execute(closeResource("window", windowId));
+}
+
+/** Remove just this link on the supplied server. The window must survive elsewhere. */
+export async function unlinkWindow(
+  client: Pick<TmuxConnection, "connectionState" | "execute">,
+  { sessionId, windowId }: Pick<PaneLocation, "sessionId" | "windowId">,
+): Promise<void> {
+  const command = encodeUnlinkWindow(sessionId, windowId);
+  if (client.connectionState.status !== "ready")
+    throw new Error("Unlinking a window requires a ready connection");
+  const { output } = successfulReply(await client.execute(command));
+  if (output.length)
+    throw new Error(
+      `Cannot unlink window ${windowId} in session ${sessionId}: missing, final or duplicate link, or grouped sessions`,
+    );
 }

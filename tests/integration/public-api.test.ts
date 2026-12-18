@@ -43,6 +43,7 @@ import {
   newWindow,
   startCommand,
   closeWindow,
+  unlinkWindow,
   checkTmuxVersion,
   RETAIN_EXIT_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
@@ -52,6 +53,7 @@ import {
 import {
   readServer as browserRead,
   startCommand as browserCommand,
+  unlinkWindow as browserUnlink,
   respawnPane,
   pressKey as browserKey,
   focusPane,
@@ -1035,6 +1037,86 @@ else process.exitCode=Number(process.env.RESULT)
       }
     });
 
+    it("unlinks the saved zero IDs and leaves the process and reused index alone", async () => {
+      run(
+        "respawn-pane",
+        "-k",
+        "-t",
+        "%0",
+        "stty raw -echo; printf READY; exec cat",
+      );
+      run("new-window", "-d", "sleep 60");
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-d", "-s", "@0", "-t", "other:4");
+      const saved = currentLocation(await readServer(client))!;
+      expect(saved).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+      await renameSession(client, 0, "renamed");
+      await renameWindow(client, 0, "renamed");
+      run("move-window", "-s", "renamed:0", "-t", "renamed:7");
+      await unlinkWindow(client, saved);
+      const surviving = { sessionId: 1, windowId: 0, paneId: 0 };
+      expect(paneLocations(await readServer(client), 0)).toEqual([surviving]);
+      run("new-window", "-d", "-t", "renamed:7", "sleep 60");
+      const replacement = () =>
+        run("display-message", "-p", "-t", "renamed:7", "#{window_id}");
+      const before = replacement();
+      await expect(unlinkWindow(client, saved)).rejects.toThrow();
+      expect(replacement()).toBe(before);
+      await expect(browserUnlink(client, surviving)).rejects.toThrow();
+      await readUntil(
+        () => readPaneText(client, 0),
+        (s) => s.includes("READY"),
+        "receiver ready",
+      );
+      await sendKeys(client, 0, "still here");
+      await readUntil(
+        () => readPaneText(client, 0),
+        (s) => s.includes("READYstill here"),
+        "surviving process",
+      );
+    });
+
+    it("rejects a final unlink even with a rename notification queued", async () => {
+      run("new-window", "-d", "sleep 60");
+      const saved = currentLocation(await readServer(client))!;
+      // [LAW:verifiable-goals] One line holds the rename notification's
+      // reference through the unlink. tmux 3.6 would count it as a link.
+      const queued = {
+        connectionState: client.connectionState,
+        execute: (command: string) =>
+          client.execute(`rename-window -t @0 changed ; ${command}`),
+      };
+      await expect(unlinkWindow(queued, saved)).rejects.toThrow();
+      expect(await current()).toBe("$0 @0 %0");
+      expect(run("display-message", "-p", "-t", "@0", "#{window_name}")).toBe(
+        "changed",
+      );
+    });
+
+    it("refuses to unlink duplicate indices or change other group members", async () => {
+      run("new-session", "-d", "-s", "other", "sleep 60");
+      run("link-window", "-d", "-s", "@0", "-t", "other:4");
+      run("link-window", "-d", "-s", "@0", "-t", "other:5");
+      const links = () =>
+        run(
+          "list-windows",
+          "-a",
+          "-F",
+          "#{session_id}:#{window_index} #{window_id}",
+        );
+      async function refused() {
+        const before = links();
+        await expect(
+          unlinkWindow(client, { sessionId: 1, windowId: 0 }),
+        ).rejects.toThrow();
+        expect(links()).toBe(before);
+      }
+      await refused();
+      run("unlink-window", "-t", "other:5");
+      run("new-session", "-d", "-t", "other", "-s", "sibling");
+      await refused();
+    });
+
     it("follows a link after rename and renumber, without partially switching on a stale hit", async () => {
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("new-window", "-d", "-t", "work", "sleep 60");
@@ -1056,7 +1138,7 @@ else process.exitCode=Number(process.env.RESULT)
       await selectPane(client, 2);
       expect(await current()).toBe("$1 @2 %2");
       await focusPane(client, saved);
-      run("unlink-window", "-t", "renamed:7");
+      await browserUnlink(client, hit);
       expect(paneLocations(await readServer(client), 3)).toEqual([
         { sessionId: 0, windowId: 2, paneId: 3 },
       ]);

@@ -148,6 +148,7 @@ export {
   renameWindow,
   closePane,
   closeWindow,
+  unlinkWindow,
   selectSession,
   selectWindow,
   selectPane,

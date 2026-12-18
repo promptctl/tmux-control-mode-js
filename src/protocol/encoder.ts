@@ -767,3 +767,20 @@ export function rename(
 export function closeResource(kind: "pane" | "window", id: number): string {
   return `kill-${kind} -t ${kind === "pane" ? paneIdOf(id) : windowIdOf(id)}`;
 }
+
+export function unlinkWindow(sessionId: number, windowId: number): string {
+  const session = sessionIdOf(sessionId);
+  const window = windowIdOf(windowId);
+  const target = tmuxEscape(`${session}:${window}`);
+  // [LAW:no-ambient-temporal-coupling] Decide and unlink together in tmux.
+  // A group synchronizes every member. Within a session, count one x for
+  // each matching index. if-shell can tolerate a missing target, so check
+  // the resolved target too. window_linked counts actual links, whereas
+  // tmux 3.6's native unlink check also counts queued event references.
+  const members = "#{?session_grouped,#{session_group_size},1}";
+  const matches = `#{W:#{?#{==:#{window_id},${window}},x,}}`;
+  const state = `#{session_id}/#{window_id}/#{window_linked}/${members}/${matches}`;
+  const unique = `#{==:${state},${session}/${window}/1/1/x}`;
+  const unlink = tmuxEscape(`unlink-window -t ${target}`);
+  return `if-shell -F -t ${target} ${tmuxEscape(unique)} ${unlink} 'display-message -p refused'`;
+}
