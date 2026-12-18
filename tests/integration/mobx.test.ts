@@ -371,7 +371,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           STARTUP,
         );
         if (!saved) throw new Error("missing selection");
-        const confirm = deferred<void>();
+        const confirm = deferred<"confirmed">();
         const states: PaneTextState[] = [];
         const onText = (state: PaneTextState) => states.push(state);
         const prompt = confirm.promise.then(() =>
@@ -379,7 +379,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         );
         run("select-window", "-t", "work:0");
         await until(location, (hit) => hit?.paneId === 1, "focus moved");
-        confirm.resolve();
+        confirm.resolve("confirmed");
         const preview = await prompt;
         try {
           await readUntil(
