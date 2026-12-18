@@ -5,6 +5,7 @@ import {
 } from "@promptctl/tmux-control-mode-js/pane-text";
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import {
+  existsSync,
   mkdtempSync,
   writeFileSync,
   realpathSync,
@@ -390,6 +391,65 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(paneLocations(await readServer(client), paneId)).toHaveLength(2);
       await job.closeWindow();
       expect(paneLocations(await readServer(client), paneId)).toHaveLength(0);
+    });
+
+    it("requires the checkout before the first command effect and retains failures", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      const path = realpathSync(
+        mkdtempSync(join(tmpdir(), "a ' $ #{pane_id}-")),
+      );
+      const marker = join(path, "ran");
+      try {
+        for (const command of [
+          ["/usr/bin/touch", marker],
+          'touch "$MARKER"',
+        ] as const) {
+          const failed = await startCommand(client, {
+            sessionId: 0,
+            command,
+            environment: { MARKER: marker },
+            requireCwd: join(path, "missing"),
+          });
+          const exit = await failed.wait();
+          expect(exit.kind === "status" && exit.status > 0).toBe(true);
+          expect(existsSync(marker)).toBe(false);
+          expect(await failed.readText()).toContain("missing");
+          await failed.closeWindow();
+          await expect(inspectPane(client, failed.paneId)).rejects.toThrow();
+        }
+        const args = ["", "a=b", "-n", "$HOME", "a ' ; #{pane_id}"];
+        const job = await browserCommand(client, {
+          sessionId: 0,
+          requireCwd: path,
+          environment: { IFS: "literal" },
+          command: [
+            process.execPath,
+            "-e",
+            "console.log(JSON.stringify([process.cwd(),process.env.PWD,process.env.IFS,...process.argv.slice(1)]))",
+            "--",
+            ...args,
+          ],
+        });
+        expect(await job.wait()).toEqual({ kind: "status", status: 0 });
+        expect(await job.readText()).toContain(
+          JSON.stringify([path, path, "literal", ...args]),
+        );
+        await job.closeWindow();
+        const shell = await startCommand(client, {
+          sessionId: 0,
+          requireCwd: path,
+          command: 'pwd -P && touch "$MARKER"',
+          environment: { MARKER: marker },
+        });
+        expect(await shell.wait()).toEqual({ kind: "status", status: 0 });
+        expect(await shell.readText()).toContain(path);
+        expect(existsSync(marker)).toBe(true);
+        await shell.closeWindow();
+      } finally {
+        rmSync(path, { recursive: true, force: true });
+      }
     });
 
     it("passes literal program words through windows, splits and retained respawns", async () => {

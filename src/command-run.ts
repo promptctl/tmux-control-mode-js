@@ -11,11 +11,20 @@ import {
 } from "./commands/index.js";
 import { successfulReply } from "./errors.js";
 import { readPaneText } from "./pane-screen.js";
+import { inDirectory } from "./protocol/encoder.js";
 import type { NewWindowResult } from "./protocol/types.js";
 
-export interface StartCommandOptions extends NewWindowPlacement, PaneProcess {
-  readonly command: NonNullable<PaneProcess["command"]>;
-}
+export type StartCommandOptions = NewWindowPlacement &
+  Omit<PaneProcess, "cwd"> & {
+    readonly command: NonNullable<PaneProcess["command"]>;
+  } & (
+    | { readonly cwd?: string; readonly requireCwd?: never }
+    | {
+        readonly cwd?: never;
+        /** Require this directory on the tmux host (env -C). */
+        readonly requireCwd: string;
+      }
+  );
 
 export interface CommandRun extends NewWindowResult {
   readonly sessionId: number;
@@ -64,14 +73,24 @@ function commandLifetime(client: TmuxConnection) {
  * Custom adapters must retain one ready state object per connection. */
 export async function startCommand(
   client: TmuxConnection,
-  { sessionId, command, select, cwd, environment }: StartCommandOptions,
+  {
+    sessionId,
+    command,
+    select,
+    cwd,
+    requireCwd,
+    environment,
+  }: StartCommandOptions,
 ): Promise<CommandRun> {
   if (command === undefined)
     throw new TypeError("startCommand requires a command");
+  if (cwd !== undefined && requireCwd !== undefined)
+    throw new TypeError("Choose either cwd or requireCwd");
   const current = commandLifetime(client);
   const created = await newWindow(client, {
     sessionId,
-    command,
+    command:
+      requireCwd === undefined ? command : inDirectory(requireCwd, command),
     select,
     cwd,
     environment,

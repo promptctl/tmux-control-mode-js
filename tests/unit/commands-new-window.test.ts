@@ -71,6 +71,26 @@ it("rejects a stale run even during the disconnect event and after an identical 
   expect(sent.at(-1)).toContain("kill-window");
 });
 
+it("rejects ambiguous and unusable required directories before sending", async () => {
+  const { client, sent } = fakeConnection([]);
+  const options = { sessionId: 0, command: "true", requireCwd: "/project" };
+  // @ts-expect-error The two directory policies are mutually exclusive.
+  await expect(startCommand(client, { ...options, cwd: "/" })).rejects.toThrow(
+    /requireCwd/,
+  );
+  for (const requireCwd of ["", "relative", "/a\0b", "/\ud800"]) {
+    await expect(
+      startCommand(client, { ...options, requireCwd }),
+    ).rejects.toThrow(RangeError);
+  }
+  for (const program of ["", "A=B", "-"]) {
+    await expect(
+      startCommand(client, { ...options, command: [program, "true"] }),
+    ).rejects.toThrow(RangeError);
+  }
+  expect(sent).toEqual([]);
+});
+
 it("distinguishes missing command, allocated launch failure and refused cleanup", async () => {
   const { client, sent } = fakeConnection(["@3\t%7\t"]);
   // @ts-expect-error JS callers must supply a command too.
