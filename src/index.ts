@@ -229,3 +229,8 @@ export {
   type ObservedSession,
 } from "./server-tree.js";
 export type { PaneSelection } from "./pane-origin.js";
+export {
+  startCommand,
+  type StartCommandOptions,
+  type CommandRun,
+} from "./command-run.js";

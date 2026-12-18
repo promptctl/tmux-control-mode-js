@@ -127,7 +127,7 @@ export async function inspectPane(
 
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
 // End its use on the first loss, even if ready returns before the next await.
-function onConnectionEnd(client: TmuxConnection, end: () => void) {
+export function onConnectionEnd(client: TmuxConnection, end: () => void) {
   // A probe queued before the first ready belongs to that first link.
   let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {

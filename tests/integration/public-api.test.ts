@@ -41,6 +41,7 @@ import {
   pressKey,
   sendKeys,
   newWindow,
+  startCommand,
   closeWindow,
   checkTmuxVersion,
   RETAIN_EXIT_MIN_VERSION,
@@ -50,6 +51,7 @@ import {
 } from "@promptctl/tmux-control-mode-js";
 import {
   readServer as browserRead,
+  startCommand as browserCommand,
   respawnPane,
   pressKey as browserKey,
   focusPane,
@@ -237,17 +239,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       const before = neighbor();
       const focus = await current();
       for (const status of [0, 23]) {
-        const { paneId, windowId } = await newWindow(client, {
+        const job = await startCommand(client, {
           sessionId: 0,
-          keepOnExit: "always",
           command: `echo early-message; i=0; while [ "$i" -lt 100 ]; do echo line; i=$((i+1)); done; exit ${status}`,
         });
-        await readUntil(
-          () => listPanes(client),
-          (ps) =>
-            ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
-          "retained exit",
-        );
+        const { paneId } = job;
+        expect(await job.wait()).toEqual({ kind: "status", status });
         const exit = (await inspectPane(client, paneId)).exit;
         expect(exit).toEqual({
           kind: "status",
@@ -257,12 +254,10 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         expect(await readPaneText(client, paneId)).not.toContain(
           "early-message",
         );
-        expect(
-          await readPaneText(client, paneId, { history: "all" }),
-        ).toContain("early-message");
+        expect(await job.readText()).toContain("early-message");
         expect(await current()).toBe(focus);
         expect(neighbor()).toBe(before);
-        await closeWindow(client, windowId);
+        await job.closeWindow();
         await expect(inspectPane(client, paneId)).rejects.toThrow();
         await expect(waitForPaneExit(client, paneId)).rejects.toThrow();
       }
@@ -366,14 +361,20 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       skip,
     }) => {
       if (!(await canRetain())) return skip();
-      const { paneId, windowId } = await newWindow(client, {
+      const job = await browserCommand(client, {
         sessionId: 0,
-        keepOnExit: "always",
-        command: "read answer; exit 3",
+        command: [
+          "sh",
+          "-c",
+          'read answer; echo "$1"; exit 3',
+          "test",
+          "cost $5; literal",
+        ],
       });
+      const { paneId, windowId } = job;
       const cancel = new AbortController();
-      const first = waitForPaneExit(client, paneId, { signal: cancel.signal });
-      const second = waitForPaneExit(client, paneId, {
+      const first = job.wait({ signal: cancel.signal });
+      const second = job.wait({
         signal: AbortSignal.timeout(5000),
       });
       cancel.abort();
@@ -381,7 +382,12 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect((await inspectPane(client, paneId)).status.state).toBe("running");
       await pressKey(client, paneId, "Enter");
       await expect(second).resolves.toEqual({ kind: "status", status: 3 });
-      await closeWindow(client, windowId);
+      run("new-session", "-ds", "mirror", "sleep 60");
+      run("link-window", "-d", "-s", "@" + windowId, "-t", "mirror:4");
+      expect(await job.readText()).toContain("cost $5; literal");
+      expect(paneLocations(await readServer(client), paneId)).toHaveLength(2);
+      await job.closeWindow();
+      expect(paneLocations(await readServer(client), paneId)).toHaveLength(0);
     });
 
     it("passes literal program words through windows, splits and retained respawns", async () => {

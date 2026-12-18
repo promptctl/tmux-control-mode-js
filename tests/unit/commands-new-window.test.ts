@@ -9,6 +9,8 @@
 
 import { describe, it, expect } from "vitest";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
+import { deferred } from "../helpers/deferred.js";
+import { startCommand } from "../../src/command-run.js";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
@@ -23,6 +25,75 @@ import { TmuxReplyFormatError } from "../../src/errors.js";
 import { displayMessageVersion } from "../../src/protocol/encoder.js";
 
 const VERSION_PROBE = displayMessageVersion();
+
+it("rejects a stale run even during the disconnect event and after an identical launch", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
+  const capture = deferred<CommandResponse>();
+  client.execute = (command) => {
+    if (!command.includes("capture-pane")) return wire.execute(command);
+    sent.push(command);
+    return capture.promise;
+  };
+  const options = { sessionId: 0, command: "exit 0" };
+  let cleanup: Promise<void> | undefined;
+  // [LAW:no-ambient-temporal-coupling] Listeners registered before launch
+  // run before the library hears about the disconnect.
+  client.on("connection-state", ({ state }) => {
+    if (state.status === "reconnecting") {
+      client.setConnectionState({ status: "ready" });
+    } else if (state.status === "ready") cleanup = run.closeWindow();
+  });
+  const run = await startCommand(client, options);
+  const held = client.held().listeners;
+  const other = await startCommand(client, options);
+  expect(client.held().listeners).toEqual(held);
+  const pending = run.readText();
+  const prior = sent.length;
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  capture.resolve({
+    success: true,
+    timestamp: 0,
+    commandNumber: 7,
+    output: ["late", "0\t"],
+  });
+  await expect(pending).rejects.toThrow(/connection ended/);
+  await expect(cleanup).rejects.toThrow(/connection ended/);
+  expect(sent).toHaveLength(prior);
+  const fresh = await startCommand(client, options);
+  const before = sent.length;
+  await expect(run.wait()).rejects.toThrow(/connection ended/);
+  await expect(run.readText()).rejects.toThrow(/connection ended/);
+  await expect(other.closeWindow()).rejects.toThrow(/connection ended/);
+  expect(sent).toHaveLength(before);
+  await fresh.closeWindow();
+  expect(sent.at(-1)).toContain("kill-window");
+});
+
+it("distinguishes missing command, allocated launch failure and refused cleanup", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  // @ts-expect-error JS callers must supply a command too.
+  await expect(startCommand(client, { sessionId: 0 })).rejects.toThrow(
+    /command/,
+  );
+  expect(sent).toHaveLength(0);
+  const options = { sessionId: 0, command: "true" };
+  const run = await startCommand(client, options);
+  const execute = client.execute;
+  client.execute = async (command) => ({
+    ...(await execute(command)),
+    success:
+      !command.startsWith("kill-window") && !command.startsWith("set-option"),
+  });
+  await expect(run.closeWindow()).rejects.toMatchObject({
+    name: "TmuxCommandError",
+  });
+  await expect(startCommand(client, options)).rejects.toMatchObject({
+    name: "WindowSetupError",
+    created: { windowId: 3, paneId: 7 },
+  });
+});
 
 // Records every command sent, so "nothing was sent" is the empty list. The
 // version probe is answered as tmux 3.8, every other command with `output`.

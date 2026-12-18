@@ -1020,10 +1020,18 @@ describe("TmuxClient — consumer code runs between messages", () => {
       client.on("window-add", () => {
         throw boom;
       });
+      const adds = vi.fn();
+      const all = vi.fn();
+      client.on("window-add", adds);
+      client.on("*", all);
       const closes = vi.fn();
       client.on("window-close", closes);
 
       expect(() => t.feed("%window-add @1\n%window-close @1\n")).not.toThrow();
+      expect(adds).toHaveBeenCalledTimes(1);
+      expect(all).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "window-add" }),
+      );
       expect(closes).toHaveBeenCalledTimes(1);
       expect(reported).toHaveLength(1);
       expect(() => reported[0]?.()).toThrow(boom);
