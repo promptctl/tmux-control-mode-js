@@ -178,14 +178,19 @@ export function layoutPanes(layout: WindowLayoutFields): LaidOut {
     return { kind: "malformed", reason: layout.layout.reason };
   }
   const tiled = layout.layout.panes;
+  // A zoomed window shows one of its panes, alone.
+  const visible =
+    layout.visibleLayout.kind === "parsed" ? layout.visibleLayout.panes : [];
   const zoomedGeometry =
-    layout.windowFlags.includes("Z") && layout.visibleLayout.kind === "parsed"
-      ? (layout.visibleLayout.panes[0] ?? null)
+    layout.windowFlags.includes("Z") &&
+    visible.length === 1 &&
+    tiled.some((g) => g.paneId === visible[0].paneId)
+      ? visible[0]
       : null;
   if (layout.windowFlags.includes("Z") && zoomedGeometry === null) {
     return {
       kind: "malformed",
-      reason: `zoomed window with no visible pane in "${layout.windowVisibleLayout}"`,
+      reason: `zoomed window whose visible layout is not one of its panes: "${layout.windowVisibleLayout}"`,
     };
   }
   const zoomed =

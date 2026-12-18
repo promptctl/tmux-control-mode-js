@@ -15,6 +15,7 @@ import {
   type WindowView,
 } from "../../../src/window-terminal/engine/window-model.js";
 import {
+  layoutString,
   ONE_PANE,
   THREE_PANES,
   TWO_PANES,
@@ -106,10 +107,14 @@ describe("window model — layout", () => {
     expect(r.kind).toBe("malformed");
   });
 
-  it("a zoomed flag without a visible pane is refused", () => {
+  it.each([
+    ["no visible layout", "garbage"],
+    ["two visible panes", TWO_PANES],
+    ["a visible pane the window does not hold", layoutString("80x24,0,0,7")],
+  ])("a zoomed flag with %s is refused", (_, visible) => {
     const r = reduceWindow(snapshot(), {
       kind: "layout",
-      layout: windowLayoutFields(TWO_PANES, "garbage", "*Z"),
+      layout: windowLayoutFields(TWO_PANES, visible, "*Z"),
     });
     expect(r.kind).toBe("malformed");
   });

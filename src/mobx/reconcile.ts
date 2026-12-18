@@ -11,6 +11,7 @@ import {
   runInAction,
   type IComputedValue,
 } from "mobx";
+import { sameIds } from "../protocol/id-list.js";
 import type { TmuxClient } from "../client.js";
 import type { TmuxRequest } from "../command-line.js";
 import { paneNumber } from "../window-terminal/ids.js";
@@ -26,7 +27,7 @@ import {
   type ListedClients,
   type Listing,
 } from "./feeds.js";
-import { observedEntry } from "./observed-entry.js";
+import { memo } from "./memo.js";
 import type { Owner } from "./records.js";
 import type { Registry } from "./registry.js";
 import type { HeldSubscription, Seam } from "./seam.js";
@@ -47,12 +48,14 @@ export interface Held {
 interface Reconciled {
   readonly held: Generation | undefined;
   readonly failures: readonly (readonly [string, Error])[];
-  step(): Step | undefined;
+  step(): readonly Step[];
   report(name: string, value: string): boolean;
 }
 
 const NOTHING_HELD: Held = { subscriptions: [], panes: [] };
 
+const ascending = (ids: Iterable<number>): number[] =>
+  [...ids].sort((a, b) => a - b);
 // A feed's step as one request of the reconcile's line. Its settle writes in
 // an action of its own, which joins the action of the chunk that brought the
 // answer.
@@ -148,11 +151,11 @@ export class Reconciler implements FeedHub {
     // makes its feed once the model is.
     if (!this.live) return undefined;
     // The feed goes with the reconcile that finds it idle.
-    return observedEntry(
+    return memo(
       this.variables,
       `${owner} ${name}`,
       () => new Feed(fieldSpec(variableGroup(owner, name)), this),
-    )?.get(id);
+    ).get(id);
   }
 
   /** Write a subscription's report into the feed that holds it. */
@@ -173,9 +176,7 @@ export class Reconciler implements FeedHub {
       // [LAW:one-source-of-truth] Every step goes in one line: tmux writes
       //   nothing between one line's replies, so their answers are one
       //   moment of tmux's, and reach the model together.
-      const [first, ...rest] = this.feeds().flatMap(
-        (feed) => feed.step() ?? [],
-      );
+      const [first, ...rest] = this.feeds().flatMap((feed) => feed.step());
       if (first !== undefined) {
         this.client.request([request(first), ...rest.map(request)]);
       }
@@ -190,21 +191,28 @@ export class Reconciler implements FeedHub {
   }
 
   /**
-   * tmux laid a window's panes out again: each pane's geometry is read
-   * again, and each drawn screen of one is told its cell. Called in an
-   * action.
+   * tmux laid a window's panes out again: the window's size and zoom, its
+   * panes' geometry and the views of the clients showing it are read again,
+   * and the listing too when the layout names other panes than it places
+   * there. Each drawn screen of one is told its cell. Called in an action.
    */
+  // [LAW:single-enforcer] Every read a layout notice implies is asked here.
   // [LAW:one-source-of-truth] A pane's geometry, and the window's size and
   //   zoom, are tmux's `pane_*` and `window_*`, read after the notice. A cell
   //   is not a pane's geometry: border status and scrollbars shrink a pane
   //   inside its cell.
   layout(windowId: number, laid: LaidOut): void {
     this.fields.windowSize.want([windowId]);
+    // tmux moves the view of each client showing the window, offset and
+    // all, as it lays the window out (3.8 `tty_update_window_offset`).
+    this.clients.want([0]);
     if (laid.kind === "malformed") {
       this.unreadLayouts.set(
         windowId,
         new Error(`window @${windowId}'s layout: ${laid.reason}`),
       );
+      // A layout that cannot be read may name panes the listing lacks.
+      this.listing.want([0]);
       return;
     }
     this.unreadLayouts.delete(windowId);
@@ -212,6 +220,13 @@ export class Reconciler implements FeedHub {
       laid.panes.map(({ id, rect }) => [paneNumber(id), rect]),
     );
     this.fields.geometry.want([...cells.keys()]);
+    // A layout names every pane of its window, so a listing that places
+    // others there, as after a split that left the active pane alone, is
+    // read again whole.
+    const listed = this.listing.get(0)?.windows.get(windowId)?.paneIds ?? [];
+    if (!sameIds(ascending(listed), ascending(cells.keys()))) {
+      this.listing.want([0]);
+    }
     for (const screen of this.registry.screens()) {
       const cell = cells.get(screen.paneId);
       if (cell !== undefined) screen.laidOut(cell);

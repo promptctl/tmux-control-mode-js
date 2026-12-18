@@ -71,8 +71,8 @@ export function readListing(value: string): Listing | undefined {
   >();
   const panes = new Map<number, number>();
   for (const session of rows) {
-    const current = session.windows.find((w) => w.active);
-    if (!current) return undefined;
+    const [current, ...others] = session.windows.filter((w) => w.active);
+    if (!current || others.length) return undefined;
     const links = session.windows.map(({ id, index }) => ({
       index,
       windowId: id,
@@ -88,15 +88,18 @@ export function readListing(value: string): Listing | undefined {
         prior.sessionIds.push(session.id);
         continue;
       }
-      const active = window.panes.find((p) => p.active);
-      if (!active) return undefined;
+      const [active, ...extra] = window.panes.filter((p) => p.active);
+      if (!active || extra.length) return undefined;
       const paneIds = window.panes.map((p) => p.id);
       windows.set(window.id, {
         paneIds,
         activePaneId: active.id,
         sessionIds: [session.id],
       });
-      for (const id of paneIds) panes.set(id, window.id);
+      for (const id of paneIds) {
+        if (panes.has(id)) return undefined;
+        panes.set(id, window.id);
+      }
     }
   }
   return { sessions, windows, panes };
