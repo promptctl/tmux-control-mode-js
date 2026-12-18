@@ -205,3 +205,4 @@ export {
   type SessionInfo,
   type ObservedSession,
 } from "./server-tree.js";
+export type { PaneSelection } from "./pane-origin.js";

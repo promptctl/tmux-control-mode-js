@@ -3,6 +3,9 @@
 // tmux server without disturbing it — tmux-server-events-6sp.s3u, 6sp.6fc.
 
 import { spawnTmux, type SpawnOptions } from "./transport/index.js";
+import { spawnEnvironment, spawnTmuxIn } from "./transport/spawn.js";
+import { bindOrigin, type FromWatcher } from "./pane-origin.js";
+import { getServerPid } from "./commands/index.js";
 import { sessionIdOf } from "./protocol/targets.js";
 import { TmuxClient, type TmuxClientOptions } from "./client.js";
 
@@ -99,24 +102,53 @@ export interface ConnectOptions extends SpawnOptions {
 
 // [LAW:single-enforcer] MobX exposes startup as state. Promise callers
 // await it. Both attach with the same process flags and sizing policy.
-export function spawnWatcher(options: WatcherOptions): TmuxClient {
-  return spawnWatcherProcess(options).client;
+export type Watcher = TmuxClient & FromWatcher;
+
+export function spawnWatcher(options: WatcherOptions): Watcher {
+  const cwd = process.cwd();
+  const launch = { ...options, env: spawnEnvironment(options) };
+  const { client } = spawnWatcherProcess(launch, cwd);
+  function requireOrigin() {
+    // close() retires a selection even before the process has exited.
+    if (client.startupState.status !== "ready")
+      throw new Error("The original watcher is no longer connected");
+  }
+  return bindOrigin(client, async (target) => {
+    requireOrigin();
+    const preview = await ready(
+      spawnWatcherProcess({ ...launch, ...target }, cwd).client,
+    );
+    try {
+      // [LAW:no-ambient-temporal-coupling] A socket can be replaced while
+      // the picker is open. Verify both live processes after attachment.
+      const [expected, actual] = await Promise.all([
+        getServerPid(client),
+        getServerPid(preview),
+      ]);
+      requireOrigin();
+      if (expected !== actual)
+        throw new Error("Preview reached a different tmux server");
+      return preview;
+    } catch (cause) {
+      preview.close();
+      throw cause;
+    }
+  });
 }
 
-export function spawnWatcherProcess({
-  targetSession,
-  onSessionEnd,
-  ...spawn
-}: WatcherOptions) {
+export function spawnWatcherProcess(
+  { targetSession, onSessionEnd, ...spawn }: WatcherOptions,
+  cwd?: string,
+) {
   const args = watchServerArgs(targetSession, onSessionEnd);
-  const transport = spawnTmux(args, spawn);
+  const transport = spawnTmuxIn(args, spawn, cwd);
   return {
     client: new TmuxClient(transport, watchServerOptions),
     transport,
   };
 }
 
-async function ready(client: TmuxClient): Promise<TmuxClient> {
+async function ready<T extends TmuxClient>(client: T): Promise<T> {
   // [LAW:no-ambient-temporal-coupling] Ownership passes only on success.
   try {
     await client.waitForStartup();
@@ -144,6 +176,6 @@ export interface WatcherOptions extends ConnectOptions {
 /** Attach a watcher excluded from sizing, with output on demand. */
 export async function connectWatcher(
   options: WatcherOptions = {},
-): Promise<TmuxClient> {
+): Promise<Watcher> {
   return ready(spawnWatcher(options));
 }

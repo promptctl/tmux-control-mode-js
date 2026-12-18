@@ -49,6 +49,16 @@ const STDERR_TAIL_LENGTH = 4096;
  */
 // [LAW:single-enforcer] LF-termination enforced exactly once, in send().
 function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
+  return spawnTmuxIn(args, options);
+}
+
+// [LAW:no-ambient-temporal-coupling] A later attachment must resolve
+// relative launcher and socket paths from the original working directory.
+export function spawnTmuxIn(
+  args: string[],
+  options?: SpawnOptions,
+  cwd?: string,
+): TmuxTransport {
   const tmuxPath = options?.tmuxPath ?? "tmux";
   const argv = buildArgv(options?.socketPath, args);
 
@@ -63,6 +73,7 @@ function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
     StdioPipe
   > = {
     stdio: ["pipe", "pipe", "pipe"],
+    cwd,
     env: options?.env as NodeJS.ProcessEnv | undefined,
   };
   const child = spawn(tmuxPath, argv, spawnOptions);
