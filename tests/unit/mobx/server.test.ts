@@ -996,7 +996,7 @@ describe("the model's values", () => {
   it("captures only a reported, unambiguous terminal link even if the pane stays the same", async () => {
     const { server, report } = await model();
     const open = vi.fn(async () => server.client);
-    bindOrigin(server.client, open);
+    bindOrigin(server.client, { open, requireOrigin: () => server.client });
     const seen: (number | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;
@@ -1063,7 +1063,10 @@ describe("the model's values", () => {
           ? { kind: "ok", output: [fields(...OWN, ...terminal(0, 24, 1))] }
           : undefined,
     });
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const location = () =>
       server.focus?.kind === "client" ? server.focus.location : undefined;
     const stop = autorun(() => void location());
@@ -1129,7 +1132,10 @@ describe("the model's values", () => {
           : undefined,
     });
     const onScreen = () => server.panesOnScreen?.map((pane) => pane.id);
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const location = () =>
       server.focus?.kind === "client" ? server.focus.location : undefined;
     // The new window's size and its pane's geometry are held before the
@@ -1282,7 +1288,10 @@ describe("the model's values", () => {
           : { kind: "ok", output: [output] };
       },
     });
-    bindOrigin(server.client, async () => server.client);
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
     const focused: (number | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;

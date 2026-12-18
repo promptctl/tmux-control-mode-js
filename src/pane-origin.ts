@@ -1,7 +1,7 @@
 import type { TmuxClient } from "./client.js";
 import type { PaneLocation } from "./protocol/encoder.js";
 
-// [LAW:types-are-the-program] Only the original object can open a preview.
+// [LAW:types-are-the-program] Only an issued object carries its watcher.
 // Spreading or serializing a hit keeps the IDs but loses this private member.
 export declare class FromWatcher {
   private readonly watcherOrigin: never;
@@ -15,27 +15,36 @@ export interface PreviewTarget {
   targetSession: number;
   onSessionEnd: "server-default";
 }
-type Open = (target: PreviewTarget) => Promise<TmuxClient>;
+interface Origin {
+  open(target: PreviewTarget): Promise<TmuxClient>;
+  requireOrigin(): TmuxClient;
+}
 
-// [LAW:one-way-deps] Node supplies the opener. Browser-side tree readers and
+// [LAW:one-way-deps] Node supplies the watcher and opener. Browser-side tree readers and
 // pane views pass it along without importing a process launcher or exposing
 // its environment.
 // [LAW:no-shared-mutable-globals] Each binding belongs to one object and
 // lives exactly as long as that key.
-const origins = new WeakMap<object, Open>();
+const origins = new WeakMap<object, Origin>();
 // [LAW:types-are-the-program] Decorating a row or snapshot with another
 // pane's IDs cannot turn that object into an issued selection.
-const selections = new WeakMap<PaneLocation, Open>();
+const selections = new WeakMap<PaneLocation, Origin>();
 
 export function previewOpener(location: PaneLocation) {
-  return selections.get(location);
+  return selections.get(location)?.open;
+}
+
+export function selectedClient(location: PaneSelection) {
+  const origin = selections.get(location);
+  if (!origin) throw new TypeError("Expected an original watcher selection");
+  return origin.requireOrigin();
 }
 
 export function bindOrigin<T extends object>(
   value: T,
-  open: Open,
+  origin: Origin,
 ): T & FromWatcher {
-  origins.set(value, open);
+  origins.set(value, origin);
   return value as T & FromWatcher;
 }
 
@@ -47,8 +56,8 @@ export function selection(
   source: object,
   location: PaneLocation,
 ): PaneSelection | undefined {
-  const open = originOf(source);
-  if (!open) return undefined;
-  selections.set(Object.freeze(location), open);
+  const origin = originOf(source);
+  if (!origin) return undefined;
+  selections.set(Object.freeze(location), origin);
   return location as PaneSelection;
 }
