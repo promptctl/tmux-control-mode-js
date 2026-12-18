@@ -33,7 +33,7 @@ interface Tmux {
     readonly answer: Deferred<CommandResponse>;
   }[];
   /** Answer the first unanswered command that starts with `prefix`. */
-  answer(prefix: string, response: CommandResponse | Error): void;
+  answer(commandText: string, response: CommandResponse | Error): void;
 }
 
 /** Whether the test's firehose transport opens as soon as it is asked, or
@@ -64,11 +64,11 @@ function rig(
   const answered = new Set<number>();
   const tmux: Tmux = {
     asked,
-    answer(prefix, response) {
+    answer(commandText, response) {
       const i = asked.findIndex(
-        (q, n) => !answered.has(n) && q.command.startsWith(prefix),
+        (q, n) => !answered.has(n) && q.command.includes(commandText),
       );
-      if (i === -1) throw new Error(`nothing asked starts with ${prefix}`);
+      if (i === -1) throw new Error(`no request contains ${commandText}`);
       answered.add(i);
       if (response instanceof Error) asked[i].answer.reject(response);
       else asked[i].answer.resolve(response);
@@ -101,7 +101,7 @@ async function seed(tmux: Tmux, panes: string[]): Promise<void> {
   panes.forEach(() =>
     tmux.answer(
       "capture-pane",
-      reply("$ seeded", ...Array<string>(23).fill(""), "80\t24\t0\t"),
+      reply("$ seeded", ...Array<string>(23).fill(""), "0\t80\t24\t0\t"),
     ),
   );
   await tick();
@@ -199,7 +199,7 @@ describe("RecordingCapture", () => {
     await tick();
     tmux.answer("capture-pane -peqN -S - -t %0", new Error("can't find pane"));
     for (let i = 1; i < MAX_SEEDED_PANES; i++) {
-      tmux.answer("capture-pane", reply("$", "80\t1\t0\t"));
+      tmux.answer("capture-pane", reply("$", "0\t80\t1\t0\t"));
     }
     await tick();
 

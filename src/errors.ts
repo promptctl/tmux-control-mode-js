@@ -304,9 +304,10 @@ export class TmuxReplyFormatError extends Error {
   readonly command: string;
   readonly output: readonly string[];
 
-  constructor(command: string, output: readonly string[]) {
+  constructor(command: string, output: readonly string[], detail?: string) {
+    const context = detail === undefined ? "" : ` (${detail})`;
     super(
-      `unexpected reply to ${JSON.stringify(command)}: ${JSON.stringify(output)}`,
+      `unexpected reply to ${JSON.stringify(command)}${context}: ${JSON.stringify(output)}`,
     );
     this.name = "TmuxReplyFormatError";
     this.command = command;

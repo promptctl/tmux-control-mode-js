@@ -122,7 +122,7 @@ function historyConnection(history: string[]): {
       commands.push(command);
       const output = command.startsWith("list-panes")
         ? [paneRow("%7"), paneRow("%7")]
-        : [...history, "", "80\t1\t" + history.length + "\t"];
+        : [...history, "", "0\t80\t1\t" + history.length + "\t"];
       return Promise.resolve({ ...OK, output });
     },
     on: (event: string, h: (ev: never) => void) => {

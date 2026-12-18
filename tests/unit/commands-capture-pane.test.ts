@@ -11,23 +11,23 @@ import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import { capturePane } from "../../src/commands/index.js";
 
-function fakeConnection(output: readonly string[]): {
+function fakeConnection(
+  rows: readonly string[],
+  footer = "0\t",
+): {
   client: TmuxConnection;
-  lastCommand: () => string;
 } {
-  let lastCommand = "";
   const client: Pick<TmuxConnection, "execute"> = {
-    execute: (command: string): Promise<CommandResponse> => {
-      lastCommand = command;
+    execute: (): Promise<CommandResponse> => {
       return Promise.resolve({
         commandNumber: 1,
         timestamp: Date.now(),
-        output,
+        output: [...rows, footer],
         success: true,
       });
     },
   };
-  return { client: client as TmuxConnection, lastCommand: () => lastCommand };
+  return { client: client as TmuxConnection };
 }
 
 describe("capturePane", () => {
@@ -41,11 +41,28 @@ describe("capturePane", () => {
     expect(capture.lineCount).toBe(3);
   });
 
-  it("issues capture-pane -p -e -J -S - targeted at the given pane", async () => {
-    const { client, lastCommand } = fakeConnection([""]);
-    await capturePane(client, 7);
+  it("keeps ANSI and wrapped spaces while restoring logical CRLF boundaries", async () => {
+    const { client } = fakeConnection(
+      ["W \x1b[31m%s \r", "- caf\xc3\xa9\x1b[0m\r", "- \r", "W tail\r"],
+      "1\t\r",
+    );
+    const capture = await capturePane(client, 1);
 
-    expect(lastCommand()).toBe("capture-pane -p -e -J -S - -t '%7'");
+    expect(new TextDecoder().decode(capture.bytes)).toBe(
+      "\x1b[31m%s café\x1b[0m\r\n\r\ntail\r",
+    );
+    expect(capture.lineCount).toBe(3);
+  });
+
+  it("counts a final blank hard row and omits an empty wrapped tail", async () => {
+    const { client } = fakeConnection(["- %error", "- ", "W "], "1\t");
+    const capture = await capturePane(client, 1);
+    expect(new TextDecoder().decode(capture.bytes)).toBe("%error\n");
+    expect(capture.lineCount).toBe(2);
+
+    const blank = await capturePane(fakeConnection(["W "], "1\t").client, 1);
+    expect(blank.bytes.length).toBe(0);
+    expect(blank.lineCount).toBe(1);
   });
 
   it("is byte-faithful: every latin1 code unit round-trips through bytes unchanged", async () => {
@@ -67,7 +84,7 @@ describe("capturePane", () => {
   // [LAW:comments-carry-meaning] Documents the one case where lineCount is
   // NOT recoverable by decoding bytes and splitting on "\n": "".split("\n")
   // has length 1, but zero captured lines is lineCount 0. lineCount is the
-  // authoritative count (response.output.length); bytes is a derived join
+  // authoritative count of logical rows; bytes is a derived join
   // of it, not an independent source — see PaneCapture's doc comment.
   it("lineCount is 0 for an empty capture, though the joined bytes decode to one empty line", async () => {
     const { client } = fakeConnection([]);

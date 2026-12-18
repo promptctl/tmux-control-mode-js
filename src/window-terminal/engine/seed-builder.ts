@@ -19,17 +19,15 @@
 //   output, the capture cache) stays in PaneStream at the boundary.
 
 import { latin1ToBytes } from "../../protocol/byte-codec.js";
-import { displayMessageFormat, tmuxEscape } from "../../protocol/encoder.js";
 import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
-import { paneIdOf } from "../../protocol/targets.js";
 import { parseUint } from "../../protocol/uint.js";
 import {
-  capturePaneRowsCommand,
+  prepareCapture,
   dimension,
-  screenCommand,
   screenLines,
+  type CaptureRequest,
   type Grid,
 } from "../../pane-screen.js";
 import {
@@ -92,23 +90,22 @@ export interface SeedState extends RenditionContext {
   readonly scrollRegion: { readonly top: number; readonly bottom: number };
 }
 
+interface SeedRendition {
+  readonly observed?: RenditionCheckpoint;
+  readonly renderedScreen?: RenditionScreen;
+}
+
 /**
  * Reconstruct a pane's seed bytes from a tmux capture.
  *
- * @param captureOutput — `capture-pane -peqN` output, one string per screen row
- *   (Latin-1 code units, one per raw byte). No `-J`, so line count equals the
- *   screen row count — the row-exact normalization below depends on that.
+ * @param captureOutput — decoded physical rows, one string per row. A Latin-1
+ *   code unit carries each raw byte. Soft-wrapped rows keep their boundaries.
  * @param state — the pane state taken with the capture: cursor position, the
  *   terminal modes and scroll region the grid content can't encode, and the
  *   grid dimensions.
  * @param historyLines — the scrollback depth the caller requested in the
  *   capture (`-S -<N>`); caps the padded history-row count.
  */
-interface SeedRendition {
-  readonly observed?: RenditionCheckpoint;
-  readonly renderedScreen?: RenditionScreen;
-}
-
 export function buildSeed(
   captureOutput: readonly string[],
   state: SeedState,
@@ -118,6 +115,8 @@ export function buildSeed(
   const { size, historySize } = state;
   const { observed } = rendition;
 
+  // The state read follows any after-capture-pane hook. It can describe a
+  // resized grid, so the watcher pads the picture to the reported geometry.
   const lines = screenLines(
     captureOutput,
     size.rows +
@@ -174,12 +173,20 @@ export function buildSeed(
 // [LAW:no-ambient-temporal-coupling] tmux selects and captures the active
 // grid in the same queue turn as the state read. The alternate grid has no
 // history of its own. Asking it for history would prepend main-screen rows.
-export function seedCaptureCommand(paneId: number, history: number): string {
-  if (history === 0) return screenCommand(paneId, 0, "ansi", SEED_STATE_FORMAT);
-  const target = paneIdOf(paneId);
-  const alternate = tmuxEscape(capturePaneRowsCommand(target, 0, "ansi"));
-  const main = tmuxEscape(capturePaneRowsCommand(target, history, "ansi"));
-  return `if-shell -F -t ${target} '#{alternate_on}' ${alternate} ${main} ; ${displayMessageFormat(SEED_STATE_FORMAT, target)}`;
+export function prepareSeedCapture(
+  paneId: number,
+  history: number,
+): CaptureRequest {
+  return prepareCapture(
+    paneId,
+    {
+      layout: "screen",
+      format: "ansi",
+      history,
+      mainScreenHistoryOnly: true,
+    },
+    SEED_STATE_FORMAT,
+  );
 }
 
 // ---------------------------------------------------------------------------

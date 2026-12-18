@@ -14,6 +14,7 @@ import {
   parseTmuxVersion,
   meetsTmuxVersion,
   missingCwdFallback,
+  supportsCapturePaneFraming,
 } from "../../src/tmux-compat.js";
 
 describe("missingCwdFallback", () => {
@@ -67,6 +68,27 @@ describe("parseTmuxVersion", () => {
   ])("returns null for %j", (input) => {
     expect(parseTmuxVersion(input)).toBeNull();
   });
+});
+
+describe("supportsCapturePaneFraming", () => {
+  it.each([
+    "tmux 3.7",
+    "3.7b",
+    "tmux 3.8a",
+    "tmux 3.10",
+    "4.0",
+    "tmux next-3.9",
+    "3.8-rc2",
+  ])("selects framing for %s", (version) => {
+    expect(supportsCapturePaneFraming(version)).toBe(true);
+  });
+
+  it.each(["3.2", "3.6", "next-3.7", "3.7-rc", "openbsd-7.4"])(
+    "selects native unframed capture for %s",
+    (version) => {
+      expect(supportsCapturePaneFraming(version)).toBe(false);
+    },
+  );
 });
 
 describe("meetsTmuxVersion", () => {

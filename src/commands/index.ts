@@ -59,7 +59,6 @@ import {
   sendKeys as encodeSendKeys,
   sendKeyBytes as encodeSendKeyBytes,
   splitWindow as encodeSplitWindow,
-  capturePane as encodeCapturePane,
   newWindow as encodeNewWindow,
   newEmptyWindow as encodeNewEmptyWindow,
   respawnPane as encodeRespawnPane,
@@ -73,6 +72,7 @@ import {
   parseSessionRecordLine,
   parseWindowRecordLine,
 } from "../pane-output.js";
+import { prepareCapture } from "../pane-screen.js";
 import { latin1ToBytes } from "../protocol/byte-codec.js";
 import { parseUint } from "../protocol/uint.js";
 import {
@@ -235,23 +235,26 @@ export function listSessions(
   return listRecords(client, listSessionsCommand(), parseSessionRecordLine);
 }
 
-// [LAW:one-source-of-truth] `response.output` is already one latin1-container
-// string per captured line (the same boundary every other command's output
-// crosses); every element crosses it through `latin1ToBytes`, matching
-// `byte-codec.ts`'s single-enforcer contract — never a hand-rolled
-// charCodeAt loop here instead.
+// [LAW:one-source-of-truth] Each decoded logical line still carries its
+// bytes as Latin-1 code units. `latin1ToBytes` unwraps those bytes.
 // [LAW:carrying-cost] `-S -` makes this the one command whose output can be
 // arbitrarily large (a full scrollback, not a bounded `-F` list). Converting
 // per line into one preallocated buffer avoids materializing a second
-// full-size copy as an intermediate `response.output.join("\n")` string
+// full-size copy as an intermediate `rows.join("\n")` string
 // (which `String.fromCharCode`-based latin1 content doubles again, being
 // UTF-16) before it is ever reduced to bytes.
 export async function capturePane(
   client: TmuxConnection,
   paneId: number,
 ): Promise<PaneCapture> {
-  const response = await client.execute(encodeCapturePane(paneId));
-  const lines = response.output.map(latin1ToBytes);
+  const capture = prepareCapture(paneId, {
+    layout: "joined",
+    format: "ansi",
+    history: "all",
+  });
+  const { output } = successfulReply(await client.execute(capture.command));
+  const { rows } = capture.read(output);
+  const lines = rows.map(latin1ToBytes);
   const separatorCount = lines.length > 0 ? lines.length - 1 : 0;
   const bytes = new Uint8Array(
     lines.reduce((total, line) => total + line.length, separatorCount),
@@ -262,7 +265,7 @@ export async function capturePane(
     bytes.set(lines[i], offset);
     offset += lines[i].length;
   }
-  return { bytes, lineCount: response.output.length };
+  return { bytes, lineCount: lines.length };
 }
 
 // [LAW:one-source-of-truth] Command and reply format live in encoder.ts,

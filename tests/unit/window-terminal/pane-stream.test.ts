@@ -24,7 +24,7 @@ import { deferred } from "../../helpers/deferred.js";
 import {
   paneReport,
   SEED_PANE_PID,
-  seedStateLine,
+  seedCaptureFooter,
 } from "../../helpers/seed-state.js";
 import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import type {
@@ -117,7 +117,8 @@ function makeStream(
 } {
   const client = opts.client ?? readyTmuxClient();
   client.setExecuteResponse((cmd) => {
-    if (cmd.startsWith("display-message")) return opts.state ?? seedStateLine();
+    if (cmd.startsWith("display-message"))
+      return opts.state ?? seedCaptureFooter();
     return opts.capture ?? "";
   });
   const stream = new PaneStream({
@@ -236,7 +237,7 @@ describe("PaneStream — live rendition across captures", () => {
     async ({ before, after, colors }) => {
       const { client, stream } = makeStream({
         capture: "\x1b[31;44mR",
-        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+        state: seedCaptureFooter({ cursor_x: 1, pane_height: 2 }),
       });
       const term = new Terminal({ allowProposedApi: true });
       try {
@@ -268,7 +269,7 @@ describe("PaneStream — live rendition across captures", () => {
   it("rebuilds an idle alternate capture when a fresh renderer attaches", async () => {
     const { client, stream } = makeStream({
       capture: "MAIN",
-      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 4, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     const fresh = new Terminal({ allowProposedApi: true });
@@ -278,7 +279,7 @@ describe("PaneStream — live rendition across captures", () => {
       client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b[?1049h\x1b[32m"));
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 3,
             pane_height: 2,
             alternate_on: 1,
@@ -306,7 +307,11 @@ describe("PaneStream — live rendition across captures", () => {
   it("uses the default when a cold alternate return pen is unobserved", async () => {
     const { client, stream } = makeStream({
       capture: "\x1b[31mALT",
-      state: seedStateLine({ cursor_x: 3, pane_height: 2, alternate_on: 1 }),
+      state: seedCaptureFooter({
+        cursor_x: 3,
+        pane_height: 2,
+        alternate_on: 1,
+      }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -315,7 +320,7 @@ describe("PaneStream — live rendition across captures", () => {
       client.injectOutput(PANE_ID, bytes.encode("\x1b[32mG\x1b[?1049l"));
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 1,
             pane_height: 2,
             alternate_saved_x: 1,
@@ -340,7 +345,7 @@ describe("PaneStream — live rendition across captures", () => {
   ])("keeps the observed pen through $name", async ({ before, enabled }) => {
     const { client, stream } = makeStream({
       capture: "R",
-      state: seedStateLine({
+      state: seedCaptureFooter({
         cursor_x: 1,
         pane_height: 2,
         "alternate-screen": enabled,
@@ -353,7 +358,7 @@ describe("PaneStream — live rendition across captures", () => {
       client.injectOutput(PANE_ID, bytes.encode(before + "\x1b[31m"));
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 1,
             pane_height: 2,
             "alternate-screen": 0,
@@ -381,7 +386,7 @@ describe("PaneStream — live rendition across captures", () => {
     async ({ afterRestore, expected }) => {
       const { client, stream } = makeStream({
         capture: "R",
-        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+        state: seedCaptureFooter({ cursor_x: 1, pane_height: 2 }),
       });
       const term = new Terminal({ allowProposedApi: true });
       try {
@@ -393,7 +398,7 @@ describe("PaneStream — live rendition across captures", () => {
         );
         client.setExecuteResponse((cmd) => {
           if (cmd.startsWith("display-message"))
-            return seedStateLine({
+            return seedCaptureFooter({
               cursor_x: 1,
               pane_height: 2,
               "alternate-screen": 0,
@@ -431,7 +436,7 @@ describe("PaneStream — live rendition across captures", () => {
     async ({ repaint, resumed, expected }) => {
       const { client, stream } = makeStream({
         capture: "\x1b[31mR",
-        state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+        state: seedCaptureFooter({ cursor_x: 1, pane_height: 2 }),
       });
       const term = new Terminal({ allowProposedApi: true });
       const now = vi.spyOn(Date, "now").mockReturnValue(0);
@@ -443,7 +448,7 @@ describe("PaneStream — live rendition across captures", () => {
         const captures = client.capturePaneCount();
         client.setExecuteResponse((cmd) => {
           if (cmd.startsWith("display-message"))
-            return seedStateLine({ cursor_x: 2, pane_height: 2 });
+            return seedCaptureFooter({ cursor_x: 2, pane_height: 2 });
           return cmd.includes("capture-pane")
             ? "\x1b[31mR\x1b[0m" + resumed + "\n"
             : "";
@@ -467,7 +472,7 @@ describe("PaneStream — live rendition across captures", () => {
 
   it("keeps the ordinary main save when the captured alternate entry is cursorless", async () => {
     const { client, stream } = makeStream({
-      state: seedStateLine({ pane_height: 2 }),
+      state: seedCaptureFooter({ pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -476,7 +481,7 @@ describe("PaneStream — live rendition across captures", () => {
       client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7M"));
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 3,
             pane_height: 2,
             alternate_on: 1,
@@ -501,7 +506,7 @@ describe("PaneStream — live rendition across captures", () => {
   it("restores tmux's independent ordinary save on repaint after alternate exit", async () => {
     const { client, stream } = makeStream({
       capture: "BASE",
-      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 4, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -513,7 +518,7 @@ describe("PaneStream — live rendition across captures", () => {
       );
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 4,
             pane_height: 2,
             alternate_saved_x: 4,
@@ -534,7 +539,7 @@ describe("PaneStream — live rendition across captures", () => {
 
   it("recreates the home save when a buffered RIS is covered by a capture", async () => {
     const { client, stream } = makeStream({
-      state: seedStateLine({ cursor_x: 10, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 10, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -543,7 +548,7 @@ describe("PaneStream — live rendition across captures", () => {
       client.injectOutput(PANE_ID, bytes.encode("\x1b[31m\x1b7"));
       client.setExecuteResponse((cmd) =>
         cmd.startsWith("display-message")
-          ? seedStateLine({ pane_height: 2 })
+          ? seedCaptureFooter({ pane_height: 2 })
           : "",
       );
       const seed = stream.reseed();
@@ -565,7 +570,7 @@ describe("PaneStream — live rendition across captures", () => {
     async (buffered) => {
       const { client, stream } = makeStream({
         capture: "BASE",
-        state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+        state: seedCaptureFooter({ cursor_x: 4, pane_height: 2 }),
       });
       const term = new Terminal({ allowProposedApi: true });
       try {
@@ -594,7 +599,7 @@ describe("PaneStream — live rendition across captures", () => {
   it("preserves the alternate return pen across a terminal reset", async () => {
     const { client, stream } = makeStream({
       capture: "BASE",
-      state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 4, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -608,7 +613,7 @@ describe("PaneStream — live rendition across captures", () => {
       expect(term.buffer.active.type).toBe("normal");
       client.setExecuteResponse((cmd) => {
         if (cmd.startsWith("display-message"))
-          return seedStateLine({
+          return seedCaptureFooter({
             cursor_x: 3,
             pane_height: 2,
             alternate_on: 1,
@@ -637,7 +642,7 @@ describe("PaneStream — live rendition across captures", () => {
     async (reenter) => {
       const { client, stream } = makeStream({
         capture: "BASE",
-        state: seedStateLine({ cursor_x: 4, pane_height: 2 }),
+        state: seedCaptureFooter({ cursor_x: 4, pane_height: 2 }),
       });
       const term = new Terminal({ allowProposedApi: true });
       try {
@@ -652,7 +657,7 @@ describe("PaneStream — live rendition across captures", () => {
         }
         client.setExecuteResponse((cmd) => {
           if (cmd.startsWith("display-message"))
-            return seedStateLine({
+            return seedCaptureFooter({
               cursor_x: 3,
               pane_height: 2,
               alternate_on: 1,
@@ -684,7 +689,7 @@ describe("PaneStream — live rendition across captures", () => {
   it("discards an earlier rendition across a known output gap", async () => {
     const { client, stream } = makeStream({
       capture: "\x1b[31mR",
-      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 1, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -729,7 +734,7 @@ describe("PaneStream — live rendition across captures", () => {
   it("keeps the observed rendition when a failed capture is retried", async () => {
     const { client, stream } = makeStream({
       capture: "\x1b[31mR",
-      state: seedStateLine({ cursor_x: 1, pane_height: 2 }),
+      state: seedCaptureFooter({ cursor_x: 1, pane_height: 2 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -947,8 +952,8 @@ describe("PaneStream — state machine", () => {
     // The capture's own size is the only size a seed is drawn at, so a reply
     // without one is no picture: the bytes go out as writes and the reply is
     // reported, then the next well-formed capture draws and clears it.
-    const truncated = "0;0;0;1;0;0;0;1;0;24;0;0;23"; // pane_width missing
-    const { client, stream } = makeStream({ state: truncated });
+    const truncated = "0\t0\t0\t1\t0\t0\t0\t1\t0\t24\t0\t0\t23\t"; // pane_width missing
+    const { client, stream } = makeStream({ state: `0\t${truncated}` });
     const sink = new RecordingSink();
     stream.attach(sink);
     client.injectOutput(PANE_ID, new Uint8Array([0x41]));
@@ -960,17 +965,39 @@ describe("PaneStream — state machine", () => {
     expect(stream.lastError?.phase).toBe("seed");
     expect(cause).toBeInstanceOf(TmuxReplyFormatError);
     expect(cause).toMatchObject({ output: [truncated] });
-    expect((cause as TmuxReplyFormatError).command).toMatch(
-      /capture-pane .* ; display-message -p -t '%7' /,
-    );
+    expect((cause as TmuxReplyFormatError).command).toContain("capture-pane");
 
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine() : "hello",
+      cmd.startsWith("display-message") ? seedCaptureFooter() : "hello",
     );
     void stream.reseed();
     await flushTicks();
     expect(sink.seedTexts).toHaveLength(1);
     expect(stream.lastError).toBeNull();
+  });
+
+  it("reports an unframed row in a framed seed and accepts the next complete picture", async () => {
+    const state = seedCaptureFooter({ pane_height: 2 }, true);
+    const { client, stream } = makeStream({
+      state,
+      capture: "- %end\nunframed",
+    });
+    const sink = new RecordingSink();
+    stream.attach(sink);
+    try {
+      await flushTicks();
+      expect(sink.seedTexts).toEqual([]);
+      expect(stream.lastError?.cause).toBeInstanceOf(TmuxReplyFormatError);
+      client.setExecuteResponse((cmd) =>
+        cmd.startsWith("display-message") ? state : "- %end\n- ",
+      );
+      await stream.reseed();
+      expect(sink.seedTexts).toHaveLength(1);
+      expect(sink.seedTexts[0]).toContain("%end");
+      expect(stream.lastError).toBeNull();
+    } finally {
+      stream.dispose();
+    }
   });
 
   it("a failed seed is NOT cached; the next attach retries capture-pane", async () => {
@@ -990,7 +1017,7 @@ describe("PaneStream — state machine", () => {
     // Now wire a working capture, re-attach. The cache must be empty so
     // attach takes the slow path and recovers.
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine() : "recovered",
+      cmd.startsWith("display-message") ? seedCaptureFooter() : "recovered",
     );
     const baselineCaptures = client.capturePaneCount();
 
@@ -1031,7 +1058,7 @@ describe("PaneStream — state machine", () => {
     // A two-row pane: the trailer kept would make the seed three rows.
     const { stream } = makeStream({
       capture: "row-0\nrow-1\n",
-      state: seedStateLine({ pane_height: 2 }),
+      state: seedCaptureFooter({ pane_height: 2 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -1057,7 +1084,7 @@ describe("PaneStream — state machine", () => {
     // the rows: here 8, no scrollback, cursor on visible row 1.
     const { stream } = makeStream({
       capture: "AA\nBB", // two content rows; trailing 6 blanks elided by tmux
-      state: seedStateLine({ pane_height: 8, cursor_y: 1 }),
+      state: seedCaptureFooter({ pane_height: 8, cursor_y: 1 }),
     });
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -1077,7 +1104,7 @@ describe("PaneStream — state machine", () => {
   it("draws a main-screen capture when the renderer starts in alternate", async () => {
     const { stream } = makeStream({
       capture: "row-0\nrow-1",
-      state: seedStateLine({ pane_height: 3 }),
+      state: seedCaptureFooter({ pane_height: 3 }),
     });
     const term = new Terminal({ allowProposedApi: true });
     try {
@@ -1101,7 +1128,7 @@ describe("PaneStream — state machine", () => {
     let alternate = true;
     client.setExecuteResponse((cmd) => {
       if (cmd.startsWith("display-message"))
-        return seedStateLine({
+        return seedCaptureFooter({
           pane_height: 2,
           alternate_on: alternate ? 1 : 0,
         });
@@ -1156,7 +1183,7 @@ describe("PaneStream — state machine", () => {
     let alternate = false;
     client.setExecuteResponse((command) => {
       if (command.startsWith("display-message"))
-        return seedStateLine({
+        return seedCaptureFooter({
           pane_height: 2,
           alternate_on: Number(alternate),
         });
@@ -1208,7 +1235,7 @@ describe("PaneStream — state machine", () => {
     let main = "OLD";
     client.setExecuteResponse((cmd) => {
       if (cmd.startsWith("display-message"))
-        return seedStateLine({
+        return seedCaptureFooter({
           pane_height: 2,
           alternate_on: Number(alternate),
         });
@@ -1253,7 +1280,7 @@ describe("PaneStream — state machine", () => {
     let alternate = true;
     client.setExecuteResponse((cmd) => {
       if (cmd.startsWith("display-message"))
-        return seedStateLine({
+        return seedCaptureFooter({
           pane_height: 2,
           alternate_on: Number(alternate),
           pane_dead: Number(!alternate),
@@ -1308,7 +1335,7 @@ describe("PaneStream — state machine", () => {
     let width = 80;
     client.setExecuteResponse((cmd) => {
       if (cmd.startsWith("display-message"))
-        return seedStateLine({
+        return seedCaptureFooter({
           pane_height: 2,
           pane_width: width,
           alternate_on: Number(alternate),
@@ -1509,7 +1536,7 @@ describe("sendKeyBytes", () => {
     const seen: string[] = [];
     client.setExecuteResponse((cmd) => {
       seen.push(cmd);
-      return cmd.startsWith("display-message") ? seedStateLine() : "";
+      return cmd.startsWith("display-message") ? seedCaptureFooter() : "";
     });
     await sendKeyBytes(client, PANE_ID, new Uint8Array([0x41]));
     expect(seen.find((c) => c.startsWith("send-keys"))).toBe(
@@ -1713,7 +1740,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     vi.useRealTimers();
     const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine() : "",
+      cmd.startsWith("display-message") ? seedCaptureFooter() : "",
     );
     client.setExecuteFailure((cmd) =>
       isSubscribe(cmd) ? tmuxError("no such pane") : null,
@@ -1819,7 +1846,9 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     let failCapture = true;
     const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine() : "recovered-screen",
+      cmd.startsWith("display-message")
+        ? seedCaptureFooter()
+        : "recovered-screen",
     );
     client.setExecuteFailure((cmd) =>
       failCapture && cmd.includes("capture-pane")
@@ -1855,7 +1884,7 @@ describe("PaneStream — seam failure observability (kwv.3)", () => {
     let failCapture = true;
     const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine() : "screen",
+      cmd.startsWith("display-message") ? seedCaptureFooter() : "screen",
     );
     client.setExecuteFailure((cmd) => {
       // subscribe fails permanently (no pane geometry will ever arrive)...
@@ -1990,7 +2019,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine({
+        ? seedCaptureFooter({
             pane_width: pane.cols,
             pane_height: pane.rows,
             pane_pid: pane.pid,
@@ -2071,7 +2100,7 @@ describe("PaneStream — floods (pause/continue)", () => {
   it("before tmux reports, each seed is drawn at its own capture's size", async () => {
     // A pane outside the control client's session is never reported, so a
     // resize of it is known only from the next capture.
-    let state = seedStateLine();
+    let state = seedCaptureFooter();
     const client = readyTmuxClient();
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? state : "hello",
@@ -2080,7 +2109,7 @@ describe("PaneStream — floods (pause/continue)", () => {
     stream.attach(new RecordingSink());
     await flushTicks();
     stream.detach();
-    state = seedStateLine({ pane_width: 100, pane_height: 30 });
+    state = seedCaptureFooter({ pane_width: 100, pane_height: 30 });
     client.injectOutput(PANE_ID, new TextEncoder().encode("x")); // drops the cache
     const sink = new RecordingSink();
     stream.attach(sink);
@@ -2500,7 +2529,9 @@ describe("public watchPane", () => {
   function readyClient() {
     const client = readyTmuxClient();
     client.setExecuteResponse((c) =>
-      c.startsWith("display-message") ? seedStateLine({ cursor_x: 3 }) : "abc",
+      c.startsWith("display-message")
+        ? seedCaptureFooter({ cursor_x: 3 })
+        : "abc",
     );
     return client;
   }
@@ -2522,7 +2553,7 @@ describe("public watchPane", () => {
       expect(sink.writes).toEqual([]);
       client.setExecuteFailure(() => null);
       client.setExecuteResponse((c) =>
-        c.startsWith("display-message") ? seedStateLine() : "PRELOSTPOST",
+        c.startsWith("display-message") ? seedCaptureFooter() : "PRELOSTPOST",
       );
       client.injectOutput(PANE_ID, new Uint8Array([2]));
       await vi.runAllTimersAsync();
@@ -2538,9 +2569,11 @@ describe("public watchPane", () => {
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
         ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
-        : cmd.startsWith("display-message")
-          ? seedStateLine({ alternate_on: Number(screen.alternate) })
-          : screen.text,
+        : cmd.startsWith("list-commands")
+          ? "0\t"
+          : cmd.startsWith("display-message")
+            ? seedCaptureFooter({ alternate_on: Number(screen.alternate) })
+            : screen.text,
     );
     return client;
   }
@@ -2740,13 +2773,12 @@ describe("public watchPane", () => {
     };
     expect(current()).toBe("picture");
     expect(
-      client.commands().filter((c) => c.startsWith("capture-pane")),
+      client.commands().filter((c) => c.includes("capture-pane")),
     ).toHaveLength(1);
     client.injectOutput(PANE_ID, Buffer.from("uncertain"));
     await vi.runAllTimersAsync();
     const reads = () =>
-      client.commands().filter((c) => c.startsWith("capture-pane -p -t"))
-        .length;
+      client.commands().filter((c) => c.includes("capture-pane -p -t")).length;
     const before = reads();
     screen.text = "new";
     for (const s of ["1", "2", "3"])
@@ -2756,7 +2788,7 @@ describe("public watchPane", () => {
     expect(reads()).toBe(before + 2);
     expect(current()).toBe("new");
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane -p -t") ? new Error("text refused") : null,
+      cmd.includes("capture-pane -p -t") ? new Error("text refused") : null,
     );
     client.injectOutput(PANE_ID, Buffer.from("4"));
     await vi.runAllTimersAsync();
@@ -2934,7 +2966,7 @@ describe("public watchPane", () => {
     let count = 0;
     client.setExecuteResponse((c) =>
       c.startsWith("display-message")
-        ? seedStateLine({ pane_width: count <= 2 ? 80 : 90 })
+        ? seedCaptureFooter({ pane_width: count <= 2 ? 80 : 90 })
         : c.includes("capture-pane")
           ? `picture-${++count}`
           : "",

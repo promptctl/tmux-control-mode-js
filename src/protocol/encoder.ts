@@ -260,17 +260,6 @@ function flowReply(args: string): FlowReply | undefined {
   return { notices, changes };
 }
 
-// [LAW:one-source-of-truth] capture-pane wire format lives here only.
-// -p: print to the control-mode reply. -e: include escape sequences
-// (colour/attrs), not just plain text. -J: join soft-wrapped lines back into
-// one logical line. -S -: start from the beginning of history, not just the
-// visible screen.
-export function capturePane(paneId: number): TmuxCommand {
-  return command(
-    `capture-pane -p -e -J -S - -t ${tmuxEscape(paneIdOf(paneId))}`,
-  );
-}
-
 // [LAW:one-source-of-truth] tmux reads a command line up to its first newline
 // or NUL. It takes what follows a newline as a second command, and drops what
 // follows a NUL while replying success: `-e 'A=x<NUL>y' -- cmd` opens the

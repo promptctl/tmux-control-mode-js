@@ -6,7 +6,7 @@
 
 import { FakeTmuxClient } from "./fake-tmux-client.js";
 import { TWO_PANES } from "./layout.js";
-import { seedStateLine } from "./seed-state.js";
+import { seedCaptureFooter } from "./seed-state.js";
 import { parseWindowLayout } from "../../src/protocol/layout.js";
 import type { TerminalSink } from "../../src/window-terminal/engine/terminal-sink.js";
 
@@ -49,7 +49,7 @@ export function scriptedTmux(world: World): FakeTmuxClient {
           ? layout.panes.find((p) => p.paneId === Number(pane[1]))
           : undefined;
       if (cell === undefined) throw new Error(`no pane %${pane[1]} in layout`);
-      return seedStateLine({
+      return seedCaptureFooter({
         pane_width: cell.width,
         pane_height: cell.height,
       });

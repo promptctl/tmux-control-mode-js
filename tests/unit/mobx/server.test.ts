@@ -35,7 +35,7 @@ import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import { SEED_STATE_FORMAT } from "../../../src/window-terminal/engine/seed-builder.js";
 import * as watchers from "../../../src/watch-server.js";
 import { watchServerOptions } from "../../../src/watch-server.js";
-import { seedStateLine } from "../../helpers/seed-state.js";
+import { seedCaptureFooter } from "../../helpers/seed-state.js";
 
 const OWN_CLIENT =
   "100 attached,control-mode,ignore-size,no-detach-on-destroy,UTF-8 client-100";
@@ -1651,10 +1651,10 @@ describe("a pane's screen", () => {
     let shown = "BEFORE";
     const { server, tmux, gate, report } = await model({
       respond: (c) =>
-        c.startsWith("capture-pane")
+        c.includes("capture-pane")
           ? { kind: "ok", output: [shown] }
-          : c === displayMessageFormat(SEED_STATE_FORMAT, "%0")
-            ? { kind: "ok", output: [seedStateLine()] }
+          : c.includes(SEED_STATE_FORMAT)
+            ? { kind: "ok", output: [seedCaptureFooter()] }
             : undefined,
     });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -1713,12 +1713,12 @@ describe("a pane's screen", () => {
     let resized = false;
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command.startsWith("capture-pane")
+        command.includes("capture-pane")
           ? { kind: "ok", output: [resized ? "Xello" : "hello"] }
-          : command === displayMessageFormat(SEED_STATE_FORMAT, "%0")
+          : command.includes(SEED_STATE_FORMAT)
             ? {
                 kind: "ok",
-                output: [seedStateLine({ pane_width: resized ? 40 : 80 })],
+                output: [seedCaptureFooter({ pane_width: resized ? 40 : 80 })],
               }
             : undefined,
     });

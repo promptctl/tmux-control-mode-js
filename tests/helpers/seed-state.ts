@@ -1,7 +1,7 @@
 // tests/helpers/seed-state.ts
 //
-// The `display-message` reply PaneStream takes with each capture, as a
-// tmux >= 3.2 writes it: every format of SEED_STATE_FORMAT, in its order.
+// The `display-message` reply PaneStream takes with each capture:
+// the framing bit and every format of SEED_STATE_FORMAT, in wire order.
 // Fakes answer the state command with this so a capture parses as a real
 // one does.
 
@@ -46,6 +46,14 @@ export function seedStateLine(
     ...fields,
   };
   return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
+}
+
+/** The full state footer for the simulated server's capture format. */
+export function seedCaptureFooter(
+  fields: Partial<Record<SeedStateField, number>> = {},
+  framed = false,
+): string {
+  return recordFormat([framed ? "1" : "0"]) + seedStateLine(fields);
 }
 
 /** PaneStream's subscription report of a pane's size and process. */
