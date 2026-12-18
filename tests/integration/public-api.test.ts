@@ -713,7 +713,13 @@ else process.exitCode=Number(process.env.RESULT)
     it("follows a watcher result, including a renamed link, until just that link goes away", async () => {
       run("new-session", "-ds", "other", "printf REMOTE; exec sleep 60");
       run("link-window", "-d", "-s", "@1", "-t", "work:8");
-      const options = { socketPath, targetSession: 0, env: { ...process.env } };
+      // Node's spawn inherits enumerable environment keys, including the
+      // TMUX_TMPDIR that separates this worker's servers from the user's.
+      const options = {
+        socketPath,
+        targetSession: 0,
+        env: Object.create({ ...process.env }) as NodeJS.ProcessEnv,
+      };
       const watcher = await connectWatcher(options);
       options.socketPath = uniqueSocket("unreachable");
       options.env.PATH = "/missing";
@@ -812,6 +818,13 @@ else process.exitCode=Number(process.env.RESULT)
         const fresh = await connectWatcher({ socketPath: path });
         try {
           const replacement = await readServer(fresh);
+          const decorated = Object.assign(
+            uniquePanes(original)[0],
+            currentLocation(replacement)!,
+          );
+          await expect(followPane(decorated, { onText })).rejects.toThrow(
+            /plain pane location/,
+          );
           original.sessions[0] = replacement.sessions[0];
           expect(() => currentLocation(original)).toThrow(/different watcher/);
           const view = await followPane(currentLocation(replacement)!, {

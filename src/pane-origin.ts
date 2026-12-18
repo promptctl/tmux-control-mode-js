@@ -6,17 +6,30 @@ import type { PaneLocation } from "./protocol/encoder.js";
 export declare class FromWatcher {
   private readonly watcherOrigin: never;
 }
-export type PaneSelection = PaneLocation & FromWatcher;
+declare class Selected {
+  private readonly issuedSelection: never;
+}
+export type PaneSelection = PaneLocation & Selected;
 
-type Open = (target: {
+export interface PreviewTarget {
   targetSession: number;
   onSessionEnd: "server-default";
-}) => Promise<TmuxClient>;
+}
+type Open = (target: PreviewTarget) => Promise<TmuxClient>;
 
 // [LAW:one-way-deps] Node supplies the opener. Browser-side tree readers and
 // pane views pass it along without importing a process launcher or exposing
-// its environment. Entries live exactly as long as their keys.
+// its environment.
+// [LAW:no-shared-mutable-globals] Each binding belongs to one object and
+// lives exactly as long as that key.
 const origins = new WeakMap<object, Open>();
+// [LAW:types-are-the-program] Decorating a row or snapshot with another
+// pane's IDs cannot turn that object into an issued selection.
+const selections = new WeakMap<PaneLocation, Open>();
+
+export function previewOpener(location: PaneLocation) {
+  return selections.get(location);
+}
 
 export function bindOrigin<T extends object>(
   value: T,
@@ -35,5 +48,6 @@ export function selection(
   location: PaneLocation,
 ): PaneLocation {
   const open = originOf(source);
-  return open ? bindOrigin(Object.freeze(location), open) : location;
+  if (open) selections.set(Object.freeze(location), open);
+  return location;
 }

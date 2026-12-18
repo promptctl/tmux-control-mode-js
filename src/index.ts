@@ -217,6 +217,7 @@ export {
 export {
   readServer,
   type ServerSnapshot,
+  type WatcherSnapshot,
   currentLocation,
   uniquePanes,
   paneLocations,

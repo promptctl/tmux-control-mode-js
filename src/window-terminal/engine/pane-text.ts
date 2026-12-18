@@ -12,7 +12,11 @@ import {
 } from "../../pane-output.js";
 import { lineDecoder } from "../../line-sink.js";
 import { resourceId } from "../../protocol/targets.js";
-import { originOf, type PaneSelection } from "../../pane-origin.js";
+import {
+  previewOpener,
+  type PaneSelection,
+  type PreviewTarget,
+} from "../../pane-origin.js";
 import { deliver } from "../../deliver.js";
 import {
   preparePaneWatch,
@@ -185,10 +189,9 @@ type Source =
   | { readonly connection: PaneConnection; readonly open?: never }
   | {
       readonly connection?: never;
-      readonly open: (target: {
-        targetSession: number;
-        onSessionEnd: "server-default";
-      }) => Promise<PaneConnection & { close(): void | Promise<void> }>;
+      readonly open: (
+        target: PreviewTarget,
+      ) => Promise<PaneConnection & { close(): void | Promise<void> }>;
     };
 
 export type FollowPaneOptions = Source & Handlers;
@@ -254,7 +257,7 @@ export async function followPane(
     throw new TypeError("Choose either open or connection");
   if (options.connection) connection = options.connection;
   else {
-    const open = options.open ?? originOf(location);
+    const open = options.open ?? previewOpener(location);
     if (!open)
       throw new TypeError("A plain pane location requires open or connection");
     const owned = await open.call(options, {

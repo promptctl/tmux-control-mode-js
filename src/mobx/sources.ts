@@ -3,7 +3,7 @@ import { createAtom, runInAction, type IAtom } from "mobx";
 import type { TmuxClient } from "../client.js";
 import { getOwnClient, getServerPid } from "../commands/index.js";
 import { asError } from "../errors.js";
-import { spawnWatcherProcess, type ConnectOptions } from "../watch-server.js";
+import { spawnWatcherProcess, type WatcherLaunch } from "../watch-server.js";
 import {
   layoutPanes,
   type LaidOut,
@@ -38,7 +38,7 @@ export class Sources {
   constructor(
     readonly primary: Seam,
     private readonly host: Host,
-    private readonly options: ConnectOptions,
+    private readonly options: WatcherLaunch,
   ) {}
 
   remote(id: number): Seam | undefined {

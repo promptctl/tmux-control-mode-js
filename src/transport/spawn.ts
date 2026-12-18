@@ -202,7 +202,12 @@ export function spawnTmuxIn(
 export function spawnEnvironment(
   options: SpawnOptions,
 ): Record<string, string | undefined> {
-  return { ...(options.env ?? process.env) };
+  // [LAW:effects-at-boundaries] Node's spawn includes inherited enumerable keys.
+  // Losing an inherited TMUX_TMPDIR can direct -L to another server.
+  const env = options.env ?? process.env;
+  const copy: Record<string, string | undefined> = Object.create(null);
+  for (const name in env) copy[name] = env[name];
+  return copy;
 }
 
 export { spawnTmux };

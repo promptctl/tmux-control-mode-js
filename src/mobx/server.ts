@@ -3,11 +3,15 @@
 // open while something observes them, and the entities they report.
 
 import { computed, observable, runInAction, type IComputedValue } from "mobx";
-import { spawnEnvironment } from "../transport/spawn.js";
 import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
 import type { TmuxVersion } from "../tmux-compat.js";
-import { spawnWatcher, type ConnectOptions } from "../watch-server.js";
+import {
+  spawnWatcher,
+  type ConnectOptions,
+  type WatcherLaunch,
+  type Watcher,
+} from "../watch-server.js";
 import type {
   Client,
   Model,
@@ -83,10 +87,16 @@ export interface TmuxServer {
   dispose(): void;
 }
 
+export interface WatchedServer extends TmuxServer {
+  readonly client: Watcher;
+}
+
 /** Watch the tmux server `options` names, as a model of it. */
-export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
-  const spawn = { ...options, env: spawnEnvironment(options) };
-  return new ServerModel(spawnWatcher(spawn), spawn);
+export function watchServer(
+  options: WatchServerModelOptions = {},
+): WatchedServer {
+  const { watcher, launch } = spawnWatcher(options);
+  return new ServerModel(watcher, launch);
 }
 
 /**
@@ -98,7 +108,9 @@ export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
 //   (focus.ts), the events (notifications.ts) and the screens' connection
 //   (seam.ts). This class joins them, and its public face is the TmuxServer
 //   interface alone.
-export class ServerModel implements TmuxServer, Model, ScreenHost {
+export class ServerModel<C extends TmuxClient = TmuxClient>
+  implements TmuxServer, Model, ScreenHost
+{
   // [LAW:single-enforcer] The one lifecycle: `enter` alone moves it.
   private readonly lifecycle = observable.box<Lifecycle>(
     { phase: "starting" },
@@ -113,8 +125,8 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
   private readonly sources: Sources;
 
   constructor(
-    readonly client: TmuxClient,
-    options: ConnectOptions,
+    readonly client: C,
+    options: WatcherLaunch,
   ) {
     this.sources = new Sources(new Seam(client), this, options);
     this.registry = new Registry(this, this);

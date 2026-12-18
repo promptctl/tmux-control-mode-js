@@ -100,23 +100,32 @@ export interface ConnectOptions extends SpawnOptions {
   readonly targetSession?: string | number;
 }
 
-// [LAW:single-enforcer] MobX exposes startup as state. Promise callers
-// await it. Both attach with the same process flags and sizing policy.
 export type Watcher = TmuxClient & FromWatcher;
 
-export function spawnWatcher(options: WatcherOptions): Watcher {
-  const cwd = process.cwd();
-  const launch = { ...options, env: spawnEnvironment(options) };
-  const { client } = spawnWatcherProcess(launch, cwd);
+export type WatcherLaunch = WatcherOptions & { readonly cwd?: string };
+
+// [LAW:single-enforcer] The primary, previews and MobX sources share
+// one snapshot of the settings that determine which server tmux reaches.
+export function spawnWatcher(options: WatcherOptions) {
+  const { socketPath, tmuxPath, targetSession, onSessionEnd } = options;
+  const launch = {
+    socketPath,
+    tmuxPath,
+    targetSession,
+    onSessionEnd,
+    env: spawnEnvironment(options),
+    cwd: process.cwd(),
+  };
+  const { client } = spawnWatcherProcess(launch);
   function requireOrigin() {
     // close() retires a selection even before the process has exited.
     if (client.startupState.status !== "ready")
       throw new Error("The original watcher is no longer connected");
   }
-  return bindOrigin(client, async (target) => {
+  const watcher = bindOrigin(client, async (target) => {
     requireOrigin();
     const preview = await ready(
-      spawnWatcherProcess({ ...launch, ...target }, cwd).client,
+      spawnWatcherProcess({ ...launch, ...target }).client,
     );
     try {
       // [LAW:no-ambient-temporal-coupling] A socket can be replaced while
@@ -134,12 +143,15 @@ export function spawnWatcher(options: WatcherOptions): Watcher {
       throw cause;
     }
   });
+  return { watcher, launch };
 }
 
-export function spawnWatcherProcess(
-  { targetSession, onSessionEnd, ...spawn }: WatcherOptions,
-  cwd?: string,
-) {
+export function spawnWatcherProcess({
+  targetSession,
+  onSessionEnd,
+  cwd,
+  ...spawn
+}: WatcherLaunch) {
   const args = watchServerArgs(targetSession, onSessionEnd);
   const transport = spawnTmuxIn(args, spawn, cwd);
   return {
@@ -177,5 +189,5 @@ export interface WatcherOptions extends ConnectOptions {
 export async function connectWatcher(
   options: WatcherOptions = {},
 ): Promise<Watcher> {
-  return ready(spawnWatcher(options));
+  return ready(spawnWatcher(options).watcher);
 }

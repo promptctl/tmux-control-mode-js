@@ -65,6 +65,8 @@ export type ServerSnapshot<S extends SessionInfo = SessionInfo> = Extract<
   ServerState<S>,
   { status: "current" }
 >;
+export interface WatcherSnapshot
+  extends ServerSnapshot<ObservedSession>, FromWatcher {}
 
 // [LAW:one-source-of-truth] Both delivery paths require one complete record.
 function snapshot(
@@ -90,7 +92,7 @@ function snapshot(
 type Reader = Pick<TmuxConnection, "execute">;
 export function readServer(
   client: Reader & FromWatcher,
-): Promise<ServerSnapshot<ObservedSession> & FromWatcher>;
+): Promise<WatcherSnapshot>;
 export function readServer(
   client: Reader,
 ): Promise<ServerSnapshot<ObservedSession>>;
@@ -123,7 +125,7 @@ function locate(
 
 /** The active location on the connection that supplied this snapshot. */
 export function currentLocation(
-  tree: ServerSnapshot & FromWatcher,
+  tree: WatcherSnapshot,
 ): PaneSelection | undefined;
 export function currentLocation(tree: ServerSnapshot): PaneLocation | undefined;
 export function currentLocation(
@@ -147,7 +149,7 @@ export function uniquePanes({ sessions }: ServerSnapshot): PaneInfo[] {
 }
 
 export function paneLocations(
-  tree: ServerSnapshot & FromWatcher,
+  tree: WatcherSnapshot,
   paneId: number,
 ): PaneSelection[];
 export function paneLocations(
@@ -253,8 +255,7 @@ const changes = [
 
 type Report<C> =
   | Exclude<ServerState<ObservedSession>, ServerSnapshot>
-  | (ServerSnapshot<ObservedSession> &
-      (C extends FromWatcher ? FromWatcher : unknown));
+  | (C extends FromWatcher ? WatcherSnapshot : ServerSnapshot<ObservedSession>);
 
 /** Follow a complete server tree over the caller's connection, without owning it. */
 export function watchServer<C extends TmuxConnection & SubscriptionSurface>(

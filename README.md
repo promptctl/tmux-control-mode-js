@@ -573,7 +573,10 @@ try {
 }
 ```
 
-Keep the original watcher open through setup. `currentLocation` and
+Keep the original watcher open through setup. The check compares live
+server PIDs, so the launcher must stay in one PID namespace. If a wrapper
+can switch hosts or containers, use a source pinned to the chosen host.
+`currentLocation` and
 `paneLocations` on its snapshots (including `watchServer` updates) return
 `PaneSelection` objects. Copying or serializing a selection keeps only IDs.
 
