@@ -1065,7 +1065,7 @@ else process.exitCode=Number(process.env.RESULT)
           await expect(browserUnlink({ ...chosen })).rejects.toThrow(
             /selection/,
           );
-          await unlinkWindow(chosen);
+          await Promise.all([chosen].map(unlinkWindow));
           expect(
             paneLocations(await readServer(a), 0).map((p) => p.sessionId),
           ).toEqual([0]);

@@ -254,8 +254,9 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
 
   /** Close the model's connection; tmux drops all it held for it. */
   dispose(): void {
-    this.close({ status: "closed", reason: "disposed" });
+    // Retire saved selections before synchronous close observers run.
     this.client.close();
+    this.close({ status: "closed", reason: "disposed" });
   }
 
   // -------------------------------------------------------------------------

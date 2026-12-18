@@ -1708,12 +1708,19 @@ describe("the model's connection", () => {
 
   it("reads nothing and holds nothing once disposed", async () => {
     const { server, report } = await model();
+    const onClose: string[] = [];
+    const stopClose = autorun(() => {
+      if (server.connection.status === "closed")
+        onClose.push(server.client.startupState.status);
+    });
     const seen: (number | undefined)[] = [];
     const stop = autorun(() => void seen.push(server.sessions?.length));
     await settle();
     report("mobx-listing.1", LISTING);
 
     server.dispose();
+    stopClose();
+    expect(onClose).toEqual(["ended"]);
     expect(server.connection).toEqual({ status: "closed", reason: "disposed" });
     expect(server.held).toEqual({ subscriptions: [], panes: [] });
     expect(seen).toEqual([undefined, 0, 1, undefined]);

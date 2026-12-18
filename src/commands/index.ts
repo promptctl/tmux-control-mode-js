@@ -844,10 +844,13 @@ export function unlinkWindow(
   link: WindowLink,
 ): Promise<void>;
 export async function unlinkWindow(
-  ...args: [PaneSelection] | [LinkClient, WindowLink]
+  client: LinkClient | PaneSelection,
+  link?: WindowLink,
 ): Promise<void> {
-  const [client, { sessionId, windowId }] =
-    args.length === 1 ? ([selectedClient(args[0]), args[0]] as const) : args;
+  if (!("execute" in client))
+    return unlinkWindow(selectedClient(client), client);
+  if (!link) throw new TypeError("A connection requires a window link");
+  const { sessionId, windowId } = link;
   const command = encodeUnlinkWindow(sessionId, windowId);
   if (client.connectionState.status !== "ready")
     throw new Error("Unlinking a window requires a ready connection");
