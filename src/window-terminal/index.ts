@@ -15,7 +15,10 @@ export type { PaneId, WindowId } from "./ids.js";
 export { parsePaneId, parseWindowId } from "./ids.js";
 export type { FontRange, Sizing } from "./options.js";
 export type { XtermAddons, XtermOptions } from "./render/xterm-options.js";
-export type { TerminalConnection } from "./engine/pane-stream.js";
+export type {
+  PaneConnection,
+  TerminalConnection,
+} from "./engine/pane-stream.js";
 export type {
   PaneRect,
   PaneView,
@@ -42,3 +45,8 @@ export function mountWindowTerminal(
     now: () => Date.now(),
   });
 }
+export {
+  mountPaneTerminal,
+  type PaneTerminal,
+  type PaneTerminalOptions,
+} from "./render/pane-terminal.js";

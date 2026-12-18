@@ -8,10 +8,6 @@
 //   2. For everything else: probe `tmux -L NAME list-sessions`. If a
 //      server answers, leave alone. If not, the file is dead residue
 //      from a process that exited without cleanup — unlink it.
-//
-// Same policy is applied at demo startup (see
-// examples/web-multiplexer/electron/main.ts), so the picker can trust
-// `readdir(tmuxSocketDir())` without re-probing liveness.
 
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";

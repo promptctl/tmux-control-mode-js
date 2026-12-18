@@ -37,6 +37,7 @@ import {
   type WindowRecord,
 } from "../protocol/types.js";
 import { CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME } from "../cross-session-layout-messages.js";
+import { paneTarget } from "../protocol/targets.js";
 import type { BridgeErrorCode } from "./errors.js";
 
 // ---------------------------------------------------------------------------
@@ -63,6 +64,14 @@ import type { BridgeErrorCode } from "./errors.js";
 // conditional chain that must be kept in sync by hand.
 // ---------------------------------------------------------------------------
 
+// [LAW:one-way-deps] Older bridge hosts accept string targets only.
+type WireSplit = SplitOptions & { readonly target?: string };
+export function wireSplit(options: SplitOptions): WireSplit {
+  // Preserve all other inputs for parseRpcRequest, including malformed JS calls.
+  return typeof options?.target === "number"
+    ? { ...options, target: paneTarget(options.target) }
+    : (options as WireSplit);
+}
 interface RpcSpec {
   readonly execute: {
     readonly args: readonly [command: string];
@@ -85,7 +94,7 @@ interface RpcSpec {
     readonly response: CommandResponse;
   };
   readonly splitWindow: {
-    readonly args: readonly [options?: SplitOptions];
+    readonly args: readonly [options?: WireSplit];
     readonly response: CommandResponse;
   };
   readonly setSize: {
@@ -310,7 +319,7 @@ const VALIDATORS: Validators = Object.assign(
           );
         }
       }
-      return [opts as SplitOptions] as const;
+      return [opts as WireSplit] as const;
     },
     setSize: (args) =>
       [

@@ -13,5 +13,5 @@ export type {
 } from "./engine.js";
 export { INITIAL_STATE, handleKey } from "./engine.js";
 export { defaultTmuxKeymap } from "./default-keymap.js";
-export type { KeymapBinding, TmuxCommander } from "./bind.js";
+export type { ActionResult, KeymapBinding, TmuxCommander } from "./bind.js";
 export { bindKeymap, dispatchAction } from "./bind.js";

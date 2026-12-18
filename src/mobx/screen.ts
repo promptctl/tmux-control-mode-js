@@ -2,12 +2,13 @@
 // A pane's screen as text: tmux's picture of it, drawn into a headless
 // terminal that counts cells as tmux does, read only while observed.
 
-import headless, { type IBufferCell, type IBufferLine } from "@xterm/headless";
+import headless from "@xterm/headless";
 import {
   compareStructural,
   computed,
   createAtom,
   observable,
+  onBecomeObserved,
   onBecomeUnobserved,
   runInAction,
   type IAtom,
@@ -24,7 +25,7 @@ import {
   type PaneRect,
 } from "../window-terminal/engine/window-model.js";
 import type { TerminalSink } from "../window-terminal/engine/terminal-sink.js";
-import { observedEntry } from "./observed-entry.js";
+
 import type { Cell } from "./placement.js";
 
 // @xterm/headless is CommonJS: Node gives it to an ES module whole, as its
@@ -139,12 +140,7 @@ export class PaneScreen implements Screen {
    */
   find(text: string): readonly Cell[] | undefined {
     if (text === "") throw new RangeError("find needs text to find");
-    const answer = observedEntry(this.answers, text, () => this.answer(text));
-    // A read MobX does not observe keeps nothing: it reads the screen once,
-    // for its own text.
-    return answer === undefined
-      ? this.read([text])?.found.get(text)
-      : answer.get();
+    return (this.answers.get(text) ?? this.answer(text)).get();
   }
 
   /**
@@ -182,19 +178,25 @@ export class PaneScreen implements Screen {
     this.atom.reportChanged();
   }
 
-  // Where `text` appears. Making it marks the picture stale, and the picture
-  // computes again only when next read, after `observedEntry` has kept this
-  // answer in `answers`, so that read seeks `text`. Once nothing observes
-  // the answer, it goes, and `text` is sought no more.
+  // [LAW:single-enforcer] Only a tracked search contributes to the
+  // next picture. An untracked lookup reads once without keeping a key.
   private answer(text: string): IComputedValue<readonly Cell[] | undefined> {
-    const answer = computed(() => this.picture.get()?.found.get(text), {
-      equals: compareStructural,
+    const answer = computed<readonly Cell[] | undefined>(
+      () =>
+        (this.answers.has(text)
+          ? this.picture.get()
+          : this.read([text])
+        )?.found.get(text),
+      { equals: compareStructural },
+    );
+    onBecomeObserved(answer, () => {
+      this.answers.set(text, answer);
+      this.sought.reportChanged();
     });
     onBecomeUnobserved(answer, () => {
       this.answers.delete(text);
       this.sought.reportChanged();
     });
-    this.sought.reportChanged();
     return answer;
   }
 
@@ -242,6 +244,7 @@ class Drawing {
   private readonly terminal: HeadlessTerminal;
   private readonly stream: PaneStream;
   private drawn = false;
+  private disposed = false;
 
   constructor(
     paneId: number,
@@ -266,20 +269,21 @@ class Drawing {
     terminal.onResize(changed);
     this.terminal = terminal;
     this.stream = stream;
-    const drawn = (to: boolean) => () => {
-      this.drawn = to;
-      changed();
-    };
-    // [LAW:one-source-of-truth] What failed is the stream's record of the
-    //   failures it has not recovered from, read as it reports one and as it
-    //   recovers from one.
-    const outstanding = (): void => {
-      const failure = this.stream.lastError;
-      report(failure === null ? undefined : asError(failure.cause));
+    // [LAW:no-ambient-temporal-coupling] Publish a seed's picture and
+    // failure together at its place in the terminal's write queue.
+    const update = (drawn?: boolean) => {
+      const failure = stream.lastError;
+      return () =>
+        runInAction(() => {
+          if (this.disposed) return;
+          if (drawn !== undefined) this.drawn = drawn;
+          report(failure === null ? undefined : asError(failure.cause));
+          changed();
+        });
     };
     const sink: TerminalSink = {
       seed: (captured, trailing) => {
-        terminal.write(captured, drawn(true));
+        terminal.write(captured, update(true));
         for (const chunk of trailing) terminal.write(chunk);
       },
       write: (data) => terminal.write(data),
@@ -288,10 +292,11 @@ class Drawing {
       dispose: () => terminal.dispose(),
     };
     stream.on("error", ({ phase }) => {
-      if (phase === "seed") terminal.write("", drawn(false));
-      outstanding();
+      terminal.write("", update(phase === "seed" ? false : undefined));
     });
-    stream.on("recovered", outstanding);
+    stream.on("recovered", (phase) => {
+      if (phase !== "seed") terminal.write("", update());
+    });
     try {
       stream.attach(sink);
     } catch (error) {
@@ -312,6 +317,7 @@ class Drawing {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.stream.dispose();
     this.terminal.dispose();
   }
@@ -327,42 +333,57 @@ function readPicture(
 ): Picture {
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
-  const rows: { readonly line: IBufferLine; readonly text: string }[] = [];
-  for (let y = 0; y < terminal.rows; y++) {
-    const line = buffer.getLine(buffer.baseY + y);
-    if (line === undefined) {
-      throw new Error(`screen row ${y} is missing from the terminal buffer`);
-    }
-    rows.push({ line, text: line.translateToString(false) });
-  }
+  const rows: string[] = [];
   const found = Array.from(sought, (text) => [text, [] as Cell[]] as const);
-  for (const [row, { line, text: shown }] of rows.entries()) {
-    let columns: readonly number[] | undefined;
+  for (let row = 0; row < terminal.rows; row++) {
+    const line = buffer.getLine(buffer.baseY + row);
+    if (line === undefined) {
+      throw new Error(`screen row ${row} is missing from the terminal buffer`);
+    }
+    // [LAW:one-source-of-truth] Walk the row once, stepping by the cell's
+    // width as xterm does. Save only the exceptions to one unit per cell.
+    let shown = "";
+    const spans: {
+      start: number;
+      end: number;
+      column: number;
+      width: number;
+    }[] = [];
+    for (let column = 0; column < line.length; ) {
+      line.getCell(column, cell);
+      const chars = cell.getChars() || " ";
+      const width = cell.getWidth() || 1;
+      if (found.length && (chars.length !== 1 || width !== 1)) {
+        spans.push({
+          start: shown.length,
+          end: shown.length + chars.length,
+          column,
+          width,
+        });
+      }
+      shown += chars;
+      column += width;
+    }
+    rows.push(shown);
     for (const [text, cells] of found) {
+      let next = 0;
+      let offset = 0;
       for (
         let i = shown.indexOf(text);
         i !== -1;
         i = shown.indexOf(text, i + 1)
       ) {
-        columns ??= cellsOf(line, cell);
-        cells.push({ row, column: columns[i] });
+        while (next < spans.length && spans[next].end <= i) {
+          const span = spans[next++];
+          offset = span.column + span.width - span.end;
+        }
+        const span = spans[next];
+        cells.push({
+          row,
+          column: span && span.start <= i ? span.column : i + offset,
+        });
       }
     }
   }
-  return { rows: rows.map(({ text }) => text), found: new Map(found) };
-}
-
-// The cell of each UTF-16 code unit of the row's text.
-// [LAW:one-source-of-truth] xterm's own reading of the row, the one `rows`
-//   holds, step for step: `translateToString` takes a cell's characters,
-//   a space for an empty one, then moves on by the cell's width or one, so
-//   a wide character's second cell holds nothing of the text.
-function cellsOf(line: IBufferLine, cell: IBufferCell): number[] {
-  const columns: number[] = [];
-  for (let x = 0; x < line.length; x += cell.getWidth() || 1) {
-    line.getCell(x, cell);
-    const units = line.translateToString(false, x, x + 1).length;
-    for (let unit = 0; unit < units; unit++) columns.push(x);
-  }
-  return columns;
+  return { rows, found: new Map(found) };
 }

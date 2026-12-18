@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isConnectionGone,
+  capturePaneScreen,
   TransportClosedError,
   type TmuxClient,
 } from "@promptctl/tmux-control-mode-js";
@@ -137,27 +138,11 @@ export class MirrorRegistry {
     const client = await this.connection.ready();
     let hub = this.ensureHub(paneId, client);
 
-    // Geometry first: the viewer's XtermSink draws at the size it was last
-    // given, so the viewer needs cols/rows before the seed bytes.
-    const size = await this.querySize(client, paneId);
-    if (size === null) {
-      refuse(viewer, `pane %${paneId} not found`);
-      this.gcHub(hub);
-      return notJoined;
-    }
-    viewer.sendControl({ kind: "size", cols: size.cols, rows: size.rows });
-
-    // Seed = the pane's current rendered screen. Sent BEFORE the viewer joins
-    // the live fan-out, so live bytes never race ahead of the seed.
-    const capture = await client
-      .execute(`capture-pane -e -p -t %${paneId}`)
-      .catch(asCommandResponse);
-    if (!capture.success) {
-      refuse(viewer, `capture-pane failed for %${paneId}`);
-      this.gcHub(hub);
-      return notJoined;
-    }
-    viewer.sendBytes(buildMirrorSeed(capture.output));
+    // [LAW:no-ambient-temporal-coupling] Send the size of this capture
+    // before painting it, then admit the viewer to the live stream.
+    const screen = await capturePaneScreen(client, paneId);
+    viewer.sendControl({ kind: "size", ...screen.geometry });
+    viewer.sendBytes(buildMirrorSeed(screen.lines));
 
     // While this viewer awaited, the hub may have been dropped: another
     // joiner's failed seed GC'd it, or its tap died. Joining the dropped hub
@@ -272,21 +257,6 @@ export class MirrorRegistry {
   private broadcastViewers(hub: Hub): void {
     const count = hub.viewers.size;
     for (const v of hub.viewers) v.sendControl({ kind: "viewers", count });
-  }
-
-  private async querySize(
-    client: TmuxClient,
-    paneId: number,
-  ): Promise<{ cols: number; rows: number } | null> {
-    const r = await client
-      .execute(
-        `display-message -p -t %${paneId} -F '#{pane_width} #{pane_height}'`,
-      )
-      .catch(asCommandResponse);
-    if (!r.success || r.output.length === 0) return null;
-    const m = /^(\d+)\s+(\d+)$/.exec(r.output[0].trim());
-    if (m === null) return null;
-    return { cols: Number(m[1]), rows: Number(m[2]) };
   }
 
   // Liveness: one poll for the whole registry. `list-panes -a` is the single

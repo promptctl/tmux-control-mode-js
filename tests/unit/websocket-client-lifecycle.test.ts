@@ -31,6 +31,12 @@ import {
   type ServerFrame,
 } from "../../src/connectors/websocket/protocol.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
+import {
+  attachLineSink,
+  createTextStreamSink,
+  paneScope,
+  type LineHandler,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { sessionScope } from "../../src/pane-output.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
@@ -795,6 +801,97 @@ describe("WebSocketTmuxClient — cross-session layout coverage across reconnect
     expect(enableCalls(hub.sockets[2])).toBe(1);
     answerCalls(hub.sockets[2], answered);
     await client.close();
+  });
+});
+
+describe("pane streams across a reconnect", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("separates lines and UTF-8 characters even when a queued command produces output during welcome", async () => {
+    const { client, hub } = makeClient({ reconnect: true });
+    const lines: string[] = [];
+    const second: string[] = [];
+    const text: string[] = [];
+    const lifecycle: string[] = [];
+    client.on("reconnected", () => lifecycle.push("reconnected"));
+    const collect: LineHandler = ({ line }) => lines.push(line);
+    const stopFirst = attachLineSink(client, collect, {
+      onGap: (id) => lifecycle.push("line gap " + String(id)),
+    });
+    const stopSecond = attachLineSink(client, ({ line }) => second.push(line));
+    client.attachBytesSink(
+      createTextStreamSink((s) => text.push(s)),
+      { scope: paneScope(1) },
+    );
+    client.attachBytesSink({
+      write: () => lifecycle.push("write"),
+      gap: () => lifecycle.push("gap"),
+      end: () => lifecycle.push("end"),
+    });
+    const output = (...bytes: number[]) =>
+      hub.latest().fire("message", {
+        data: encodePaneOutput({ paneId: 1, data: new Uint8Array(bytes) })
+          .buffer,
+      });
+    await client.connect();
+    hub.open();
+    hub.welcome();
+    output(0xc3);
+    output(0xa9, 10, ...Buffer.from("mis"), 0xc3);
+    hub.fireClose();
+    vi.advanceTimersByTime(1);
+    hub.fireClose(); // Failed handshake, no intervening stream.
+    vi.advanceTimersByTime(1);
+    const command = client
+      .execute("list-sessions")
+      .catch((err: unknown) => err);
+    hub.open();
+    hub.latest().send = () => output(0xa9, ...Buffer.from("leading\nfinal"));
+    hub.welcome();
+    stopFirst();
+    stopSecond();
+    stopSecond();
+    output(...Buffer.from("after disposal\n"));
+    await client.close();
+    await command;
+    expect(lifecycle).toEqual([
+      "write",
+      "write",
+      "line gap undefined",
+      "gap",
+      "reconnected",
+      "write",
+      "write",
+      "end",
+    ]);
+    expect(lines).toEqual(["é", "�leading"]);
+    expect(second).toEqual(["é", "�leading", "final"]);
+    expect(text).toEqual([
+      "",
+      "é\nmis",
+      "�leading\nfinal",
+      "after disposal\n",
+      "",
+    ]);
+  });
+
+  it("flushes the tail on a permanent close without announcing a replacement", async () => {
+    const { client, hub } = makeClient();
+    const lines: string[] = [];
+    attachLineSink(client, ({ line }) => lines.push(line));
+    await client.connect();
+    hub.open();
+    hub.welcome();
+    hub.latest().fire("message", {
+      data: encodePaneOutput({ paneId: 1, data: Buffer.from("tail") }).buffer,
+    });
+    hub.fireClose();
+    expect(lines).toEqual(["tail"]);
   });
 });
 

@@ -72,6 +72,34 @@ describe("whenReady", () => {
     client.close();
   });
 
+  it.each(["before", "during"] as const)(
+    "rejects %%exit %s handoff even before transport close",
+    async (timing) => {
+      const { client, server } = rig();
+      const end = () => server.emit({ type: "exit", reason: "detached" });
+      if (timing === "before") {
+        server.start();
+        end();
+      }
+      const attached = whenReady(client, new ManualClock());
+      if (timing === "during") {
+        server.start();
+        queueMicrotask(end);
+      }
+      await expect(attached).rejects.toThrow("tmux did not attach: detached");
+    },
+  );
+
+  it("refuses a mismatched startup guard without waiting for exit", async () => {
+    const { client, server } = rig();
+    const clock = new ManualClock();
+    const attached = whenReady(client, clock);
+    server.emit({ type: "begin", timestamp: 1, commandNumber: 1, flags: 0 });
+    server.emit({ type: "end", timestamp: 1, commandNumber: 2, flags: 0 });
+    await expect(attached).rejects.toThrow("malformed guard terminator");
+    expect(clock.pending).toBe(0);
+  });
+
   it("refuses a client tmux ends as it attaches, before the caller resumes, with tmux's reason", async () => {
     const { client, server } = rig();
     const attached = whenReady(client, new ManualClock());
@@ -81,6 +109,25 @@ describe("whenReady", () => {
       /^tmux did not attach: can't find session: main$/,
     );
   });
+
+  it.each(["before", "after"] as const)(
+    "refuses a failed startup block observed %s whenReady starts without waiting for exit",
+    async (timing) => {
+      const { client, server } = rig();
+      const rejectAttach = () => {
+        const guard = { timestamp: 1, commandNumber: 1, flags: 0 } as const;
+        server.emit({ type: "begin", ...guard });
+        server.emit({ type: "error", ...guard });
+      };
+      if (timing === "before") rejectAttach();
+      const ready = whenReady(client, new ManualClock());
+      if (timing === "after") rejectAttach();
+      await expect(ready).rejects.toThrow(
+        "tmux did not attach: tmux command failed (%error)",
+      );
+      expect(client.connectionState.status).toBe("closed");
+    },
+  );
 
   it("refuses a client tmux ends first, with tmux's reason", async () => {
     await expect(
@@ -124,6 +171,24 @@ describe("whenReady", () => {
 });
 
 describe("DedicatedControlClient", () => {
+  it("keeps the same malformed startup diagnostic through exit and the respawn delay", async () => {
+    const { client, server } = rig();
+    const owner = new DedicatedControlClient(
+      "[test]",
+      vi.fn(),
+      () => client,
+      new ManualClock(),
+    );
+    const ready = owner.ready();
+    server.emit({ type: "begin", timestamp: 1, commandNumber: 1, flags: 0 });
+    server.emit({ type: "end", timestamp: 1, commandNumber: 2, flags: 0 });
+    server.emit({ type: "exit" });
+    const reason = expect.stringContaining("malformed guard terminator");
+    await expect(ready).rejects.toMatchObject({ reason });
+    await expect(owner.ready()).rejects.toMatchObject({ reason });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(reason);
+    owner.close();
+  });
   it("lets go of a client tmux ends at startup, once, refuses within the respawn delay, then spawns afresh", async () => {
     const clock = new ManualClock();
     const spawns: TmuxClient[] = [];

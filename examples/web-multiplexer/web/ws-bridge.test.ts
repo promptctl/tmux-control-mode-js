@@ -11,6 +11,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   encodePaneOutput,
+  PANE_OUTPUT_MAGIC,
   encodeServerFrame,
 } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
@@ -36,6 +37,27 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
 
 function paneOutput(paneId: number, bytes: number[]): ArrayBuffer {
   return arrayBuffer(encodePaneOutput({ paneId, data: new Uint8Array(bytes) }));
+}
+
+function reservedFlags(): ArrayBuffer {
+  const frame = paneOutput(2, []);
+  new Uint8Array(frame)[1] = 1;
+  return frame;
+}
+
+// [LAW:no-ambient-temporal-coupling] The welcome has taken effect when
+// the bridge reports ready, regardless of how the socket schedules frames.
+async function welcome(): Promise<void> {
+  const ready = new Promise<void>((resolve) => {
+    const off = bridge.onState((state) => {
+      if (state.status === "ready") {
+        off();
+        resolve();
+      }
+    });
+  });
+  hub.welcome();
+  await ready;
 }
 
 let hub: MockWebSocketHub;
@@ -166,6 +188,16 @@ describe("webSocketBridge firehose", () => {
   });
 
   it.each([
+    {
+      name: "a truncated pane header",
+      data: arrayBuffer(new Uint8Array([PANE_OUTPUT_MAGIC])),
+      reason: "truncated",
+    },
+    {
+      name: "reserved pane flags",
+      data: reservedFlags(),
+      reason: "reserved flag",
+    },
     { name: "a text frame", data: "hello", reason: "not binary" },
     {
       name: "a binary frame that is not pane output",
@@ -209,6 +241,59 @@ describe("webSocketBridge firehose", () => {
     ]);
     expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
     expect(statuses).toEqual(["closed", "opening", "reopening", "opening"]);
+  });
+
+  it.each(["live", "retrying"])(
+    "explicit disconnect suspends a %s feed until the reconnected page is ready",
+    async (phase) => {
+      bridge.connect();
+      hub.open();
+      await welcome();
+      const received: number[] = [];
+      const dispose = bridge.onFirehose((paneId) => received.push(paneId));
+      const first = hub.latest();
+      if (phase === "retrying") hub.fireClose();
+      bridge.detach();
+      expect(first.readyState).toBe(3);
+      first.fire("message", { data: paneOutput(1, [1]) });
+      clock.advance(FIRST_REOPEN_MS);
+      bridge.connect();
+      hub.open();
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
+      await welcome();
+      expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+      hub.latest().fire("message", { data: paneOutput(2, [1]) });
+      expect(received).toEqual([2]);
+      dispose();
+      bridge.disconnect();
+    },
+  );
+
+  it("keeps a replacement reader paused even when disconnect runs inside a ready handler", async () => {
+    const statuses: string[] = [];
+    bridge.onFirehoseStatus((s) => statuses.push(s.kind));
+    const first = bridge.onFirehose(() => undefined);
+    bridge.connect();
+    hub.open();
+    const detached = new Promise<void>((resolve) => {
+      const off = bridge.onState((s) => {
+        if (s.status !== "ready") return;
+        off();
+        bridge.disconnect();
+        first();
+        bridge.onFirehose(() => undefined);
+        resolve();
+      });
+    });
+    hub.welcome();
+    await detached;
+    expect(statuses.slice(-3)).toEqual(["suspended", "closed", "suspended"]);
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(1);
+    bridge.connect();
+    hub.open();
+    await welcome();
+    expect(socketsTo(FIREHOSE_URL)).toHaveLength(2);
+    bridge.disconnect();
   });
 
   it("says the firehose is opening until its socket opens", () => {

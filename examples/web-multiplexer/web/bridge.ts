@@ -16,12 +16,20 @@ import type {
   ChunkPayload,
   ClientSizeSurface,
   ConnectionState,
+  SubscriptionSurface,
   EmitterTmuxMessage,
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
 /** One call the page made on its connection: a `TmuxBridge` method and its arguments. */
 export type BridgeRequest =
+  | {
+      readonly kind: "subscribeRaw";
+      readonly name: string;
+      readonly what: string;
+      readonly format: string;
+    }
+  | { readonly kind: "unsubscribe"; readonly name: string }
   | { readonly kind: "execute"; readonly command: string }
   | {
       readonly kind: "sendKeys";
@@ -95,7 +103,8 @@ export type WireHandler = (entry: WireEntry) => void;
 export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
 
 /**
- * Where the firehose stands. `closed`: nothing subscribes to it. `opening`: a
+ * Where the firehose stands. `closed`: no readers. `suspended`: readers
+ * awaiting reconnect after explicit detach. `opening`: a
  * tap is asked for and its transport has not opened. `open`: the tap's
  * transport is open, and it delivers. `reopening`: the tap ended for `reason`, and the next opens after
  * `waitMs`; `attempt` counts the ends since a byte last arrived. `failed`: a
@@ -103,6 +112,7 @@ export type FirehoseHandler = (paneId: number, data: Uint8Array) => void;
  */
 export type FirehoseStatus =
   | { readonly kind: "closed" }
+  | { readonly kind: "suspended" }
   | { readonly kind: "opening" }
   | { readonly kind: "open" }
   | {
@@ -135,7 +145,7 @@ export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
  * output (`.catch(asCommandResponse)` recovers it as a value); any other
  * rejection is a bridge failure.
  */
-export interface TmuxBridge extends ClientSizeSurface {
+export interface TmuxBridge extends ClientSizeSurface, SubscriptionSurface {
   execute(command: string): Promise<CommandResponse>;
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
 
@@ -164,7 +174,8 @@ export interface TmuxBridge extends ClientSizeSurface {
    *
    * A subscription is the want: the taps are open while any handler is
    * subscribed and close when the last disposer runs, and taps that end
-   * without being asked reopen while still wanted (./firehose-feed.ts).
+   * without being asked reopen while still wanted. Explicit disconnect suspends
+   * all taps until the command connection is ready again (./firehose-feed.ts).
    */
   onFirehose(handler: FirehoseHandler): () => void;
 

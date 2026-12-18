@@ -34,8 +34,10 @@ import {
   Loader,
 } from "@mantine/core";
 import { isConnectionGone } from "@promptctl/tmux-control-mode-js/browser";
-import { PaneStream, type XtermSink } from "../window-terminal-internals.ts";
-import { FittedXtermSink } from "../fitted-xterm-sink.ts";
+import {
+  mountPaneTerminal,
+  type PaneTerminal,
+} from "@promptctl/tmux-control-mode-js/window-terminal";
 import type { DemoStore } from "../store.ts";
 import type { UiStore } from "../ui-store.ts";
 import type { EscapePlaygroundStore } from "../escape-playground-store.ts";
@@ -46,7 +48,7 @@ import {
 } from "../escape-parse-engine.ts";
 
 // Mirrors PaneView's font: the xterm fontFamily and the font-load probe must
-// agree, and this view mounts its own XtermSink. [LAW:one-source-of-truth] the
+// agree, and this view mounts a single pane. [LAW:one-source-of-truth] the
 // drift risk here is purely cosmetic (which monospace face renders).
 const FONT_FAMILY =
   '"JetBrainsMono Nerd Font Mono", "JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace';
@@ -519,21 +521,6 @@ function Centered({ children }: { children: React.ReactNode }) {
   );
 }
 
-// The stream's capture depth and the sink's scrollback: each seed replaces
-// the scrollback with the capture.
-const HISTORY = 2000;
-
-/**
- * Owns the scratch pane's `PaneStream` and mounts an XtermSink on it. Creating
- * the stream and the sink in the SAME effect (rather than handing in a
- * store-owned stream) keeps them on the same mount tick, so there is no window
- * in which the stream seeds and goes live before any terminal is attached to
- * paint it.
- *
- * [LAW:no-ambient-temporal-coupling] The stream + mount lifecycle has one owner
- *   (this component's effect); `key={paneId}` upstream makes a respawn a clean
- *   remount.
- */
 const PlaygroundTerminal = observer(function PlaygroundTerminal({
   paneId,
   client,
@@ -544,37 +531,28 @@ const PlaygroundTerminal = observer(function PlaygroundTerminal({
   uiStore: UiStore;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const sinkRef = useRef<XtermSink | null>(null);
+  const sinkRef = useRef<PaneTerminal | null>(null);
   const initialFontSize = useRef(uiStore.terminalFontSize);
 
-  // [LAW:single-enforcer] The effect owns the pane's stream: one per pane id,
-  // built with its sink and disposed with it. A render may run more than once;
-  // an effect's cleanup always follows its setup.
+  // [LAW:single-enforcer] The mount owns the stream, input and renderer.
   useEffect(() => {
     const container = containerRef.current;
-    if (container === null) return undefined;
-    const stream = new PaneStream({ client, paneId, historyLines: HISTORY });
-    const sink = new FittedXtermSink({
-      container,
-      scrollback: HISTORY,
+    if (container === null) return;
+    const terminal = mountPaneTerminal(container, {
+      connection: client,
+      pane: paneId,
+      input: "forward",
       xterm: { fontFamily: FONT_FAMILY },
       fontSize: initialFontSize.current,
+      onError: (error) => {
+        if (!isConnectionGone(error))
+          console.error("scratch pane failed", error);
+      },
     });
-    const offKeys = sink.onInput((bytes) => {
-      stream.sendKeyBytes(bytes).catch((err: unknown) => {
-        // A key sent as the connection drops has nowhere to go; anything else
-        // is a real failure.
-        if (!isConnectionGone(err)) console.error("send-keys failed", err);
-      });
-    });
-    stream.attach(sink);
-    sinkRef.current = sink;
+    sinkRef.current = terminal;
     return () => {
-      offKeys();
-      stream.detach();
-      sink.dispose();
       sinkRef.current = null;
-      stream.dispose();
+      terminal.dispose();
     };
   }, [client, paneId]);
 

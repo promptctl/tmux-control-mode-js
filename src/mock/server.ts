@@ -3,8 +3,9 @@
 //
 // It is the parser run backwards behind a transport: it speaks the exact wire
 // the real `tmux -C` speaks (via serializeMessage), framing every command the
-// client sends in a `%begin … %end`/`%error` guard block and pushing scripted
-// notifications — with NO tmux process, NO child_process, NO sockets. Drop it
+// client sends in its own `%begin … %end`/`%error` guard block and pushing
+// scripted notifications — with NO tmux process, NO child_process, NO
+// sockets. Drop it
 // into `new TmuxClient(server)` and the whole library runs against a scripted
 // scenario; that is both the library's own deterministic integration harness
 // and the tutorial ("learn the protocol without installing tmux").
@@ -52,7 +53,8 @@ export interface MockScenario {
   readonly greeting?: readonly TmuxMessage[];
 
   /**
-   * Reactive reply for one command line (already newline-stripped). Return
+   * Reactive reply for one command: one of a line's commands, split where
+   * tmux splits them (see {@link MockTmuxServer.sentCommands}). Return
    * `undefined` to accept the default: `{ kind: "ok" }` with no output — which
    * is exactly how real tmux answers the majority of commands. MUST be pure:
    * return the reply as data; do not call {@link MockTmuxServer.emit} from here
@@ -75,6 +77,79 @@ export interface MockServerOptions {
 
 const DEFAULT_SCENARIO: MockScenario = {};
 
+// tmux's answer to a line whose braces do not balance (tmux 3.8a).
+const SYNTAX_ERROR: CommandReply = {
+  kind: "error",
+  output: ["parse error: syntax error"],
+};
+
+/**
+ * The commands of one line, split where tmux's lexer splits them
+ * (cmd-parse.y): at each `;` outside quotes, a `{ … }` block and a backslash
+ * escape, up to a comment. Undefined when the line's braces do not balance,
+ * which tmux refuses whole. An unclosed quote runs to the end of the line, as
+ * in tmux.
+ */
+// [LAW:one-source-of-truth] tmux's lexer: `;` and `}` end a token outside
+//   quotes, `{` opens a block and `#` a comment only where a token starts,
+//   and `\` escapes the next character outside single quotes.
+function commandsOf(line: string): string[] | undefined {
+  const commands: string[] = [];
+  let start = 0;
+  let end = line.length;
+  let depth = 0;
+  let quote: "'" | '"' | undefined;
+  let tokenStarts = true;
+  for (let at = 0; at < end; at += 1) {
+    const ch = line[at];
+    if (quote !== undefined) {
+      if (ch === quote) quote = undefined;
+      else if (ch === "\\" && quote === '"') at += 1;
+      continue;
+    }
+    switch (ch) {
+      case "\\":
+        at += 1;
+        tokenStarts = false;
+        break;
+      case "'":
+      case '"':
+        quote = ch;
+        tokenStarts = false;
+        break;
+      case "{":
+        if (tokenStarts) depth += 1;
+        break;
+      case "#":
+        if (tokenStarts) end = at;
+        tokenStarts = false;
+        break;
+      case "}":
+        if (depth === 0) return undefined;
+        depth -= 1;
+        tokenStarts = true;
+        break;
+      case ";":
+        if (depth === 0) {
+          commands.push(line.slice(start, at));
+          start = at + 1;
+        }
+        tokenStarts = true;
+        break;
+      case " ":
+      case "\t":
+        tokenStarts = true;
+        break;
+      default:
+        tokenStarts = false;
+    }
+  }
+  if (depth !== 0) return undefined;
+  commands.push(line.slice(start, end));
+  // tmux skips an empty command: `a ;` runs `a` alone.
+  return commands.map((command) => command.trim()).filter((c) => c !== "");
+}
+
 // ---------------------------------------------------------------------------
 // MockTmuxServer
 // ---------------------------------------------------------------------------
@@ -91,7 +166,7 @@ export class MockTmuxServer implements TmuxTransport {
   private readonly closeGate = createCloseGate();
 
   // [LAW:single-enforcer] Command numbering lives here only — one monotonic
-  // counter, incremented per command, shared by a command's begin and end/error
+  // counter, incremented per block, shared by a block's begin and end/error
   // guards. The client correlates by FIFO order, not by this value (SPEC §4);
   // the number is opaque-but-faithful.
   private commandNumber = 0;
@@ -114,7 +189,7 @@ export class MockTmuxServer implements TmuxTransport {
 
   private started = false;
 
-  // The commands the client has sent, newline-stripped, in order — for assertions.
+  // The commands the client has sent, in order — for assertions.
   private readonly commandLog: string[] = [];
 
   constructor(
@@ -221,8 +296,10 @@ export class MockTmuxServer implements TmuxTransport {
   }
 
   /**
-   * The commands the client has executed, newline-stripped, in order: every
-   * line but the sentinel lines that end them (SPEC §5.6).
+   * The commands the client has sent, in order: each line but the sentinel
+   * lines that end them (SPEC §5.6), split into its commands where tmux
+   * splits it — `a ; b` is `a`, then `b` — whether or not tmux would run
+   * them. A line tmux cannot parse holds none.
    */
   get sentCommands(): readonly string[] {
     return this.commandLog;
@@ -241,10 +318,30 @@ export class MockTmuxServer implements TmuxTransport {
     }
 
     // A sentinel line names no command, so it gets tmux's answer to every
-    // such line, its parse error; the scenario answers the commands.
-    const reply: CommandReply = line.startsWith(SENTINEL_PREFIX)
-      ? { kind: "error", output: [unknownCommandReply(line)] }
-      : this.commandReply(line);
+    // such line, its parse error; the scenario answers the commands. tmux
+    // answers each command with its own block, and runs none after the
+    // first that fails.
+    for (const reply of this.lineReplies(line)) this.enqueueBlock(reply);
+    this.flush();
+  }
+
+  private lineReplies(line: string): CommandReply[] {
+    if (line.startsWith(SENTINEL_PREFIX)) {
+      return [{ kind: "error", output: [unknownCommandReply(line)] }];
+    }
+    const commands = commandsOf(line);
+    if (commands === undefined) return [SYNTAX_ERROR];
+    this.commandLog.push(...commands);
+    const replies: CommandReply[] = [];
+    for (const command of commands) {
+      const reply = this.commandReply(command);
+      replies.push(reply);
+      if (reply.kind === "error") break;
+    }
+    return replies;
+  }
+
+  private enqueueBlock(reply: CommandReply): void {
     const number = ++this.commandNumber;
     const timestamp = this.now();
 
@@ -265,19 +362,16 @@ export class MockTmuxServer implements TmuxTransport {
       commandNumber: number,
       flags: CONTROL_FLAGS,
     });
-
-    this.flush();
   }
 
-  private commandReply(line: string): CommandReply {
-    this.commandLog.push(line);
+  private commandReply(command: string): CommandReply {
     // [LAW:no-defensive-null-guards] exception: MockScenario is a public
     // policy seam consumers implement — a trust boundary, same reasoning as
     // TmuxTransport.send()'s own contract-violation guards. A respond() that
     // throws (violating its documented MUST-be-pure contract) must not make
     // this method throw: send() promises SendResult, never a throw.
     try {
-      return this.scenario.respond?.(line) ?? { kind: "ok" as const };
+      return this.scenario.respond?.(command) ?? { kind: "ok" as const };
     } catch (err) {
       return {
         kind: "error",

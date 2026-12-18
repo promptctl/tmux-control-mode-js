@@ -63,6 +63,10 @@ export function presentFor(
  */
 export function summarizeCall(call: BridgeRequest): string {
   switch (call.kind) {
+    case "subscribeRaw":
+      return call.name + ":" + call.what + ":" + call.format;
+    case "unsubscribe":
+      return call.name;
     case "execute":
       return call.command;
     case "sendKeys":

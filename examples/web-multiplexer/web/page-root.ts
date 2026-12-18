@@ -142,7 +142,7 @@ export function pageRoot(
     copilotStore: new CopilotStore(client, llm),
     readerStore: new ReaderStore(client),
     webglStore: new WebGLStressStore(demoStore),
-    consoleStore: new ConsoleStore(client, uiStore),
+    consoleStore: new ConsoleStore(paneStreamClient, uiStore),
     // [LAW:decomposition] The tutorial and the conformance catalogue run
     //   in-browser over the library's mock server: no bridge, no tmux.
     tutorialStore: new TutorialStore(),

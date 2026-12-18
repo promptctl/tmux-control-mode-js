@@ -18,7 +18,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import { describeError } from "../shared/describe-error.ts";
 import { RegexMatchEngine, type RegexMatch } from "./regex-match-engine.ts";
 
@@ -46,14 +46,9 @@ export class RegexMatcherStore {
   compileError: string | null = null;
   /** The firehose subscription, held while regex mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    }),
+    bufferFirehose(this.bridge, this.accum, bytesToLatin1, () =>
+      this.clearMatches(),
+    ),
   );
   /** True while regex mode is active. */
   get active(): boolean {
@@ -115,6 +110,9 @@ export class RegexMatcherStore {
    */
   stop(): void {
     this.tap.close();
+  }
+
+  private clearMatches(): void {
     this.accum.clear();
     this.engine.clear();
     this.version++;

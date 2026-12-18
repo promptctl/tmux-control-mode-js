@@ -11,6 +11,7 @@ import { MockTmuxServer } from "../../src/mock/index.js";
 // The demo resolves the package to dist/, so its clients come from there too.
 import { TmuxClient } from "@promptctl/tmux-control-mode-js";
 import { ManualClock } from "../../src/chaos/index.js";
+import * as control from "../../examples/web-multiplexer/server/control-client.js";
 import { STARTUP_DEADLINE_MS } from "../../examples/web-multiplexer/server/control-client.js";
 import type { CompleteChat } from "../../examples/web-multiplexer/server/copilot.js";
 import type { FirehoseSink } from "../../examples/web-multiplexer/server/pane-firehose.js";
@@ -20,17 +21,12 @@ import {
   parseSocketName,
   type InvokeHandlers,
 } from "../../examples/web-multiplexer/electron/demo-host.js";
-import {
-  TmuxSockets,
-  type SocketHost,
-  type TmuxResult,
-} from "../../examples/web-multiplexer/electron/tmux-sockets.js";
+import { demoAttachArgs } from "../../examples/web-multiplexer/server/tmux-target.js";
 import type { HostConnection } from "../../examples/web-multiplexer/shared/demo-ipc-channels.js";
 import { createIpcHub, type FakeRenderer } from "./_helpers/ipc-hub.js";
 
 interface Attach {
   readonly socket: string;
-  readonly session: string;
   readonly server: MockTmuxServer;
   readonly client: TmuxClient;
 }
@@ -69,26 +65,12 @@ interface HostRig {
   readonly clock: ManualClock;
 }
 
-/** A socket directory of live servers, each with a session named `main`. */
-function liveSockets(overrides: Partial<SocketHost> = {}): SocketHost {
-  return {
-    tmux: (_socket, args) =>
-      args[0] === "list-sessions"
-        ? { ok: true, stdout: "main\n" }
-        : { ok: true, stdout: "" },
-    isAlive: () => true,
-    names: () => ["default", "a", "b", "c"],
-    removeFile: () => undefined,
-    ...overrides,
-  };
-}
-
 const noLlm: CompleteChat = () =>
   Promise.reject(new Error("this test asks no LLM"));
 
-/** A host that has started attaching to `main` on socket `a`. */
+/** A host attaching to the configured socket over a fake transport. */
 function hostRig(
-  opts: { sockets?: SocketHost; complete?: CompleteChat } = {},
+  opts: { isAlive?: (socket: string) => boolean; complete?: CompleteChat } = {},
 ): HostRig {
   const log: string[] = [];
   const pushed: HostConnection[] = [];
@@ -100,42 +82,39 @@ function hostRig(
     if (found === undefined) throw new Error("a client the rig never made");
     return found.socket;
   };
-  const host = new DemoHost(
-    {
-      sockets: new TmuxSockets(opts.sockets ?? liveSockets()),
-      attach: (socket, session) => {
-        const server = new MockTmuxServer();
-        const client = new TmuxClient(server);
-        attaches.push({ socket, session, server, client });
-        return client;
-      },
-      installBridge: (client) => {
-        const socket = socketOf(client);
-        log.push(`install ${socket}`);
-        return { dispose: () => log.push(`dispose ${socket}`) };
-      },
-      startFirehose: (_execute, sink) => {
-        sinks.push(sink);
-        return {
-          start: () => {
-            log.push("firehose start");
-            return Promise.resolve();
-          },
-          stop: () => log.push("firehose stop"),
-        };
-      },
-      page: {
-        firehoseBytes: (paneId, data) =>
-          log.push(`bytes %${paneId} ${new TextDecoder().decode(data)}`),
-        firehoseEnded: (reason) => log.push(`ended: ${reason}`),
-        hostConnection: (connection) => pushed.push(connection),
-      },
-      complete: opts.complete ?? noLlm,
-      clock,
+  const host = new DemoHost({
+    socketNames: () => ["default", "a", "b", "c"],
+    isAlive: opts.isAlive ?? (() => true),
+    attach: (socket) => {
+      const server = new MockTmuxServer();
+      const client = new TmuxClient(server);
+      attaches.push({ socket, server, client });
+      return client;
     },
-    "a",
-    "main",
-  );
+    installBridge: (client) => {
+      const socket = socketOf(client);
+      log.push(`install ${socket}`);
+      return { dispose: () => log.push(`dispose ${socket}`) };
+    },
+    startFirehose: (_execute, sink) => {
+      sinks.push(sink);
+      return {
+        start: () => {
+          log.push("firehose start");
+          return Promise.resolve();
+        },
+        stop: () => log.push("firehose stop"),
+      };
+    },
+    page: {
+      firehoseBytes: (paneId, data) =>
+        log.push(`bytes %${paneId} ${new TextDecoder().decode(data)}`),
+      firehoseEnded: (reason) => log.push(`ended: ${reason}`),
+      hostConnection: (connection) => pushed.push(connection),
+    },
+    complete: opts.complete ?? noLlm,
+    clock,
+  });
   const page = createIpcHub().createRenderer();
   const invoke = invokeHandlers(host);
   return {
@@ -176,18 +155,38 @@ async function connectedRig(
 let error: ReturnType<typeof vi.spyOn>;
 let warn: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
+  vi.stubEnv("TMUX_DEMO_SOCKET", "a");
   error = vi.spyOn(console, "error").mockImplementation(() => undefined);
   warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   error.mockRestore();
   warn.mockRestore();
 });
 
 describe("DemoHost: the first attach", () => {
-  it("attaches to its session and serves it to the page", async () => {
+  it("attaches to the user's default server even from inside another tmux", async () => {
+    vi.stubEnv("TMUX_DEMO_SOCKET", undefined);
+    vi.stubEnv("TMUX", "/tmp/tmux-501/other,123,0");
     const r = await connectedRig();
-    expect(attach(r, 0)).toMatchObject({ socket: "a", session: "main" });
+    expect(attach(r, 0).socket).toBe("default");
+    expect(demoAttachArgs()).toEqual([
+      "-N",
+      "-L",
+      "default",
+      "attach-session",
+      "-E",
+    ]);
+    expect(await r.handlers.hostConnection()).toEqual({
+      kind: "connected",
+      socket: "default",
+    });
+  });
+
+  it("honors an explicitly supplied socket", async () => {
+    const r = await connectedRig();
+    expect(attach(r, 0).socket).toBe("a");
     expect(await r.handlers.hostConnection()).toEqual({
       kind: "connected",
       socket: "a",
@@ -198,6 +197,25 @@ describe("DemoHost: the first attach", () => {
   it("reads as connecting until tmux answers its startup", () => {
     const r = hostRig();
     expect(r.host.view()).toEqual({ kind: "connecting", socket: "a" });
+  });
+
+  it("refuses an exit between a successful attach and installing the bridge", async () => {
+    // [LAW:verifiable-goals] Resolve the handoff before the exit without
+    // depending on how many awaits the real handshake needs.
+    const ready = vi
+      .spyOn(control, "whenReady")
+      .mockImplementationOnce((client) => Promise.resolve(client));
+    const r = hostRig();
+    ready.mockRestore();
+    const { server } = attach(r, 0);
+    server.start();
+    server.emit({ type: "exit", reason: "detached" });
+    await r.host.started;
+    expect(r.host.view()).toMatchObject({
+      kind: "disconnected",
+      reason: expect.stringContaining("detached"),
+    });
+    expect(r.log).toEqual([]);
   });
 
   it("fails visibly, keeps answering the page, and a switch then connects", async () => {
@@ -240,20 +258,18 @@ describe("DemoHost: the first attach", () => {
     expect(r.log).toEqual([]);
   });
 
-  it("fails with tmux's own refusal when its session cannot be made", async () => {
-    const r = hostRig({
-      sockets: liveSockets({
-        tmux: () => ({ ok: false, status: 2, stderr: "no server running\n" }),
-      }),
-    });
+  it("stays disconnected when default is missing, even with other live servers", async () => {
+    vi.stubEnv("TMUX_DEMO_SOCKET", undefined);
+    const r = hostRig({ isAlive: (socket) => socket !== "default" });
+    exit(attach(r, 0).server, "no server running");
     await r.host.started;
     expect(r.host.view()).toEqual({
       kind: "disconnected",
-      socket: "a",
-      reason:
-        'tmux has-session on socket "a" ended with status 2: no server running',
+      socket: "default",
+      reason: "tmux did not attach: no server running",
     });
-    expect(r.attaches).toEqual([]);
+    expect(await r.handlers.listSockets()).toEqual(["a", "b", "c"]);
+    expect(r.attaches).toHaveLength(1);
   });
 
   it("fails at the startup deadline when tmux never answers", async () => {
@@ -290,17 +306,24 @@ describe("DemoHost.switchTo", () => {
     expect(r.log).toEqual(["install a", "dispose a", "install c"]);
   });
 
-  it("attaches the new socket's first session", async () => {
+  it("attaches only to the selected live server and lets tmux choose the session", async () => {
     const r = await connectedRig();
     const switched = r.host.switchTo("b");
     attach(r, 1).server.start();
     await switched;
-    expect(attach(r, 1)).toMatchObject({ socket: "b", session: "main" });
+    expect(attach(r, 1).socket).toBe("b");
+    expect(demoAttachArgs(attach(r, 1).socket)).toEqual([
+      "-N",
+      "-L",
+      "b",
+      "attach-session",
+      "-E",
+    ]);
   });
 
   it("refuses a socket with no live server, and leaves the connection be", async () => {
     const r = await connectedRig({
-      sockets: liveSockets({ isAlive: (socket) => socket !== "gone" }),
+      isAlive: (socket) => socket !== "gone",
     });
     await expect(r.host.switchTo("gone")).rejects.toThrow(
       'tmux server on socket "gone" is not alive',
@@ -567,110 +590,5 @@ describe("parseSocketName", () => {
 
   it("takes a file name", () => {
     expect(parseSocketName("work-2")).toBe("work-2");
-  });
-});
-
-describe("TmuxSockets", () => {
-  /** A socket directory that records what was run and removed. */
-  function directory(opts: {
-    alive: Set<string>;
-    names?: readonly string[];
-    tmux?: (socket: string, args: readonly string[]) => TmuxResult;
-  }) {
-    const ran: string[] = [];
-    const removed: string[] = [];
-    const host: SocketHost = {
-      tmux: (socket, args) => {
-        ran.push(`${socket}: ${args.join(" ")}`);
-        return opts.tmux?.(socket, args) ?? { ok: true, stdout: "" };
-      },
-      isAlive: (socket) => opts.alive.has(socket),
-      names: () => opts.names ?? [],
-      removeFile: (socket) => removed.push(socket),
-    };
-    return { sockets: new TmuxSockets(host), ran, removed };
-  }
-
-  const missingSession = (
-    _socket: string,
-    args: readonly string[],
-  ): TmuxResult =>
-    args[0] === "has-session"
-      ? { ok: false, status: 1, stderr: "can't find session: s\n" }
-      : { ok: true, stdout: "" };
-
-  it("prunes dead sockets' files, never default's", () => {
-    const d = directory({
-      alive: new Set(["live"]),
-      names: ["default", "live", "dead"],
-    });
-    d.sockets.prune();
-    expect(d.removed).toEqual(["dead"]);
-  });
-
-  it("kills on quit only the servers it started", () => {
-    const alive = new Set(["users"]);
-    const d = directory({
-      alive,
-      tmux: (socket, args) => {
-        if (args[0] === "new-session") alive.add(socket);
-        if (args[0] === "kill-server") alive.delete(socket);
-        return missingSession(socket, args);
-      },
-    });
-    d.sockets.ensureSession("users", "s");
-    d.sockets.ensureSession("mine", "s");
-    d.sockets.killCreated();
-    expect(d.ran.filter((line) => line.endsWith("kill-server"))).toEqual([
-      "mine: kill-server",
-    ]);
-    expect(d.removed).toEqual(["mine"]);
-  });
-
-  it("keeps the file of a server still alive after its kill, and says so", () => {
-    const alive = new Set<string>();
-    const d = directory({
-      alive,
-      tmux: (socket, args) => {
-        if (args[0] === "new-session") alive.add(socket);
-        return args[0] === "kill-server"
-          ? { ok: false, status: 1, stderr: "permission denied\n" }
-          : missingSession(socket, args);
-      },
-    });
-    d.sockets.ensureSession("mine", "s");
-    d.sockets.killCreated();
-    expect(d.removed).toEqual([]);
-    expect(error).toHaveBeenCalledWith(
-      '[electron] tmux on socket "mine" is still running after kill-server: permission denied',
-    );
-  });
-
-  it("throws a has-session failure that is not a missing session", () => {
-    const d = directory({
-      alive: new Set(),
-      tmux: () => ({ ok: false, status: null, stderr: "" }),
-    });
-    expect(() => d.sockets.ensureSession("x", "s")).toThrow(
-      'tmux has-session on socket "x" ended with a signal',
-    );
-    expect(d.ran).toEqual(["x: has-session -t s"]);
-  });
-
-  it("attaches a server's first session, or one named after a server with none", () => {
-    const listing = (stdout: string) =>
-      directory({ alive: new Set(), tmux: () => ({ ok: true, stdout }) });
-    expect(listing("work\nplay\n").sockets.sessionToAttach("x")).toBe("work");
-    expect(listing("").sockets.sessionToAttach("x")).toBe("x");
-  });
-
-  it("fails the attach when the server does not list its sessions", () => {
-    const d = directory({
-      alive: new Set(),
-      tmux: () => ({ ok: false, status: 1, stderr: "no server running\n" }),
-    });
-    expect(() => d.sockets.sessionToAttach("x")).toThrow(
-      'tmux list-sessions on socket "x" ended with status 1: no server running',
-    );
   });
 });

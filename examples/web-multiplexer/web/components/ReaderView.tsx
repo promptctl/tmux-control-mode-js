@@ -86,9 +86,6 @@ export const ReaderView = observer(function ReaderView({
           <Badge variant="light" color="teal">
             {lineCount === null ? "no pane yet" : `${lineCount} lines`}
           </Badge>
-          <Badge variant="light" color={store.active ? "green" : "yellow"}>
-            {store.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Group gap="xs" wrap="nowrap" style={{ minWidth: 220 }}>
             <Text size="xs" c="dimmed" style={{ whiteSpace: "nowrap" }}>
               page width: {store.width}

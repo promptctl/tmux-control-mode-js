@@ -5,7 +5,12 @@
 // clock only the test moves, for as long as it is still wanted, and one that
 // breaks the protocol stops the feed.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { fakeBridge, OK } from "./fake-bridge.ts";
+import { ByteAttributionStore } from "./byte-attribution-store.ts";
+import { deferred } from "./test-utils.ts";
+import { RegexMatcherStore } from "./regex-matcher-store.ts";
+import { ReaderStore } from "./reader-store.ts";
 import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";
 import type { FirehoseStatus } from "./bridge.ts";
 import {
@@ -67,6 +72,91 @@ function statuses(feed: FirehoseFeed): FirehoseStatus[] {
 }
 
 describe("FirehoseFeed", () => {
+  it("does not acquire a tap when a listener detaches on opening", () => {
+    const { feed, taps } = rig();
+    feed.onStatus((s) => {
+      if (s.kind === "opening") feed.suspend();
+    });
+    feed.subscribe(() => undefined);
+    expect(taps).toHaveLength(0);
+    expect(feed.status.kind).toBe("suspended");
+  });
+
+  it("keeps a late pane size with its original capture when the next server reuses the pane ID", async () => {
+    vi.useFakeTimers();
+    const { feed, taps } = rig();
+    const old = deferred<typeof OK>();
+    const bridge = fakeBridge({
+      onFirehose: (h) => feed.subscribe(h),
+      onFirehoseStatus: (h) => feed.onStatus(h),
+      execute: vi
+        .fn()
+        .mockReturnValueOnce(old.promise)
+        .mockResolvedValue({ ...OK, output: ["100;30"] }),
+    });
+    const view = new ByteAttributionStore(bridge);
+    try {
+      view.start();
+      taps[0].events.bytes(1, BYTE);
+      feed.suspend();
+      feed.resume();
+      taps[1].events.bytes(1, BYTE);
+      await vi.advanceTimersByTimeAsync(150);
+      old.resolve({ ...OK, output: ["20;5"] });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(view.paneList).toMatchObject([{ paneId: 1, byteCount: 1 }]);
+      expect(view.sizeFor(1)).toEqual({ cols: 100, rows: 30 });
+    } finally {
+      view.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["detach", "loss", "detach in a reader"])(
+    "keeps text on opposite sides of %s separate",
+    (gap) => {
+      vi.useFakeTimers();
+      const { feed, taps, clock } = rig();
+      const bridge = fakeBridge({
+        onFirehose: (h) => feed.subscribe(h),
+        onFirehoseStatus: (h) => feed.onStatus(h),
+      });
+      const reader = new ReaderStore(bridge);
+      const matcher = new RegexMatcherStore(bridge);
+      const text = new TextEncoder();
+      try {
+        const stop = feed.subscribe((_pane, data) => {
+          if (gap === "detach in a reader" && data[0] === "R".charCodeAt(0))
+            feed.suspend();
+        });
+        reader.start();
+        matcher.setPattern("^ERROR$");
+        matcher.start();
+        taps[0].events.bytes(1, text.encode("E"));
+        vi.advanceTimersByTime(200);
+        taps[0].events.bytes(1, text.encode("R"));
+        stop();
+        if (gap !== "loss") {
+          if (gap === "detach") feed.suspend();
+          feed.resume();
+        } else {
+          taps[0].events.ended(lost("disconnected"));
+          clock.advance(FIRST_REOPEN_MS);
+        }
+        taps[1].events.bytes(1, text.encode("ROR\nERROR\n"));
+        vi.advanceTimersByTime(200);
+        expect(reader.segments).toMatchObject([
+          { text: "ROR" },
+          { text: "ERROR" },
+        ]);
+        expect(matcher.matches).toHaveLength(1);
+      } finally {
+        reader.dispose();
+        matcher.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
   it("opens one tap for any number of handlers, and closes it when the last one goes", () => {
     const { feed, taps } = rig();
 
@@ -298,6 +388,8 @@ describe("FirehoseFeed", () => {
       reason: "frame unreadable",
     });
     feed.subscribe(() => undefined)();
+    feed.suspend();
+    feed.resume();
     clock.advance(MAX_REOPEN_MS);
 
     expect(reports).toEqual(["firehose stopped: frame unreadable"]);

@@ -23,7 +23,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import { ReaderEngine, reflow, type ReaderSegment } from "./reader-engine.ts";
 
 /** Drain the firehose byte accumulator into the engine at this cadence. */
@@ -40,14 +40,9 @@ export type { ReaderSegment } from "./reader-engine.ts";
 export class ReaderStore {
   /** The firehose subscription, held while reader mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      chunks.push(bytesToLatin1(data));
-    }),
+    bufferFirehose(this.bridge, this.accum, bytesToLatin1, () =>
+      this.clearText(),
+    ),
   );
   /** True while reader mode is active. */
   get active(): boolean {
@@ -112,10 +107,6 @@ export class ReaderStore {
    */
   stop(): void {
     this.tap.close();
-    this.accum.clear();
-    this.engine.clear();
-    this.selectedPaneId = null;
-    this.version++;
   }
 
   /** Drop the accumulated text without leaving the mode (the "clear" button). */

@@ -2,7 +2,7 @@
 //
 // The capture every recording demo runs: the session recorder, the scrollback
 // time machine, the moment diff, the bisect and the synchronized scrollback.
-// A capture optionally seeds every pane with a `capture-pane -e -p -S - -E -`
+// A capture optionally seeds every pane with a `capturePaneScreen`
 // snapshot (its full scrollback PLUS visible screen, re-encoded by tmux as
 // SGR-bearing rows), then records the forward firehose until it is stopped,
 // hits the byte cap, or the firehose ends under it, and freezes what it
@@ -23,6 +23,8 @@
 //   pure `session-recording-engine`.
 
 import { makeAutoObservable, observable } from "mobx";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import { listPaneIds } from "./list-pane-ids.ts";
 import type { FirehoseStatus, TmuxBridge } from "./bridge.ts";
 import {
   EMPTY_RECORDING,
@@ -32,11 +34,7 @@ import {
   type Recording,
   type RecordedChunk,
 } from "./session-recording-engine.ts";
-import {
-  parseCaptureReply,
-  type ScrollbackSnapshot,
-  type Timeline,
-} from "./scrollback-engine.ts";
+import { type ScrollbackSnapshot, type Timeline } from "./scrollback-engine.ts";
 import { Subscription } from "./subscription.ts";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.ts";
 import { describeError } from "../shared/describe-error.ts";
@@ -58,12 +56,6 @@ export const MAX_SEEDED_PANES = 24;
 /** How often the elapsed time of a recording in progress is updated. */
 const ELAPSED_TICK_MS = 100;
 
-/** One pane as reported by `list-panes -a`: id + the geometry to seed it on. */
-interface PaneInfo {
-  readonly paneId: number;
-  readonly geometry: PaneGeometry;
-}
-
 /** Monotonic wall clock for capture + playback timing. */
 export function now(): number {
   return performance.now();
@@ -76,24 +68,6 @@ const MONOTONIC_CLOCK: Clock = { now, after: SYSTEM_CLOCK.after };
 function firstKey(m: ReadonlyMap<number, unknown>): number | null {
   for (const k of m.keys()) return k;
   return null;
-}
-
-/**
- * Parse `%<id> <cols> <rows>` rows from `list-panes -a -F`.
- * [LAW:parse-dont-validate] A row that is not a pane and its size makes the
- * reply unreadable: skipping it would drop that pane from the capture unseen.
- */
-function parsePaneList(lines: readonly string[]): PaneInfo[] {
-  return lines.map((line) => {
-    const m = /^%?(\d+)\s+(\d+)\s+(\d+)/.exec(line.trim());
-    if (m !== null) {
-      const geometry = { cols: Number(m[2]), rows: Number(m[3]) };
-      if (geometry.cols > 0 && geometry.rows > 0) {
-        return { paneId: Number(m[1]), geometry };
-      }
-    }
-    throw new Error(`tmux listed a pane as ${JSON.stringify(line)}`);
-  });
 }
 
 /** Parse a `#{pane_width};#{pane_height}` reply (e.g. `80;24`). */
@@ -151,18 +125,15 @@ const NO_SEEDS: Seeded = { kind: "seeded", seeds: new Map(), unseeded: [] };
 
 /**
  * Seed every pane in parallel: `list-panes` to enumerate, then a
- * `capture-pane -e -p -S - -E -` per pane, up to `MAX_SEEDED_PANES`. Never
+ * `capturePaneScreen` per pane, up to `MAX_SEEDED_PANES`. Never
  * rejects: a pane past the cap or whose capture failed is listed as unseeded,
  * and a `list-panes` that failed, or that answered with a row that is not a
  * pane, fails the pass.
  */
 export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
-  let panes: PaneInfo[];
+  let panes: number[];
   try {
-    const list = await bridge.execute(
-      "list-panes -a -F '#{pane_id} #{pane_width} #{pane_height}'",
-    );
-    panes = parsePaneList(list.output);
+    panes = await listPaneIds(bridge);
   } catch (err: unknown) {
     return {
       kind: "failed",
@@ -170,20 +141,17 @@ export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
     };
   }
   const outcomes = await Promise.all(
-    panes.slice(0, MAX_SEEDED_PANES).map(async (p) => {
+    panes.slice(0, MAX_SEEDED_PANES).map(async (paneId) => {
       try {
-        const r = await bridge.execute(
-          `capture-pane -e -p -S - -E - -t %${p.paneId}`,
-        );
-        return {
-          kind: "seed",
-          seed: parseCaptureReply(r.output, p.geometry, p.paneId),
-        } as const;
+        const seed = await capturePaneScreen(bridge, paneId, {
+          history: "all",
+        });
+        return { kind: "seed", seed } as const;
       } catch (err: unknown) {
         return {
           kind: "unseeded",
           pane: {
-            paneId: p.paneId,
+            paneId,
             reason: `capture-pane failed: ${describeError(err)}`,
           },
         } as const;
@@ -196,9 +164,9 @@ export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
     if (outcome.kind === "seed") seeds.set(outcome.seed.paneId, outcome.seed);
     else unseeded.push(outcome.pane);
   }
-  for (const p of panes.slice(MAX_SEEDED_PANES)) {
+  for (const paneId of panes.slice(MAX_SEEDED_PANES)) {
     unseeded.push({
-      paneId: p.paneId,
+      paneId,
       reason: `past the ${MAX_SEEDED_PANES}-pane seeding cap`,
     });
   }
@@ -301,6 +269,8 @@ function feedDown(status: FirehoseStatus): string | null {
       return null;
     case "closed":
       return "the firehose closed";
+    case "suspended":
+      return "the page disconnected";
     case "opening":
       return "it has not opened yet";
     case "reopening":

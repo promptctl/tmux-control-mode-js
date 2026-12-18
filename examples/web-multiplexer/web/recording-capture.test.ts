@@ -21,7 +21,7 @@ import {
   queryPaneGeometry,
   type CaptureConfig,
 } from "./recording-capture.ts";
-import { deferred, tick, type Deferred } from "./test-utils.ts";
+import { paneRow, deferred, tick, type Deferred } from "./test-utils.ts";
 
 const reply = (...output: string[]): CommandResponse => ({ ...OK, output });
 
@@ -88,7 +88,7 @@ function rig(
     { label: "test", seeds, openReview: () => "review state" },
     clock,
   );
-  return { capture, clock, taps, closes, tmux };
+  return { capture, clock, taps, closes, tmux, feed };
 }
 
 const lost = (reason: string): TapEnd => ({ kind: "lost", reason });
@@ -96,9 +96,14 @@ const bytes = (...b: number[]): Uint8Array => new Uint8Array(b);
 
 /** Answer the seed pass: the panes listed, each captured. */
 async function seed(tmux: Tmux, panes: string[]): Promise<void> {
-  tmux.answer("list-panes", reply(...panes));
+  tmux.answer("list-panes", reply(...panes.map(paneRow)));
   await tick();
-  panes.forEach(() => tmux.answer("capture-pane", reply("$ seeded")));
+  panes.forEach(() =>
+    tmux.answer(
+      "capture-pane",
+      reply("$ seeded", ...Array<string>(23).fill(""), "80\t24\t0\t"),
+    ),
+  );
   await tick();
 }
 
@@ -107,6 +112,25 @@ afterEach(() => {
 });
 
 describe("RecordingCapture", () => {
+  it("ends the tape visibly on detach and keeps new output out of review", () => {
+    const { capture, feed, taps } = rig("none");
+    capture.start();
+    capture.startRecording();
+    taps[0].bytes(1, bytes(65));
+    feed.suspend();
+    feed.resume();
+    taps[1].bytes(1, bytes(66));
+    const phase = capture.phase;
+    if (phase.kind !== "review") throw new Error(`in ${phase.kind}`);
+    expect(phase.frozen.ended).toEqual({
+      kind: "feed-ended",
+      reason: "the page disconnected",
+    });
+    expect(phase.frozen.recording.chunks.map((c) => c.bytes)).toEqual([
+      bytes(65),
+    ]);
+    capture.stop();
+  });
   it("records only the bytes after the seeds land, and freezes them for review", async () => {
     const { capture, clock, taps, tmux } = rig();
     capture.start();
@@ -115,7 +139,7 @@ describe("RecordingCapture", () => {
     taps[0].bytes(1, bytes(0x61));
     expect(capture.phase.kind).toBe("seeding");
 
-    await seed(tmux, ["%1 80 24"]);
+    await seed(tmux, ["%1"]);
     clock.advance(40);
     taps[0].bytes(1, bytes(0x62));
     capture.stopRecording();
@@ -153,12 +177,12 @@ describe("RecordingCapture", () => {
     capture.start();
     capture.startRecording();
 
-    tmux.answer("list-panes", reply("%1 80 24", "%2 0 24"));
+    tmux.answer("list-panes", reply(paneRow("%1"), "%bad"));
     await tick();
 
     expect(capture.phase).toEqual({
       kind: "failed",
-      reason: 'list-panes failed: tmux listed a pane as "%2 0 24"',
+      reason: expect.stringMatching(/list-panes failed: .*%bad/),
     });
   });
 
@@ -168,17 +192,14 @@ describe("RecordingCapture", () => {
     capture.startRecording();
     const panes = Array.from(
       { length: MAX_SEEDED_PANES + 1 },
-      (_, i) => `%${i} 80 24`,
+      (_, i) => `%${i}`,
     );
 
-    tmux.answer("list-panes", reply(...panes));
+    tmux.answer("list-panes", reply(...panes.map(paneRow)));
     await tick();
-    tmux.answer(
-      "capture-pane -e -p -S - -E - -t %0",
-      new Error("can't find pane"),
-    );
+    tmux.answer("capture-pane -peqN -S - -t %0", new Error("can't find pane"));
     for (let i = 1; i < MAX_SEEDED_PANES; i++) {
-      tmux.answer("capture-pane", reply("$"));
+      tmux.answer("capture-pane", reply("$", "80\t1\t0\t"));
     }
     await tick();
 
@@ -198,7 +219,7 @@ describe("RecordingCapture", () => {
     const { capture, taps, tmux } = rig();
     capture.start();
     capture.startRecording();
-    await seed(tmux, ["%1 80 24"]);
+    await seed(tmux, ["%1"]);
     taps[0].bytes(1, bytes(0x61));
 
     taps[0].ended(lost("socket closed (1011: tmux connection lost)"));
@@ -218,7 +239,7 @@ describe("RecordingCapture", () => {
     capture.startRecording();
 
     taps[0].ended(lost("down"));
-    await seed(tmux, ["%1 80 24"]);
+    await seed(tmux, ["%1"]);
 
     expect(capture.phase).toEqual({
       kind: "failed",
@@ -260,7 +281,7 @@ describe("RecordingCapture", () => {
     capture.startRecording();
 
     capture.stop();
-    await seed(tmux, ["%1 80 24"]);
+    await seed(tmux, ["%1"]);
 
     expect(capture.phase).toEqual({ kind: "idle" });
     expect(closes[0]).toBe(1);

@@ -59,7 +59,7 @@ export type PlaygroundMode = "one-shot" | "subscribed";
 /**
  * Format-evaluation target. `active` is a synthetic entry resolved at
  * request time (whatever pane is current); `explicit` carries a concrete
- * tmux target token (e.g. `%3`, `@2`, `$0`). Only the token is persisted —
+ * pane or window token. Only the token is persisted —
  * the human label is derived from `demoStore` at render time so it stays
  * one-source-of-truth and survives sessions/windows/panes coming and going.
  */
@@ -74,6 +74,7 @@ export type PlaygroundTarget =
  * subscription mode; previous values are not retained.
  */
 export type PlaygroundResult =
+  | { readonly status: "unavailable" }
   | { readonly status: "idle" }
   | {
       readonly status: "value";
@@ -86,17 +87,6 @@ export type PlaygroundResult =
 export const REPL_RING_CAP = 200;
 /** Persisted recall-command cap. Strings only — recall across reloads. */
 export const CONSOLE_HISTORY_CAP = 50;
-
-/**
- * The single tmux subscription name the Playground ever installs. Exactly one
- * subscription is live at a time (the store tears the old one down before
- * starting a new one), so a stable name is correct: re-subscribing under the
- * same name and explicitly removing it are the only two operations.
- * [LAW:one-source-of-truth] every `%subscription-changed` the Playground reacts
- * to is filtered by this name, so the demo's own `sessions`/`windows`/`panes`
- * subscriptions never bleed into the Playground result.
- */
-export const PLAYGROUND_SUB = "playground";
 
 /**
  * A Playground format preset: a human label and the tmux format it loads into
@@ -173,7 +163,12 @@ function parseTarget(raw: unknown): PlaygroundTarget {
   if (typeof raw !== "object" || raw === null) return DEFAULT_TARGET;
   const bag = raw as Record<string, unknown>;
   if (bag.kind === "active") return { kind: "active" };
-  if (bag.kind === "explicit" && typeof bag.target === "string") {
+  if (
+    bag.kind === "explicit" &&
+    typeof bag.target === "string" &&
+    /^[@%](0|[1-9][0-9]*)$/.test(bag.target) &&
+    Number.isSafeInteger(Number(bag.target.slice(1)))
+  ) {
     return { kind: "explicit", target: bag.target };
   }
   return DEFAULT_TARGET;

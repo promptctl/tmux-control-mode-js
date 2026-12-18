@@ -6,10 +6,13 @@
 // `reconnected`.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { paneRow } from "./test-utils.ts";
 import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
 import { SearchStore, type SearchConnection } from "./search-store.ts";
 import { fakeSinkRegistry } from "./fake-sink-registry.ts";
-import { OK } from "./fake-bridge.ts";
+import { OK, fakeBridge } from "./fake-bridge.ts";
+import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
+import type { PaneOutputHandler, StateHandler } from "./bridge.ts";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -20,6 +23,62 @@ afterEach(() => {
 });
 
 describe("SearchStore live feed", () => {
+  it("keeps complete search results without joining lines across a bridge replacement", () => {
+    let state!: StateHandler;
+    let output!: PaneOutputHandler;
+    const bridge = fakeBridge({
+      onState(handler) {
+        state = handler;
+        return () => {};
+      },
+      onPaneOutput(handler) {
+        output = handler;
+        return () => {};
+      },
+    });
+    const store = new SearchStore(new BridgePaneStreamClient(bridge));
+    const write = (text: string) =>
+      output({ paneId: 7, data: new TextEncoder().encode(text) });
+    state({ status: "ready" });
+    write("before\nmi");
+    vi.advanceTimersByTime(200);
+    write("dway\nmis");
+    state({ status: "closed", reason: "disposed" });
+    state({ status: "ready" });
+    write("leading\n");
+    vi.advanceTimersByTime(200);
+    for (const line of ["before", "midway", "leading"]) {
+      store.setQuery(line);
+      expect(store.results.map((hit) => hit.text)).toEqual([line]);
+    }
+    store.dispose();
+  });
+
+  it("keeps another pane's partial search result across a pause", () => {
+    const { registry, attached } = fakeSinkRegistry();
+    const store = new SearchStore({
+      ...registry,
+      execute: () => Promise.reject(new Error("unexpected command")),
+      on() {},
+      off() {},
+    });
+    const { sink } = attached[0];
+    const write = (paneId: number, text: string) =>
+      sink.write({ paneId, data: new TextEncoder().encode(text) });
+    write(5, "LOST");
+    write(6, "KEPT");
+    sink.gap?.(5);
+    write(5, "GOING\n");
+    write(6, "GOING\n");
+    vi.advanceTimersByTime(200);
+    store.setQuery("GOING");
+    expect(store.results.map((hit) => hit.text).sort()).toEqual([
+      "GOING",
+      "KEPTGOING",
+    ]);
+    store.dispose();
+  });
+
   it("indexes the lines a pane's server-scope sink receives, and detaches on dispose", () => {
     const { registry, attached } = fakeSinkRegistry();
     const store = new SearchStore({
@@ -61,7 +120,9 @@ function historyConnection(history: string[]): {
     ...fakeSinkRegistry().registry,
     execute: (command) => {
       commands.push(command);
-      const output = command.startsWith("list-panes") ? ["%7"] : history;
+      const output = command.startsWith("list-panes")
+        ? [paneRow("%7"), paneRow("%7")]
+        : [...history, "", "80\t1\t" + history.length + "\t"];
       return Promise.resolve({ ...OK, output });
     },
     on: (event: string, h: (ev: never) => void) => {
@@ -91,8 +152,8 @@ describe("SearchStore backfill", () => {
 
     await store.ensureBackfilled();
     expect(commands).toEqual([
-      "list-panes -a -F '#{pane_id}'",
-      "capture-pane -p -S - -E - -t %7",
+      expect.stringContaining("list-panes -a"),
+      expect.stringContaining("capture-pane -pqN -S - -t %7"),
     ]);
 
     reconnect();

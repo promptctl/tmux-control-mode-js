@@ -39,23 +39,26 @@ function editEntry<K, V>(
 }
 
 /**
- * Write every event the model hears, each in an action, until the returned
- * function is called.
+ * Write every event the model hears until the returned function is called.
+ * What one chunk of tmux's output brings is written in one action.
  */
 // [LAW:one-source-of-truth] A notification writes its fact into the one
 //   value whose reports hold it, at the one entry it names. A value it
 //   cannot so edit, one that lacks what it names or holds more it moves, is
 //   read again whole: a half-edited value is one no report of tmux's could be.
-export function listen(client: TmuxClient, writes: Writes): () => void {
-  const offs: (() => void)[] = [];
+export function listen(
+  client: Pick<TmuxClient, "on" | "off" | "wrapBatches">,
+  writes: Writes,
+): () => void {
+  // [LAW:single-enforcer] The one action of a chunk: a reaction runs once
+  //   for what tmux wrote together, and never sees part of it.
+  const offs = [client.wrapBatches((run) => runInAction(run))];
   const on = <K extends keyof TmuxEventMap>(
     event: K,
     handler: (ev: TmuxEventMap[K]) => void,
   ): void => {
-    const inAction = (ev: TmuxEventMap[K]): void =>
-      runInAction(() => handler(ev));
-    client.on(event, inAction);
-    offs.push(() => client.off(event, inAction));
+    client.on(event, handler);
+    offs.push(() => client.off(event, handler));
   };
   // The listing as a notification leaves it, undefined when it lacks what
   // the notification names.

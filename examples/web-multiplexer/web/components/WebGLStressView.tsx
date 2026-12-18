@@ -3,8 +3,8 @@
 // WebGL terminal grid — render thousands of cells across many panes at 60fps
 // against a SHARED glyph atlas, then push the throughput axis until it breaks.
 //
-// THE HEADLINE: `TerminalSink` is renderer-agnostic. Live mode drives a
-// from-scratch WebGL renderer through the SAME `PaneStream` that drives xterm
+// `PaneSink` is renderer-agnostic. Live mode drives a
+// from-scratch WebGL renderer through the same `watchPane` that drives xterm
 // elsewhere in this app — proving the window-terminal data-out contract is not
 // bound to xterm. Synthetic mode then manufactures a controllable cell load and
 // auto-ramps it until the renderer drops below 60fps, reporting the breaking
@@ -247,12 +247,15 @@ const Controls = observer(function Controls({
             <Badge variant="light" color="green">
               {store.livePaneCount} live panes
             </Badge>
+            {store.paneError && (
+              <Text size="xs" c="red">
+                {store.paneError}
+              </Text>
+            )}
             <Text size="xs" c="dimmed">
-              real bytes from the current window's panes, each through a{" "}
-              <code>PaneStream</code> → a custom WebGL <code>TerminalSink</code>{" "}
-              (not xterm). Split a window (<code>Ctrl-b %</code>) or switch
-              windows to feed more panes; switch to Synthetic to push past what
-              live panes can supply.
+              <code>watchPane</code> feeds each pane in the current window to a
+              WebGL <code>PaneSink</code>. Split a window (<code>Ctrl-b %</code>
+              ) or switch windows to see the grid update.
             </Text>
           </Group>
         )}

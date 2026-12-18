@@ -138,7 +138,7 @@ export interface WebSocketBridgeOptions<Identity = unknown> {
 
   /**
    * Produce (or look up) the TmuxClient backing a new connection. The client
-   * must be live: one whose `connectionState` is already `closed` is refused
+   * must be live: one that has already announced exit or closed is refused
    * at hello with BRIDGE_CLOSED, and when a client closes later (tmux died,
    * its transport failed, or it was disposed) every connection on it is
    * closed with BRIDGE_CLOSED. A shared client therefore has to be replaced
@@ -502,6 +502,10 @@ class Connection<Identity> {
   private readonly rateLimiter: RateLimiter;
   private readonly heartbeat: Heartbeat;
   private readonly callPump: CallPump;
+  private readonly admissions = new Map<
+    string,
+    Promise<AuthorizeResult | undefined>
+  >();
   private readonly handshake: Handshake<Identity>;
 
   private closed!: () => void;
@@ -962,9 +966,25 @@ class Connection<Identity> {
     // reaches the listener whatever runs in between, and this one read
     // covers everything before it. [LAW:no-ambient-temporal-coupling]
     const upstream = client.connectionState;
+    // %exit can arrive between the factory returning and this continuation,
+    // before the transport reports its close. Never welcome that client.
+    const startup = client.startupState;
     if (upstream.status === "closed") {
       unwind();
-      this.closeForUpstream(upstream);
+      this.closeForUpstream(
+        upstream,
+        startup.status === "ended" ? startup.reason : undefined,
+      );
+      return;
+    }
+    if (startup.status === "ended") {
+      // [LAW:no-silent-failure] The peer missed the exit event. Preserve
+      // its diagnostic without inventing a transport close category.
+      unwind();
+      this.sendFatalAndClose(
+        "BRIDGE_CLOSED",
+        startup.reason ?? "upstream tmux connection ended",
+      );
       return;
     }
 
@@ -1027,7 +1047,28 @@ class Connection<Identity> {
       return;
     }
 
-    const authResult = await this.safeAuthorize(frame, state.ctx.identity);
+    // [LAW:single-enforcer] Authorization consumes the same bounded
+    // request slot and deadline as dispatch. An expired call cannot run.
+    const expired = this.callPump.track(frame.id);
+    // [LAW:no-ambient-temporal-coupling] A slow authorization must not
+    // let disposal overtake registration. Only order admission for one
+    // peer/name. Replies and unrelated calls remain independent.
+    const name =
+      frame.method === "subscribeRaw" || frame.method === "unsubscribe"
+        ? frame.args[0]
+        : undefined;
+    const approval = this.safeAuthorize(frame, state.ctx.identity);
+    const prior =
+      typeof name === "string" ? this.admissions.get(name) : undefined;
+    const ordered = prior
+      ? Promise.all([prior, approval]).then(([, result]) => result)
+      : approval;
+    const admission = Promise.race([ordered, expired]);
+    if (typeof name === "string") this.admissions.set(name, admission);
+    const authResult = await admission;
+    if (typeof name === "string" && this.admissions.get(name) === admission)
+      this.admissions.delete(name);
+    if (this.state !== state || authResult === undefined) return;
     this.emit({
       kind: "call",
       identity: this.identity,
@@ -1037,6 +1078,7 @@ class Connection<Identity> {
       denyReason: authResult.allow ? undefined : authResult.reason,
     });
     if (!authResult.allow) {
+      this.callPump.complete(frame.id);
       this.replyError(frame.id, "BRIDGE_COMMAND_DENIED", authResult.reason);
       return;
     }
@@ -1052,18 +1094,12 @@ class Connection<Identity> {
       req = parseRpcRequest({ method: frame.method, args });
     } catch (e: unknown) {
       if (e instanceof RpcError) {
+        this.callPump.complete(frame.id);
         this.replyError(frame.id, mapRpcCode(e.code), e.message);
         return;
       }
       throw e;
     }
-
-    // [LAW:no-ambient-temporal-coupling] Track the call before dispatch;
-    // CallPump owns the timeout race. If dispatch completes first, complete()
-    // returns timing and clears the timer. If the timer fires first, it
-    // replies and deletes the id; complete() then returns undefined and we
-    // skip the double-reply.
-    this.callPump.track(frame.id);
 
     // [LAW:single-enforcer] dispatchBridgeRequest owns the subscribe/unsubscribe
     // interception + the tmux/bridge/internal classification, shared with the
@@ -1195,6 +1231,7 @@ class Connection<Identity> {
   // an idle tmux.
   private closeForUpstream(
     state: Extract<TmuxConnectionState, { status: "closed" }>,
+    diagnostic?: string,
   ): void {
     // Emitted ahead of the fatal rather than behind its write-once guard:
     // when an earlier fatal already holds the wire, the upstream's death is
@@ -1207,7 +1244,8 @@ class Connection<Identity> {
     });
     this.sendFatalAndClose(
       "BRIDGE_CLOSED",
-      `upstream tmux connection closed (${state.reason})`,
+      `upstream tmux connection closed (${state.reason})` +
+        (diagnostic === undefined ? "" : `: ${diagnostic}`),
     );
   }
 

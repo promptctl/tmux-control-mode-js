@@ -34,8 +34,6 @@ import {
   DeliveryQueue,
   TopologyRouter,
   isConnectionGone,
-  subscribeRaw,
-  unsubscribe,
 } from "@promptctl/tmux-control-mode-js/browser";
 import { PaneStream } from "./window-terminal-internals.ts";
 import type {
@@ -195,18 +193,20 @@ export class BridgePaneStreamClient
     return this.bridge.execute(command);
   }
 
-  // The demo's own bridge server keeps no per-peer subscription ledger, so a
-  // subscription here is the plain `refresh-client -B` command.
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
+  }
+
   subscribeRaw(
     name: string,
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    return subscribeRaw(this, name, what, format);
+    return this.bridge.subscribeRaw(name, what, format);
   }
 
   unsubscribe(name: string): Promise<CommandResponse> {
-    return unsubscribe(this, name);
+    return this.bridge.unsubscribe(name);
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {

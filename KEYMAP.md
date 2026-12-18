@@ -175,7 +175,8 @@ Unbound keys *in prefix mode* are swallowed silently — same as tmux's own beha
 The convenience layer. Creates a closure with the state machine and an `Action` → tmux-command dispatcher.
 
 ```ts
-interface KeymapBinding {
+interface KeymapBinding<R = unknown, D = unknown> {
+  onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;
   onStateChange(listener: (state: KeymapState) => void): () => void;
@@ -194,18 +195,51 @@ bound.onStateChange((state) => {
 
 `onStateChange` fires only on *transitions*, not on every keystroke. Pressing a non-prefix key in root mode does not notify. Returning to root after a bound chord does notify. Unsubscribe by calling the returned function.
 
+### Command results
+
+`handleKey` decides immediately whether to consume the key. Subscribe before the first chord to see each dispatched action as it settles. A prefix by itself and unbound input produce no results. Unsubscribing stops delivery even for outstanding requests.
+
+```ts
+import { bindKeymap, defaultTmuxKeymap, dispatchAction } from "@promptctl/tmux-control-mode-js/keymap";
+
+const binding = bindKeymap(client, defaultTmuxKeymap());
+const stop = binding.onResult((outcome) => {
+  switch (outcome.kind) {
+    case "command": console.log(outcome.action, outcome.response.output); break;
+    case "error": console.error(outcome.action, outcome.error); break;
+    case "detach": console.log(outcome.result); break;
+  }
+});
+
+// When driving the engine yourself, await the same outcome directly.
+const outcome = await dispatchAction(client, { type: "new-window" });
+if (outcome.kind === "error") console.error(outcome.error);
+stop();
+```
+
+An error carries the original thrown value, including a `TmuxCommandError` with its response or a transport rejection. A resolved command carries the value returned by your commander. Detach has no tmux reply. Its result on a `TmuxClient` is a send receipt, so check `result.ok` for local refusal. A commander returning void supplies no receipt. Explicitly typed bindings default to unknown results. Let TypeScript infer the binding to keep the exact response and detach types.
+
 ### `TmuxCommander`
 
 The minimal interface the dispatcher needs:
 
 ```ts
-interface TmuxCommander {
-  execute(command: string): unknown;   // send a raw tmux command
-  detach(): void;                      // detach this client from tmux
+interface TmuxCommander<R = unknown, D = unknown> {
+  execute(command: string): R;   // send a raw tmux command
+  detach(): D;                      // detach this client from tmux
 }
 ```
 
-`TmuxClient` satisfies it structurally. So does the `BridgeClient` used by the demo's WebSocket bridge. So does any fake you write in a unit test. No inheritance, no registration — if it has those two methods, it works.
+`TmuxClient`, the demo's [`LibraryBridge`](examples/web-multiplexer/web/library-bridge.ts),
+and any test fake with those two methods satisfy this interface structurally.
+A WebSocket client shares a host connection. To make detach close only this page's connection, bind the page's own close operation.
+
+~~~ts
+const keys = bindKeymap({
+  execute: (command) => socket.execute(command),
+  detach: () => socket.close(),
+}, defaultTmuxKeymap());
+~~~
 
 ---
 
@@ -491,7 +525,10 @@ function dispatch(action: Action): void {
 }
 ```
 
-This is how you build a first-class UI around tmux: keep the chord-recognition engine, override the actions you care about, and delegate the rest. The demo under `examples/web-multiplexer/` uses exactly this pattern to intercept `kill-pane` and `kill-window` for a confirm modal while forwarding everything else to `dispatchAction`.
+The demo's [keymap controller](examples/web-multiplexer/web/keymap-controller.ts)
+uses `handleKey` for chord recognition. It asks for confirmation before killing
+a pane or window, opens the sidebar for `choose-session`, and delegates tmux
+commands to `dispatchAction`.
 
 ### Targeting a specific pane
 
@@ -560,7 +597,9 @@ Tmux has a `repeat-time` / `escape-time` concept; this library does not. Once th
 
 The engine state is per-binding. If you instantiate multiple `KeymapBinding`s, each has its own state — which is almost certainly wrong if they share a `TmuxClient`: pressing `C-b` in one pane would leave the *other* panes' keymaps still in root mode.
 
-The demo solves this by putting one binding on the `DemoStore`, shared across all `PaneTerminal` instances. Do the same in your app.
+Share one engine per client session. The demo keeps its engine state in one
+`KeymapController` owned by `DemoStore`. A consumer using `bindKeymap` can
+simply share one binding.
 
 ### Bare modifier keydowns are ignored
 
@@ -638,12 +677,13 @@ interface HandleResult {
   readonly handled: boolean;
 }
 
-interface TmuxCommander {
-  execute(command: string): unknown;
-  detach(): void;
+interface TmuxCommander<R = unknown, D = unknown> {
+  execute(command: string): R;
+  detach(): D;
 }
 
-interface KeymapBinding {
+interface KeymapBinding<R = unknown, D = unknown> {
+  onResult(listener: (result: ActionResult<R, D>) => void): () => void;
   handleKey(event: KeyEvent): boolean;
   readonly state: KeymapState;
   onStateChange(listener: (state: KeymapState) => void): () => void;
@@ -664,12 +704,12 @@ function handleKey(
 
 function defaultTmuxKeymap(): Keymap;
 
-function bindKeymap(client: TmuxCommander, keymap: Keymap): KeymapBinding;
+function bindKeymap<R, D>(client: TmuxCommander<R, D>, keymap: Keymap): KeymapBinding<R, D>;
 
 // Canonical Action → tmux-command mapping. Exported so consumers who drive
 // the pure engine themselves can delegate the unchanged actions here
 // instead of reimplementing the switch.
-function dispatchAction(client: TmuxCommander, action: Action): void;
+function dispatchAction<R, D>(client: TmuxCommander<R, D>, action: Action): Promise<ActionResult<R, D>>;
 ```
 
 ### Constants
@@ -689,5 +729,5 @@ const INITIAL_STATE: KeymapState;   // { mode: "root" }
 - `src/keymap/bind.ts` — `bindKeymap` + built-in dispatcher
 - `tests/unit/keymap/*.test.ts` — engine + dispatcher unit tests (pure, no tmux)
 - `tests/integration/keymap.test.ts` — end-to-end against a real tmux server
-- `examples/web-multiplexer/web/store.ts` — demo: creates the shared binding
+- `examples/web-multiplexer/web/store.ts` — creates the shared keymap controller
 - `examples/web-multiplexer/web/App.tsx` — demo: routes document-level `keydown` (capture phase, ahead of xterm's own handler) into the keymap via `keymap-controller.ts`

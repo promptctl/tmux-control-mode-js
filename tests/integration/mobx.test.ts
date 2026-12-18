@@ -19,6 +19,11 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { autorun } from "mobx";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runningTmuxVersion } from "../helpers/running-tmux.js";
+import {
+  meetsTmuxVersion,
+  RESPAWN_PANE_MIN_VERSION,
+} from "../../src/tmux-compat.js";
 import { TmuxClient } from "../../src/client.js";
 import { watchServer } from "../../src/mobx/index.js";
 import { ServerModel, type TmuxServer } from "../../src/mobx/server.js";
@@ -117,8 +122,10 @@ describe.skipIf(!RUN_INTEGRATION)(
       return server;
     };
 
-    /** Each command the model sent: its line, less the sentinel that follows. */
-    const commands = () => sent.map((line) => line.split("\n")[0]);
+    /** Each command the model sent: its line, less the sentinel that
+     *  follows, split where request() joined its commands. */
+    const commands = () =>
+      sent.flatMap((line) => line.split("\n")[0].split(" ; "));
 
     /** How many times tmux has sent the model output of `paneId`. */
     const outputsOf = (paneId: number) =>
@@ -177,7 +184,7 @@ describe.skipIf(!RUN_INTEGRATION)(
      * client attaches while it starts.
      */
     const attachTerminal = async (session: string, after = 0) => {
-      const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t =${session}`;
+      const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t '=${session}'`;
       const made = ["-P", "-F", "#{pane_id} #{pane_tty}", attach];
       const [pane, tty] = (
         outer === undefined
@@ -746,7 +753,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         () => "two",
       );
 
-      run("send-keys", "-t", `%${id}`, "exec sleep 60", "Enter");
+      run("send-keys", "-t", `%${id}`, "sleep 60", "Enter");
       await fact(
         "its command",
         () => pane()?.currentCommand,
@@ -754,27 +761,30 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
 
       run("set-option", "-p", "-t", `%${id}`, "remain-on-exit", "on");
-      run("respawn-pane", "-k", "-t", `%${id}`, "exit 3");
+      run("send-keys", "-t", `%${id}`, "C-c");
+      run("send-keys", "-t", `%${id}`, "exit 3", "Enter");
       const ending = () => [pane()?.process, pane()?.exit];
       await fact("an exit status", ending, () => [
         { state: "dead" },
         { kind: "status", status: 3 },
       ]);
-      run("respawn-pane", "-k", "-t", `%${id}`, "kill -9 $$");
-      await fact("a signal", ending, () => [
-        { state: "dead" },
-        { kind: "signal", signal: display("#{pane_dead_signal}") },
-      ]);
-      run("respawn-pane", "-k", "-t", `%${id}`, "sh");
-      await fact("a running process", ending, () => [
-        { state: "running", pid: Number(display("#{pane_pid}")) },
-        null,
-      ]);
-      await fact(
-        "its new pid",
-        () => pane()?.pid,
-        () => Number(display("#{pane_pid}")),
-      );
+      if (meetsTmuxVersion(runningTmuxVersion(), RESPAWN_PANE_MIN_VERSION)) {
+        run("respawn-pane", "-k", "-t", `%${id}`, "kill -9 $$");
+        await fact("a signal", ending, () => [
+          { state: "dead" },
+          { kind: "signal", signal: display("#{pane_dead_signal}") },
+        ]);
+        run("respawn-pane", "-k", "-t", `%${id}`, "sh");
+        await fact("a running process", ending, () => [
+          { state: "running", pid: Number(display("#{pane_pid}")) },
+          null,
+        ]);
+        await fact(
+          "its new pid",
+          () => pane()?.pid,
+          () => Number(display("#{pane_pid}")),
+        );
+      }
     });
 
     it("reads a path holding a newline, a tab and a backslash whole", async () => {
@@ -883,13 +893,16 @@ describe.skipIf(!RUN_INTEGRATION)(
     it("finds text on a pane's screen, drawn before or after, past wide characters", async () => {
       const a = uniqueName("a");
       // Each sentinel is split in the command, so only its drawing shows it whole.
-      start(a, "printf '\\033[3;5HEAR''LY-1'; exec sleep 600");
+      start(
+        a,
+        "stty -echo; printf '\\033[3;5HEAR''LY-1'; read reply; printf '\\033[2J\\033[12;20H\\344\\270\\255WI''DE-1'; exec sleep 600",
+      );
       const id = paneIdOf(a);
       const model = watch(a);
       const find = (text: string) => () =>
         model.pane(id)?.content?.screen.find(text);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane"));
+        sent.filter((command) => command.includes("capture-pane"));
       hold(find("EARLY-1"));
       await until(
         find("EARLY-1"),
@@ -899,22 +912,19 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
       expect(captures()).toHaveLength(1);
 
-      // A respawn clears the screen with no output; the new process's report
-      // takes the pane again, once.
-      run(
-        "respawn-pane",
-        "-k",
-        "-t",
-        `%${id}`,
-        "printf '\\033[12;20H\\344\\270\\255WI''DE-1'; exec sleep 600",
-      );
+      run("send-keys", "-t", `%${id}`, "Enter");
       await until(
         find("WIDE-1"),
         equalTo([{ row: 11, column: 21 }]),
         "text after a wide character",
       );
-      await until(find("EARLY-1"), equalTo([]), "the old process's text gone");
-      expect(captures()).toHaveLength(2);
+      await until(find("EARLY-1"), equalTo([]), "the old text gone");
+      expect(captures()).toHaveLength(1);
+      if (meetsTmuxVersion(runningTmuxVersion(), RESPAWN_PANE_MIN_VERSION)) {
+        run("respawn-pane", "-k", "-t", `%${id}`, "exec sleep 600");
+        await until(find("WIDE-1"), equalTo([]), "the old process's text gone");
+        expect(captures()).toHaveLength(2);
+      }
 
       for (const stop of holds.splice(0)) stop();
       await until(
@@ -935,7 +945,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
       const model = watch(a);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane")).length;
+        sent.filter((command) => command.includes("capture-pane")).length;
       const geometry = () => model.pane(id)?.geometry;
       const asTmux = (pane: number) => {
         const [x, y, width, height] = run(
@@ -1000,7 +1010,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const id = paneIdOf(a);
       const model = watch(a);
       const captures = () =>
-        sent.filter((command) => command.startsWith("capture-pane"));
+        sent.filter((command) => command.includes("capture-pane"));
       const find = (text: string) => () =>
         model.pane(id)?.content?.screen.find(text);
       const stop = autorun(() => void find("PIECE-7")());

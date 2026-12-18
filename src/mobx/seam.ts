@@ -6,21 +6,41 @@ import { observable, runInAction } from "mobx";
 import type { TmuxClient } from "../client.js";
 import type { ConnectionState } from "../connection-state.js";
 import type { EmitterMessage, TmuxEventMap } from "../emitter.js";
+import { TmuxCommandError } from "../errors.js";
 import type { AttachOptions, BytesSink } from "../pane-output.js";
+import {
+  refreshClientSubscribe,
+  refreshClientUnsubscribe,
+  type TmuxCommand,
+} from "../protocol/encoder.js";
 import type { CommandResponse } from "../protocol/types.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
 import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
 
-/** One subscription held open on the server, and the ids it reads. */
+/** One subscription held open on the server and its explicitly named ids. */
 export interface HeldSubscription {
   readonly name: string;
   readonly ids: readonly number[];
 }
 
+/** What the seam asks of the model's client. */
+export type SeamClient = Pick<
+  TmuxClient,
+  | "connectionState"
+  | "execute"
+  | "request"
+  | "on"
+  | "off"
+  | "attachBytesSink"
+  | "setSize"
+  | "setWindowSize"
+  | "clearWindowSize"
+>;
+
 /**
  * The model's client, as a screen's PaneStream uses it. Every subscription
- * is recorded once tmux answers it, and every pane output sink while it is
- * attached.
+ * is recorded where tmux's answer to it is, and every pane output sink while
+ * it is attached.
  */
 // [LAW:single-enforcer] The one record of what the screens hold on the
 //   server: what tmux answered for each subscription, and each attachment.
@@ -33,7 +53,7 @@ export class Seam implements TerminalConnection {
     { deep: false },
   );
 
-  constructor(private readonly client: TmuxClient) {}
+  constructor(private readonly client: SeamClient) {}
 
   /** The subscriptions tmux holds for the screens. */
   get subscriptions(): readonly HeldSubscription[] {
@@ -87,24 +107,24 @@ export class Seam implements TerminalConnection {
     };
   }
 
-  /** @throws RangeError for a target that is not one pane. */
+  /** Observe one pane or the attached session's panes. A wildcard has no fixed ids. */
   subscribeRaw(
     name: string,
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    const paneId = paneNumber(parsePaneId(what));
-    return this.client.subscribeRaw(name, what, format).then((response) => {
-      runInAction(() => this.held.set(name, [paneId]));
-      return response;
-    });
+    const ids = what === "%*" ? [] : [paneNumber(parsePaneId(what))];
+    return this.answered(
+      () => refreshClientSubscribe(name, what, format),
+      () => this.held.set(name, ids),
+    );
   }
 
   unsubscribe(name: string): Promise<CommandResponse> {
-    return this.client.unsubscribe(name).then((response) => {
-      runInAction(() => this.held.delete(name));
-      return response;
-    });
+    return this.answered(
+      () => refreshClientUnsubscribe(name),
+      () => this.held.delete(name),
+    );
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {
@@ -121,5 +141,35 @@ export class Seam implements TerminalConnection {
 
   clearWindowSize(windowId: number): Promise<CommandResponse> {
     return this.client.clearWindowSize(windowId);
+  }
+
+  // `command` as a line of its own: what tmux answered is recorded by
+  // `record` where tmux wrote it, and the reply then settles the promise. A
+  // command its encoder refuses rejects it.
+  private answered(
+    command: () => TmuxCommand,
+    record: () => void,
+  ): Promise<CommandResponse> {
+    return new Promise((resolve, reject) => {
+      this.client.request([
+        {
+          commands: [command()],
+          settle: (outcome) => {
+            if (outcome.kind === "answered") {
+              if (!outcome.replies[0].success) {
+                reject(new TmuxCommandError(outcome.replies[0]));
+                return;
+              }
+              runInAction(record);
+              resolve(outcome.replies[0]);
+            } else {
+              reject(
+                outcome.kind === "not-run" ? outcome.failure : outcome.error,
+              );
+            }
+          },
+        },
+      ]);
+    });
   }
 }

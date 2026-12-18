@@ -5,7 +5,7 @@
 **Defined:** 2026-04-05
 **Core Value:** Faithfully implement the tmux control mode protocol as documented in `SPEC.md`.
 
-The library is "done" when every requirement below is verified by either a unit test (against protocol fixtures) or an integration test (against a real tmux process via `TMUX_INTEGRATION=1`).
+Verify library contracts with unit tests against protocol fixtures or integration tests against real tmux via `TMUX_INTEGRATION=1`. Phase 5 records a consumer exercise. Its UI choices describe the example and do not define library acceptance criteria.
 
 ## v1 Requirements
 
@@ -87,8 +87,8 @@ A reference consumer app in `examples/web-multiplexer/`. Proves the library inte
 
 **Bridge architecture:**
 
-- [x] **DEMO-01**: `examples/web-multiplexer/server/bridge.ts` spawns tmux via `spawnTmux(["attach-session"])`, instantiates `TmuxClient`, forwards every TmuxMessage to connected browsers as JSON over WebSocket, and proxies browser commands (`execute`, `sendKeys`, `detach`) to the client. Smoke-tested end-to-end: `list-sessions` returned 21 real sessions from the host tmux server.
-- [x] **DEMO-02**: **Verified by bundle inspection:** `grep -l 'TmuxClient\|TmuxParser\|spawnTmux\|refreshClient\|tmuxEscape' dist/assets/*.js` returns no matches. Only `import type` statements from the library cross the browser boundary; the production Vite build strips them entirely.
+- [x] **DEMO-01**: The Node bridge owns the tmux process and exposes commands, notifications and pane output over WebSocket. The original smoke test returned 21 real sessions from `list-sessions`.
+- [x] **DEMO-02**: Keep Node process management out of the browser. The original example used type-only imports. The [current example](../README.md#demo) uses the public WebSocket connector at both ends.
 
 **Web UI:**
 
@@ -107,23 +107,25 @@ A reference consumer app in `examples/web-multiplexer/`. Proves the library inte
 
 ## v2 Requirements
 
-Deferred — not in scope for this milestone.
+The original milestone deferred these integrations. Both now have public entry points.
 
 ### Library Terminal Integration
 
-- **TERM-01** — **Resolved differently** (no longer deferred): the terminal-integration layer ships as the separate `@promptctl/pane-terminal` workspace package — `PaneStream` / `TerminalSink` / `XtermSink` / `<PaneTerminal>` — rather than a `TerminalEmulator` interface inside the library proper. This keeps the protocol library UI-agnostic by design (see PROJECT.md "Out of Scope"). Design: `design-docs/pane-session-v2.md`.
-- **TERM-02**: Generic browser/WebSocket transport in `src/transport/`
+- **TERM-01** — **Resolved differently** (no longer deferred). The library exposes terminal integration through `./window-terminal` and `./window-terminal/react`. The protocol remains independent of the UI. Earlier design in [pane-session-v2.md](../design-docs/pane-session-v2.md).
+- **TERM-02** — The library now provides public WebSocket connectors under `./websocket` and `./websocket/client`.
 
 ## Out of Scope
 
 | Feature | Reason |
 |---------|--------|
-| xterm.js / Electron example | Not part of protocol compliance; pulls in large UI surface |
+| Production deployment of the example | The local demo teaches the public API and exercises it against real tmux. |
 | Convenience wrappers for arbitrary tmux commands | `client.execute()` already covers this; spec is about control mode, not the tmux command surface |
 | Compatibility with tmux < 3.2 | Library requires 3.2+ features (subscriptions, pane flow control, `%client-detached`). SPEC.md is derived from `next-3.7`; no known breaking changes in the 3.2–3.7 range for the surface this library uses |
 | Pre-3.2 protocol quirks | Below the supported floor |
 
 ## Traceability
+
+This table records the initial plan. See [the phase rollup](STATE.md#phase-rollup) for completion and [AGENTS.md](../AGENTS.md) for current priorities.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|

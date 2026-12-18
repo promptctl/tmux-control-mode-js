@@ -71,6 +71,9 @@ export const CLIENT_LOOP_MIN_VERSION: TmuxVersion = { major: 3, minor: 4 };
  */
 export const PANE_CWD_MIN_VERSION: TmuxVersion = { major: 3, minor: 7 };
 
+/** newWindow can retain exits without respawning on tmux 3.6 and 3.7. */
+export const RETAIN_EXIT_MIN_VERSION: TmuxVersion = { major: 3, minor: 6 };
+
 /**
  * `newEmptyWindow()` sends `new-window -E`, which tmux 3.7 rejects as an
  * unknown flag. Available from tmux 3.8+.

@@ -43,8 +43,8 @@ import {
 import { PaneStream, type TerminalConnection } from "./pane-stream.js";
 import { rethrowUnlessUnsubscribed } from "./teardown.js";
 import type { TerminalSink } from "./terminal-sink.js";
-import { deliver, type Listener } from "./deliver.js";
-import { uniqueToken } from "./token.js";
+import { deliver, type Listener } from "../../deliver.js";
+import { uniqueToken } from "../../token.js";
 import {
   deriveView,
   factsFromSnapshot,

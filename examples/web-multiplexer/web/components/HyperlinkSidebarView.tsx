@@ -96,9 +96,6 @@ export const HyperlinkSidebarView = observer(function HyperlinkSidebarView({
             {store.linkCount}
             {store.linkCount >= 2000 ? "+" : ""} links
           </Badge>
-          <Badge variant="light" color={store.active ? "green" : "yellow"}>
-            {store.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Button
             size="xs"
             variant="subtle"

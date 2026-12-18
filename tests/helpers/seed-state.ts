@@ -40,6 +40,9 @@ export function seedStateLine(
     scroll_region_lower: rows - 1,
     pane_width: 80,
     pane_pid: SEED_PANE_PID,
+    pane_dead: 0,
+    "alternate-screen": 1,
+    alternate_saved_x: fields.alternate_on ? 0 : 0xffffffff,
     ...fields,
   };
   return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
@@ -50,6 +53,9 @@ export function paneReport(
   cols: number,
   rows: number,
   pid: number = SEED_PANE_PID,
+  { alternate = false, dead = false } = {},
 ): string {
-  return recordFormat([cols, rows, pid].map(String));
+  return recordFormat(
+    [cols, rows, pid, Number(alternate), Number(dead)].map(String),
+  );
 }

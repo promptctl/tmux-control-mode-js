@@ -2,6 +2,7 @@
 // The model's entities: one per id, made when first asked for, and dropped
 // once tmux no longer lists the id.
 
+import { memo } from "./memo.js";
 import { paneScope } from "../pane-output.js";
 import {
   ControlClient,
@@ -34,14 +35,6 @@ function keepListed<K>(
   for (const key of entries.keys()) {
     if (!listed.has(key)) entries.delete(key);
   }
-}
-
-function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
-  const held = map.get(key);
-  if (held !== undefined) return held;
-  const made = make();
-  map.set(key, made);
-  return made;
 }
 
 /** One entity per id, so an entity read twice is the same object. */

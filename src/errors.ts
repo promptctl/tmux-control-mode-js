@@ -16,6 +16,7 @@
 // `instanceof TmuxCommandError` is the authoritative check.
 
 import { BridgeError } from "./bridge-error.js";
+import type { ConnectionState } from "./connection-state.js";
 import { commandLineFault } from "./protocol/encoder.js";
 import type { CommandResponse } from "./protocol/types.js";
 import type { TmuxVersion } from "./tmux-compat.js";
@@ -85,6 +86,17 @@ export class TransportSendError extends Error {
     super(`command not sent: ${reason}`);
     this.name = "TransportSendError";
     this.reason = reason;
+  }
+}
+
+/**
+ * A request's line was not sent because the transport's `send` threw, which
+ * its contract (`SendResult`) never does. What it threw is the `cause`.
+ */
+export class TransportThrewError extends Error {
+  constructor(cause: unknown) {
+    super("command not sent: the transport's send threw", { cause });
+    this.name = "TransportThrewError";
   }
 }
 
@@ -235,6 +247,25 @@ export class TmuxProtocolError extends Error {
 }
 
 /**
+ * tmux ended a command line `request()` wrote before replying to each of its
+ * commands: it ran fewer than the line holds, so a command left without a
+ * reply may not have run. Only that line's requests hear it; the sentinel
+ * still ends the line, so every later line is answered as usual.
+ */
+export class TmuxUnansweredError extends Error {
+  constructor(
+    readonly lineNumber: number,
+    readonly replies: number,
+    readonly commands: number,
+  ) {
+    super(
+      `tmux ended command line ${lineNumber} after ${replies} of its ${commands} commands' replies`,
+    );
+    this.name = "TmuxUnansweredError";
+  }
+}
+
+/**
  * `execute()` refused a command it cannot send as one line; the message says
  * why (see `commandLineFault`). A newline makes tmux read two lines, an empty
  * line detaches the client, and a NUL makes tmux run only what precedes it
@@ -325,6 +356,20 @@ export const isConnectionGone = (err: unknown): boolean =>
   err instanceof TransportSendError ||
   (err instanceof BridgeError && err.code === "BRIDGE_CLOSED");
 
+// [LAW:single-enforcer] A ready connection can still own a name if the
+// transport refuses the send or the bridge refuses to dispatch it.
+export function isLiveSendRefusal(
+  err: unknown,
+  state: ConnectionState,
+): boolean {
+  return (
+    state.status === "ready" &&
+    (err instanceof TransportSendError ||
+      (err instanceof BridgeError &&
+        (err.code === "BRIDGE_CLOSED" || err.code === "BRIDGE_RATE_LIMITED")))
+  );
+}
+
 /**
  * Classify an `unsubscribe` rejection as "the name already holds no
  * subscription here": the connection is gone and took its subscriptions with
@@ -335,9 +380,17 @@ export const isConnectionGone = (err: unknown): boolean =>
  * answers an absent name with success.
  */
 export const isAlreadyUnsubscribed = (err: unknown): boolean =>
-  isConnectionGone(err) ||
+  // A non-closing transport may refuse a send while still owning the name.
+  (isConnectionGone(err) && !(err instanceof TransportSendError)) ||
   (err instanceof BridgeError && err.code === "BRIDGE_UNKNOWN_SUBSCRIPTION");
 
 /** A rejection or a throw as an Error: itself when it is one. */
 export const asError = (value: unknown): Error =>
   value instanceof Error ? value : new Error(String(value));
+
+// [LAW:no-silent-failure] A custom executor can return a %error as data.
+// Never interpret its diagnostic as a record or continue a multi-step launch.
+export function successfulReply(reply: CommandResponse): CommandResponse {
+  if (!reply.success) throw new TmuxCommandError(reply);
+  return reply;
+}

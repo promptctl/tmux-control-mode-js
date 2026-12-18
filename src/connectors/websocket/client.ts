@@ -1,3 +1,6 @@
+import type { OutputChange } from "../../emitter.js";
+import { paneTarget } from "../../protocol/targets.js";
+import { wireSplit } from "../rpc.js";
 // src/connectors/websocket/client.ts
 // WebSocket bridge — browser side.
 //
@@ -35,7 +38,7 @@ import {
 } from "../../connection-state.js";
 import {
   TypedEmitter,
-  isTmuxMessage,
+  routesPaneOutput,
   type EmitterMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
@@ -382,12 +385,12 @@ export class WebSocketTmuxClient
     return this.call("listSessions", []);
   }
 
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
-    return this.call("sendKeys", [target, keys]);
+  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
+    return this.call("sendKeys", [paneTarget(target), keys]);
   }
 
   splitWindow(options: SplitOptions = {}): Promise<CommandResponse> {
-    return this.call("splitWindow", [options]);
+    return this.call("splitWindow", [wireSplit(options)]);
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {
@@ -408,6 +411,10 @@ export class WebSocketTmuxClient
 
   setPaneAction(paneId: number, action: PaneAction): Promise<CommandResponse> {
     return this.call("setPaneAction", [paneId, action]);
+  }
+
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
   }
 
   subscribeRaw(
@@ -750,9 +757,10 @@ export class WebSocketTmuxClient
         self.emitError(outOfPhase(f.k, "after welcome")),
       error: (self, _ready, f) =>
         self.emitError(BridgeError.fromPayload(f.error)),
-      // Synthetic events carry no topology or bytes, so they bypass the router.
       event: (self, _ready, f) =>
-        isTmuxMessage(f.msg) ? self.dispatchEvent(f.msg) : self.announce(f.msg),
+        routesPaneOutput(f.msg)
+          ? self.dispatchEvent(f.msg)
+          : self.announce(f.msg),
       result: (self, _ready, f) => self.onResult(f),
       pong: (_self, ready, f) => ready.heartbeat.onPong(f.id),
       draining: (self, ready, f) => self.onDraining(ready, f.deadlineMs),
@@ -784,19 +792,15 @@ export class WebSocketTmuxClient
     };
     clearTimeout(phase.deadline);
     conn.phase = ready;
-    this.setConnectionState({ status: "ready" });
     ready.heartbeat.start();
-    // Restore this client's coverage on the new peer before anything queued
-    // during the outage, so a queued disable lands after the enables it undoes.
-    this.replayCrossSessionLayoutEnables(conn);
-    this.outbox.flush();
-    // [LAW:one-source-of-truth] TopologyRouter owns bootstrap and sink-registry management.
-    //   After the phase is ready, so the bootstrap's execute() is transmitted,
-    //   and after the queued calls, so the bootstrap sees what they changed.
-    // [LAW:no-ambient-temporal-coupling] A send above that ended this
-    //   connection already finalized it; the router takes only a live
-    //   connection's runner.
-    if (this.connection === conn) this.router.onTransportReady(ready.run);
+    // [LAW:no-ambient-temporal-coupling] Deliver the old stream's gap
+    // before reconnected starts a new picture, even on a quiet pane.
+    // A synchronous reply during replay belongs to the new stream.
+    this.router.onTransportReady(ready.run, () => {
+      this.setConnectionState({ status: "ready" });
+      this.replayCrossSessionLayoutEnables(conn);
+      this.outbox.flush();
+    });
   }
 
   private onResult(frame: ReceivedResultFrame): void {
@@ -811,7 +815,7 @@ export class WebSocketTmuxClient
     this.delivery.post(this.notifyDraining, deadlineMs);
   }
 
-  private dispatchEvent(msg: TmuxMessage): void {
+  private dispatchEvent(msg: TmuxMessage | OutputChange): void {
     // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
     //   byte-dispatch path. ChunkPayload strips wire discriminator fields before
     //   dispatch — sinks receive only {paneId, data}.
