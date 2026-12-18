@@ -13,6 +13,10 @@ import {
   PANE_GEOMETRY,
   WINDOW_SIZE,
 } from "../../../src/mobx/feeds.js";
+import {
+  parseVariableName,
+  type ModelTraceEvent,
+} from "../../../src/mobx/index.js";
 import { ServerModel } from "../../../src/mobx/server.js";
 import {
   displayMessageFormat,
@@ -466,6 +470,312 @@ describe("what tmux wrote, as the model takes it", () => {
     sessionId: 1,
     name: "new",
   };
+
+  it("explains a late clients read from the trace alone", async () => {
+    let refuse = false;
+    const { server, tmux, report } = await model({
+      respond: (c) =>
+        c === LISTING_READ
+          ? refuse
+            ? { kind: "error", output: ["private-error"] }
+            : { kind: "ok", output: [LISTING] }
+          : c === CLIENTS_READ
+            ? { kind: "ok", output: [CLIENTS] }
+            : undefined,
+    });
+    const events: ModelTraceEvent[] = [];
+    const off = server.onTrace((e) => events.push(e));
+    const stop = autorun(() => void [server.sessions, server.clients]);
+    await settle();
+    expect(events[0]).toMatchObject({
+      event: "line",
+      counts: { commands: 4, requests: 4 },
+      requests: [
+        { feed: "listing", operation: "move", added: [0], dropped: [] },
+        { feed: "listing", operation: "read", reason: "initial" },
+        { feed: "clients", operation: "move", added: [0] },
+        { feed: "clients", operation: "read", reason: "initial" },
+      ],
+    });
+    events.length = 0;
+    refuse = true;
+    tmux.emit(moveClient);
+    await settle();
+    const replies = events.filter((e) => e.event === "reply");
+    expect(replies).toMatchObject([
+      {
+        trace_id: 2,
+        index: 0,
+        request: { feed: "listing" },
+        outcome: "failed",
+        change: { after: { fault: { source: "read" } } },
+      },
+      {
+        trace_id: 2,
+        index: 1,
+        request: { feed: "clients", operation: "read", reason: "refresh" },
+        outcome: "not-run",
+        read: "dropped",
+        change: { after: { wanted: true } },
+      },
+      {
+        trace_id: 3,
+        index: 0,
+        request: { feed: "clients", operation: "read", reason: "refresh" },
+        outcome: "answered",
+        read: "written",
+        change: { after: { wanted: false } },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("private-error");
+    events.length = 0;
+    tmux.emit(moveClient);
+    report("mobx-clients.1", MOVED);
+    report("mobx-listing.1", LISTING);
+    await settle();
+    expect(events).toContainEqual({
+      event: "want",
+      feed: "clients",
+      outcome: "queued",
+      ids: [0],
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "report",
+        feed: "clients",
+        outcome: "written",
+        answeredWant: true,
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "report",
+        feed: "listing",
+        change: expect.objectContaining({
+          before: expect.objectContaining({ fault: expect.anything() }),
+          after: expect.objectContaining({ fault: null }),
+        }),
+      }),
+    );
+    expect(events.some((e) => e.event === "line")).toBe(false);
+    events.length = 0;
+    tmux.emit(layoutChange(0, TWO_PANES));
+    await settle();
+    expect(events).toContainEqual({
+      event: "want",
+      feed: "geometry",
+      outcome: "not-held",
+      ids: [0, 1],
+    });
+    expect(
+      events
+        .filter((e) => e.event === "line")
+        .flatMap((e) => e.requests)
+        .some((r) => r.feed === "geometry"),
+    ).toBe(false);
+    stop();
+    await settle();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "reply",
+        request: {
+          feed: "clients",
+          operation: "move",
+          generation: null,
+          added: [],
+          dropped: [0],
+        },
+        change: expect.objectContaining({
+          after: expect.objectContaining({ generation: null }),
+        }),
+      }),
+    );
+    off();
+  });
+
+  it("traces refusals, recovery, ignored reports and closing while waiting", async () => {
+    const { server, gate, report } = await model();
+    const events: ModelTraceEvent[] = [];
+    const off = server.onTrace((e) => events.push(e));
+    gate.refuses = (c) => c.includes("mobx-listing.1");
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    stop();
+    report("private-name", "private-data");
+    await settle();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "reply",
+        outcome: "unsent",
+        change: expect.objectContaining({
+          after: expect.objectContaining({ refusal: expect.any(String) }),
+        }),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ event: "refusal-cleared", feed: "listing" }),
+    );
+    expect(events).toContainEqual({ event: "report", outcome: "ignored" });
+    expect(JSON.stringify(events)).not.toContain("private-");
+    gate.hold();
+    const again = autorun(() => void server.sessions);
+    await settle();
+    server.dispose();
+    await settle();
+    expect(
+      events.filter((e) => e.event === "reply" && e.outcome === "cut-off"),
+    ).toHaveLength(2);
+    again();
+    off();
+  });
+
+  it("correlates buffered replies after disposal without applying their values", async () => {
+    const { server, gate, tmux } = await model({
+      respond: (c) =>
+        c === LISTING_READ ? { kind: "ok", output: [LISTING] } : undefined,
+    });
+    const events: ModelTraceEvent[] = [];
+    const off = server.onTrace((e) => events.push(e));
+    vi.spyOn(gate, "close").mockImplementationOnce(() => undefined);
+    gate.hold();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    server.dispose();
+    gate.release();
+    tmux.close();
+    await settle();
+    expect(events).toMatchObject([
+      { event: "line", trace_id: 1 },
+      { event: "closed", reason: "disposed" },
+      {
+        event: "reply",
+        trace_id: 1,
+        index: 0,
+        outcome: "answered",
+        afterClose: true,
+      },
+      {
+        event: "reply",
+        trace_id: 1,
+        index: 1,
+        outcome: "answered",
+        afterClose: true,
+        read: "dropped",
+      },
+    ]);
+    expect(events.slice(2).every((e) => !("change" in e))).toBe(true);
+    expect(server.sessions).toBeUndefined();
+    stop();
+    off();
+  });
+
+  it("keeps a pending line intact and reports the end of settled subscriptions", async () => {
+    const { server, gate } = await model({
+      respond: (c) =>
+        c === LISTING_READ ? { kind: "ok", output: [LISTING] } : undefined,
+    });
+    const events: ModelTraceEvent[] = [];
+    const first = server.onTrace((e) => {
+      if (e.event === "line") {
+        expect(Object.isFrozen(e.requests[0])).toBe(true);
+        Reflect.deleteProperty(e.requests, 1);
+      }
+    });
+    const second = server.onTrace((e) => events.push(e));
+    const last = server.onTrace((e) => {
+      if (e.event === "closed") throw new Error("lost trace");
+    });
+    gate.hold();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    expect(events[0]).toMatchObject({
+      event: "line",
+      requests: [{ operation: "move" }, { operation: "read" }],
+    });
+    gate.release();
+    await settle();
+    expect(server.sessions?.length).toBe(1);
+    expect(events.at(-1)).toMatchObject({
+      event: "reply",
+      index: 1,
+      read: "written",
+    });
+    server.dispose();
+    server.dispose();
+    await settle();
+    expect(events.filter((e) => e.event === "closed")).toEqual([
+      { event: "closed", reason: "disposed" },
+    ]);
+    expect([...server.failures.values()].map((e) => e.message)).toEqual([
+      "lost trace",
+    ]);
+    last();
+    expect(server.failures.size).toBe(0);
+    first();
+    second();
+    stop();
+  });
+
+  it("retires a late listener rejection with its subscription", async () => {
+    const { server, report } = await model();
+    let reject!: (error: Error) => void;
+    const pending = new Promise<void>((_, fail) => {
+      reject = fail;
+    });
+    const listener = vi.fn(() => pending);
+    const off = server.onTrace(listener);
+    report("other", "value");
+    await settle();
+    expect(listener).toHaveBeenCalledOnce();
+    off();
+    reject(new Error("late"));
+    await settle();
+    expect(server.failures.size).toBe(0);
+  });
+
+  it("keeps option names and values private and isolates a failing observer", async () => {
+    const { server, report } = await model();
+    const events: ModelTraceEvent[] = [];
+    const bad = server.onTrace(() => {
+      throw new Error("no sink");
+    });
+    const off = server.onTrace((e) => events.push(e));
+    const rejected = server.onTrace(() =>
+      Promise.reject(new Error("asynchronous failure")),
+    );
+    const variable = parseVariableName("@private-option");
+    const stop = autorun(() => void server.session(0)?.variable(variable));
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    report(
+      "mobx-variable-session-@private-option.1",
+      fields(0, "private-value"),
+    );
+    await settle();
+    expect(server.session(0)?.variable(variable)).toBe("private-value");
+    expect(server.failures.get("trace listener 1")?.message).toBe("no sink");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "report",
+        feed: "variable-1",
+        outcome: "written",
+      }),
+    );
+    expect(JSON.stringify(events)).not.toContain("private-");
+    expect(server.failures.get("trace listener 3")?.message).toBe(
+      "asynchronous failure",
+    );
+    bad();
+    rejected();
+    expect(server.failures.has("trace listener 1")).toBe(false);
+    expect(server.failures.has("trace listener 3")).toBe(false);
+    const count = events.length;
+    off();
+    stop();
+    await settle();
+    expect(events).toHaveLength(count);
+  });
 
   it("answers a reconcile's reads in one action, though their replies span chunks", async () => {
     const made = new Map([
