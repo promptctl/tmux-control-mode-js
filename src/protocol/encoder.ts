@@ -394,14 +394,14 @@ export function inDirectory(
   const path = absoluteDir("requireCwd", directory);
   if (typeof command !== "string" && !Array.isArray(command))
     throw new RangeError("PaneProcess.command needs a program");
-  // tmux sets SHELL to the pane's default-shell. Pass the script as data.
+  // tmux sets SHELL to default-shell. Only this fixed argument goes
+  // through -S. An intermediate sh can strip variables such as build-id.
   const words =
     typeof command === "string"
       ? [
-          "/bin/sh",
-          "-c",
-          'exec "$SHELL" -c "$1"',
-          "sh",
+          "/usr/bin/env",
+          "-S",
+          '"${SHELL}" -c',
           nonEmpty("PaneProcess.command", command),
         ]
       : [envProgram(command[0]), ...command.slice(1)];

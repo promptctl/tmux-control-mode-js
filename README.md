@@ -174,8 +174,9 @@ If the directory is missing, `wait()` reports a nonzero exit and
 `readText()` shows the diagnostic. The requested program never starts.
 This option uses `/usr/bin/env -C` on the tmux host. A literal program
 name cannot be `-` or contain `=`. Arguments may contain either.
-Shell strings still use the pane's default shell. Use `cwd` instead
-when tmux's usual directory fallback is acceptable.
+Shell strings also require `env -S` to invoke the pane's default shell.
+Host restrictions on `env` apply, including macOS filtering of `DYLD_*`
+variables. Use `cwd` when tmux's usual directory fallback is acceptable.
 
 You own the retained window, including after canceling a wait. Close it
 only when everyone using it is finished. A setup failure after creation

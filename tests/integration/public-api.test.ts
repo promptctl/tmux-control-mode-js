@@ -437,14 +437,15 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
           JSON.stringify([path, path, "literal", ...args]),
         );
         await job.closeWindow();
+        run("set-option", "-t", "work", "default-shell", "/bin/bash");
         const shell = await startCommand(client, {
           sessionId: 0,
           requireCwd: path,
-          command: 'pwd -P && touch "$MARKER"',
-          environment: { MARKER: marker },
+          command: 'pwd -P && printenv build-id && touch "$MARKER"',
+          environment: { MARKER: marker, "build-id": "from-editor" },
         });
         expect(await shell.wait()).toEqual({ kind: "status", status: 0 });
-        expect(await shell.readText()).toContain(path);
+        expect(await shell.readText()).toContain(path + "\nfrom-editor");
         expect(existsSync(marker)).toBe(true);
         await shell.closeWindow();
       } finally {

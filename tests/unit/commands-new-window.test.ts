@@ -74,7 +74,6 @@ it("rejects a stale run even during the disconnect event and after an identical 
 it("rejects ambiguous and unusable required directories before sending", async () => {
   const { client, sent } = fakeConnection([]);
   const options = { sessionId: 0, command: "true", requireCwd: "/project" };
-  // @ts-expect-error The two directory policies are mutually exclusive.
   await expect(startCommand(client, { ...options, cwd: "/" })).rejects.toThrow(
     /requireCwd/,
   );

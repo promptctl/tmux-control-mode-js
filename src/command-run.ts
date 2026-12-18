@@ -14,17 +14,12 @@ import { readPaneText } from "./pane-screen.js";
 import { inDirectory } from "./protocol/encoder.js";
 import type { NewWindowResult } from "./protocol/types.js";
 
-export type StartCommandOptions = NewWindowPlacement &
-  Omit<PaneProcess, "cwd"> & {
-    readonly command: NonNullable<PaneProcess["command"]>;
-  } & (
-    | { readonly cwd?: string; readonly requireCwd?: never }
-    | {
-        readonly cwd?: never;
-        /** Require this directory on the tmux host (env -C). */
-        readonly requireCwd: string;
-      }
-  );
+export interface StartCommandOptions extends NewWindowPlacement, PaneProcess {
+  readonly command: NonNullable<PaneProcess["command"]>;
+  // Keep this interface extensible as for NewWindowOptions.
+  /** Require this absolute directory on the tmux host. Exclusive with cwd. */
+  readonly requireCwd?: string;
+}
 
 export interface CommandRun extends NewWindowResult {
   readonly sessionId: number;
