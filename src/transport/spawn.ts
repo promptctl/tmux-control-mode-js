@@ -49,6 +49,16 @@ const STDERR_TAIL_LENGTH = 4096;
  */
 // [LAW:single-enforcer] LF-termination enforced exactly once, in send().
 function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
+  return spawnTmuxIn(args, options);
+}
+
+// [LAW:no-ambient-temporal-coupling] A later attachment must resolve
+// relative launcher and socket paths from the original working directory.
+export function spawnTmuxIn(
+  args: string[],
+  options?: SpawnOptions,
+  cwd?: string,
+): TmuxTransport {
   const tmuxPath = options?.tmuxPath ?? "tmux";
   const argv = buildArgv(options?.socketPath, args);
 
@@ -63,6 +73,7 @@ function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
     StdioPipe
   > = {
     stdio: ["pipe", "pipe", "pipe"],
+    cwd,
     env: options?.env as NodeJS.ProcessEnv | undefined,
   };
   const child = spawn(tmuxPath, argv, spawnOptions);
@@ -191,7 +202,12 @@ function spawnTmux(args: string[], options?: SpawnOptions): TmuxTransport {
 export function spawnEnvironment(
   options: SpawnOptions,
 ): Record<string, string | undefined> {
-  return { ...(options.env ?? process.env) };
+  // [LAW:effects-at-boundaries] Node's spawn includes inherited enumerable keys.
+  // Losing an inherited TMUX_TMPDIR can direct -L to another server.
+  const env = options.env ?? process.env;
+  const copy: Record<string, string | undefined> = Object.create(null);
+  for (const name in env) copy[name] = env[name];
+  return copy;
 }
 
 export { spawnTmux };

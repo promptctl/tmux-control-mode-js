@@ -544,28 +544,46 @@ contents, but cannot recover a missing stretch of the log.
 
 ## Follow a pane in another session
 
-Choose one location from the server you searched. `followPane` verifies
-that session, window and pane together. It uses one attachment even when
-the window has several links. Your original client stays where it is.
+Choose a link from a watcher’s search results. `followPane` uses the same
+launcher, environment, working directory and socket, then checks the new
+attachment against the original watcher before delivering output. Searching
+opens no extra client. A preview opens one and leaves your watcher in place.
 
 ```ts
 import { connectWatcher, paneLocations, readServer } from "@promptctl/tmux-control-mode-js";
 import { followPane } from "@promptctl/tmux-control-mode-js/pane-text";
 
-const [hit] = paneLocations(await readServer(client), paneId);
-if (!hit) throw new Error("Pane disappeared");
-const view = await followPane(hit, {
-  open: connectWatcher, // same default server as client
-  onText: (state) => console.log(state),
-  onLine: ({ line }) => console.log(line),
-  onGap: () => console.warn("Log interrupted"),
-});
-// When finished
-view.dispose();
+const watcher = await connectWatcher({ socketPath });
+try {
+  const links = paneLocations(await readServer(watcher), paneId);
+  const hit = links.find(link => link.sessionId === sessionId);
+  if (!hit) throw new Error("Pane link disappeared");
+  const view = await followPane(hit, {
+    onText: (state) => console.log(state),
+    onLine: ({ line }) => console.log(line),
+    onGap: () => console.warn("Log interrupted"),
+  });
+  try {
+    await untilPreviewCloses();
+  } finally {
+    view.dispose();
+  }
+} finally {
+  watcher.close();
+}
 ```
 
-For another socket use `open: target => connectWatcher({ ...target, socketPath })`.
-The follow closes the client returned by `open`, including on setup failure.
+Keep the original watcher open through setup. The check compares live
+server PIDs, so the launcher must stay in one PID namespace. If a wrapper
+can switch hosts or containers, use a source pinned to the chosen host.
+`currentLocation` and
+`paneLocations` on its snapshots (including `watchServer` updates) return
+`PaneSelection` objects. Copying or serializing a selection keeps only IDs.
+
+For plain locations or custom transports, supply the source explicitly.
+Use `open: target => connectWatcher({ ...target, socketPath })` for the
+same server you searched. An explicit source determines the server even if
+you pass a selection. The follow closes an owned client, including on setup failure.
 To borrow an existing connection in the chosen session, pass `connection`
 in place of `open`. The caller keeps ownership. Use `watchPaneText` directly
 when a remote snapshot is enough.

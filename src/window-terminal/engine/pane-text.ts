@@ -12,6 +12,11 @@ import {
 } from "../../pane-output.js";
 import { lineDecoder } from "../../line-sink.js";
 import { resourceId } from "../../protocol/targets.js";
+import {
+  previewOpener,
+  type PaneSelection,
+  type PreviewTarget,
+} from "../../pane-origin.js";
 import { deliver } from "../../deliver.js";
 import {
   preparePaneWatch,
@@ -180,34 +185,36 @@ function observe(
   });
 }
 
+export type { PreviewTarget };
+
 type Source =
   | { readonly connection: PaneConnection; readonly open?: never }
   | {
       readonly connection?: never;
-      readonly open: (target: {
-        targetSession: number;
-        onSessionEnd: "server-default";
-      }) => Promise<PaneConnection & { close(): void | Promise<void> }>;
+      readonly open: (
+        target: PreviewTarget,
+      ) => Promise<PaneConnection & { close(): void | Promise<void> }>;
     };
 
-export type FollowPaneOptions = Source & {
+export type FollowPaneOptions = Source & Handlers;
+type Handlers = {
   readonly onText: (state: PaneTextState) => void;
 } & (
-    | {
-        readonly onLine?: never;
-        readonly onGap?: never;
-        readonly completeOnly?: never;
-      }
-    | ({ readonly onLine: LineHandler } & Pick<
-        LineSinkOptions,
-        "onGap" | "completeOnly"
-      >)
-  );
+  | {
+      readonly onLine?: never;
+      readonly onGap?: never;
+      readonly completeOnly?: never;
+    }
+  | ({ readonly onLine: LineHandler } & Pick<
+      LineSinkOptions,
+      "onGap" | "completeOnly"
+    >)
+);
 
 function transcript(
   connection: PaneConnection,
   paneId: number,
-  options: FollowPaneOptions,
+  options: Handlers,
 ) {
   if (!options.onLine) return;
   // This reader's history is tied to one verified interval.
@@ -227,11 +234,20 @@ function transcript(
 
 /**
  * Follow one location until it goes away or this connection ends.
- * Supply a borrowed connection or open a dedicated one owned by the follow.
+ * A watcher selection opens its own verified preview. Plain IDs require
+ * an explicit borrowed connection or a dedicated opener.
  */
-export async function followPane(
+export function followPane(
+  location: PaneSelection,
+  options: Handlers & { open?: never; connection?: never },
+): Promise<PaneWatch>;
+export function followPane(
   location: PaneLocation,
   options: FollowPaneOptions,
+): Promise<PaneWatch>;
+export async function followPane(
+  location: PaneLocation,
+  options: Handlers & Partial<Source>,
 ): Promise<PaneWatch> {
   const { sessionId, windowId, paneId } = location;
   resourceId("session", sessionId);
@@ -241,14 +257,18 @@ export async function followPane(
   let release: (() => Promise<void>) | undefined;
   if (options.open && options.connection)
     throw new TypeError("Choose either open or connection");
-  if (options.open) {
-    const owned = await options.open({
+  if (options.connection) connection = options.connection;
+  else {
+    const open = options.open ?? previewOpener(location);
+    if (!open)
+      throw new TypeError("A plain pane location requires open or connection");
+    const owned = await open.call(options, {
       targetSession: sessionId,
       onSessionEnd: "server-default",
     });
     connection = owned;
     release = async () => owned.close();
-  } else connection = options.connection;
+  }
   let view: PaneWatch | undefined;
   let log: ReturnType<typeof transcript>;
   let disposed = false;

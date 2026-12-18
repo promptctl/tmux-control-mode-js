@@ -9,6 +9,7 @@ export type {
   Focus,
   Held,
   TmuxServer,
+  WatchedServer,
   WatchServerModelOptions,
 } from "./server.js";
 export type { ClosedConnection, ServerConnection } from "./lifecycle.js";

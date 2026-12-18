@@ -4,7 +4,14 @@ import {
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
-import { mkdtempSync, writeFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  writeFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -25,6 +32,7 @@ import {
   readServer,
   watchServer,
   type ObservedSession,
+  type PaneSelection,
   type ServerState,
   connect,
   connectWatcher,
@@ -701,6 +709,145 @@ else process.exitCode=Number(process.env.RESULT)
       run("list-clients", "-F", "#{session_name}").split("\n").sort();
     const open = (options: WatcherOptions) =>
       connectWatcher({ socketPath, ...options });
+
+    it("follows a watcher result, including a renamed link, until just that link goes away", async () => {
+      run("new-session", "-ds", "other", "printf REMOTE; exec sleep 60");
+      run("link-window", "-d", "-s", "@1", "-t", "work:8");
+      // Node's spawn inherits enumerable environment keys, including the
+      // TMUX_TMPDIR that separates this worker's servers from the user's.
+      const options = {
+        socketPath,
+        targetSession: 0,
+        env: Object.create({ ...process.env }) as NodeJS.ProcessEnv,
+      };
+      const watcher = await connectWatcher(options);
+      options.socketPath = uniqueSocket("unreachable");
+      options.env.PATH = "/missing";
+      const states: PaneTextState[] = [];
+      const onText = (state: PaneTextState) => states.push(state);
+      let hit: PaneSelection | undefined;
+      const tree = watchServer(watcher, (state) => {
+        if (
+          state.status === "current" &&
+          state.sessions.some((s) => s.name === "renamed")
+        )
+          hit ??= paneLocations(state, 1).find((p) => p.sessionId === 1);
+      });
+      try {
+        const before = await readServer(watcher);
+        const [saved] = paneLocations(before, 1).filter(
+          (p) => p.sessionId === 1,
+        );
+        await renameSession(client, 1, "renamed");
+        await readUntil(() => hit, Boolean, "renamed link");
+        expect(attachments()).toEqual(["work", "work"]);
+        const view = await followPane(saved, { onText });
+        try {
+          await readUntil(
+            () => states.at(-1),
+            (s) => s?.status === "live" && s.rows.includes("REMOTE"),
+            "chosen pane",
+          );
+          expect(attachments()).toEqual(["renamed", "work", "work"]);
+          expect(currentLocation(await readServer(watcher))).toEqual(
+            currentLocation(before),
+          );
+          run("new-window", "-d", "-t", "renamed:", "sleep 60");
+          run("unlink-window", "-t", "renamed:@1");
+          await readUntil(
+            () => states.at(-1)?.status,
+            (s) => s === "gone",
+            "lost the chosen link",
+          );
+        } finally {
+          view.dispose();
+        }
+        await expect(followPane(hit!, { onText })).rejects.toThrow(/gone/);
+        await readUntil(
+          attachments,
+          (names) => names.length === 2,
+          "both previews released",
+        );
+        expect(paneLocations(await readServer(watcher), 1)).toEqual([
+          { sessionId: 0, windowId: 1, paneId: 1 },
+        ]);
+      } finally {
+        await tree.dispose();
+        watcher.close();
+      }
+    });
+
+    it("rejects a replacement socket with matching IDs before showing any of its output", async () => {
+      const second = uniqueSocket("second");
+      const dir = mkdtempSync("/tmp/picker-");
+      const path = join(dir, "server");
+      const socket = ["display-message", "-p", "#{socket_path}"];
+      symlinkSync(run(...socket), path);
+      const watcher = await connectWatcher({ socketPath: path });
+      const text: PaneTextState[] = [];
+      const onText = (s: PaneTextState) => text.push(s);
+      try {
+        const original = await readServer(watcher);
+        const hit = currentLocation(original)!;
+        expect(hit).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+        // @ts-expect-error Copies of IDs have no implicit opener.
+        await expect(followPane({ ...hit }, { onText })).rejects.toThrow(
+          /plain pane location/,
+        );
+        tmux(second, [
+          "new-session",
+          "-ds",
+          "work",
+          "printf SECOND; exec sleep 60",
+        ]);
+        unlinkSync(path);
+        symlinkSync(tmux(second, socket), path);
+        await expect(followPane(hit, { onText })).rejects.toThrow(
+          /different tmux server/,
+        );
+        expect(text).toEqual([]);
+        await readUntil(
+          () => tmux(second, ["list-clients"]),
+          (s) => s === "",
+          "mismatched attachment released",
+        );
+        watcher.close();
+        await expect(followPane(hit, { onText })).rejects.toThrow(
+          /original watcher/,
+        );
+        const fresh = await connectWatcher({ socketPath: path });
+        try {
+          const replacement = await readServer(fresh);
+          const decorated = Object.assign(
+            uniquePanes(original)[0],
+            currentLocation(replacement)!,
+          );
+          await expect(followPane(decorated, { onText })).rejects.toThrow(
+            /plain pane location/,
+          );
+          original.sessions[0] = replacement.sessions[0];
+          expect(() => currentLocation(original)).toThrow(/different watcher/);
+          const view = await followPane(currentLocation(replacement)!, {
+            onText,
+          });
+          try {
+            await readUntil(
+              () => text.at(-1),
+              (s) => s?.status === "live" && s.rows.includes("SECOND"),
+              "reselected on replacement",
+            );
+          } finally {
+            view.dispose();
+          }
+        } finally {
+          fresh.close();
+        }
+      } finally {
+        watcher.close();
+        killTmuxServer(second);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
     it("follows only the chosen remote link and releases the extra attachment", async () => {
       run("new-session", "-ds", "other", "sleep 60");

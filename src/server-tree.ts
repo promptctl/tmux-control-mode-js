@@ -7,6 +7,13 @@ import { listingFormat, listingRows, numericId } from "./protocol/listing.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 import { deliver } from "./deliver.js";
+import {
+  bindOrigin,
+  originOf,
+  selection,
+  type FromWatcher,
+  type PaneSelection,
+} from "./pane-origin.js";
 import { dimension } from "./pane-screen.js";
 import {
   membershipChanges,
@@ -58,31 +65,77 @@ export type ServerSnapshot<S extends SessionInfo = SessionInfo> = Extract<
   ServerState<S>,
   { status: "current" }
 >;
+export interface WatcherSnapshot
+  extends ServerSnapshot<ObservedSession>, FromWatcher {}
 
 // [LAW:one-source-of-truth] Both delivery paths require one complete record.
-function snapshot(output: readonly string[]): ServerSnapshot<ObservedSession> {
+function snapshot(
+  client: object,
+  output: readonly string[],
+): ServerSnapshot<ObservedSession> {
   const result = output.length === 1 ? tree(output[0]) : undefined;
   if (!result) throw new TmuxReplyFormatError(command, output);
+  const open = originOf(client);
+  if (open) {
+    bindOrigin(result, open);
+    for (const session of result.sessions) {
+      bindOrigin(session, open);
+      for (const window of session.windows) {
+        bindOrigin(window, open);
+        for (const pane of window.panes) bindOrigin(pane, open);
+      }
+    }
+  }
   return result;
 }
 
+type Reader = Pick<TmuxConnection, "execute">;
+export function readServer(
+  client: Reader & FromWatcher,
+): Promise<WatcherSnapshot>;
+export function readServer(
+  client: Reader,
+): Promise<ServerSnapshot<ObservedSession>>;
 export async function readServer(
-  client: Pick<TmuxConnection, "execute">,
+  client: Reader,
 ): Promise<ServerSnapshot<ObservedSession>> {
-  return snapshot(successfulReply(await client.execute(command)).output);
+  return snapshot(
+    client,
+    successfulReply(await client.execute(command)).output,
+  );
+}
+
+// [LAW:single-enforcer] Callers may reorder or merge the arrays. A row
+// copied from another tree cannot take on this watcher's identity.
+function locate(
+  tree: ServerSnapshot,
+  session: SessionInfo,
+  window: WindowInfo,
+  pane: PaneInfo,
+) {
+  const open = originOf(tree);
+  if (open && [session, window, pane].some((row) => originOf(row) !== open))
+    throw new TypeError("Pane records belong to a different watcher");
+  return selection(tree, {
+    sessionId: session.id,
+    windowId: window.id,
+    paneId: pane.id,
+  });
 }
 
 /** The active location on the connection that supplied this snapshot. */
-export function currentLocation({
-  sessions,
-  sessionId,
-}: ServerSnapshot): PaneLocation | undefined {
-  const window = sessions
-    .find((s) => s.id === sessionId)
-    ?.windows.find((w) => w.active);
+export function currentLocation(
+  tree: WatcherSnapshot,
+): PaneSelection | undefined;
+export function currentLocation(tree: ServerSnapshot): PaneLocation | undefined;
+export function currentLocation(
+  tree: ServerSnapshot,
+): PaneLocation | undefined {
+  const session = tree.sessions.find((s) => s.id === tree.sessionId);
+  const window = session?.windows.find((w) => w.active);
   const pane = window?.panes.find((p) => p.active);
-  return window && pane
-    ? { sessionId, windowId: window.id, paneId: pane.id }
+  return session && window && pane
+    ? locate(tree, session, window, pane)
     : undefined;
 }
 
@@ -96,14 +149,23 @@ export function uniquePanes({ sessions }: ServerSnapshot): PaneInfo[] {
 }
 
 export function paneLocations(
-  { sessions }: ServerSnapshot,
+  tree: WatcherSnapshot,
+  paneId: number,
+): PaneSelection[];
+export function paneLocations(
+  tree: ServerSnapshot,
+  paneId: number,
+): PaneLocation[];
+export function paneLocations(
+  tree: ServerSnapshot,
   paneId: number,
 ): PaneLocation[] {
   const locations: PaneLocation[] = [];
-  for (const session of sessions)
-    for (const window of session.windows)
-      if (window.panes.some((p) => p.id === paneId))
-        locations.push({ sessionId: session.id, windowId: window.id, paneId });
+  for (const session of tree.sessions)
+    for (const window of session.windows) {
+      const pane = window.panes.find((p) => p.id === paneId);
+      if (pane) locations.push(locate(tree, session, window, pane));
+    }
   return locations;
 }
 
@@ -191,14 +253,18 @@ const changes = [
   "unlinked-window-renamed",
 ] as const;
 
+type Report<C> =
+  | Exclude<ServerState<ObservedSession>, ServerSnapshot>
+  | (C extends FromWatcher ? WatcherSnapshot : ServerSnapshot<ObservedSession>);
+
 /** Follow a complete server tree over the caller's connection, without owning it. */
-export function watchServer(
-  client: TmuxConnection & SubscriptionSurface,
-  observe: (state: ServerState<ObservedSession>) => void,
+export function watchServer<C extends TmuxConnection & SubscriptionSurface>(
+  client: C,
+  observe: (state: Report<C>) => void,
 ): Watch {
   let revision = 0;
   const listener = (state: ServerState<ObservedSession>) =>
-    deliver([observe], state);
+    deliver([observe], state as Report<C>);
 
   // [LAW:no-ambient-temporal-coupling] Every report, disconnect or
   // invalidation retires the preceding seed, including a late failure.
@@ -226,7 +292,7 @@ export function watchServer(
           break;
         case "value":
           try {
-            listener(snapshot([state.report.value]));
+            listener(snapshot(client, [state.report.value]));
           } catch (error) {
             listener({ status: "error", error: asError(error) });
           }
