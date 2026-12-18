@@ -215,6 +215,25 @@ Resizing a window sets manual sizing. Use `renameSession(client, sessionId, name
 for a session. Closing a window with `closeWindow(client, windowId)` removes it
 from **all** linked sessions. Closing its last pane also closes the window.
 
+To remove a shared window from just one session, choose a link on the
+same ready connection. IDs are local to that server. If a client can
+reconnect, discard pending choices on disconnect and select again.
+
+~~~ts
+const watcher = await connectWatcher();
+try {
+  const link = await choose(paneLocations(await readServer(watcher), paneId));
+  if (link) await unlinkWindow(watcher, link);
+} finally {
+  watcher.close();
+}
+~~~
+
+`unlinkWindow` rejects a missing or final link, multiple links to that
+window in the selected session, or a removal that would also change
+another member of a session group. Removing a session's only window
+ends that session. The window and its processes survive elsewhere.
+
 ## Watching a whole server
 
 One connection can follow every session on a server as an extra client that
