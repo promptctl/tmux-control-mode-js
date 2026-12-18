@@ -41,7 +41,10 @@ it("rejects a stale run even during the disconnect event and after an identical 
   // [LAW:no-ambient-temporal-coupling] Listeners registered before launch
   // run before the library hears about the disconnect.
   client.on("connection-state", ({ state }) => {
-    if (state.status === "reconnecting") cleanup = run.closeWindow();
+    if (state.status === "reconnecting") {
+      client.setConnectionState({ status: "ready" });
+      cleanup = run.closeWindow();
+    }
   });
   const run = await startCommand(client, options);
   const held = client.held().listeners;
@@ -50,7 +53,6 @@ it("rejects a stale run even during the disconnect event and after an identical 
   const pending = run.readText();
   const prior = sent.length;
   client.setConnectionState({ status: "reconnecting", attempt: 1 });
-  client.setConnectionState({ status: "ready" });
   capture.resolve({
     success: true,
     timestamp: 0,

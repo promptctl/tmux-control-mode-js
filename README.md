@@ -170,8 +170,9 @@ You own the retained window, including after canceling a wait. Close it
 only when everyone using it is finished. A setup failure after creation
 still gives you `WindowSetupError.created`. A run exposes `sessionId`,
 `windowId` and `paneId`. Its methods reject after a disconnect, even if the
-client reconnects. `readText()` reads the current pane and its bounded
-scrollback on demand. Older output may already have scrolled out.
+client reconnects. Each `readText()` transfers and decodes the whole visible
+pane and all available scrollback. tmux's `history-limit` bounds the rows
+it keeps in memory. Older output may already have scrolled out.
 
 `job.wait()` uses `waitForPaneExit`, also available for an existing pane.
 It inspects immediately, then 250 ms after each running

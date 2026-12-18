@@ -29,6 +29,7 @@ import type {
   ReconnectedMessage,
   TopologyErrorMessage,
 } from "./connection-state.js";
+import { deliver, type Listener } from "./deliver.js";
 import type { OutputChange } from "./protocol/encoder.js";
 export type { OutputChange };
 import type { CrossSessionLayoutMessage } from "./cross-session-layout.js";
@@ -241,13 +242,8 @@ export class TypedEmitter {
   //   for the misdecode footgun: there is no overload, no escape hatch.
   emit(event: EmitterMessage): void {
     const set = this.handlers.get(event.type);
-    if (set !== undefined) {
-      for (const handler of set) {
-        (handler as (event: EmitterMessage) => void)(event);
-      }
-    }
-    for (const handler of this.wildcardHandlers) {
-      (handler as (event: EmitterMessage) => void)(event);
-    }
+    // A throwing observer must not hide a disconnect from later listeners.
+    if (set) deliver(set as Set<Listener<EmitterMessage>>, event);
+    deliver(this.wildcardHandlers as Set<Listener<EmitterMessage>>, event);
   }
 }
