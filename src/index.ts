@@ -233,6 +233,7 @@ export {
 export type { PaneSelection } from "./pane-origin.js";
 export {
   startCommand,
+  WindowLinkSetupError,
   type StartCommandOptions,
   type CommandRun,
 } from "./command-run.js";

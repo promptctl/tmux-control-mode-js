@@ -72,6 +72,22 @@ it("rejects a stale run even during the disconnect event and after an identical 
   expect(sent.at(-1)).toContain("kill-window");
 });
 
+it("reports an acknowledged link if the connection ends before delivery", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  client.execute = fakeConnection(["@3\t%7\t"]).client.execute;
+  const job = await startCommand(client, { sessionId: 0, command: "true" });
+  const reply = deferred<CommandResponse>();
+  client.execute = () => reply.promise;
+  const pending = job.linkWindow(1);
+  reply.resolve({ success: true, timestamp: 0, commandNumber: 8, output: [] });
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  await expect(pending).rejects.toMatchObject({
+    name: "WindowLinkSetupError",
+    linked: { sessionId: 1, windowId: 3, paneId: 7 },
+  });
+});
+
 it("rejects ambiguous and unusable required directories before sending", async () => {
   const { client, sent } = fakeConnection([]);
   const options = { sessionId: 0, command: "true", requireCwd: "/project" };

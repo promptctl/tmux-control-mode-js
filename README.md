@@ -209,6 +209,10 @@ The original job remains yours. Sharing links the entire window. It rejects
 a missing source link or pane, a missing destination, a repeat link or a
 destination that would also share with other group members. A watcher
 returns a selection. Other connections return IDs for explicit operations.
+If the connection ends after tmux confirms sharing, `WindowLinkSetupError.linked`
+reports the link on the original server. Reconnect to that server and
+confirm the link before removing it. If the reply itself was lost, check
+the server before retrying.
 
 `job.wait()` uses `waitForPaneExit`, also available for an existing pane.
 It inspects immediately, then 250 ms after each running

@@ -45,6 +45,20 @@ export interface CommandRun<
   closeWindow(): Promise<void>;
 }
 
+/** tmux confirmed the link before disconnect. IDs belong to the original server. */
+export class WindowLinkSetupError extends Error {
+  constructor(
+    readonly linked: PaneLocation,
+    cause: unknown,
+  ) {
+    super(
+      `Linked window ${linked.windowId} to session ${linked.sessionId} on the original server before disconnect`,
+      { cause },
+    );
+    this.name = "WindowLinkSetupError";
+  }
+}
+
 // [LAW:no-shared-mutable-globals] One lifetime per connection. The client
 // holds no references to the jobs, even if none of them is ever awaited.
 const lifetimes = new WeakMap<TmuxConnection, () => void>();
@@ -143,12 +157,18 @@ export async function startCommand(
         destinationId,
       );
       const { output } = successfulReply(await client.execute(command));
-      current();
       if (output.length)
         throw new Error(
           `Cannot link window ${windowId} to session ${destinationId}: missing source or destination, duplicate link or grouped destination`,
         );
       const location = { sessionId: destinationId, windowId, paneId };
+      // [LAW:no-silent-failure] Preserve confirmed creation without
+      // issuing a selection on a retired connection.
+      try {
+        current();
+      } catch (cause) {
+        throw new WindowLinkSetupError(location, cause);
+      }
       return selection(client, location) ?? location;
     },
     async closeWindow() {
