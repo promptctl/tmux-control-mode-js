@@ -90,6 +90,11 @@ export interface SeedState extends RenditionContext {
   readonly scrollRegion: { readonly top: number; readonly bottom: number };
 }
 
+interface SeedRendition {
+  readonly observed?: RenditionCheckpoint;
+  readonly renderedScreen?: RenditionScreen;
+}
+
 /**
  * Reconstruct a pane's seed bytes from a tmux capture.
  *
@@ -101,11 +106,6 @@ export interface SeedState extends RenditionContext {
  * @param historyLines — the scrollback depth the caller requested in the
  *   capture (`-S -<N>`); caps the padded history-row count.
  */
-interface SeedRendition {
-  readonly observed?: RenditionCheckpoint;
-  readonly renderedScreen?: RenditionScreen;
-}
-
 export function buildSeed(
   captureOutput: readonly string[],
   state: SeedState,
@@ -115,6 +115,8 @@ export function buildSeed(
   const { size, historySize } = state;
   const { observed } = rendition;
 
+  // The state read follows any after-capture-pane hook. It can describe a
+  // resized grid, so the watcher pads the picture to the reported geometry.
   const lines = screenLines(
     captureOutput,
     size.rows +
@@ -180,7 +182,8 @@ export function prepareSeedCapture(
     {
       layout: "screen",
       format: "ansi",
-      history: history === 0 ? 0 : { mainScreen: history },
+      history,
+      mainScreenHistoryOnly: true,
     },
     SEED_STATE_FORMAT,
   );

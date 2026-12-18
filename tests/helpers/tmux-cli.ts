@@ -11,6 +11,8 @@ import { execFileSync } from "node:child_process";
  * [LAW:single-enforcer] The one place a vitest suite builds a tmux invocation
  * against a server (the Playwright specs in tests/e2e keep their own, as does the reaper's
  * kill-server, which targets another run's TMUX_TMPDIR).
+ * [LAW:effects-at-boundaries] Capture baselines need the stdout bytes, including
+ * trailing spaces and blank rows; normal CLI assertions can use trimmed text.
  */
 export function tmuxBytes(socketName: string, args: readonly string[]): Buffer {
   return execFileSync("tmux", ["-f", "/dev/null", "-L", socketName, ...args], {

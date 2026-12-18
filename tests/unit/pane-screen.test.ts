@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   readPaneText,
   capturePaneScreen,
@@ -37,6 +37,24 @@ it("strips framing from each screen row without joining or trimming it", async (
     "%error",
     "",
   ]);
+});
+
+it("rejects an extra framed blank instead of dropping a captured row", async () => {
+  await expect(
+    capturePaneScreen(reply("- first", "- ", "1\t8\t1\t0\t"), 3),
+  ).rejects.toThrow("expected 1 capture rows, received 2");
+});
+
+it("refuses a nonnumeric history depth before sending a capture", async () => {
+  const execute = vi.fn(reply().execute);
+  const history = { mainScreen: 1 } as unknown as number;
+  await expect(capturePaneScreen({ execute }, 3, { history })).rejects.toThrow(
+    RangeError,
+  );
+  await expect(readPaneText({ execute }, 3, { history })).rejects.toThrow(
+    RangeError,
+  );
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it("distinguishes a failed or malformed capture from an empty screen", async () => {

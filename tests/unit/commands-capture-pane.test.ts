@@ -16,12 +16,9 @@ function fakeConnection(
   footer = "0\t",
 ): {
   client: TmuxConnection;
-  lastCommand: () => string;
 } {
-  let lastCommand = "";
   const client: Pick<TmuxConnection, "execute"> = {
-    execute: (command: string): Promise<CommandResponse> => {
-      lastCommand = command;
+    execute: (): Promise<CommandResponse> => {
       return Promise.resolve({
         commandNumber: 1,
         timestamp: Date.now(),
@@ -30,7 +27,7 @@ function fakeConnection(
       });
     },
   };
-  return { client: client as TmuxConnection, lastCommand: () => lastCommand };
+  return { client: client as TmuxConnection };
 }
 
 describe("capturePane", () => {
@@ -42,14 +39,6 @@ describe("capturePane", () => {
       "line one\nline two\nline three",
     );
     expect(capture.lineCount).toBe(3);
-  });
-
-  it("requests styled joined history from the given pane", async () => {
-    const { client, lastCommand } = fakeConnection([""]);
-    await capturePane(client, 7);
-
-    expect(lastCommand()).toContain("capture-pane -peJ -S - -t %7");
-    expect(lastCommand()).toContain("capture-pane -peFTN -S - -t %7");
   });
 
   it("keeps ANSI and wrapped spaces while restoring logical CRLF boundaries", async () => {

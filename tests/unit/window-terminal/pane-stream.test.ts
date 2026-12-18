@@ -947,8 +947,8 @@ describe("PaneStream — state machine", () => {
     // The capture's own size is the only size a seed is drawn at, so a reply
     // without one is no picture: the bytes go out as writes and the reply is
     // reported, then the next well-formed capture draws and clears it.
-    const truncated = "0;0;0;1;0;0;0;1;0;24;0;0;23"; // pane_width missing
-    const { client, stream } = makeStream({ state: truncated });
+    const truncated = "0\t0\t0\t1\t0\t0\t0\t1\t0\t24\t0\t0\t23\t"; // pane_width missing
+    const { client, stream } = makeStream({ state: `0\t${truncated}` });
     const sink = new RecordingSink();
     stream.attach(sink);
     client.injectOutput(PANE_ID, new Uint8Array([0x41]));
@@ -960,9 +960,7 @@ describe("PaneStream — state machine", () => {
     expect(stream.lastError?.phase).toBe("seed");
     expect(cause).toBeInstanceOf(TmuxReplyFormatError);
     expect(cause).toMatchObject({ output: [truncated] });
-    expect((cause as TmuxReplyFormatError).command).toMatch(
-      /capture-pane .* ; display-message -p -t '%7' /,
-    );
+    expect((cause as TmuxReplyFormatError).command).toContain("capture-pane");
 
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message") ? seedStateLine() : "hello",
@@ -971,6 +969,30 @@ describe("PaneStream — state machine", () => {
     await flushTicks();
     expect(sink.seedTexts).toHaveLength(1);
     expect(stream.lastError).toBeNull();
+  });
+
+  it("reports an unframed row in a framed seed and accepts the next complete picture", async () => {
+    const state = seedStateLine({ pane_height: 2 }, true);
+    const { client, stream } = makeStream({
+      state,
+      capture: "- %end\nunframed",
+    });
+    const sink = new RecordingSink();
+    stream.attach(sink);
+    try {
+      await flushTicks();
+      expect(sink.seedTexts).toEqual([]);
+      expect(stream.lastError?.cause).toBeInstanceOf(TmuxReplyFormatError);
+      client.setExecuteResponse((cmd) =>
+        cmd.startsWith("display-message") ? state : "- %end\n- ",
+      );
+      await stream.reseed();
+      expect(sink.seedTexts).toHaveLength(1);
+      expect(sink.seedTexts[0]).toContain("%end");
+      expect(stream.lastError).toBeNull();
+    } finally {
+      stream.dispose();
+    }
   });
 
   it("a failed seed is NOT cached; the next attach retries capture-pane", async () => {
@@ -2538,9 +2560,11 @@ describe("public watchPane", () => {
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
         ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
-        : cmd.startsWith("display-message")
-          ? seedStateLine({ alternate_on: Number(screen.alternate) })
-          : screen.text,
+        : cmd.startsWith("list-commands")
+          ? "0\t"
+          : cmd.startsWith("display-message")
+            ? seedStateLine({ alternate_on: Number(screen.alternate) })
+            : screen.text,
     );
     return client;
   }

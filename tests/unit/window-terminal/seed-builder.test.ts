@@ -20,7 +20,7 @@ import {
   type SeedStateField,
 } from "../../../src/window-terminal/engine/seed-builder.js";
 import { draw, drawnSeed, rowsOf } from "../../helpers/drawn-terminal.js";
-import { seedStateLine } from "../../helpers/seed-state.js";
+import { seedStateFields } from "../../helpers/seed-state.js";
 
 const ESC = "\x1b";
 // Seed bytes are raw (same kind as live write()); decode them to inspect the
@@ -39,8 +39,9 @@ const parsed = (line: string): SeedState => {
   return state;
 };
 type Fields = Partial<Record<SeedStateField, number>>;
-// The state tmux reports with `fields` (see seedStateLine), as parsed.
-const paneState = (fields: Fields): SeedState => parsed(seedStateLine(fields));
+// The state tmux reports with `fields`, as parsed.
+const paneState = (fields: Fields): SeedState =>
+  parsed(recordFormat(seedStateFields(fields)));
 
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {

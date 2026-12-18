@@ -33,9 +33,9 @@ tmux:
   control mode client gets too far behind."*)
 - `%client-detached` notification (tmux 3.2)
 
-The pane capture helpers and live pane snapshots use row framing on tmux
-**3.7 and later**, so text such as `%end` and `%error` survives a capture.
-Tmux **3.6** remains fully supported. On tmux **3.2 through 3.6**, captures
+The pane capture helpers and live pane snapshots use row framing starting with
+the **tmux 3.7 release**, so text such as `%end` and `%error` survives a capture.
+Tmux **3.6** is fully supported. On tmux **3.2 through 3.6**, captures
 use the server's unframed output, where such rows can still collide with
 control-mode reply guards.
 

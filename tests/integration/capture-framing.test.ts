@@ -7,10 +7,7 @@ import {
   readPaneText,
 } from "@promptctl/tmux-control-mode-js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
-import {
-  CAPTURE_PANE_FRAMING_MIN_VERSION,
-  meetsTmuxVersion,
-} from "../../src/tmux-compat.js";
+import { supportsCapturePaneFraming } from "../../src/tmux-compat.js";
 import {
   attachSession,
   getPrimaryPaneId,
@@ -19,14 +16,56 @@ import {
   uniqueSocket,
   waitForPaneText,
 } from "../helpers/integration.js";
-import { runningTmuxVersion } from "../helpers/running-tmux.js";
+import { runningTmuxBanner } from "../helpers/running-tmux.js";
 import { rowsOf } from "../helpers/drawn-terminal.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
-import { tmuxBytes } from "../helpers/tmux-cli.js";
+import { tmux, tmuxBytes } from "../helpers/tmux-cli.js";
 
+const integration = process.env.TMUX_INTEGRATION === "1";
 const framedTmux =
-  process.env.TMUX_INTEGRATION === "1" &&
-  meetsTmuxVersion(runningTmuxVersion(), CAPTURE_PANE_FRAMING_MIN_VERSION);
+  integration && supportsCapturePaneFraming(runningTmuxBanner());
+
+it.runIf(integration)(
+  "reads text and ANSI history with one native capture each and no display hook",
+  async () => {
+    const socket = uniqueSocket("capture-hooks");
+    const client = await attachSession(socket, uniqueName("capture"), {
+      newSessionFlags: ["sh", "-c", "printf CAPTURE-TEXT; read hold"],
+    });
+    try {
+      const paneId = await getPrimaryPaneId(client);
+      await waitForPaneText(client, paneId, "CAPTURE-TEXT");
+      tmux(socket, ["set-option", "-g", "@capture-hooks", ""]);
+      tmux(socket, [
+        "set-hook",
+        "-g",
+        "after-capture-pane",
+        "set-option -ag @capture-hooks c",
+      ]);
+      tmux(socket, [
+        "set-hook",
+        "-g",
+        "after-display-message",
+        "set-option -ag @capture-hooks d",
+      ]);
+      tmux(socket, [
+        "set-option",
+        "-s",
+        "command-alias[99]",
+        "if-shell=display-message",
+      ]);
+
+      expect(await readPaneText(client, paneId)).toContain("CAPTURE-TEXT");
+      expect(
+        Buffer.from((await capturePane(client, paneId)).bytes).toString(),
+      ).toContain("CAPTURE-TEXT");
+      expect(tmux(socket, ["show-option", "-gv", "@capture-hooks"])).toBe("cc");
+    } finally {
+      client.close();
+      killTmuxServer(socket);
+    }
+  },
+);
 
 it.runIf(framedTmux)(
   "preserves guard-shaped pane rows in public captures and the rendered watcher",

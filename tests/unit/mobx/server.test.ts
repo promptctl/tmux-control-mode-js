@@ -1654,7 +1654,7 @@ describe("a pane's screen", () => {
         c.includes("capture-pane")
           ? { kind: "ok", output: [shown] }
           : c.includes(SEED_STATE_FORMAT)
-            ? { kind: "ok", output: [`0\t${seedStateLine()}`] }
+            ? { kind: "ok", output: [seedStateLine()] }
             : undefined,
     });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -1718,9 +1718,7 @@ describe("a pane's screen", () => {
           : command.includes(SEED_STATE_FORMAT)
             ? {
                 kind: "ok",
-                output: [
-                  `0\t${seedStateLine({ pane_width: resized ? 40 : 80 })}`,
-                ],
+                output: [seedStateLine({ pane_width: resized ? 40 : 80 })],
               }
             : undefined,
     });

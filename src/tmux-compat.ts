@@ -77,14 +77,6 @@ export const CAPTURE_PANE_FRAMING_MIN_VERSION: TmuxVersion = {
   minor: 7,
 };
 
-// [LAW:one-source-of-truth] The connected server chooses the capture flags
-// and reports that choice in the same request. Match stable release numbers
-// numerically: tmux's format comparison would sort 3.10 before 3.7.
-const captureVersion = CAPTURE_PANE_FRAMING_MIN_VERSION;
-const captureMinor = `[${captureVersion.minor}-9]|[1-9][0-9]+`;
-const laterMajor = `[${captureVersion.major + 1}-9]|[1-9][0-9]+`;
-export const CAPTURE_PANE_FRAMING_FORMAT = `#{m/r:^(${captureVersion.major}[.](${captureMinor})|(${laterMajor})[.][0-9]+)[a-z]?$,#{version}}`;
-
 /** newWindow can retain exits without respawning on tmux 3.6 and 3.7. */
 export const RETAIN_EXIT_MIN_VERSION: TmuxVersion = { major: 3, minor: 6 };
 
@@ -123,13 +115,41 @@ export function missingCwdFallback(v: TmuxVersion): "home" | "server-cwd" {
  * so a vendor tag like OpenBSD base's `openbsd-7.4` is rejected instead of
  * read as tmux 7.4, which would pass every version gate.
  */
-const TMUX_VERSION_VALUE = /^(?:next-)?(\d+)\.(\d+)[a-z]?(?:-rc\d*)?$/;
+const RELEASE_SUFFIX = "[a-z]?";
+const portableVersion = (numbers: string) =>
+  `(next-)?${numbers}${RELEASE_SUFFIX}(-rc[0-9]*)?`;
+const TMUX_VERSION_VALUE = new RegExp(
+  `^${portableVersion("([0-9]+)[.]([0-9]+)")}$`,
+);
+
+// [LAW:one-source-of-truth] JS and tmux's POSIX regex use the same version
+// spelling. Development builds of the first supported release can predate
+// the flag. Later versions inherit it, including development builds.
+const captureVersion = CAPTURE_PANE_FRAMING_MIN_VERSION;
+const captureRelease = `${captureVersion.major}[.]${captureVersion.minor}${RELEASE_SUFFIX}`;
+const laterMinor = `[${captureVersion.minor + 1}-9]|[1-9][0-9]+`;
+const laterMajor = `[${captureVersion.major + 1}-9]|[1-9][0-9]+`;
+// Compare numeric components: tmux's string comparison sorts 3.10 before 3.7.
+const laterVersion = `(${captureVersion.major}[.](${laterMinor})|(${laterMajor})[.][0-9]+)`;
+const CAPTURE_VERSION_PATTERN = `^(${captureRelease}|${portableVersion(laterVersion)})$`;
+export const CAPTURE_PANE_FRAMING_FORMAT = `#{m/r:${CAPTURE_VERSION_PATTERN},#{version}}`;
+const CAPTURE_VERSION = new RegExp(CAPTURE_VERSION_PATTERN);
 
 /**
  * `tmux -V` prints `<progname> <version>`; progname is argv[0]'s basename,
  * so any word is legitimate there.
  */
 const TMUX_V_BANNER = /^\S+ (\S+)$/;
+
+function tmuxVersionToken(versionString: string): string {
+  const trimmed = versionString.trim();
+  return TMUX_V_BANNER.exec(trimmed)?.[1] ?? trimmed;
+}
+
+/** Whether a banner or bare version selects framed pane captures. */
+export function supportsCapturePaneFraming(versionString: string): boolean {
+  return CAPTURE_VERSION.test(tmuxVersionToken(versionString));
+}
 
 /**
  * Parse a bare `#{version}` value. Returns `null` for anything that is not a
@@ -141,7 +161,7 @@ const TMUX_V_BANNER = /^\S+ (\S+)$/;
 export function parseTmuxVersionValue(value: string): TmuxVersion | null {
   const m = TMUX_VERSION_VALUE.exec(value.trim());
   if (!m) return null;
-  return { major: parseInt(m[1], 10), minor: parseInt(m[2], 10) };
+  return { major: parseInt(m[2], 10), minor: parseInt(m[3], 10) };
 }
 
 /**
@@ -149,9 +169,7 @@ export function parseTmuxVersionValue(value: string): TmuxVersion | null {
  * value; `null` when neither shape matches (see {@link parseTmuxVersionValue}).
  */
 export function parseTmuxVersion(versionString: string): TmuxVersion | null {
-  const trimmed = versionString.trim();
-  const banner = TMUX_V_BANNER.exec(trimmed);
-  return parseTmuxVersionValue(banner ? banner[1] : trimmed);
+  return parseTmuxVersionValue(tmuxVersionToken(versionString));
 }
 
 /**
