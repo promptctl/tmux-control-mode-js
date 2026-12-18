@@ -164,8 +164,21 @@ export class Feed<V, Id extends number = number> {
   private generation = 0;
   // A notification can ask for a read while a move is in flight.
   // Only a report or a read of the held generation can satisfy it.
-  private readonly readWanted = observable.box(false);
+  private readWanted = false;
   private readSent = false;
+  private readonly invalidated = observable.box(false);
+
+  /** The cached report is still useful for display, but a notification
+   * has contradicted it. A routine refresh alone does not do that. */
+  get awaitingReport(): boolean {
+    return this.invalidated.get();
+  }
+
+  invalidate(id: Id): void {
+    if (!this.held?.ids.includes(id)) return;
+    this.invalidated.set(true);
+    this.want([id]);
+  }
 
   /**
    * @param written Called after each report is written, with the feed.
@@ -187,16 +200,10 @@ export class Feed<V, Id extends number = number> {
     const { held, refusal, fault } = this.subscription.get();
     return {
       generation: held?.number ?? null,
-      wanted: this.readWanted.get(),
+      wanted: this.readWanted,
       refusal: refusal?.error.name ?? null,
       fault: fault ? { source: fault.seam, error: fault.error.name } : null,
     };
-  }
-
-  /** A cached value remains useful for display during a refresh. A
-   * selection needs a report that answers the latest notification. */
-  get awaitingReport(): boolean {
-    return this.readWanted.get() || this.subscription.get().fault !== undefined;
   }
 
   /** The generation tmux holds for this feed, if any. */
@@ -269,12 +276,12 @@ export class Feed<V, Id extends number = number> {
           ? "not-held"
           : this.readSent
             ? "in-flight"
-            : this.readWanted.get()
+            : this.readWanted
               ? "already-wanted"
               : "queued",
       });
-    if (!held || this.readWanted.get()) return;
-    this.readWanted.set(true);
+    if (!held || this.readWanted) return;
+    this.readWanted = true;
     this.hub.schedule();
   }
 
@@ -311,11 +318,11 @@ export class Feed<V, Id extends number = number> {
             change: { before, after: this.state() },
           });
       }
-      return held && this.readWanted.get() ? [this.reading(held, true)] : [];
+      return held && this.readWanted ? [this.reading(held, true)] : [];
     }
     // tmux refused a line for these ids, and another would ask it the same.
     if (refusal !== undefined && sameIds(ids, refusal.ids)) {
-      return held && this.readWanted.get() ? [this.reading(held, true)] : [];
+      return held && this.readWanted ? [this.reading(held, true)] : [];
     }
     // [LAW:dataflow-not-control-flow] Subscribe, unsubscribe or both: each
     //   half is present or not, and the same request is assembled either
@@ -355,7 +362,7 @@ export class Feed<V, Id extends number = number> {
     // requests on one line. A failed read cannot undo an accepted move.
     if (
       next &&
-      (this.readWanted.get() || ids.some((id) => !held?.ids.includes(id)))
+      (this.readWanted || ids.some((id) => !held?.ids.includes(id)))
     ) {
       return [move, this.reading(next, false)];
     }
@@ -377,7 +384,7 @@ export class Feed<V, Id extends number = number> {
         ids: [...generation.ids],
         reason: refresh
           ? "refresh"
-          : this.readWanted.get()
+          : this.readWanted
             ? "initial-and-refresh"
             : "initial",
       }),
@@ -388,7 +395,7 @@ export class Feed<V, Id extends number = number> {
         // preceding move, even if its reply terminator was unreadable.
         // A refused move leaves the previous generation's demand intact.
         if (this.held !== generation && outcome.kind !== "answered") return;
-        this.readWanted.set(false);
+        this.readWanted = false;
         switch (outcome.kind) {
           case "answered":
             this.write(
@@ -401,7 +408,7 @@ export class Feed<V, Id extends number = number> {
             );
             return;
           case "not-run":
-            this.readWanted.set(true);
+            this.readWanted = true;
             return;
           default:
             this.fault({ seam: "read", error: outcome.error });
@@ -433,7 +440,7 @@ export class Feed<V, Id extends number = number> {
     this.write(held, value, { seam: "report", command: held.command });
     // tmux wrote the report after every notification before it, so it
     // answers a read they wanted. A read sent is answered after it.
-    this.readWanted.set(false);
+    this.readWanted = false;
     if (before) {
       const after = this.state();
       this.hub.trace.emit({
@@ -459,6 +466,7 @@ export class Feed<V, Id extends number = number> {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
+    this.invalidated.set(false);
     for (const id of held.ids) this.boxes.get(id)?.set(values?.get(id));
     this.subscription.set({
       ...subscription,
@@ -495,8 +503,7 @@ export class Feed<V, Id extends number = number> {
     const settled = settledBy(subscription, ids, next, outcome);
     this.clearUnread(subscription.held, settled.held);
     this.subscription.set(settled);
-    if (!settled.held && outcome.kind === "answered")
-      this.readWanted.set(false);
+    if (!settled.held && outcome.kind === "answered") this.readWanted = false;
     // What was observed while the line was out is sent now.
     this.hub.schedule();
   }

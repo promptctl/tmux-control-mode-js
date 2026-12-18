@@ -451,7 +451,7 @@ autorun(() => {
   top left is; `panesOnScreen` are the panes the clients on terminals show.
   `focus.location` freezes the reported terminal's session, window and pane
   for a preview. It is absent until the terminal view and listing agree on
-  a unique link, including during a pending refresh. A terminal with
+  a unique link, or while a switch awaits a new report. A terminal with
   independent pane selection (`active-pane`) has no location in a split
   window. The client and pane objects themselves stay live.
 - **Screens and output.** `pane.content` is a pane's screen as text (`rows`,

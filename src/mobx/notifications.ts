@@ -67,7 +67,7 @@ export function listen(
   ): void => {
     const listing = writes.listing.get(0);
     const edited = listing && edit(listing);
-    if (edited === undefined) writes.listing.want([0]);
+    if (edited === undefined) writes.listing.invalidate(0);
     else writes.listing.set(0, edited);
   };
   // What a client shows, its session and its view of that session's current
@@ -117,11 +117,22 @@ export function listen(
     writes.windowNames.set(windowId, latin1ToText(name));
   on("window-renamed", renamed);
   on("unlinked-window-renamed", renamed);
-  on("client-session-changed", ({ sessionId }) => {
+  on("client-session-changed", ({ clientName, sessionId }) => {
     if (!writes.listing.get(0)?.sessions.has(sessionId)) {
       writes.listing.want([0]);
     }
-    viewsMoved();
+    // A control helper joining a session does not move a terminal.
+    const name = latin1ToText(clientName);
+    const clients = writes.clients.get(0);
+    if (
+      clients &&
+      [...clients.values()].some(
+        (c) =>
+          c.kind === "terminal" && c.name === name && c.sessionId !== sessionId,
+      )
+    )
+      writes.clients.invalidate(0);
+    else viewsMoved();
   });
   on("client-detached", ({ clientName }) => {
     const clients = writes.clients.get(0);

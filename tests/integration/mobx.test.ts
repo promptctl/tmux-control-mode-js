@@ -350,6 +350,38 @@ describe.skipIf(!RUN_INTEGRATION)(
       }
     });
 
+    it("keeps focus actionable while observing its remote screen opens a helper", async () => {
+      start("source", "sleep 60");
+      start("work", "printf REMOTE; exec sleep 60");
+      await attachTerminal("work");
+      const model = observeServer({
+        socketPath: inner,
+        targetSession: 0,
+        env: ENV,
+      });
+      const screen = () => {
+        const focus = model.focus;
+        return focus?.kind === "client" && focus.location
+          ? focus.pane?.content?.screen.rows?.[0].trimEnd()
+          : undefined;
+      };
+      const stop = autorun(() => void screen());
+      try {
+        await until(
+          screen,
+          equalTo("REMOTE"),
+          "focused remote screen",
+          STARTUP,
+        );
+        expect(attached("work")).toBe(2);
+        await draw(1, " text", "REMOTE text");
+        await until(screen, equalTo("REMOTE text"), "live remote screen");
+      } finally {
+        stop();
+        model.dispose();
+      }
+    });
+
     it("previews the focused link saved before a prompt and refuses its surviving twin", async () => {
       start("source", "printf SAVED; exec sleep 60");
       start("work", "printf CURRENT; exec sleep 60");

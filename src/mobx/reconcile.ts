@@ -229,7 +229,7 @@ export class Reconciler implements FeedHub {
     // read again whole.
     const listed = this.listing.get(0)?.windows.get(windowId)?.paneIds ?? [];
     if (!sameIds(ascending(listed), ascending(cells.keys()))) {
-      this.listing.want([0]);
+      this.listing.invalidate(0);
     }
     for (const screen of this.registry.screens()) {
       const cell = cells.get(screen.paneId);
