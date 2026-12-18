@@ -83,14 +83,21 @@ export function readListing(value: string): Listing | undefined {
       currentWindowId: current.id,
     });
     for (const window of session.windows) {
-      const prior = windows.get(window.id);
-      if (prior) {
-        prior.sessionIds.push(session.id);
-        continue;
-      }
       const [active, ...extra] = window.panes.filter((p) => p.active);
       if (!active || extra.length) return undefined;
       const paneIds = window.panes.map((p) => p.id);
+      const prior = windows.get(window.id);
+      if (prior) {
+        // [LAW:parse-dont-validate] A second link cannot borrow missing
+        // or contradictory pane membership from the first.
+        if (
+          active.id !== prior.activePaneId ||
+          !compareStructural(prior.paneIds, paneIds)
+        )
+          return undefined;
+        prior.sessionIds.push(session.id);
+        continue;
+      }
       windows.set(window.id, {
         paneIds,
         activePaneId: active.id,

@@ -5,6 +5,7 @@
 import { autorun, computed, runInAction } from "mobx";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxClient } from "../../../src/client.js";
+import { bindOrigin } from "../../../src/pane-origin.js";
 import { MockTmuxServer, type CommandReply } from "../../../src/mock/server.js";
 import {
   CLIENTS as CLIENTS_FEED,
@@ -240,8 +241,15 @@ const OWN = [
   "",
   "",
 ];
-const terminal = (window: number, height: number | "" = 24) => [
-  ...[200, "/dev/ttys1", "/dev/ttys1", "attached,focused,UTF-8", 0, window],
+const terminal = (window: number, height: number | "" = 24, session = 0) => [
+  ...[
+    200,
+    "/dev/ttys1",
+    "/dev/ttys1",
+    "attached,focused,UTF-8",
+    session,
+    window,
+  ],
   ...[80, height, "", ""],
 ];
 // The model's own client, and one client on a terminal in $0, focused.
@@ -985,6 +993,63 @@ describe("a line tmux refuses, sent while more was observed", () => {
 });
 
 describe("the model's values", () => {
+  it("captures only a reported, unambiguous terminal link even if the pane stays the same", async () => {
+    const { server, report } = await model();
+    const open = vi.fn(async () => server.client);
+    bindOrigin(server.client, open);
+    const seen: (number | undefined)[] = [];
+    const stop = autorun(() => {
+      const focus = server.focus;
+      seen.push(
+        focus?.kind === "client" ? focus.location?.sessionId : undefined,
+      );
+    });
+    expect(server.focus).toBeUndefined();
+    await settle();
+    const second = ["S", 1, "other", "W", 0, 4, 1, "P", 0, 1, "P", 1, 0];
+    report("mobx-listing.1", fields(...LISTING_RECORDS, ...second));
+    report("mobx-clients.1", fields(...OWN));
+    expect(server.focus).toEqual({ kind: "none" });
+    report("mobx-clients.1", fields(...OWN, ...terminal(0, "")));
+    expect(seen.at(-1)).toBeUndefined();
+    report("mobx-clients.1", CLIENTS);
+    const first = server.focus;
+    if (first?.kind !== "client") throw new Error("missing focus");
+    expect(first.location).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+    const held = server.held;
+    const moved = terminal(0, 24, 1);
+    report("mobx-clients.1", fields(...OWN, ...moved));
+    expect(seen.slice(-2)).toEqual([0, 1]);
+    expect(first.location?.sessionId).toBe(0);
+    expect(server.held).toEqual(held);
+    const count = seen.length;
+    const unrelated = ["S", 2, "other", "W", 2, 0, 1, "P", 2, 1];
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, ...second, ...unrelated),
+    );
+    expect(seen).toHaveLength(count);
+    const peer = [
+      201,
+      "tty2",
+      "tty2",
+      "attached,focused",
+      0,
+      0,
+      80,
+      24,
+      "",
+      "",
+    ];
+    report("mobx-clients.1", fields(...OWN, ...moved, ...peer));
+    await settle();
+    report("mobx-activity.1", fields(200, 10, 201, 10));
+    expect(server.focus?.kind).toBe("ambiguous");
+    expect(seen.at(-1)).toBeUndefined();
+    expect(open).not.toHaveBeenCalled();
+    stop();
+  });
+
   it("moves the focused pane at once on a pane switch, before any report", async () => {
     const { server, tmux, report } = await model();
     const focused: (number | undefined)[] = [];
@@ -1022,12 +1087,16 @@ describe("the model's values", () => {
           : undefined,
     });
     const onScreen = () => server.panesOnScreen?.map((pane) => pane.id);
+    bindOrigin(server.client, async () => server.client);
+    const location = () =>
+      server.focus?.kind === "client" ? server.focus.location : undefined;
     // The new window's size and its pane's geometry are held before the
     // switch, so only the clients' view can keep its pane off the screen.
     const stop = autorun(
       () =>
         void [
           server.panesOnScreen,
+          location(),
           server.window(1)?.width,
           server.pane(1)?.geometry,
         ],
@@ -1044,6 +1113,7 @@ describe("the model's values", () => {
     report("mobx-window-size.1", fields(0, 80, 23, 0, 1, 80, 23, 0));
     report("mobx-geometry.1", fields(0, 0, 0, 80, 23, 1, 0, 0, 80, 23));
     expect(onScreen()).toEqual([0]);
+    expect(location()?.windowId).toBe(0);
 
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
     gate.hold();
@@ -1051,9 +1121,11 @@ describe("the model's values", () => {
     expect(tmux.sentCommands.filter((c) => c === CLIENTS_READ)).toHaveLength(2);
     expect(onScreen()).toBeUndefined();
     expect(server.focus).toMatchObject({ kind: "client", cell: undefined });
+    expect(location()).toBeUndefined();
     gate.release();
     await settle();
     expect(onScreen()).toEqual([1]);
+    expect(location()?.windowId).toBe(1);
     stop();
   });
 

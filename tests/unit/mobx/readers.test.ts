@@ -79,6 +79,20 @@ describe("readListing", () => {
 
   it.each([
     ["a record of an unknown kind", report("X", 0)],
+    [
+      "a linked window missing its pane report",
+      report(
+        ...["S", 0, "a", "W", 5, 0, 1, "P", 7, 1],
+        ...["S", 1, "b", "W", 5, 3, 1],
+      ),
+    ],
+    [
+      "a linked window with conflicting active panes",
+      report(
+        ...["S", 0, "a", "W", 5, 0, 1, "P", 7, 1, "P", 8, 0],
+        ...["S", 1, "b", "W", 5, 3, 1, "P", 7, 0, "P", 8, 1],
+      ),
+    ],
     ["a record short of fields", report("S", 0, "a", "W", 0, 0)],
     ["a window before any session", report("W", 0, 0, 1, "P", 0, 1)],
     [

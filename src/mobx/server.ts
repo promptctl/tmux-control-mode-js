@@ -5,6 +5,7 @@
 import { computed, observable, runInAction, type IComputedValue } from "mobx";
 import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
+import { selection } from "../pane-origin.js";
 import type { TmuxVersion } from "../tmux-compat.js";
 import {
   spawnWatcher,
@@ -351,8 +352,35 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     // The listing is read with the clients, before either is judged, so one
     // report of each brings the focused pane (see visiblePanes).
     const clients = this.clients;
-    if (this.listing === undefined || clients === undefined) return undefined;
-    return readFocus(clients);
+    const listing = this.listing;
+    if (listing === undefined || clients === undefined) return undefined;
+    const focus = readFocus(clients);
+    if (focus?.kind !== "client") return focus;
+
+    // [LAW:no-ambient-temporal-coupling] The window can change before
+    // the report of what the terminal shows catches up. Capture the
+    // chosen client's own link here, while both reports agree.
+    const terminal = this.listedClients?.get(clientKey(focus.client));
+    const windowId = focus.pane?.window?.id;
+    if (
+      terminal?.kind !== "terminal" ||
+      windowId === undefined ||
+      terminal.view?.windowId !== windowId
+    )
+      return focus;
+    const { sessionId } = terminal;
+    const session = listing.sessions.get(sessionId);
+    if (
+      session?.currentWindowId !== windowId ||
+      session.links.filter((link) => link.windowId === windowId).length !== 1
+    )
+      return focus;
+    const location = selection(this.client, {
+      sessionId,
+      windowId,
+      paneId: focus.paneId,
+    });
+    return location ? { ...focus, location } : focus;
   }
 
   // -------------------------------------------------------------------------

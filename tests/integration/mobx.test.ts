@@ -18,6 +18,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { autorun } from "mobx";
+import { watchServer as observeServer } from "@promptctl/tmux-control-mode-js/mobx";
+import {
+  followPane,
+  type PaneTextState,
+} from "@promptctl/tmux-control-mode-js/pane-text";
+import { unlinkWindow } from "@promptctl/tmux-control-mode-js";
+import { deferred } from "../helpers/deferred.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runningTmuxVersion } from "../helpers/running-tmux.js";
 import {
@@ -340,6 +347,58 @@ describe.skipIf(!RUN_INTEGRATION)(
       for (const [what, change] of changes) {
         change();
         await until(shape, equalTo(listed()), what);
+      }
+    });
+
+    it("previews the focused link saved before a prompt and refuses its surviving twin", async () => {
+      start("source", "printf SAVED; exec sleep 60");
+      start("work", "printf CURRENT; exec sleep 60");
+      run("link-window", "-s", "@0", "-t", "work:4");
+      const terminal = await attachTerminal("work");
+      const model = observeServer({
+        socketPath: inner,
+        targetSession: 0,
+        env: ENV,
+      });
+      const location = () =>
+        model.focus?.kind === "client" ? model.focus.location : undefined;
+      const stop = autorun(() => void location());
+      try {
+        const saved = await until(
+          location,
+          equalTo({ sessionId: 1, windowId: 0, paneId: 0 }),
+          "linked focus",
+          STARTUP,
+        );
+        if (!saved) throw new Error("missing selection");
+        const confirm = deferred<void>();
+        const states: PaneTextState[] = [];
+        const onText = (state: PaneTextState) => states.push(state);
+        const prompt = confirm.promise.then(() =>
+          followPane(saved, { onText }),
+        );
+        run("select-window", "-t", "work:0");
+        await until(location, (hit) => hit?.paneId === 1, "focus moved");
+        confirm.resolve();
+        const preview = await prompt;
+        try {
+          await readUntil(
+            () => states.at(-1),
+            (state) => state?.status === "live" && state.rows.includes("SAVED"),
+            "saved pane",
+          );
+          expect(clientPane(terminal.name)).toBe(1);
+          expect(location()?.paneId).toBe(1);
+        } finally {
+          preview.dispose();
+        }
+        await unlinkWindow(model.client, saved);
+        await expect(followPane(saved, { onText })).rejects.toThrow(/gone/);
+        expect(paneIdOf("source:0")).toBe(0);
+        expect(clientPane(terminal.name)).toBe(1);
+      } finally {
+        stop();
+        model.dispose();
       }
     });
 
