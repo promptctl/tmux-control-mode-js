@@ -1,0 +1,101 @@
+import type { TmuxConnection } from "./client.js";
+import {
+  closeWindow,
+  newWindow,
+  onConnectionEnd,
+  waitForPaneExit,
+  WindowSetupError,
+  type NewWindowPlacement,
+  type PaneExit,
+  type PaneProcess,
+} from "./commands/index.js";
+import { successfulReply } from "./errors.js";
+import { readPaneText } from "./pane-screen.js";
+import type { NewWindowResult } from "./protocol/types.js";
+
+export interface StartCommandOptions extends NewWindowPlacement, PaneProcess {
+  readonly command: NonNullable<PaneProcess["command"]>;
+}
+
+export interface CommandRun extends NewWindowResult {
+  readonly sessionId: number;
+  /** Wait for the retained exit. Canceling stops only this wait. */
+  wait(options?: { signal?: AbortSignal }): Promise<PaneExit>;
+  /** Read the pane's current text including available scrollback. */
+  readText(): Promise<string>;
+  /** Destroy the whole window, including every link and any running processes. */
+  closeWindow(): Promise<void>;
+}
+
+// [LAW:no-shared-mutable-globals] One lifetime per connection. The client
+// holds no references to the jobs, even if none of them is ever awaited.
+const lifetimes = new WeakMap<TmuxConnection, () => void>();
+
+function commandLifetime(client: TmuxConnection) {
+  if (client.connectionState.status !== "ready")
+    throw new Error("Starting a command requires a ready connection");
+  const existing = lifetimes.get(client);
+  if (existing) return existing;
+  // [LAW:no-ambient-temporal-coupling] An earlier disconnect listener
+  // can call us before retirement. After reconnect, ready alone would
+  // let the old receipt kill a new server's window with the same ID.
+  function requireCurrent() {
+    if (
+      client.connectionState.status !== "ready" ||
+      lifetimes.get(client) !== requireCurrent
+    )
+      throw new Error("The command's connection ended");
+  }
+  const stop = onConnectionEnd(client, () => {
+    lifetimes.delete(client);
+    stop();
+  });
+  lifetimes.set(client, requireCurrent);
+  return requireCurrent;
+}
+
+/** Start a command in a new retained window on tmux 3.6+. The caller owns it. */
+export async function startCommand(
+  client: TmuxConnection,
+  { sessionId, command, select, cwd, environment }: StartCommandOptions,
+): Promise<CommandRun> {
+  if (command === undefined)
+    throw new TypeError("startCommand requires a command");
+  const current = commandLifetime(client);
+  const created = await newWindow(client, {
+    sessionId,
+    command,
+    select,
+    cwd,
+    environment,
+    keepOnExit: "always",
+  });
+  try {
+    current();
+  } catch (cause) {
+    throw new WindowSetupError(created, cause);
+  }
+
+  // [LAW:composability] The final pane can be different from the one
+  // created during setup. Every operation uses the launch receipt.
+  const { paneId, windowId } = created;
+  return {
+    sessionId,
+    windowId,
+    paneId,
+    async wait({ signal } = {}) {
+      current();
+      return waitForPaneExit(client, paneId, { signal });
+    },
+    async readText() {
+      current();
+      const text = await readPaneText(client, paneId, { history: "all" });
+      current();
+      return text;
+    },
+    async closeWindow() {
+      current();
+      successfulReply(await closeWindow(client, windowId));
+    },
+  };
+}

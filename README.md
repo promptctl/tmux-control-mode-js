@@ -147,26 +147,34 @@ so the lone program cannot be `-` or contain `=`. If you read the optional
 `command` field from TypeScript, narrow with `typeof command === "string"`
 before using string methods.
 
-To wait for a command, retain every exit on a window you control.
+To run a command and inspect its result, `startCommand` creates a fresh
+window and retains even an immediate exit (tmux 3.6+). Use a ready connection.
 
 ~~~ts
 const { sessionId } = await readServer(client);
-const job = await newWindow(client, {
+const job = await startCommand(client, {
   sessionId,
   command: ["npm", "test", "--", "specs/cost $5.test.js"],
-  keepOnExit: "always",
 });
-const exit = await waitForPaneExit(client, job.paneId, {
+const exit = await job.wait({
   signal: AbortSignal.timeout(120_000),
 });
 if (exit.kind === "status" && exit.status === 0) {
-  await closeWindow(client, job.windowId);
+  await job.closeWindow(); // removes this window from every session
 } else {
-  console.log(exit, await readPaneText(client, job.paneId, { history: "all" }));
+  console.log(exit, await job.readText()); // leave the failure for inspection
 }
 ~~~
 
-`waitForPaneExit` inspects immediately, then 250 ms after each running
+You own the retained window, including after canceling a wait. Close it
+only when everyone using it is finished. A setup failure after creation
+still gives you `WindowSetupError.created`. A run exposes `sessionId`,
+`windowId` and `paneId`. Its methods reject after a disconnect, even if the
+client reconnects. `readText()` reads the current pane and its bounded
+scrollback on demand. Older output may already have scrolled out.
+
+`job.wait()` uses `waitForPaneExit`, also available for an existing pane.
+It inspects immediately, then 250 ms after each running
 reply on the same ready connection. It returns a status or signal. A missing
 pane, empty pane, unavailable exit, canceled wait or disconnect rejects.
 Canceling stops observation only. The caller still owns the window and
