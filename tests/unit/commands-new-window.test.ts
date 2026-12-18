@@ -65,6 +65,7 @@ it("rejects a stale run even during the disconnect event and after an identical 
   const before = sent.length;
   await expect(run.wait()).rejects.toThrow(/connection ended/);
   await expect(run.readText()).rejects.toThrow(/connection ended/);
+  await expect(run.linkWindow(1)).rejects.toThrow(/connection ended/);
   await expect(other.closeWindow()).rejects.toThrow(/connection ended/);
   expect(sent).toHaveLength(before);
   await fresh.closeWindow();
