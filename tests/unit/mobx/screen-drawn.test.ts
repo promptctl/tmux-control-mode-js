@@ -46,9 +46,8 @@ it("shows nothing once a capture fails, though its terminal parses the picture b
     command.startsWith("display-message") ? seedStateLine() : "hello",
   );
   const screen: PaneScreen = new PaneScreen(0, {
-    shows: () => true,
-    schedule: () =>
-      queueMicrotask(() => runInAction(() => screen.reconcile(client))),
+    connectionFor: () => client,
+    schedule: () => queueMicrotask(() => runInAction(() => screen.reconcile())),
   });
   const seen: [string | undefined, Error | undefined][] = [];
   const stop = autorun(() => {

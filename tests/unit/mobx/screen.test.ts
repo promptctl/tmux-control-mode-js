@@ -24,9 +24,8 @@ const ticks = async (n = 4): Promise<void> => {
 function screenOver(client: FakeTmuxClient): PaneScreen {
   client.setConnectionState({ status: "ready" });
   const screen: PaneScreen = new PaneScreen(0, {
-    shows: () => true,
-    schedule: () =>
-      queueMicrotask(() => runInAction(() => screen.reconcile(client))),
+    connectionFor: () => client,
+    schedule: () => queueMicrotask(() => runInAction(() => screen.reconcile())),
   });
   return screen;
 }

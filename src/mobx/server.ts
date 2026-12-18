@@ -3,6 +3,8 @@
 // open while something observes them, and the entities they report.
 
 import { computed, observable, runInAction, type IComputedValue } from "mobx";
+import { spawnEnvironment } from "../transport/spawn.js";
+import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
 import type { TmuxVersion } from "../tmux-compat.js";
 import { spawnWatcher, type ConnectOptions } from "../watch-server.js";
@@ -36,6 +38,8 @@ import type { Owner } from "./records.js";
 import { Registry } from "./registry.js";
 import type { ScreenHost } from "./screen.js";
 import { Seam } from "./seam.js";
+import { Sources } from "./sources.js";
+import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import type { VariableName } from "./variable.js";
 
 export type { Focus } from "./focus.js";
@@ -78,7 +82,8 @@ export interface TmuxServer {
 
 /** Watch the tmux server `options` names, as a model of it. */
 export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
-  return new ServerModel(spawnWatcher(options));
+  const spawn = { ...options, env: spawnEnvironment(options) };
+  return new ServerModel(spawnWatcher(spawn), spawn);
 }
 
 /**
@@ -102,16 +107,25 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
   private readonly focusValue: IComputedValue<Focus | undefined>;
   private readonly unlisten: () => void;
 
-  constructor(readonly client: TmuxClient) {
-    const seam = new Seam(client);
-    this.registry = new Registry(this, this, seam);
-    this.reconciler = new Reconciler(client, seam, this.registry, this);
+  private readonly sources: Sources;
+
+  constructor(
+    readonly client: TmuxClient,
+    options: ConnectOptions,
+  ) {
+    this.sources = new Sources(new Seam(client), this, options);
+    this.registry = new Registry(this, this);
+    this.reconciler = new Reconciler(client, this.sources, this.registry, this);
     this.focusValue = computed(() => this.readFocus(), { equals: sameFocus });
     this.unlisten = listen(client, {
       connection: (state) => {
         if (state.status === "closed") this.close(state);
       },
-      ownSession: (sessionId) => this.ownSessionId.set(sessionId),
+      ownSession: (sessionId) => {
+        this.ownSessionId.set(sessionId);
+        this.registry.sessionChanged(this.sources.primary, sessionId);
+        this.schedule();
+      },
       report: (name, value) => this.reconciler.report(name, value),
       listing: this.reconciler.listing,
       clients: this.reconciler.clients,
@@ -257,7 +271,9 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
   }
 
   content(paneId: number): PaneContent | undefined {
-    return this.shows(paneId) ? this.registry.content(paneId) : undefined;
+    return this.connectionFor(paneId)
+      ? this.registry.content(paneId)
+      : undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -268,18 +284,40 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
     return this.lifecycle.get().phase === "live";
   }
 
-  /** tmux sends a control client the output of panes in its session's windows. */
-  shows(paneId: number): boolean {
+  // A linked window has one source. Favor the primary, then the
+  // lowest session ID, independent of session names and listing order.
+  sessionFor(windowId: number): number | undefined {
+    const ids = this.listing?.windows.get(windowId)?.sessionIds;
     const own = this.ownSessionId.get();
-    const listing = this.listing;
-    const windowId = listing?.panes.get(paneId);
-    const window =
-      windowId === undefined ? undefined : listing?.windows.get(windowId);
-    return (
-      own !== undefined &&
-      window !== undefined &&
-      window.sessionIds.includes(own)
-    );
+    if (!ids?.length || own === undefined) return undefined;
+    return ids.includes(own) ? own : Math.min(...ids);
+  }
+
+  connectionFor(paneId: number): Seam | undefined {
+    const windowId = this.listing?.panes.get(paneId);
+    if (windowId === undefined) return undefined;
+    const id = this.sessionFor(windowId);
+    if (id === undefined) return undefined;
+    return id === this.ownSessionId.get()
+      ? this.sources.primary
+      : this.sources.remote(id);
+  }
+
+  layout(windowId: number, laid: LaidOut): void {
+    this.reconciler.layout(windowId, laid);
+  }
+
+  refreshClients(): void {
+    this.reconciler.clients.want([0]);
+  }
+
+  // A helper can exit while the primary client still has older reports
+  // buffered. A reply on the primary orders retirement after those reports.
+  afterDetach(forget: () => void): void {
+    if (!this.live || this.reconciler.clients.idle) return forget();
+    this.client.request([
+      { commands: [displayMessageServerPid()], settle: forget },
+    ]);
   }
 
   schedule(): void {
@@ -319,7 +357,10 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
     const closing = next.phase === "closed";
     runInAction(() => {
       this.lifecycle.set(next);
-      if (closing) for (const screen of this.registry.screens()) screen.stop();
+      if (closing) {
+        for (const screen of this.registry.screens()) screen.stop();
+        this.sources.dispose();
+      }
     });
     if (closing) this.unlisten();
   }

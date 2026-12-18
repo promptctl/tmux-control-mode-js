@@ -2,6 +2,8 @@
 // The model's entities: one per id, made when first asked for, and dropped
 // once tmux no longer lists the id.
 
+import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
+import { when } from "mobx";
 import { memo } from "./memo.js";
 import { paneScope } from "../pane-output.js";
 import {
@@ -21,10 +23,10 @@ import {
   type Listing,
 } from "./feeds.js";
 import { PaneScreen, type ScreenHost } from "./screen.js";
-import type { Seam } from "./seam.js";
 
 interface Content extends PaneContent {
   readonly screen: PaneScreen;
+  readonly releases: Map<() => void, TerminalConnection>;
 }
 
 // [LAW:single-enforcer] An entity goes once tmux no longer lists its id.
@@ -48,7 +50,6 @@ export class Registry {
   constructor(
     private readonly model: Model,
     private readonly host: ScreenHost,
-    private readonly seam: Seam,
   ) {}
 
   session(id: number): Session {
@@ -72,11 +73,58 @@ export class Registry {
   }
 
   content(paneId: number): PaneContent {
-    return memo(this.contents, paneId, () => ({
-      screen: new PaneScreen(paneId, this.host),
-      output: (sink) =>
-        this.seam.attachBytesSink(sink, { scope: paneScope(paneId) }),
-    }));
+    return memo(this.contents, paneId, () => {
+      const releases = new Map<() => void, TerminalConnection>();
+      return {
+        releases,
+        screen: new PaneScreen(paneId, this.host),
+        output: (sink) => {
+          const source = this.host.connectionFor(paneId);
+          if (!source) {
+            sink.end();
+            return () => undefined;
+          }
+          const detach = source.attachBytesSink(sink, {
+            scope: paneScope(paneId),
+          });
+          // [LAW:no-ambient-temporal-coupling] A sink owns its demand even
+          // after the reaction that found the pane has stopped. A change
+          // of source ends this byte stream rather than hiding a gap.
+          const release = () => {
+            releases.delete(release);
+            stop();
+            detach();
+          };
+          const stop = when(
+            () => this.host.connectionFor(paneId) !== source,
+            () => {
+              releases.delete(release);
+              detach();
+            },
+          );
+          releases.set(release, source);
+          return release;
+        },
+      };
+    });
+  }
+
+  // [LAW:no-ambient-temporal-coupling] A session switch and its reverse
+  // in the same chunk still leave a gap for panes the client stopped seeing.
+  sessionChanged(primary: TerminalConnection, id: number): void {
+    if (!this.contents.size) return;
+    const listing = this.model.listing;
+    for (const [pane, { screen, releases }] of this.contents) {
+      const windowId = listing?.panes.get(pane);
+      if (
+        windowId === undefined ||
+        listing?.windows.get(windowId)?.sessionIds.includes(id)
+      )
+        continue;
+      screen.lost(primary);
+      for (const [release, source] of releases)
+        if (source === primary) release();
+    }
   }
 
   /** Every screen made, drawing or not. */

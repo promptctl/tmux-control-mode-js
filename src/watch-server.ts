@@ -99,13 +99,21 @@ export interface ConnectOptions extends SpawnOptions {
 
 // [LAW:single-enforcer] MobX exposes startup as state. Promise callers
 // await it. Both attach with the same process flags and sizing policy.
-export function spawnWatcher({
+export function spawnWatcher(options: WatcherOptions): TmuxClient {
+  return spawnWatcherProcess(options).client;
+}
+
+export function spawnWatcherProcess({
   targetSession,
   onSessionEnd,
   ...spawn
-}: WatcherOptions): TmuxClient {
+}: WatcherOptions) {
   const args = watchServerArgs(targetSession, onSessionEnd);
-  return new TmuxClient(spawnTmux(args, spawn), watchServerOptions);
+  const transport = spawnTmux(args, spawn);
+  return {
+    client: new TmuxClient(transport, watchServerOptions),
+    transport,
+  };
 }
 
 async function ready(client: TmuxClient): Promise<TmuxClient> {

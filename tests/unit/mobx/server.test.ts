@@ -29,6 +29,7 @@ import type {
 } from "../../../src/transport/types.js";
 import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import { SEED_STATE_FORMAT } from "../../../src/window-terminal/engine/seed-builder.js";
+import * as watchers from "../../../src/watch-server.js";
 import { watchServerOptions } from "../../../src/watch-server.js";
 import { seedStateLine } from "../../helpers/seed-state.js";
 
@@ -162,7 +163,7 @@ const ticks = async (n = 4): Promise<void> => {
 async function model(scenario: Scenario = {}) {
   const tmux = new MockTmuxServer(replies(scenario));
   const gate = new Gate(tmux);
-  const server = new ServerModel(new TmuxClient(gate, watchServerOptions));
+  const server = new ServerModel(new TmuxClient(gate, watchServerOptions), {});
   tmux.start();
   await settle();
   const subscriptions = () =>
@@ -1279,6 +1280,97 @@ describe("the model's connection", () => {
 
 describe("a pane's screen", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("cancels an unfinished attachment and hides it through the final stale clients report", async () => {
+    const remote = new MockTmuxServer(replies({}));
+    const client = new TmuxClient(remote, watchServerOptions);
+    const opened = vi
+      .spyOn(watchers, "spawnWatcherProcess")
+      .mockReturnValue({ client, transport: remote });
+    const { server, tmux, report, gate } = await model();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const lists: number[][] = [];
+    const stop = autorun(() => {
+      void server.sessions;
+      if (server.clients) lists.push(server.clients.map((c) => c.pid));
+    });
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "second", "W", 1, 0, 1, "P", 2, 1),
+    );
+    const content = autorun(() => void server.pane(2)?.content);
+    await settle();
+    expect(opened).toHaveBeenCalledWith(
+      expect.objectContaining({ targetSession: 1 }),
+    );
+    expect(client.connectionState.status).toBe("connecting");
+    const attached = fields(
+      ...OWN,
+      ...terminal(0),
+      301,
+      "client-301",
+      "",
+      "attached,control-mode,UTF-8",
+      1,
+      1,
+      80,
+      "",
+      "",
+      "",
+    );
+    report("mobx-clients.1", attached);
+    expect(server.clients?.map((c) => c.pid)).toEqual([200]);
+    gate.hold();
+    report("mobx-clients.1", CLIENTS);
+    report("mobx-clients.1", attached);
+    content();
+    await settle();
+    expect(client.connectionState.status).toBe("closed");
+    expect(server.clients?.map((c) => c.pid)).toEqual([200]);
+    gate.release();
+    expect(lists.flat()).not.toContain(301);
+    // After the detach has reached the primary, another process can reuse the PID.
+    report("mobx-clients.1", CLIENTS);
+    report("mobx-clients.1", attached);
+    expect(server.clients?.map((c) => c.pid)).toEqual([200, 301]);
+    stop();
+  });
+
+  it("ends the output and recaptures after a round trip to another session in one chunk", async () => {
+    let shown = "BEFORE";
+    const { server, tmux, gate, report } = await model({
+      respond: (c) =>
+        c.startsWith("capture-pane")
+          ? { kind: "ok", output: [shown] }
+          : c === displayMessageFormat(SEED_STATE_FORMAT, "%0")
+            ? { kind: "ok", output: [seedStateLine()] }
+            : undefined,
+    });
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const row = () => server.pane(0)?.content?.screen.rows?.[0].trimEnd();
+    const stop = autorun(() => void row());
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "second", "W", 1, 0, 1, "P", 2, 1),
+    );
+    await ticks();
+    expect(row()).toBe("BEFORE");
+    const end = vi.fn();
+    const release = server.pane(0)?.content?.output({ write: vi.fn(), end });
+    gate.hold();
+    tmux.emit({ type: "session-changed", sessionId: 1, name: "second" });
+    shown = "AFTER";
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    gate.release(together);
+    await ticks();
+    expect(end).toHaveBeenCalledOnce();
+    expect(row()).toBe("AFTER");
+    release?.();
+    expect(end).toHaveBeenCalledOnce();
+    stop();
+  });
 
   it("holds a drawing that cannot start as the screen's failure while it is observed", async () => {
     vi.spyOn(PaneStream.prototype, "attach").mockImplementation(() => {
