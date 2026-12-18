@@ -32,16 +32,22 @@ export interface CommandRun extends NewWindowResult {
 const lifetimes = new WeakMap<TmuxConnection, () => void>();
 
 function commandLifetime(client: TmuxConnection) {
-  if (client.connectionState.status !== "ready")
+  const ready = client.connectionState;
+  if (ready.status !== "ready")
     throw new Error("Starting a command requires a ready connection");
+  if (client.connectionState !== ready)
+    throw new Error("startCommand requires a stable connectionState");
   const existing = lifetimes.get(client);
-  if (existing) return existing;
+  if (existing) {
+    existing();
+    return existing;
+  }
   // [LAW:no-ambient-temporal-coupling] An earlier disconnect listener
   // can call us before retirement. After reconnect, ready alone would
   // let the old receipt kill a new server's window with the same ID.
   function requireCurrent() {
     if (
-      client.connectionState.status !== "ready" ||
+      client.connectionState !== ready ||
       lifetimes.get(client) !== requireCurrent
     )
       throw new Error("The command's connection ended");
@@ -54,7 +60,8 @@ function commandLifetime(client: TmuxConnection) {
   return requireCurrent;
 }
 
-/** Start a command in a new retained window on tmux 3.6+. The caller owns it. */
+/** Start a command in a new retained window on tmux 3.6+. The caller owns it.
+ * Custom adapters must retain one ready state object per connection. */
 export async function startCommand(
   client: TmuxConnection,
   { sessionId, command, select, cwd, environment }: StartCommandOptions,

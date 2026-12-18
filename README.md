@@ -149,6 +149,8 @@ before using string methods.
 
 To run a command and inspect its result, `startCommand` creates a fresh
 window and retains even an immediate exit (tmux 3.6+). Use a ready connection.
+Custom adapters must return the same `connectionState` object while ready
+and a new one on reconnect, as the built-in clients do.
 
 ~~~ts
 const { sessionId } = await readServer(client);

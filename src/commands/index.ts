@@ -129,12 +129,10 @@ export async function inspectPane(
 // End its use on the first loss, even if ready returns before the next await.
 export function onConnectionEnd(client: TmuxConnection, end: () => void) {
   // A probe queued before the first ready belongs to that first link.
-  let current = client.connectionState;
+  let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {
-    // A listener added during ready delivery may hear that very event.
-    // A new ready transition can arrive first on a reentrant adapter.
-    if (current.status === "ready" && current !== state) end();
-    else current = state;
+    if (state.status === "ready") ready = true;
+    else if (ready) end();
   }
   client.on("connection-state", transition);
   client.on("exit", end);

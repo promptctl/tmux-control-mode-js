@@ -43,8 +43,7 @@ it("rejects a stale run even during the disconnect event and after an identical 
   client.on("connection-state", ({ state }) => {
     if (state.status === "reconnecting") {
       client.setConnectionState({ status: "ready" });
-      cleanup = run.closeWindow();
-    }
+    } else if (state.status === "ready") cleanup = run.closeWindow();
   });
   const run = await startCommand(client, options);
   const held = client.held().listeners;
