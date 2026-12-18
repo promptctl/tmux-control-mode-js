@@ -356,6 +356,11 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     if (listing === undefined || clients === undefined) return undefined;
     const focus = readFocus(clients);
     if (focus?.kind !== "client") return focus;
+    if (
+      this.reconciler.clients.awaitingReport ||
+      this.reconciler.listing.awaitingReport
+    )
+      return focus;
 
     // [LAW:no-ambient-temporal-coupling] The window can change before
     // the report of what the terminal shows catches up. Capture the
@@ -369,6 +374,13 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     )
       return focus;
     const { sessionId } = terminal;
+    // With active-pane, a terminal can choose a different pane from
+    // the window's. Only a single-pane window is unambiguous then.
+    if (
+      terminal.flags.includes("active-pane") &&
+      listing.windows.get(windowId)?.paneIds.length !== 1
+    )
+      return focus;
     const session = listing.sessions.get(sessionId);
     if (
       session?.currentWindowId !== windowId ||

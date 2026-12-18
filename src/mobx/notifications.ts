@@ -123,6 +123,15 @@ export function listen(
     }
     viewsMoved();
   });
+  on("client-detached", ({ clientName }) => {
+    const clients = writes.clients.get(0);
+    if (!clients) return;
+    const name = latin1ToText(clientName);
+    const remaining = new Map(
+      [...clients].filter(([, client]) => client.name !== name),
+    );
+    if (remaining.size !== clients.size) writes.clients.set(0, remaining);
+  });
   on("layout-change", (ev) => writes.layout(ev.windowId, layoutPanes(ev)));
   return () => {
     for (const off of offs) off();

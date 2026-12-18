@@ -1012,6 +1012,12 @@ describe("the model's values", () => {
     expect(server.focus).toEqual({ kind: "none" });
     report("mobx-clients.1", fields(...OWN, ...terminal(0, "")));
     expect(seen.at(-1)).toBeUndefined();
+    report(
+      "mobx-clients.1",
+      CLIENTS.replace("focused,", "focused,active-pane,"),
+    );
+    expect(server.focus).toMatchObject({ kind: "client", paneId: 0 });
+    expect(seen.at(-1)).toBeUndefined();
     report("mobx-clients.1", CLIENTS);
     const first = server.focus;
     if (first?.kind !== "client") throw new Error("missing focus");
@@ -1047,6 +1053,42 @@ describe("the model's values", () => {
     expect(server.focus?.kind).toBe("ambiguous");
     expect(seen.at(-1)).toBeUndefined();
     expect(open).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("withholds the old link while the same terminal changes sessions, then drops a detached terminal", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === CLIENTS_READ
+          ? { kind: "ok", output: [fields(...OWN, ...terminal(0, 24, 1))] }
+          : undefined,
+    });
+    bindOrigin(server.client, async () => server.client);
+    const location = () =>
+      server.focus?.kind === "client" ? server.focus.location : undefined;
+    const stop = autorun(() => void location());
+    await settle();
+    const second = ["S", 1, "other", "W", 0, 4, 1, "P", 0, 1, "P", 1, 0];
+    report("mobx-listing.1", fields(...LISTING_RECORDS, ...second));
+    report("mobx-clients.1", CLIENTS);
+    const saved = location();
+    const clientName = "/dev/ttys1";
+    tmux.emit({
+      type: "client-session-changed",
+      clientName,
+      sessionId: 1,
+      name: "other",
+    });
+    gate.hold();
+    await settle();
+    expect(server.focus?.kind).toBe("client");
+    expect(location()).toBeUndefined();
+    gate.release();
+    await settle();
+    expect(location()?.sessionId).toBe(1);
+    tmux.emit({ type: "client-detached", clientName });
+    expect(server.focus).toEqual({ kind: "none" });
+    expect(saved?.sessionId).toBe(0);
     stop();
   });
 
@@ -1232,7 +1274,7 @@ describe("the model's values", () => {
       [read, fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1)],
       [CLIENTS_READ, fields(...OWN, ...terminal(1))],
     ]);
-    const { server, tmux, report } = await model({
+    const { server, tmux, gate, report } = await model({
       respond: (command) => {
         const output = made.get(command);
         return output === undefined
@@ -1240,6 +1282,7 @@ describe("the model's values", () => {
           : { kind: "ok", output: [output] };
       },
     });
+    bindOrigin(server.client, async () => server.client);
     const focused: (number | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;
@@ -1251,7 +1294,16 @@ describe("the model's values", () => {
     expect(focused.at(-1)).toBe(0);
 
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    gate.hold();
     await settle();
+    expect(
+      server.focus?.kind === "client" && server.focus.location,
+    ).toBeUndefined();
+    gate.release();
+    await settle();
+    expect(
+      server.focus?.kind === "client" && server.focus.location?.paneId,
+    ).toBe(2);
     expect(
       tmux.sentCommands.filter((command) => command === read),
     ).toHaveLength(2);
