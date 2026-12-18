@@ -302,6 +302,63 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await links()).toHaveLength(0);
     });
 
+    it("previews the original job on demand while watching a different session", async ({
+      skip,
+      onTestFinished,
+    }) => {
+      if (!(await canRetain())) return skip();
+      run("new-session", "-ds", "other", "sleep 60");
+      const watcher = await connectWatcher({ socketPath, targetSession: 1 });
+      onTestFinished(() => watcher.close());
+      const baseline = attachments();
+      const job = await browserCommand(watcher, {
+        sessionId: 0,
+        command: 'echo RUNNING; read answer; echo "done:$answer"; exit 23',
+      });
+      expect(attachments()).toEqual(baseline);
+      const states: PaneTextState[] = [];
+      const onText = (s: PaneTextState) => states.push(s);
+      // @ts-expect-error A spread copy has no implicit preview source.
+      await expect(followPane({ ...job }, { onText })).rejects.toThrow(
+        /plain pane/,
+      );
+      const preview = await followPane(job, { onText });
+      try {
+        await readUntil(
+          () => states.at(-1),
+          (s) => s?.status === "live" && s.rows.includes("RUNNING"),
+          "direct preview",
+        );
+        expect(attachments()).toEqual(["other", "work", "work"]);
+        expect((await readServer(watcher)).sessionId).toBe(1);
+      } finally {
+        preview.dispose();
+      }
+      const released = () =>
+        readUntil(
+          attachments,
+          (n) => n.length === baseline.length,
+          "preview released",
+        );
+      expect(await released()).toEqual(baseline);
+      await sendToPaneOnly(job, "yes", { enter: true });
+      expect(await job.wait()).toEqual({ kind: "status", status: 23 });
+      expect(await job.readText()).toContain("done:yes");
+      expect(attachments()).toEqual(baseline);
+      const review = await job.linkWindow(1);
+      await unlinkWindow(job);
+      await expect(followPane(job, { onText })).rejects.toThrow(/gone/);
+      expect(await released()).toEqual(baseline);
+      expect(paneLocations(await readServer(watcher), job.paneId)).toEqual([
+        review,
+      ]);
+      watcher.close();
+      await expect(followPane(review, { onText })).rejects.toThrow(
+        /original watcher/,
+      );
+      await closeWindow(client, job.windowId);
+    });
+
     it("shares a job for review and removes only the returned link", async ({
       skip,
       onTestFinished,
@@ -381,6 +438,10 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         command: "sleep 60",
       });
       const shared = await job.linkWindow(1);
+      // @ts-expect-error A portable run needs an explicit preview source.
+      await expect(followPane(job, { onText() {} })).rejects.toThrow(
+        /plain pane/,
+      );
       // @ts-expect-error A portable connection did not issue a watcher selection.
       await expect(unlinkWindow(shared)).rejects.toThrow(/selection/);
       await unlinkWindow(client, job);
@@ -722,11 +783,12 @@ else process.exitCode=Number(process.env.RESULT)
         return;
       }
       const { paneId, windowId } = await result;
-      await readUntil(
-        () => listPanes(client),
-        (ps) =>
-          ps.some((p) => p.paneId === paneId && p.process.state === "dead"),
-        "dead pane",
+      await expect(waitForPaneExit(client, paneId)).resolves.toEqual({
+        kind: "status",
+        status: 7,
+      });
+      expect(await listPanes(client)).toContainEqual(
+        expect.objectContaining({ paneId, process: { state: "dead" } }),
       );
       expect(
         new TextDecoder().decode((await capturePane(client, paneId)).bytes),

@@ -45,6 +45,10 @@ export interface CommandRun<
   closeWindow(): Promise<void>;
 }
 
+// [LAW:types-are-the-program] Give declaration emit a public name for
+// the intersection so inferred exports preserve the private selection brand.
+export type WatcherCommandRun = CommandRun<PaneSelection> & PaneSelection;
+
 /** tmux confirmed the link before disconnect. IDs belong to the original server. */
 export class WindowLinkSetupError extends Error {
   constructor(
@@ -96,7 +100,7 @@ function commandLifetime(client: TmuxConnection) {
 export function startCommand(
   client: TmuxConnection & FromWatcher,
   options: StartCommandOptions,
-): Promise<CommandRun<PaneSelection>>;
+): Promise<WatcherCommandRun>;
 export function startCommand(
   client: TmuxConnection,
   options: StartCommandOptions,
@@ -136,7 +140,7 @@ export async function startCommand(
   // [LAW:composability] The final pane can be different from the one
   // created during setup. Every operation uses the launch receipt.
   const { paneId, windowId } = created;
-  return {
+  const job: CommandRun = {
     sessionId,
     windowId,
     paneId,
@@ -176,4 +180,5 @@ export async function startCommand(
       successfulReply(await closeWindow(client, windowId));
     },
   };
+  return selection(client, job) ?? job;
 }

@@ -236,4 +236,5 @@ export {
   WindowLinkSetupError,
   type StartCommandOptions,
   type CommandRun,
+  type WatcherCommandRun,
 } from "./command-run.js";

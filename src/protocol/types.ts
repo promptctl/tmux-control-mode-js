@@ -466,14 +466,13 @@ export interface WindowRecord {
  * - `running`: the pane's process. `cwd` is null when tmux cannot read the
  *   process's cwd (for one, a new pane whose child has not yet taken its
  *   pty), whenever `paneCwd()` rejects with `PaneCwdUnavailableError`.
- * - `dead`: its process exited and `remain-on-exit` kept the pane
- *   (`#{pane_dead}`); `respawnPane()` starts a new one.
- * - `empty`: the pane never had a process (`newEmptyWindow()`,
- *   `split-window -I`).
+ * - `dead`: tmux reports `#{pane_dead}`. On 3.6 terminal closure can set
+ *   this while the process still runs. Use waitForPaneExit for completion.
+ * - `empty`: no visible pid or retained exit. This includes panes created
+ *   without a process and, on 3.8, the gap between terminal EOF and reaping.
  *
- * Only `running` has a pid, cwd and command: for the other two tmux reports
- * none, or the exited process's (a dead pane's pid on tmux 3.7, its command
- * on every version), or the default shell's name for an empty pane.
+ * Only `running` exposes a pid, cwd and command. tmux may retain old
+ * values or report the default shell for a pane with no process.
  */
 export type PaneProcessState =
   | (Extract<PaneProcessStatus, { state: "running" }> & {
@@ -483,8 +482,8 @@ export type PaneProcessState =
   | Exclude<PaneProcessStatus, { state: "running" }>;
 
 /**
- * Whether a pane's process runs, with its pid, or the pane's process exited
- * (`dead`), or the pane never had one (`empty`).
+ * Process state as seen in a snapshot. Terminal closure may be visible
+ * before the exit status. Use waitForPaneExit for a retained result.
  */
 export type PaneProcessStatus =
   | { readonly state: "running"; readonly pid: number }
