@@ -178,6 +178,7 @@ describe("TmuxClient.request", () => {
           "%output %1 hello\n" +
           sentinelBlock(2, lineNumberOf(sent)),
       );
+      transport.triggerClose();
       return { ok: true };
     };
     client.on("window-renamed", () => {
@@ -195,7 +196,7 @@ describe("TmuxClient.request", () => {
       log.push("listened");
     });
     transport.feed(renamed("first"));
-    expect(log).toEqual(["renamed first", "listened", "hello"]);
+    expect(log).toEqual(["renamed first", "listened", "hello", "exit", "end"]);
   });
 
   it("routes output to a sink attached by an earlier answer in the chunk", () => {

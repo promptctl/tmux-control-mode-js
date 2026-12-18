@@ -401,16 +401,7 @@ export class TmuxClient
     const feed = (chunk: string): void => this.parser.feed(chunk);
     // A listener may send a request whose transport answers inside send.
     // Finish this chunk's deliveries before parsing that next chunk.
-    const chunks: string[] = [];
-    transport.onData((chunk) => {
-      if (chunks.push(chunk) > 1) return;
-      try {
-        for (const next of chunks) this.delivery.batch(feed, next);
-      } finally {
-        chunks.length = 0;
-      }
-    });
-    transport.onClose((reason) => {
+    const closed = (reason?: string) => {
       // [LAW:one-source-of-truth] This classifies the TRANSPORT's own close
       // signal (`reason`, the raw parameter above) — independent of, and
       // free to disagree with, whichever reason the 'exit' event carried.
@@ -425,7 +416,24 @@ export class TmuxClient
               : "transport-error",
         ),
       );
-    });
+    };
+    // [LAW:no-ambient-temporal-coupling] A transport close follows the
+    // chunks it delivered, even if they arrived inside a listener's send.
+    type Input = string | { readonly reason: string | undefined };
+    const pending: Input[] = [];
+    const accept = (input: Input): void => {
+      if (pending.push(input) > 1) return;
+      try {
+        for (const next of pending) {
+          if (typeof next === "string") this.delivery.batch(feed, next);
+          else closed(next.reason);
+        }
+      } finally {
+        pending.length = 0;
+      }
+    };
+    transport.onData(accept);
+    transport.onClose((reason) => accept({ reason }));
   }
 
   // ---------------------------------------------------------------------------
