@@ -10,7 +10,7 @@
 import { describe, it, expect } from "vitest";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 import { deferred } from "../helpers/deferred.js";
-import { startCommand, type CommandRun } from "../../src/command-run.js";
+import { startCommand } from "../../src/command-run.js";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
@@ -31,17 +31,19 @@ it("rejects a stale run even during the disconnect event and after an identical 
   client.setConnectionState({ status: "ready" });
   const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
   const capture = deferred<CommandResponse>();
-  client.execute = (command) =>
-    command.includes("capture-pane") ? capture.promise : wire.execute(command);
+  client.execute = (command) => {
+    if (!command.includes("capture-pane")) return wire.execute(command);
+    sent.push(command);
+    return capture.promise;
+  };
   const options = { sessionId: 0, command: "exit 0" };
-  let run: CommandRun;
   let cleanup: Promise<void> | undefined;
   // [LAW:no-ambient-temporal-coupling] Listeners registered before launch
   // run before the library hears about the disconnect.
   client.on("connection-state", ({ state }) => {
     if (state.status === "reconnecting") cleanup = run.closeWindow();
   });
-  run = await startCommand(client, options);
+  const run = await startCommand(client, options);
   const held = client.held().listeners;
   const other = await startCommand(client, options);
   expect(client.held().listeners).toEqual(held);
