@@ -187,19 +187,31 @@ client reconnects. Each `readText()` transfers and decodes the whole visible
 pane and all available scrollback. tmux's `history-limit` bounds the rows
 it keeps in memory. Older output may already have scrolled out.
 
-To share the same running process for review, choose a destination session
-ID on the job's server. Neither session changes its selected window.
+A job started on a watcher is itself a selection. Pass it directly to
+`followPane` from `@promptctl/tmux-control-mode-js/pane-text` to watch live
+output. Disposing the preview leaves the job and the watcher running.
 
 ~~~ts
 const job = await startCommand(watcher, { sessionId, command: "npm test" });
+const preview = await followPane(job, { onText: render });
+try {
+  console.log(await job.wait());
+} finally {
+  preview.dispose();
+}
+~~~
+
+Keep the original job object. A copy or a job started on a plain connection
+needs an explicit preview source. The preview follows the launch link.
+Removing it ends that view even if the window survives elsewhere.
+
+To share the same process for review, choose a destination session ID on
+the job's server. Neither session changes its selected window.
+
+~~~ts
 const shared = await job.linkWindow(reviewSessionId);
 try {
-  const preview = await followPane(shared, { onText: render });
-  try {
-    await reviewFinished();
-  } finally {
-    preview.dispose();
-  }
+  await reviewFinished();
 } finally {
   await unlinkWindow(shared);
 }

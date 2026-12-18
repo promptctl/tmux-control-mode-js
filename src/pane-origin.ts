@@ -52,12 +52,12 @@ export function originOf(value: object) {
   return origins.get(value);
 }
 
-export function selection(
+export function selection<T extends PaneLocation>(
   source: object,
-  location: PaneLocation,
-): PaneSelection | undefined {
+  location: T,
+): (T & PaneSelection) | undefined {
   const origin = originOf(source);
   if (!origin) return undefined;
   selections.set(Object.freeze(location), origin);
-  return location as PaneSelection;
+  return location as T & PaneSelection;
 }
