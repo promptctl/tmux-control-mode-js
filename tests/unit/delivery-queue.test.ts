@@ -228,6 +228,17 @@ describe("DeliveryQueue batches", () => {
     ]);
   });
 
+  it("does not replay a skipped batch when the wrapper calls back later", () => {
+    const { q, reported } = collecting();
+    const saved: (() => void)[] = [];
+    const runs: string[] = [];
+    q.wrapBatches((run) => saved.push(run));
+    q.batch(() => runs.push("once"));
+    saved[0]();
+    expect(runs).toEqual(["once"]);
+    expect(reported).toHaveLength(2);
+  });
+
   it("reports a wrapper that runs its batch twice, and runs it once", () => {
     const { q, reported } = collecting();
     const runs: string[] = [];

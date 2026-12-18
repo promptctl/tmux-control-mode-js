@@ -4,6 +4,7 @@
 export { TmuxClient } from "./client.js";
 export type {
   TmuxConnection,
+  StartupState,
   SubscriptionSurface,
   ClientSizeSurface,
   ClientSizeClaim,
@@ -46,6 +47,7 @@ export {
   MESSAGE_NOTIFY_MIN_VERSION,
   REQUEST_REPORT_MIN_VERSION,
   PANE_CWD_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
   EMPTY_WINDOW_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
   CLIENT_LOOP_MIN_VERSION,
@@ -117,7 +119,7 @@ export type { BatchWrapper, Outcome, ReportError } from "./delivery-queue.js";
 export { createTextStreamSink } from "./sinks/text-stream.js";
 
 export { attachLineSink } from "./line-sink.js";
-export type { LineEvent, LineHandler } from "./line-sink.js";
+export type { LineEvent, LineHandler, LineSinkOptions } from "./line-sink.js";
 
 export { spawnTmux } from "./transport/spawn.js";
 export type {
@@ -134,9 +136,31 @@ export {
 // [LAW:types-are-the-program] Free-function command surface — all tmux
 // commands are functions over TmuxConnection, not methods on TmuxClient.
 export {
+  type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
+  selectSession,
+  selectWindow,
+  selectPane,
+  inspectPane,
+  waitForPaneExit,
+  type ProcessReport,
+  type PaneExit,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,
+  pressKey,
+  type NamedKey,
   sendKeys,
   sendKeyBytes,
   splitWindow,
@@ -163,4 +187,42 @@ export type {
   TmuxVersionCheck,
   PaneProcess,
 } from "./commands/index.js";
-export { watchServerArgs, watchServerOptions } from "./watch-server.js";
+export {
+  connect,
+  connectWatcher,
+  type WatcherOptions,
+  type ConnectOptions,
+  watchServerArgs,
+  watchServerOptions,
+} from "./watch-server.js";
+
+export {
+  readPaneText,
+  type PaneTextOptions,
+  capturePaneScreen,
+  type PaneScreen,
+  type ScreenCaptureOptions,
+} from "./pane-screen.js";
+
+export {
+  readFormat,
+  readFormats,
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
+export {
+  readServer,
+  type ServerSnapshot,
+  currentLocation,
+  uniquePanes,
+  paneLocations,
+  watchServer,
+  type ServerState,
+  type PaneInfo,
+  type WindowInfo,
+  type SessionInfo,
+  type ObservedSession,
+} from "./server-tree.js";

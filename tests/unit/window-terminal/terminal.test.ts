@@ -14,6 +14,8 @@ import { scriptedTmux, world } from "../../helpers/scripted-window.js";
 // One mock Terminal per pane. `open` puts xterm's helper textarea in the pane,
 // and `focus` focuses it, so DOM focus moves as it does with the real xterm.
 interface MockTerminal {
+  write: ReturnType<typeof vi.fn>;
+  resize: ReturnType<typeof vi.fn>;
   element: HTMLElement | undefined;
   focus: ReturnType<typeof vi.fn>;
   dispose: ReturnType<typeof vi.fn>;
@@ -152,7 +154,7 @@ function mount(
   };
   const terminal = createWindowTerminal(
     host,
-    { connection: client, window: "@1", history: 10, sizing, ...given },
+    { connection: client, window: 1, history: 10, sizing, ...given },
     ports,
   );
   const errors: WindowTerminalError[] = [];
@@ -487,8 +489,7 @@ describe("window terminal — what is drawn", () => {
     expect(m.errors.map((e) => [e.seam, e.paneId])).toEqual([["render", "%0"]]);
     expect(m.host.querySelector(".wt-root")).toBeNull();
     expect(m.client.held()).toEqual({
-      // The connection's reseed scheduler, for as long as it lives.
-      listeners: ["reconnected"],
+      listeners: [],
       sinks: 0,
       subscriptions: [],
     });
@@ -674,7 +675,7 @@ describe("window terminal — where keys go", () => {
 
   it("focus(pane) puts the keyboard in that pane", async () => {
     const { pane, terminal } = await live();
-    terminal.focus("%0");
+    terminal.focus(0);
     expect(pane("%0")?.contains(document.activeElement)).toBe(true);
     const state = terminal.state;
     expect(state.phase === "live" && state.window.focus).toBe("%0");
@@ -734,5 +735,161 @@ describe("window terminal — dispose", () => {
     await settle();
     expect(sizeCommands().at(-1)).toBe("refresh-client -C @1:");
     expect(observed).toBeNull();
+  });
+});
+
+import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
+import { seedStateLine } from "../../helpers/seed-state.js";
+import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+
+describe("one pane through the public mount", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: new EventTarget(),
+    });
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      class {
+        getContext() {
+          return {
+            measureText: () => ({
+              width: 8,
+              fontBoundingBoxAscent: 12,
+              fontBoundingBoxDescent: 4,
+            }),
+          };
+        }
+      },
+    );
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(document, "fonts");
+    vi.useRealTimers();
+  });
+
+  function viewer(connection: FakeTmuxClient, letterSpacing = 0) {
+    const box = document.createElement("div");
+    document.body.appendChild(box);
+    const errors: unknown[] = [];
+    const terminal = mountPaneTerminal(box, {
+      connection,
+      pane: 0,
+      xterm: { letterSpacing },
+      onError: (e) => errors.push(e),
+    });
+    const drawn = terminals.at(-1)!;
+    return { terminal, errors, drawn, box };
+  }
+  it("keeps writing and reports a fitting error for a zero-width font", async () => {
+    const client = scriptedTmux(world());
+    client.setConnectionState({ status: "ready" });
+    const { drawn, errors, terminal } = viewer(client, -8);
+    await vi.runAllTimersAsync();
+    expect(errors[0]).toBeInstanceOf(Error);
+    const bytes = new TextEncoder().encode("live");
+    client.injectOutput(0, bytes);
+    expect(drawn.write).toHaveBeenCalledWith(bytes);
+    terminal.dispose();
+  });
+
+  it("remeasures the pane after a webfont loads at the same size", async () => {
+    const client = scriptedTmux(world());
+    client.setConnectionState({ status: "ready" });
+    const { drawn, terminal } = viewer(client);
+    await vi.runAllTimersAsync();
+    const before = drawn.options.fontSize;
+    let px = before;
+    const writes: unknown[] = [];
+    Object.defineProperty(drawn.options, "fontSize", {
+      get: () => px,
+      set: (v) => {
+        writes.push(v);
+        px = v;
+      },
+    });
+    document.fonts.dispatchEvent(new Event("loadingdone"));
+    expect(writes.length).toBeGreaterThan(0);
+    expect(px).toEqual(before);
+    terminal.dispose();
+  });
+  it("reports remote release errors even after local teardown", async () => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const { terminal, errors } = viewer(client);
+    const refusal = new Error("refused");
+    client.setExecuteFailure(() => refusal);
+    terminal.dispose();
+    await vi.runAllTimersAsync();
+    expect(errors).toEqual([refusal]);
+    expect(client.held().listeners).toEqual([]);
+  });
+
+  it("shows the snapshot plus only the selected pane's later output, even during attach", async () => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    client.setExecuteResponse((cmd) =>
+      cmd.startsWith("display-message") ? seedStateLine({}) : "snapshot",
+    );
+    const { terminal, errors, drawn } = viewer(client);
+    const output = (id: number, text: string) =>
+      client.injectOutput(id, new TextEncoder().encode(text));
+    output(0, "snapshot");
+    client.on("begin", (ev) => {
+      if (client.commandNumbered(ev.commandNumber).includes("capture-pane")) {
+        output(0, "during");
+        output(1, "other");
+      }
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    output(0, "after");
+    const text = drawn.write.mock.calls
+      .map(([chunk]) => new TextDecoder().decode(chunk))
+      .join("");
+    expect(text.match(/snapshot|during|other|after/g)).toEqual([
+      "snapshot",
+      "during",
+      "after",
+    ]);
+    expect(errors).toEqual([]);
+    terminal.dispose();
+  });
+
+  it("retakes a zoomed snapshot after an undo between size reports and releases only its own viewer", async () => {
+    const state = world({ visible: ZOOMED_0, flags: "Z" });
+    const client = scriptedTmux(state);
+    client.setConnectionState({ status: "ready" });
+    const before = client.held();
+    const first = viewer(client);
+    const second = viewer(client);
+    first.terminal.dispose();
+    first.terminal.dispose();
+    client.on("begin", restore);
+    function restore(ev: { commandNumber: number }) {
+      if (
+        !client.commandNumbered(ev.commandNumber).includes("capture-pane") ||
+        !client.held().sinks
+      )
+        return;
+      client.off("begin", restore);
+      // The layout is restored before the pending capture settles.
+      client.injectLayoutChange(1, TWO_PANES, TWO_PANES, "");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    state.visible = TWO_PANES;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(first.drawn.write).not.toHaveBeenCalled();
+    expect(first.box.children).toHaveLength(0);
+    expect(second.drawn.resize).toHaveBeenCalledWith(80, 24);
+    expect(second.drawn.resize).toHaveBeenLastCalledWith(40, 24);
+    expect(second.errors).toEqual([]);
+    const beforeRepeat = client.commands().length;
+    client.injectLayoutChange(1, TWO_PANES, TWO_PANES, "");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.commands()).toHaveLength(beforeRepeat);
+    second.terminal.dispose();
+    expect(client.held()).toEqual(before);
+    expect(client.connectionState.status).toBe("ready");
   });
 });

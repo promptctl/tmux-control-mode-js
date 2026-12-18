@@ -16,7 +16,7 @@
 
 import { makeAutoObservable, runInAction } from "mobx";
 import type { TmuxBridge } from "./bridge.ts";
-import { Subscription } from "./subscription.ts";
+import { Subscription, bufferFirehose } from "./subscription.ts";
 import {
   ImageExtractEngine,
   type ExtractedImage,
@@ -32,15 +32,12 @@ export type { ExtractedImage, ImagePayload } from "./image-extract-engine.ts";
 export class ImageExtractorStore {
   /** The firehose subscription, held while image mode is active. */
   private readonly tap = new Subscription(() =>
-    this.bridge.onFirehose((paneId, data) => {
-      let chunks = this.accum.get(paneId);
-      if (chunks === undefined) {
-        chunks = [];
-        this.accum.set(paneId, chunks);
-      }
-      // The firehose chunk is a shared/transient buffer; copy before retaining.
-      chunks.push(data.slice());
-    }),
+    bufferFirehose(
+      this.bridge,
+      this.accum,
+      (data) => data.slice(),
+      () => this.clearImages(),
+    ),
   );
   /** True while image mode is active. */
   get active(): boolean {
@@ -101,6 +98,9 @@ export class ImageExtractorStore {
    */
   stop(): void {
     this.tap.close();
+  }
+
+  private clearImages(): void {
     this.accum.clear();
     this.engine.clear();
     this.version++;

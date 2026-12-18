@@ -321,6 +321,13 @@ describe("parseServerFrame — event type validation", () => {
     expect(frame.k).toBe("event");
   });
 
+  it.each(["begin", "end", "error"])("rejects invalid %s flags", (type) => {
+    const msg = { type, timestamp: 1, commandNumber: 1, flags: 7 };
+    expect(() => parseServerFrame(JSON.stringify({ k: "event", msg }))).toThrow(
+      BridgeProtocolError,
+    );
+  });
+
   it("rejects event frame with unknown msg.type", () => {
     const fn = (): unknown =>
       parseServerFrame(JSON.stringify({ k: "event", msg: { type: "bogus" } }));

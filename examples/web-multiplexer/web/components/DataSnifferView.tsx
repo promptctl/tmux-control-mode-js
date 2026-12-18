@@ -93,9 +93,6 @@ export const DataSnifferView = observer(function DataSnifferView({
             {store.blockCount}
             {store.blockCount >= 500 ? "+" : ""} blocks
           </Badge>
-          <Badge variant="light" color={store.active ? "green" : "yellow"}>
-            {store.active ? "firehose live" : "firehose off"}
-          </Badge>
           <Button
             size="xs"
             variant="subtle"

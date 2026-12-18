@@ -4,7 +4,7 @@
 
 **Created:** 2026-04-05
 **Granularity:** Coarse (5 phases)
-**Goal:** Achieve full `SPEC.md` compliance and ship a reference web-multiplexer demo that proves the integration pattern — without dragging UI dependencies into the library.
+**Goal:** Achieve full `SPEC.md` compliance. Exercise the public API through a reference web multiplexer that keeps its UI dependencies in the example workspace.
 
 ## Phase Overview
 
@@ -104,7 +104,7 @@
 
 **Goal:** Ship a reference consumer app at `examples/web-multiplexer/` that proves the library integrates with a real web UI. Bridge server (Node.js) consumes `TmuxClient` and exposes it over WebSocket; browser frontend (Mantine + xterm.js) renders sessions/windows/panes and forwards keystrokes back. The library's `package.json` `dependencies` gains nothing.
 
-**Why last:** A demo that exercises a half-finished library produces noisy bug reports. With Phases 1–4 complete, every issue surfaced by the demo is unambiguously a demo issue, not a library issue. The demo is also the final smoke test — if a real UI can be built on top of the library without contortion, the API is good.
+**Why last:** Protocol tests give the example a baseline. A real UI can still expose library defects and awkward APIs. Reproduce problems through the public API before assigning them to the demo. See [repository priorities](../AGENTS.md).
 
 **Requirements:** DEMO-INV, DEMO-01..11 (12 total)
 
@@ -114,8 +114,8 @@
 ┌─────────────────────────┐                    ┌─────────────────────────┐
 │ Browser (web/)          │                    │ Bridge server (server/) │
 │ - Mantine chrome        │  ◄── WebSocket ──► │ - Node.js               │
-│ - xterm.js terminals    │  JSON frames       │ - Imports TmuxClient    │
-│ - No library import     │                    │ - Manages real tmux     │
+│ - xterm.js terminals    │  Library connector │ - Imports TmuxClient    │
+│ - WebSocketTmuxClient   │                    │ - Manages real tmux     │
 └─────────────────────────┘                    └─────────────┬───────────┘
                                                              │
                                                              ▼
@@ -126,9 +126,9 @@
 ```
 
 **Success criteria (observable):**
-1. `git diff main package.json` shows zero new entries under `dependencies` (devDependencies are fine for repo tooling). All demo-only deps live under `examples/web-multiplexer/`.
-2. `npm run demo` from the repo root starts both the bridge server and the web frontend, prints a URL, and connecting to that URL in a browser shows the multiplexer UI within ~2 seconds.
-3. Manual smoke check (the only one in this whole milestone — unavoidable for a UI demo):
+1. `pnpm run check:deps` confirms the library has no runtime dependencies. Demo-only dependencies live under `examples/web-multiplexer/`.
+2. `pnpm run demo` from the repo root starts the bridge and the web frontend.
+3. Check the visible integration behavior:
    - Can see ≥1 tmux session and switch between them if multiple exist
    - Can see windows of active session
    - Can see panes of active window with active pane visually marked
@@ -136,15 +136,15 @@
    - Typing into a focused xterm.js pane shows up in tmux (verified by `cat` or `read` in the pane)
    - Triggering an error (e.g., sending an invalid command via a debug input) shows up in the UI error panel
    - Debug/inspector panel shows live `%output`, `%window-*`, `%session-*` events
-4. The browser bundle imports zero runtime code from `tmux-control-mode-js` (types-only imports allowed). Verifiable via bundler analysis.
+4. The browser uses the library's browser-compatible public exports. Only the Node host spawns tmux.
 5. README has a "Demo" section documenting how to run it and what to expect.
 
 **Touches:** `examples/web-multiplexer/server/` (new), `examples/web-multiplexer/web/` (new), `examples/web-multiplexer/package.json` (new), root `package.json` (workspace + `demo` script), `README.md`
 
 **Splits naturally into 2-3 plans:**
-- Plan 5a: Bridge server — WebSocket protocol, message forwarding, command handling, error surfacing
+- Plan 5a: Bridge server — connect the library's WebSocket bridge to tmux and surface errors
 - Plan 5b: Web UI — Mantine layout, session/window/pane navigation, xterm.js wiring, error panel, debug inspector
-- Plan 5c: Glue — root `npm run demo` script, README, smoke check, polish
+- Plan 5c: Glue — root `pnpm run demo` script, README, smoke check
 
 ---
 
@@ -155,7 +155,7 @@ Phase 1 ──► Phase 2 ──► Phase 3 ──► Phase 4 ──► Phase 5
  (encoder)    (DCS)     (surface)    (verify)     (demo)
 ```
 
-Phase 1 must precede Phase 3 (encoder consolidation). Phase 2 is sequenced before Phase 3 so Phase 3's integration tests can target either mode. Phase 5 follows Phase 4 so the demo exercises a known-good library.
+Phase 1 must precede Phase 3 (encoder consolidation). Phase 2 is sequenced before Phase 3 so Phase 3's integration tests can target either mode. Phase 5 exercises the tested API from a consumer's perspective.
 
 ---
 
@@ -168,7 +168,7 @@ When all 5 phases are complete:
 - ✓ Both `-C` and `-CC` mode variants work end-to-end
 - ✓ Integration suite passes 100% against real tmux
 - ✓ Library's runtime `dependencies` are unchanged from project start (no Electron, no xterm.js, no UI framework)
-- ✓ Reference web multiplexer at `examples/web-multiplexer/` demonstrates integration via Node bridge + browser frontend, runnable via `npm run demo`
+- ✓ Reference web multiplexer at `examples/web-multiplexer/` demonstrates integration via Node bridge + browser frontend, runnable via `pnpm run demo`
 - ✓ A consumer can `npm install tmux-control-mode-js` and use it without reading tmux source
 
 ---

@@ -17,25 +17,32 @@
  */
 export const CONTROL_FLAGS = 1;
 
+// [LAW:types-are-the-program] Both transports carry the same two owners.
+export type GuardFlags = 0 | typeof CONTROL_FLAGS;
+
+export function isGuardFlags(value: unknown): value is GuardFlags {
+  return value === 0 || value === CONTROL_FLAGS;
+}
+
 export interface BeginMessage {
   readonly type: "begin";
   readonly timestamp: number;
   readonly commandNumber: number;
-  readonly flags: number;
+  readonly flags: GuardFlags;
 }
 
 export interface EndMessage {
   readonly type: "end";
   readonly timestamp: number;
   readonly commandNumber: number;
-  readonly flags: number;
+  readonly flags: GuardFlags;
 }
 
 export interface ErrorMessage {
   readonly type: "error";
   readonly timestamp: number;
   readonly commandNumber: number;
-  readonly flags: number;
+  readonly flags: GuardFlags;
 }
 
 // ---------------------------------------------------------------------------

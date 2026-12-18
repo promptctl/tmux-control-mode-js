@@ -24,8 +24,8 @@ import type {
   WindowTerminalState,
 } from "./engine/window-model.js";
 import {
-  parsePaneId,
-  parseWindowId,
+  terminalPane,
+  terminalWindow,
   type PaneId,
   type WindowId,
 } from "./ids.js";
@@ -47,14 +47,14 @@ import {
 import { renderPlan } from "./render/render-plan.js";
 import { WindowRenderer } from "./render/window-renderer.js";
 import type { CellMeasure } from "./sizing/cell-metrics.js";
-import { deliver, type Listener } from "./engine/deliver.js";
+import { deliver, type Listener } from "../deliver.js";
 import { ClientSizeDeclarer } from "./sizing/client-size.js";
 import { solve, type Box } from "./sizing/solve.js";
 
 export interface WindowTerminalOptions {
   /** `TmuxClient`, `WebSocketTmuxClient` or the Electron renderer client. */
   readonly connection: TerminalConnection;
-  readonly window: WindowId;
+  readonly window: WindowId | number;
   /**
    * Scrollback lines per pane, taken from tmux each time the pane is
    * captured (arrival, resize, `%continue`, reconnect). Default 2000.
@@ -82,7 +82,7 @@ export interface WindowTerminal {
   onState(cb: (state: WindowTerminalState) => void): () => void;
   onError(cb: (error: WindowTerminalError) => void): () => void;
   /** Send this browser's keys to `pane`. Never moves tmux's active pane. */
-  focus(pane: PaneId): void;
+  focus(pane: PaneId | number): void;
   dispose(): void;
 }
 
@@ -100,7 +100,7 @@ export function createWindowTerminal(
   ports: WindowTerminalPorts,
 ): WindowTerminal {
   const { connection } = options;
-  const windowId = parseWindowId(options.window);
+  const windowId = terminalWindow(options.window);
   const history = parseHistory(options.history);
   let sizing: ResolvedSizing = parseSizing(options.sizing ?? DEFAULT_SIZING);
   let xterm: ParsedXterm = parseXtermOptions(options.xterm);
@@ -201,7 +201,7 @@ export function createWindowTerminal(
       return () => errorListeners.delete(cb);
     },
     focus(pane) {
-      const id = parsePaneId(pane);
+      const id = terminalPane(pane);
       engine.focus(id);
       renderer.moveFocus(id);
     },

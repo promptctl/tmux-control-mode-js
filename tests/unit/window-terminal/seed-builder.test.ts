@@ -30,7 +30,8 @@ const text = (bytes: Uint8Array): string =>
 
 // A state reply as tmux writes it, from its fields separated by `;` here for
 // reading.
-const reply = (fields: string): string => recordFormat(fields.split(";"));
+const reply = (fields: string, alternateSavedX = 0xffffffff): string =>
+  recordFormat(`${fields};0;1;${alternateSavedX}`.split(";"));
 
 const parsed = (line: string): SeedState => {
   const state = parseSeedState(line);
@@ -44,13 +45,16 @@ const paneState = (fields: Fields): SeedState => parsed(seedStateLine(fields));
 describe("parseSeedState", () => {
   it("reads every field of the state reply", () => {
     expect(
-      parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242")),
+      parseSeedState(reply("3;5;1;0;1;1;0;1;1;24;100;2;20;80;4242", 3)),
     ).toEqual({
       cursor: { kind: "cell", col: 3, row: 5 },
       size: { cols: 80, rows: 24 },
       pid: 4242,
       historySize: 100,
       alternateScreen: true,
+      alternateEnabled: true,
+      alternateSaved: true,
+      dead: false,
       cursorVisible: false,
       insertMode: true,
       applicationCursorKeys: true,

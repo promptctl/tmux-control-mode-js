@@ -3,8 +3,7 @@
 // REPOSITORY-INTERNAL. Everything re-exported here is engine internals of the
 // window-terminal subpath, NOT published API: the package exports none of it,
 // and it may change shape without a release. The demo's byte/pane-level views
-// (recorder, time machine, sync scroll, collab, mirror, WebGL sink, stress
-// store) need these pieces directly, so this one file is the only place the
+// (recorder, time machine, sync scroll, collab and mirror) need these pieces directly, so this one file is the only place the
 // demo reaches past the package's exports.
 //
 // [LAW:one-source-of-truth] Imported from the built dist/, not src/: dist's
@@ -21,10 +20,5 @@ export type {
   PaneStreamOptions,
   PaneStreamState,
 } from "../../../dist/window-terminal/engine/pane-stream.js";
-export type { TerminalSink } from "../../../dist/window-terminal/engine/terminal-sink.js";
 export { XtermSink } from "../../../dist/window-terminal/render/xterm-sink.js";
-export type { XtermSinkOptions } from "../../../dist/window-terminal/render/xterm-sink.js";
-export { cellFontOf } from "../../../dist/window-terminal/render/xterm-options.js";
-export { createCellMeasure } from "../../../dist/window-terminal/sizing/cell-metrics.js";
-export { solve } from "../../../dist/window-terminal/sizing/solve.js";
-export { parseSizing } from "../../../dist/window-terminal/options.js";
+export { FittedXtermSink } from "../../../dist/window-terminal/render/fitted-xterm-sink.js";

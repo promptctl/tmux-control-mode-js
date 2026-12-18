@@ -1,8 +1,8 @@
 // tmux-control-mode-js/browser — browser-safe runtime surface
 //
 // The pane-output consumer primitives (sinks, scopes, topology) plus the
-// shared types, with ZERO Node.js coupling. The Node-only transport, client,
-// and command modules live behind the root entry (`.`); a browser / Deno / Bun
+// shared types, with ZERO Node.js coupling. The Node-only transport and
+// client live behind the root entry (`.`); a browser / Deno / Bun
 // consumer imports from here and never pulls `node:*` into its bundle.
 //
 // [LAW:decomposition] The real seam is between the pure pane-output core and
@@ -12,6 +12,16 @@
 //   re-exported here transitively reaches the transport layer.
 // [LAW:one-source-of-truth] Re-exports only — every symbol's definition lives
 //   in its owning module, identical to the root entry's view of it.
+
+// [LAW:one-way-deps] Both readers depend only on the byte sink contract
+// and TextDecoder. A browser can use them without the spawn transport.
+export {
+  attachLineSink,
+  type LineEvent,
+  type LineHandler,
+  type LineSinkOptions,
+} from "./line-sink.js";
+export { createTextStreamSink } from "./sinks/text-stream.js";
 
 export {
   serverScope,
@@ -67,6 +77,7 @@ export type {
   TmuxConnection,
   SubscriptionSurface,
   ClientSizeSurface,
+  SplitOptions,
 } from "./client.js";
 
 // [LAW:one-source-of-truth] The tmux version-compatibility contract is pure
@@ -102,6 +113,7 @@ export {
   MESSAGE_NOTIFY_MIN_VERSION,
   REQUEST_REPORT_MIN_VERSION,
   PANE_CWD_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
   EMPTY_WINDOW_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
   missingCwdFallback,
@@ -113,12 +125,35 @@ export {
 //   builders over `TmuxConnection` with no transport coupling — so the whole
 //   set ships on the browser surface, identical to the root entry's view.
 export {
+  type PaneLocation,
+  type NewWindowOptions,
+  type CellSize,
+  type SplitPaneOptions,
+  WindowSetupError,
+  splitPane,
+  resizePane,
+  resizeWindow,
+  renameSession,
+  renameWindow,
+  closePane,
+  closeWindow,
+  selectSession,
+  selectWindow,
+  selectPane,
+  inspectPane,
+  waitForPaneExit,
+  type ProcessReport,
+  type PaneExit,
+  focusPane,
   listWindows,
   listPanes,
   listSessions,
+  pressKey,
+  type NamedKey,
   sendKeys,
   sendKeyBytes,
   splitWindow,
+  PaneAction,
   setPaneAction,
   subscribeRaw,
   unsubscribe,
@@ -139,3 +174,34 @@ export type {
   OwnClient,
   PaneProcess,
 } from "./commands/index.js";
+
+export {
+  readPaneText,
+  type PaneTextOptions,
+  capturePaneScreen,
+  type PaneScreen,
+  type ScreenCaptureOptions,
+} from "./pane-screen.js";
+
+export {
+  readFormat,
+  readFormats,
+  watchFormat,
+  type FormatTarget,
+  type FormatQuery,
+  type FormatState,
+  type Watch,
+} from "./watch-format.js";
+export {
+  readServer,
+  type ServerSnapshot,
+  currentLocation,
+  uniquePanes,
+  paneLocations,
+  watchServer,
+  type ServerState,
+  type PaneInfo,
+  type WindowInfo,
+  type SessionInfo,
+  type ObservedSession,
+} from "./server-tree.js";

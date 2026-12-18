@@ -92,6 +92,24 @@ describe("Seam", () => {
     expect(sent).toEqual([]);
   });
 
+  it("keeps the held names unchanged when a command receipt says it failed", async () => {
+    const { client, answer, sent } = fakeClient();
+    const seam = new Seam(client);
+    const held = seam.subscribeRaw("held", "%4", "#{pane_width}");
+    answer();
+    await held;
+    const refused = seam.subscribeRaw("refused", "%*", "#{pane_width}");
+    const removal = seam.unsubscribe("held");
+    for (const request of sent)
+      request.settle({
+        kind: "answered",
+        replies: [{ ...OK, success: false }],
+      });
+    await expect(refused).rejects.toBeInstanceOf(TmuxCommandError);
+    await expect(removal).rejects.toBeInstanceOf(TmuxCommandError);
+    expect(seam.subscriptions).toEqual([{ name: "held", ids: [4] }]);
+  });
+
   it("refuses, before sending anything, a sink or subscription of anything but one pane", () => {
     const { client } = fakeClient();
     const seam = new Seam(client);

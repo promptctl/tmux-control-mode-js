@@ -204,7 +204,22 @@ const fields = (...values: (string | number)[]): string =>
   values.map((value) => `${value}\t`).join("");
 
 // Session $0 "main", window @0 with panes %0 (active) and %1.
-const LISTING_RECORDS = ["S", 0, "main", "W", 0, 0, 1, "P", 0, 1, "P", 1, 0];
+const firstWindow = (active: 0 | 1) => [
+  "S",
+  0,
+  "main",
+  "W",
+  0,
+  0,
+  active,
+  "P",
+  0,
+  1,
+  "P",
+  1,
+  0,
+];
+const LISTING_RECORDS = firstWindow(1);
 const LISTING = fields(...LISTING_RECORDS);
 // A client's record in the clients report: pid, name, tty, flags, session,
 // window, width, height and the view's offset.
@@ -779,7 +794,7 @@ describe("the model's values", () => {
     // tmux's listing once window @1, holding %2, is made and current, and
     // its client, which now shows it.
     const made = new Map([
-      [read, fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1)],
+      [read, fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1)],
       [CLIENTS_READ, fields(...OWN, ...terminal(1))],
     ]);
     const { server, tmux, report } = await model({
@@ -813,7 +828,7 @@ describe("the model's values", () => {
 
   it("writes no read over a report tmux sent after it, which tmux's next report replaces", async () => {
     const read = LISTING_READ;
-    const made = fields(...LISTING_RECORDS, "W", 1, 1, 1, "P", 2, 1);
+    const made = fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1);
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
         command === read ? { kind: "ok", output: [made] } : undefined,
@@ -862,6 +877,39 @@ describe("the model's values", () => {
     expect(reads()).toBe(2);
     stop();
   });
+
+  it.each(["before", "after"])(
+    "applies a session rename %s a listing reply in stream order",
+    async (order) => {
+      const made = fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1);
+      const { server, tmux, gate, report } = await model({
+        respond: (command) =>
+          command === LISTING_READ ? { kind: "ok", output: [made] } : undefined,
+      });
+      const stop = autorun(() => void server.sessions);
+      await settle();
+      report("mobx-listing.1", LISTING);
+      const before = tmux.sentCommands.filter(
+        (command) => command === LISTING_READ,
+      ).length;
+      gate.hold();
+      tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+      gate.pass();
+      await settle();
+      tmux.emit({ type: "session-renamed", sessionId: 0, name: "renamed" });
+      if (order === "before") gate.overtake();
+      gate.release();
+      await settle();
+      expect(server.session(0)?.currentWindow?.id).toBe(1);
+      expect(server.session(0)?.name).toBe(
+        order === "before" ? "main" : "renamed",
+      );
+      expect(
+        tmux.sentCommands.filter((command) => command === LISTING_READ),
+      ).toHaveLength(before + 1);
+      stop();
+    },
+  );
 
   it("reads no more for a notification tmux wrote before the read's reply", async () => {
     const { server, tmux, gate, report } = await model();
@@ -1146,12 +1194,16 @@ describe("a pane's screen", () => {
       row: "Xello",
     },
   ])("takes $written in one chunk in that order", async ({ cut, row }) => {
+    let resized = false;
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
         command.startsWith("capture-pane")
-          ? { kind: "ok", output: ["hello"] }
+          ? { kind: "ok", output: [resized ? "Xello" : "hello"] }
           : command === displayMessageFormat(SEED_STATE_FORMAT, "%0")
-            ? { kind: "ok", output: [seedStateLine()] }
+            ? {
+                kind: "ok",
+                output: [seedStateLine({ pane_width: resized ? 40 : 80 })],
+              }
             : undefined,
     });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -1165,6 +1217,7 @@ describe("a pane's screen", () => {
     gate.hold();
     tmux.emit(layoutChange(0, TWO_PANES));
     tmux.emitOutput(0, new TextEncoder().encode("X"));
+    resized = true;
     gate.pass(cut);
     await ticks();
     expect(firstRow()).toBe(row);
@@ -1172,7 +1225,8 @@ describe("a pane's screen", () => {
     // The picture tmux took after both.
     gate.release();
     await ticks();
-    expect(firstRow()).toBe("hello");
+    expect(firstRow()).toBe("Xello");
+    expect(server.pane(0)?.content?.screen.rows?.[0]).toHaveLength(40);
     stop();
   });
 

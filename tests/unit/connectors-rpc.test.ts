@@ -17,6 +17,7 @@ import type { TmuxTransport } from "../../src/transport/types.js";
 
 import {
   parseRpcRequest,
+  wireSplit,
   RpcError,
   type RpcMethod,
   type RpcRequest,
@@ -183,6 +184,15 @@ describe("parseRpcRequest — arg shape", () => {
     [{ method: "listSessions", args: ["extra"] }],
   ])("rejects invalid args: %j", (req) => {
     expect(() => parseRpcRequest(req)).toThrow(/INVALID_ARG/);
+  });
+
+  it("keeps numeric pane zero explicit and malformed splits invalid on the wire", () => {
+    expect(wireSplit({ target: 0 })).toEqual({ target: "%0" });
+    for (const options of [[], true]) {
+      // @ts-expect-error JavaScript callers can pass non-objects.
+      const args = [wireSplit(options)];
+      expect(() => parseRpcRequest({ method: "splitWindow", args })).toThrow();
+    }
   });
 
   it("accepts splitWindow with no args (optional)", () => {

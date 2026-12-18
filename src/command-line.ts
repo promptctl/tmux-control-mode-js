@@ -10,13 +10,13 @@ import type { DeliveryQueue } from "./delivery-queue.js";
 import {
   TransportClosedError,
   TransportThrewError,
-  type TmuxCommandError,
+  TmuxCommandError,
   type TmuxInvalidCommandError,
   TmuxUnansweredError,
   type TmuxProtocolError,
   type TransportSendError,
 } from "./errors.js";
-import type { CommandSequence } from "./protocol/encoder.js";
+import { flowReplies, type CommandSequence } from "./protocol/encoder.js";
 import type { BeginMessage, CommandResponse } from "./protocol/types.js";
 
 /** tmux's reply to each command of `C`, in order. */
@@ -60,7 +60,7 @@ export type RequestOutcome<C extends CommandSequence = CommandSequence> =
    */
   | {
       readonly kind: "not-run";
-      readonly failure: TmuxCommandError | TmuxProtocolError;
+      readonly failure: TmuxCommandError;
     }
   /** The line was never sent. */
   | {
@@ -81,6 +81,7 @@ export type LineRequests = readonly [TmuxRequest, ...TmuxRequest[]];
 
 /** A line written, from when it is numbered until it is answered or refused. */
 export interface WrittenLine {
+  readonly flow: ReturnType<typeof flowReplies>;
   /** The number its sentinel carries. */
   readonly lineNumber: number;
   /** One of its command blocks closed: false when it holds no command left,
@@ -107,6 +108,7 @@ export class OpaqueLine implements WrittenLine {
     readonly lineNumber: number,
     private readonly resolve: (response: CommandResponse) => void,
     private readonly reject: (error: unknown) => void,
+    readonly flow: ReturnType<typeof flowReplies>,
   ) {}
 
   take(reply: BlockReply): boolean {
@@ -165,24 +167,31 @@ const deliverAnswer = ({ request, outcome }: Answer): void =>
 //   message waits for one, and none is delivered ahead of what tmux wrote
 //   before it.
 export class CountedLine implements WrittenLine {
+  readonly flow: ReturnType<typeof flowReplies>;
   private blocks = 0;
   // The request the next block answers, and its replies so far.
   private next = 0;
-  private replies: CommandResponse[] = [];
+  private replies: (CommandResponse | TmuxProtocolError)[] = [];
   private readonly due: Answer[] = [];
 
   constructor(
     readonly lineNumber: number,
-    private readonly requests: LineRequests,
+    private readonly requests: readonly TmuxRequest[],
     private readonly delivery: DeliveryQueue,
-  ) {}
+  ) {
+    // [LAW:one-source-of-truth] A counted line already knows command
+    // boundaries, including flow control after a non-refresh command.
+    this.flow = requests
+      .flatMap((r) => r.commands.map((c) => flowReplies(c)?.next().value))
+      .values();
+  }
 
   take(reply: BlockReply): boolean {
     if (this.next === this.requests.length) return false;
     const request = this.requests[this.next];
     const first = this.blocks === 0;
     this.blocks += 1;
-    if (reply instanceof Error) {
+    if (reply instanceof TmuxCommandError) {
       // An error in the first block may be any request's, as tmux's parse
       // error; after it, tmux's run stopped at this request.
       const owner = this.next;
@@ -194,9 +203,13 @@ export class CountedLine implements WrittenLine {
     } else {
       this.replies.push(reply);
       if (this.replies.length === request.commands.length) {
-        // [LAW:types-are-the-program] One reply per command, counted here.
-        const replies = this.replies as unknown as Replies;
-        this.due.push({ request, outcome: { kind: "answered", replies } });
+        // [LAW:no-silent-failure] A malformed terminator costs its own
+        // request a reply. Only a command error says tmux stopped the line.
+        const error = this.replies.find((block) => block instanceof Error);
+        const outcome: RequestOutcome = error
+          ? { kind: "failed", error }
+          : { kind: "answered", replies: this.replies as unknown as Replies };
+        this.due.push({ request, outcome });
         this.replies = [];
         this.next += 1;
       }

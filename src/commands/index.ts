@@ -8,10 +8,11 @@
 // [LAW:one-source-of-truth] Command string construction delegates entirely to
 // src/protocol/encoder.ts. This module is pure dispatch: typed params in,
 // CommandResponse out.
-// [LAW:single-enforcer] execute() is the sole dispatch path; these functions
-// are thin wrappers, not an alternate escape hatch.
+// [LAW:single-enforcer] Shared connections expose their peer-aware
+// subscription owner. Only a direct connection issues raw commands here.
 
-import type { TmuxConnection } from "../client.js";
+import type { Executor, TmuxConnection } from "../client.js";
+import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
   CommandResponse,
   NewWindowResult,
@@ -27,6 +28,19 @@ import type {
   SplitOptions,
 } from "../protocol/encoder.js";
 import {
+  displayMessageFormat,
+  type PaneLocation,
+  type CellSize,
+  type SplitPaneOptions,
+  splitPane as encodeSplitPane,
+  resize,
+  rename,
+  closeResource,
+  prepareRetainedWindow,
+  exitRetention,
+  switchClient,
+  selectWindow as encodeSelectWindow,
+  selectPane as encodeSelectPane,
   refreshClientPaneAction,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -40,6 +54,8 @@ import {
   listWindowsCommand,
   listPanesCommand,
   listSessionsCommand,
+  pressKey as encodePressKey,
+  type NamedKey,
   sendKeys as encodeSendKeys,
   sendKeyBytes as encodeSendKeyBytes,
   splitWindow as encodeSplitWindow,
@@ -64,19 +80,127 @@ import {
   REQUEST_REPORT_MIN_VERSION,
   QUERY_CLIPBOARD_MIN_VERSION,
   PANE_CWD_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
   EMPTY_WINDOW_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
   parseTmuxVersionValue,
   meetsTmuxVersion,
 } from "../tmux-compat.js";
 import {
+  successfulReply,
   PaneCwdUnavailableError,
   TmuxReplyFormatError,
   UnsupportedTmuxVersionError,
   UnrecognizedTmuxVersionError,
 } from "../errors.js";
 
+import { paneIdOf } from "../protocol/targets.js";
+import { recordFields, recordFormat } from "../protocol/record.js";
+import {
+  PROCESS_FIELDS,
+  type PaneExit,
+  readProcessReport,
+  type ProcessReport,
+} from "../protocol/pane-process.js";
+export type { ProcessReport, PaneExit } from "../protocol/pane-process.js";
+
 export { PaneAction };
+
+/** Read the current process and any retained exit information in one reply. */
+export async function inspectPane(
+  client: Executor,
+  paneId: number,
+): Promise<ProcessReport> {
+  const target = paneIdOf(paneId);
+  const command = displayMessageFormat(
+    recordFormat(["#{pane_id}", ...PROCESS_FIELDS]),
+    target,
+  );
+  const { output } = successfulReply(await client.execute(command));
+  const row = output.length === 1 ? recordFields(output[0]) : undefined;
+  if (!output.length || (row && row[0] !== target))
+    throw new Error(`tmux could not resolve pane ${target}`);
+  const report = row && readProcessReport(row.slice(1));
+  if (!report) throw new TmuxReplyFormatError(command, output);
+  return report;
+}
+
+// [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
+// End its use on the first loss, even if ready returns before the next await.
+function onConnectionEnd(client: TmuxConnection, end: () => void) {
+  // A probe queued before the first ready belongs to that first link.
+  let ready = client.connectionState.status === "ready";
+  function transition({ state }: ConnectionStateMessage) {
+    if (state.status === "ready") ready = true;
+    else if (ready) end();
+  }
+  client.on("connection-state", transition);
+  client.on("exit", end);
+  return () => {
+    client.off("connection-state", transition);
+    client.off("exit", end);
+  };
+}
+
+/** Wait for a retained exit in this pane. Canceling leaves the process alone.
+ * A respawn replaces the evidence. Use a window you control for attribution. */
+export async function waitForPaneExit(
+  client: TmuxConnection,
+  paneId: number,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<PaneExit> {
+  signal?.throwIfAborted();
+  if (client.connectionState.status !== "ready")
+    throw new Error("Waiting for a pane exit requires a ready connection");
+  // [LAW:no-ambient-temporal-coupling] A retained result survives between
+  // inspections. Format subscriptions would lose panes outside this session.
+  return new Promise<PaneExit>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+      unlisten();
+      signal?.removeEventListener("abort", abort);
+    }
+    function fail(cause: unknown) {
+      stop();
+      reject(cause);
+    }
+    function abort() {
+      fail(signal?.reason);
+    }
+    function disconnected() {
+      fail(new Error("Connection ended while waiting for pane exit"));
+    }
+    function inspect() {
+      void inspectPane(client, paneId).then(
+        ({ status, exit }) => {
+          // [LAW:effects-at-boundaries] A canceled read still occupies its
+          // place in the connection's reply queue. Ignore its eventual result.
+          if (stopped) return;
+          if (status.state === "running") {
+            timer = setTimeout(inspect, 250);
+          } else if (status.state === "dead" && exit !== null) {
+            stop();
+            resolve(exit);
+          } else
+            fail(
+              new Error(
+                `Pane ${paneId} is ${status.state} without an available exit`,
+              ),
+            );
+        },
+        (cause) => {
+          if (!stopped) fail(cause);
+        },
+      );
+    }
+    const unlisten = onConnectionEnd(client, disconnected);
+    signal?.addEventListener("abort", abort, { once: true });
+    inspect();
+  });
+}
 export type { NewWindowPlacement, PaneProcess, SplitOptions };
 
 // [LAW:one-source-of-truth] The command string lives in encoder.ts, the line
@@ -85,7 +209,7 @@ export type { NewWindowPlacement, PaneProcess, SplitOptions };
 // CommandResponse for the caller to parse — that parsing is exactly what
 // cc-tmux-lifeboat's founding doc forbids downstream.
 async function listRecords<T>(
-  client: TmuxConnection,
+  client: Pick<TmuxConnection, "execute">,
   command: string,
   parseLine: (line: string) => T | null,
 ): Promise<readonly T[]> {
@@ -100,7 +224,7 @@ export function listWindows(
 }
 
 export function listPanes(
-  client: TmuxConnection,
+  client: Pick<TmuxConnection, "execute">,
 ): Promise<readonly PaneRecord[]> {
   return listRecords(client, listPanesCommand(), parsePaneRecordLine);
 }
@@ -146,14 +270,15 @@ export async function capturePane(
 // [LAW:no-silent-failure] A reply that is not exactly one `@N\t%N` line
 // throws rather than inventing ids. The error names the tmux command and
 // does not quote the line sent, which holds every -e value.
-async function createWindow(
-  client: TmuxConnection,
+async function createResource(
+  client: Executor,
   command: string,
 ): Promise<NewWindowResult> {
-  const response = await client.execute(command);
+  const response = successfulReply(await client.execute(command));
   const result = parseNewWindowReply(response.output);
   if (result === null) {
-    throw new TmuxReplyFormatError("new-window", response.output);
+    // [LAW:effects-at-boundaries] The command arguments carry process environment values.
+    throw new TmuxReplyFormatError(command.split(" ", 1)[0], response.output);
   }
   return result;
 }
@@ -173,8 +298,8 @@ async function createWindow(
  * `environment` value. A newline in any of them reaches tmux as written.
  *
  * tmux does not refuse a command that cannot run: the ids come back and the
- * window closes when the shell exits. {@link newEmptyWindow} is how to keep
- * that pane.
+ * window normally closes when the shell exits. Use keepOnExit to inspect
+ * the outcome even when the process finishes before the IDs arrive.
  *
  * A `cwd` that does not exist does NOT reject: tmux starts the pane in $HOME
  * instead (verified on tmux 3.8; tmux 3.3 keeps the server's cwd, see
@@ -188,9 +313,73 @@ async function createWindow(
  */
 export async function newWindow(
   client: TmuxConnection,
-  options: NewWindowPlacement & PaneProcess,
+  options: NewWindowOptions,
 ): Promise<NewWindowResult> {
-  return createWindow(client, encodeNewWindow(options, options));
+  const retention = windowRetention(options);
+  if (!retention)
+    return createResource(client, encodeNewWindow(options, options));
+  const plan = prepareRetainedWindow(options, retention);
+  return launch(
+    client,
+    "newWindow (retained exit)",
+    RETAIN_EXIT_MIN_VERSION,
+    async (link, version) => {
+      const canRespawn =
+        meetsTmuxVersion(version, EMPTY_WINDOW_MIN_VERSION) &&
+        meetsTmuxVersion(version, RESPAWN_PANE_MIN_VERSION);
+      const created = await createResource(
+        link,
+        canRespawn ? plan.empty : plan.temporary,
+      );
+      try {
+        if (!canRespawn) {
+          const job = await createResource(link, plan.split(created));
+          successfulReply(await link.execute(plan.finish(created, job.paneId)));
+          return job;
+        }
+        successfulReply(await link.execute(plan.retain(created.paneId)));
+        successfulReply(await link.execute(plan.start(created)));
+        return created;
+      } catch (cause) {
+        throw new WindowSetupError(created, cause);
+      }
+    },
+  );
+}
+
+// [LAW:no-ambient-temporal-coupling] During WebSocket backoff execute()
+// queues work for the next server. Only issue commands on the probed link.
+async function launch<T extends NewWindowResult | CommandResponse>(
+  client: TmuxConnection,
+  feature: string,
+  floor: TmuxVersion,
+  run: (link: Executor, version: TmuxVersion) => Promise<T>,
+): Promise<T> {
+  let lost: Error | undefined;
+  const dispose = onConnectionEnd(client, () => {
+    lost = new Error("Connection ended during pane launch");
+  });
+  try {
+    const version = await requireTmuxVersion(client, feature, floor);
+    const result = await run(
+      {
+        async execute(command) {
+          if (lost) throw lost;
+          return client.execute(command);
+        },
+      },
+      version,
+    );
+    // [LAW:no-silent-failure] The last reply can arrive alongside a
+    // disconnect. Preserve the old receipt without claiming it is usable.
+    if (lost) {
+      if ("paneId" in result) throw new WindowSetupError(result, lost);
+      throw lost;
+    }
+    return result;
+  } finally {
+    dispose();
+  }
 }
 
 /**
@@ -219,12 +408,13 @@ export async function newEmptyWindow(
   client: TmuxConnection,
   placement: NewWindowPlacement,
 ): Promise<NewWindowResult> {
-  await requireTmuxVersion(
+  const command = encodeNewEmptyWindow(placement);
+  return launch(
     client,
     "newEmptyWindow (new-window -E)",
     EMPTY_WINDOW_MIN_VERSION,
+    (link) => createResource(link, command),
   );
-  return createWindow(client, encodeNewEmptyWindow(placement));
 }
 
 /**
@@ -246,12 +436,12 @@ export async function respawnPane(
 ): Promise<CommandResponse> {
   // Rendered before the version probe, so a refused value sends nothing.
   const command = encodeRespawnPane(paneId, paneProcess);
-  await requireTmuxVersion(
+  return launch(
     client,
     "respawnPane (respawn-pane with a control client attached)",
     RESPAWN_PANE_MIN_VERSION,
+    async (link) => successfulReply(await link.execute(command)),
   );
-  return client.execute(command);
 }
 
 // The directory the pane's foreground process is in now, which right after
@@ -298,9 +488,18 @@ function executeKeys(
     : client.execute(cmd);
 }
 
+export type { NamedKey };
+export async function pressKey(
+  client: Executor,
+  paneId: number,
+  key: NamedKey,
+): Promise<CommandResponse> {
+  return successfulReply(await client.execute(encodePressKey(paneId, key)));
+}
+
 export function sendKeys(
   client: TmuxConnection,
-  target: string,
+  target: string | number,
   keys: string,
 ): Promise<CommandResponse> {
   return executeKeys(client, encodeSendKeys(target, keys));
@@ -309,7 +508,7 @@ export function sendKeys(
 /** Send raw bytes to the pane's pty, e.g. a mouse report's binary coordinates. */
 export function sendKeyBytes(
   client: TmuxConnection,
-  target: string,
+  target: string | number,
   bytes: Uint8Array,
 ): Promise<CommandResponse> {
   return executeKeys(client, encodeSendKeyBytes(target, bytes));
@@ -336,6 +535,8 @@ export async function subscribeRaw(
   what: string,
   format: string,
 ): Promise<CommandResponse> {
+  if (client.subscriptionOwner)
+    return client.subscriptionOwner.subscribeRaw(name, what, format);
   return client.execute(refreshClientSubscribe(name, what, format));
 }
 
@@ -343,6 +544,8 @@ export async function unsubscribe(
   client: TmuxConnection,
   name: string,
 ): Promise<CommandResponse> {
+  if (client.subscriptionOwner)
+    return client.subscriptionOwner.unsubscribe(name);
   return client.execute(refreshClientUnsubscribe(name));
 }
 
@@ -377,7 +580,9 @@ export function clearFlags(
 export async function queryTmuxVersion(
   client: TmuxConnection,
 ): Promise<TmuxVersion> {
-  const response = await client.execute(displayMessageVersion());
+  const response = successfulReply(
+    await client.execute(displayMessageVersion()),
+  );
   if (response.output.length !== 1) {
     throw new TmuxReplyFormatError(displayMessageVersion(), response.output);
   }
@@ -465,7 +670,7 @@ async function requireTmuxVersion(
   client: TmuxConnection,
   feature: string,
   required: TmuxVersion,
-): Promise<void> {
+): Promise<TmuxVersion> {
   const check = await checkTmuxVersion(client, required);
   if (check.kind === "short") {
     throw new UnsupportedTmuxVersionError(
@@ -474,6 +679,7 @@ async function requireTmuxVersion(
       check.actual,
     );
   }
+  return check.version;
 }
 
 // `-r` was added in tmux 3.5; on 3.2-3.4 tmux would answer with a raw
@@ -502,4 +708,122 @@ export async function queryClipboard(
     QUERY_CLIPBOARD_MIN_VERSION,
   );
   return client.execute(refreshClientQueryClipboard());
+}
+
+export type { PaneLocation, CellSize, SplitPaneOptions };
+
+/** Switch this client without copying its environment to the destination. */
+export async function selectSession(
+  client: Executor,
+  sessionId: number,
+): Promise<CommandResponse> {
+  return client.execute(switchClient(sessionId));
+}
+/** Select a window, specifying its session for an unambiguous link. */
+export async function selectWindow(
+  client: Executor,
+  windowId: number,
+  sessionId?: number,
+): Promise<CommandResponse> {
+  return client.execute(encodeSelectWindow(windowId, sessionId));
+}
+/** Change the active pane in its window without switching sessions. */
+export async function selectPane(
+  client: Executor,
+  paneId: number,
+): Promise<CommandResponse> {
+  return client.execute(encodeSelectPane(paneId));
+}
+/** Switch to an exact session, window and pane in one tmux command. */
+export async function focusPane(
+  client: Executor,
+  location: PaneLocation,
+): Promise<CommandResponse> {
+  return client.execute(switchClient(location.sessionId, location));
+}
+
+export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
+  /** Keep the pane after failure or after any exit (tmux 3.6+). Omit for tmux defaults. */
+  readonly keepOnExit?: keyof typeof exitRetention;
+  // [LAW:types-are-the-program] exception: a union would break consumers
+  // extending this interface. Enforce exclusivity at the call boundary.
+  /** Legacy alternative to keepOnExit. True means "failed". */
+  readonly keepOnFailure?: boolean;
+}
+
+// [LAW:single-enforcer] Preserve the extensible options interface. Resolve
+// the legacy spelling here before either launch path can allocate a window.
+function windowRetention({ keepOnExit, keepOnFailure }: NewWindowOptions) {
+  if (keepOnExit === undefined) {
+    if (keepOnFailure === undefined || keepOnFailure === false)
+      return undefined;
+    if (keepOnFailure === true) return "failed";
+    throw new RangeError("keepOnFailure must be a boolean");
+  }
+  if (keepOnFailure !== undefined)
+    throw new RangeError("Choose either keepOnExit or keepOnFailure");
+  if (
+    typeof keepOnExit !== "string" ||
+    !Object.hasOwn(exitRetention, keepOnExit)
+  )
+    throw new RangeError("keepOnExit must be always or failed");
+  return keepOnExit;
+}
+
+// [LAW:no-silent-failure] A failure after allocation still transfers
+// ownership. The caller needs the IDs even when the transport went away.
+export class WindowSetupError extends Error {
+  constructor(
+    readonly created: NewWindowResult,
+    cause: unknown,
+  ) {
+    super(
+      `Created window ${created.windowId}, but pane ${created.paneId} setup failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "WindowSetupError";
+  }
+}
+
+/** Return the window and pane IDs from the split itself. */
+export async function splitPane(
+  client: Executor,
+  options: SplitPaneOptions,
+): Promise<NewWindowResult> {
+  return createResource(client, encodeSplitPane(options));
+}
+export async function resizePane(
+  client: Executor,
+  paneId: number,
+  size: CellSize,
+) {
+  return client.execute(resize("pane", paneId, size));
+}
+export async function resizeWindow(
+  client: Executor,
+  windowId: number,
+  size: CellSize,
+) {
+  return client.execute(resize("window", windowId, size));
+}
+export async function renameWindow(
+  client: Executor,
+  windowId: number,
+  name: string,
+) {
+  return client.execute(rename("window", windowId, name));
+}
+export async function renameSession(
+  client: Executor,
+  sessionId: number,
+  name: string,
+) {
+  return client.execute(rename("session", sessionId, name));
+}
+export async function closePane(client: Executor, paneId: number) {
+  return client.execute(closeResource("pane", paneId));
+}
+/** Close the window across all of its links. */
+export async function closeWindow(client: Executor, windowId: number) {
+  return client.execute(closeResource("window", windowId));
 }

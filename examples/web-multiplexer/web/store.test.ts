@@ -14,6 +14,7 @@ import { describe, it, expect } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
 import { DemoStore } from "./store.ts";
+import { parseChord } from "@promptctl/tmux-control-mode-js/keymap";
 import type { TmuxBridge } from "./bridge.ts";
 import { deferred, tick, type Deferred } from "./test-utils.ts";
 import { fakeBridge } from "./fake-bridge.ts";
@@ -144,65 +145,27 @@ describe("DemoStore.jumpToPane — command sequencing (tmux-optimistic-ui-7ue)",
     expect(calls.some((c) => c.command.includes("select-pane"))).toBe(false);
   });
 
-  it("issues select-window/select-pane only after switch-client resolves", async () => {
-    const { bridge, calls } = executeBridge();
-    const store = new DemoStore(bridge);
-    store.setSessionsForTest([
-      { id: 9, name: "nine", attached: false, windows: [] },
-    ]);
-
-    store.jumpToPane(9, 42, 7);
-
-    // Before switch-client resolves, the follow-ons must not have fired yet.
-    expect(calls.some((c) => c.command.includes("select-window"))).toBe(false);
-    expect(calls.some((c) => c.command.includes("select-pane"))).toBe(false);
-
-    findCall(calls, "switch-client").d.resolve({
-      commandNumber: 0,
-      timestamp: 0,
-      output: [],
-      success: true,
-    });
-    await tick();
-
-    expect(findCall(calls, "select-window").command).toBe(
-      "select-window -t @42",
-    );
-    expect(findCall(calls, "select-pane").command).toBe("select-pane -t %7");
-  });
-
-  it("does not fire a superseded jump's select-window/select-pane once a newer jump has bumped the token", async () => {
+  it("keeps the second jump when the first settles late", async () => {
     const { bridge, calls } = executeBridge();
     const store = new DemoStore(bridge);
     store.setSessionsForTest([
       { id: 9, name: "nine", attached: false, windows: [] },
       { id: 11, name: "eleven", attached: false, windows: [] },
     ]);
-
-    // First jump goes in-flight (switch-client pending), then a newer jump
-    // supersedes it before the first switch-client resolves.
     store.jumpToPane(9, 42, 7);
-    const firstSwitch = calls.find((c) =>
-      c.command.includes("switch-client -t \\$9"),
-    )!;
+    const first = findCall(calls, "switch-client");
     store.jumpToPane(11, 99, 8);
-
-    // The stale (first) switch-client resolves last. Its success path must see
-    // the token has moved on and skip its select commands entirely.
-    firstSwitch.d.resolve({
-      commandNumber: 0,
-      timestamp: 0,
-      output: [],
-      success: true,
-    });
+    first.d.reject(new Error("stale jump"));
     await tick();
-
-    expect(calls.some((c) => c.command.includes("select-window -t @42"))).toBe(
-      false,
-    );
-    expect(calls.some((c) => c.command.includes("select-pane -t %7"))).toBe(
-      false,
-    );
+    expect(store.activeSessionId).toBe(11);
+    expect(
+      calls
+        .filter((c) => c.command.includes("switch-client"))
+        .map((c) => c.command),
+    ).toEqual([
+      "switch-client -E -t '$9:@42.%7'",
+      "switch-client -E -t '$11:@99.%8'",
+    ]);
   });
 
   it("does not issue select-window/select-pane when switch-client rejects a tmux %error", async () => {
@@ -231,4 +194,21 @@ describe("DemoStore.jumpToPane — command sequencing (tmux-optimistic-ui-7ue)",
     expect(calls.some((c) => c.command.includes("select-pane"))).toBe(false);
     expect(store.activeSessionId).toBe(11);
   });
+});
+
+it("shows a refused keymap action in the demo error log", async () => {
+  const { bridge, calls } = executeBridge();
+  const store = new DemoStore(bridge);
+  store.handleKeyEvent(parseChord("C-b"));
+  store.handleKeyEvent(parseChord("c"));
+  findCall(calls, "new-window").d.reject(
+    new TmuxCommandError({
+      output: ["no space"],
+      success: false,
+      commandNumber: 1,
+      timestamp: 1,
+    }),
+  );
+  await tick();
+  expect(store.errors).toEqual([expect.stringContaining("no space")]);
 });

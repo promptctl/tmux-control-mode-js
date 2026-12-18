@@ -1,3 +1,5 @@
+import { paneTarget } from "../../protocol/targets.js";
+import { wireSplit } from "../rpc.js";
 // src/connectors/electron/renderer.ts
 // Electron renderer-process bridge: exposes a TmuxClient-shaped proxy that
 // forwards method calls and receives events via ipcRenderer.
@@ -20,7 +22,7 @@ import type { ConnectionState } from "../../connection-state.js";
 import { DeliveryQueue } from "../../delivery-queue.js";
 import {
   TypedEmitter,
-  isTmuxMessage,
+  routesPaneOutput,
   type EmitterMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
@@ -231,12 +233,9 @@ export class TmuxClientProxy
       } else if (msg.state.status === "closed") {
         this.router.onTransportClose();
       }
-    } else if (isTmuxMessage(msg)) {
+    } else if (routesPaneOutput(msg)) {
       // [LAW:single-enforcer] All topology mutations route through the router.
-      // [LAW:types-are-the-program] Only true wire messages enter the topology
-      //   path — `isTmuxMessage` keeps synthetic events (reconnected,
-      //   protocol-error, unsolicited-response) out by construction, so no cast is
-      //   needed and none can smuggle a non-TmuxMessage into handleNotification.
+      // The host also reports successful output suppression in wire order.
       this.router.handleNotification(msg);
     }
     this.announce(msg);
@@ -305,12 +304,18 @@ export class TmuxClientProxy
     return this.invoke({ method: "listSessions", args: [] });
   }
 
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
-    return this.invoke({ method: "sendKeys", args: [target, keys] });
+  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
+    return this.invoke({
+      method: "sendKeys",
+      args: [paneTarget(target), keys],
+    });
   }
 
   splitWindow(options?: SplitOptions): Promise<CommandResponse> {
-    return this.invoke({ method: "splitWindow", args: [options] });
+    return this.invoke({
+      method: "splitWindow",
+      args: [options && wireSplit(options)],
+    });
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {
@@ -334,6 +339,10 @@ export class TmuxClientProxy
 
   setPaneAction(paneId: number, action: PaneAction): Promise<CommandResponse> {
     return this.invoke({ method: "setPaneAction", args: [paneId, action] });
+  }
+
+  get subscriptionOwner(): SubscriptionSurface {
+    return this;
   }
 
   subscribeRaw(

@@ -88,17 +88,21 @@ function wrapped(
   report: (error: unknown) => void,
 ): Outcome<void> {
   let outcome: Outcome<void> | undefined;
+  let invoked = false;
   let threw = false;
   try {
     wrapper(() => {
-      if (outcome === undefined) outcome = run();
-      else report(new Error("a batch wrapper ran its batch twice"));
+      if (invoked)
+        return report(new Error("a batch wrapper ran its batch twice"));
+      invoked = true;
+      outcome = run();
     });
   } catch (error) {
     threw = true;
     report(error);
   }
   if (outcome !== undefined) return outcome;
+  invoked = true;
   if (!threw) report(new Error("a batch wrapper did not run its batch"));
   return run();
 }

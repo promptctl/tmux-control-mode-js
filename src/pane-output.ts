@@ -20,6 +20,7 @@ import {
 import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
 import { recordFields as readRecordFields } from "./protocol/record.js";
+import { resourceId } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
 
@@ -73,6 +74,15 @@ export interface ChunkPayload {
  *
  * - `write(msg)` MUST be synchronous and non-throwing.
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
+ * - `gap(paneId)` signals a break in that pane's stream, in write order.
+ *   A tmux pause, disabled output or output outside this scope breaks continuity.
+ *   Window/session readers can also miss bytes on buffer overflow or
+ *   when the client discards output it cannot place.
+ *   Discard partial parser state for that pane. The next bytes may begin
+ *   mid-line or mid-character. An omitted ID interrupts all panes on this client.
+ *   On connection replacement, deliver the old stream's gap before
+ *   `reconnected`. A later gap interrupts the new stream.
+ *   Like write(), it must be synchronous and non-throwing.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
  *   sinks implement it as a no-op. [LAW:types-are-the-program]: optional
@@ -80,8 +90,19 @@ export interface ChunkPayload {
  */
 export interface BytesSink {
   write(msg: ChunkPayload): void;
+  gap?(paneId?: number): void;
   end(): void;
 }
+
+export interface PaneFlowSink extends BytesSink {
+  /** Internal pane viewers need outstanding flow control at attachment. */
+  [observePaneFlow]?(read: () => OutputBlock): void;
+}
+// A public viewer and its connection can load different package copies.
+export const observePaneFlow = Symbol.for(
+  "@promptctl/tmux-control-mode-js/observePaneFlow",
+);
+export type OutputBlock = "continue" | "write" | undefined;
 
 // ---------------------------------------------------------------------------
 // PaneScope — the membership contract
@@ -107,24 +128,30 @@ export type PaneScope =
 
 // [LAW:one-source-of-truth] Consumers reach for these factories, never for
 //   object literals, so the union's shape is the one canonical definition.
-/** Subscribe to all panes on the tmux server, including future sessions. Default scope. */
+/** Admit all pane output reaching this client. This never attaches to another session. */
 export const serverScope: PaneScope = Object.freeze({
   kind: "server",
 } as const);
 
 /** Subscribe to all panes in the given session, including future panes. */
-export function sessionScope(sessionId: number): PaneScope {
-  return { kind: "session", sessionId };
+export function sessionScope(
+  sessionId: number,
+): Extract<PaneScope, { kind: "session" }> {
+  return { kind: "session", sessionId: resourceId("session", sessionId) };
 }
 
 /** Subscribe to all panes in the given window, including future panes. */
-export function windowScope(windowId: number): PaneScope {
-  return { kind: "window", windowId };
+export function windowScope(
+  windowId: number,
+): Extract<PaneScope, { kind: "window" }> {
+  return { kind: "window", windowId: resourceId("window", windowId) };
 }
 
 /** Subscribe to exactly one pane. */
-export function paneScope(paneId: number): PaneScope {
-  return { kind: "pane", paneId };
+export function paneScope(
+  paneId: number,
+): Extract<PaneScope, { kind: "pane" }> {
+  return { kind: "pane", paneId: resourceId("pane", paneId) };
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +160,7 @@ export function paneScope(paneId: number): PaneScope {
 
 /** Options for `attachBytesSink`. */
 export interface AttachOptions {
-  /** Which panes to receive. Defaults to `serverScope` (every pane on the server). */
+  /** Which panes to receive. Defaults to all output reaching this client. */
   readonly scope?: PaneScope;
 }
 
@@ -146,6 +173,8 @@ export interface AttachOptions {
  * belongs to.
  */
 export interface PaneMeta {
+  /** All linked sessions for a shared window. Otherwise sessionId is the only link. */
+  readonly sessionIds?: readonly number[];
   readonly sessionId: number;
   readonly windowId: number;
 }
@@ -201,13 +230,42 @@ export class PaneTopologyManager {
   /**
    * Enumerate every pane currently known to the topology.
    *
-   * The sole consumer is `PaneInterestTracker`, which needs the universe of
-   * panes to recompute admitting-attachment counts. Returns the live key
+   * Interest counts and client-wide interruptions both need the known panes.
+   * Returns the live key
    * iterator — callers must consume it synchronously (the tracker does), as a
    * concurrent topology mutation would invalidate it.
    */
   paneIds(): IterableIterator<number> {
     return this.table.keys();
+  }
+
+  // [LAW:one-source-of-truth] Group a listing before publishing placements.
+  // Old links must not survive a refresh of the same window.
+  private place(entries: readonly PaneListEntry[]) {
+    const windows = new Map<
+      number,
+      { sessions: Set<number>; panes: Map<number, boolean> }
+    >();
+    for (const { windowId, sessionId, paneId, floating } of entries) {
+      let group = windows.get(windowId);
+      if (!group) {
+        group = { sessions: new Set(), panes: new Map() };
+        windows.set(windowId, group);
+      }
+      group.sessions.add(sessionId);
+      group.panes.set(paneId, floating);
+    }
+    for (const [windowId, { sessions, panes }] of windows) {
+      const sessionIds = [...sessions];
+      const sessionId = sessionIds[0];
+      for (const [paneId, floating] of panes)
+        this.table.set(
+          paneId,
+          sessionIds.length === 1
+            ? { sessionId, windowId, floating }
+            : { sessionId, sessionIds, windowId, floating },
+        );
+    }
   }
 
   /**
@@ -217,8 +275,8 @@ export class PaneTopologyManager {
   seed(entries: readonly PaneListEntry[]): void {
     this.table.clear();
     this.windowIndex.clear();
-    for (const { paneId, windowId, sessionId, floating } of entries) {
-      this.table.set(paneId, { sessionId, windowId, floating });
+    this.place(entries);
+    for (const { paneId, windowId } of entries) {
       let set = this.windowIndex.get(windowId);
       if (set === undefined) {
         set = new Set();
@@ -255,9 +313,7 @@ export class PaneTopologyManager {
     }
 
     // Add / update entries
-    for (const { paneId, sessionId, floating } of entries) {
-      this.table.set(paneId, { sessionId, windowId, floating });
-    }
+    this.place(entries.map((e) => ({ ...e, windowId })));
 
     if (next.size === 0) {
       this.windowIndex.delete(windowId);
@@ -335,6 +391,20 @@ interface Attachment {
 // Internal per-scope bucket of attachments, in attach order.
 type Bucket = Set<Attachment>;
 
+// [LAW:one-source-of-truth] A live bucket also includes readers that
+// joined after this pane's last write. Only earlier readers can lose it.
+interface Recipients {
+  readonly bucket: Bucket;
+  by: number;
+}
+
+function* readers({ bucket, by }: Recipients): Iterable<BytesSink> {
+  for (const { sink, seq } of bucket) {
+    if (seq > by) break;
+    yield sink;
+  }
+}
+
 /**
  * Which attachments a dispatch may write to.
  *
@@ -355,17 +425,11 @@ export type DispatchAdmission =
 export const liveAdmission: DispatchAdmission = { kind: "live" };
 
 /**
- * Scope-bifurcated registry for `BytesSink` attachments.
- *
- * Stores attachments in four buckets keyed by scope kind. Dispatch for a
- * given `paneId` iterates all four matching buckets (pane, window, session,
- * server) and calls `sink.write(msg)` for each — in that order, most to
- * least specific.
+ * Deliver each chunk in scope order to the pane, its window, every
+ * linked session and the server. Each matching attachment receives it once.
  *
  * [LAW:single-enforcer] One dispatch path. All TmuxConnection implementations
  *   own one instance; none duplicate the snapshot logic or the bucket layout.
- * [LAW:dataflow-not-control-flow] dispatch() runs the same four bucket lookups
- *   on every chunk. Which buckets are non-empty is data, not guarded control.
  * [LAW:types-are-the-program] Attachment-record Sets make per-attachment
  *   identity structural: each attach() call yields an independent entry even
  *   for the same sink instance, with no "is this sink already attached" check.
@@ -380,6 +444,11 @@ export class SinkRegistry {
   private readonly paneAttachments = new Map<number, Bucket>();
   // Monotone: every attach draws a strictly greater seq than all before it.
   private lastSeq = 0;
+
+  // [LAW:one-source-of-truth] A move only interrupts a reader if bytes
+  // actually went elsewhere. Remember the last recipients, not a copy of
+  // the topology, which may change several times between two chunks.
+  private readonly lastScoped = new Map<number, Recipients[]>();
 
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
@@ -465,8 +534,7 @@ export class SinkRegistry {
    * the pane is unknown (topology race). In that case only pane-scoped and
    * server-scoped attachments match.
    *
-   * [LAW:dataflow-not-control-flow] Same four snapshot+iterate paths on every
-   *   chunk, regardless of which buckets are populated. Snapshots are taken
+   * [LAW:dataflow-not-control-flow] Snapshot every matching scope
    *   before the first write so re-entrant attach/detach in a sink's write
    *   cannot back-fill or skip the current chunk.
    *
@@ -477,22 +545,18 @@ export class SinkRegistry {
     meta: PaneMeta | undefined,
     admission: DispatchAdmission = liveAdmission,
   ): void {
-    // Snapshot all four buckets synchronously before any write() call. The
-    // up-front capture is load-bearing across buckets too: a pane-sink's write
-    // attaching a server-sink must not deliver to it this chunk, so all four
-    // memberships are frozen before the first write fires.
+    // A pane sink may attach a server sink during write(). The new sink
+    // only participates in subsequent chunks.
     const everyScope = admission.kind === "live";
     const paneSnap = everyScope
       ? snapshotBucket(this.paneAttachments.get(msg.paneId))
       : undefined;
-    const windowSnap =
-      meta !== undefined
-        ? snapshotBucket(this.windowAttachments.get(meta.windowId))
+    // Keep the direct pane/server path allocation-free.
+    const scoped =
+      meta && this.hasTopologyDependentSinks()
+        ? this.scopedBuckets(meta)
         : undefined;
-    const sessionSnap =
-      meta !== undefined
-        ? snapshotBucket(this.sessionAttachments.get(meta.sessionId))
-        : undefined;
+    const snapshots = scoped?.map(snapshotBucket);
     const serverSnap = everyScope
       ? snapshotBucket(this.serverAttachments)
       : undefined;
@@ -501,10 +565,86 @@ export class SinkRegistry {
       admission.kind === "live"
         ? Number.POSITIVE_INFINITY
         : admission.attachedBy;
+    if (scoped) this.trackReaders(msg.paneId, scoped, by);
     writeSnapshot(paneSnap, msg, by);
-    writeSnapshot(windowSnap, msg, by);
-    writeSnapshot(sessionSnap, msg, by);
+    if (snapshots) for (const snap of snapshots) writeSnapshot(snap, msg, by);
     writeSnapshot(serverSnap, msg, by);
+  }
+
+  private scopedBuckets(meta: PaneMeta): Bucket[] {
+    const buckets: Bucket[] = [];
+    const window = this.windowAttachments.get(meta.windowId);
+    if (window) buckets.push(window);
+    if (this.sessionAttachments.size)
+      for (const id of meta.sessionIds ?? [meta.sessionId]) {
+        const session = this.sessionAttachments.get(id);
+        if (session) buckets.push(session);
+      }
+    return buckets;
+  }
+
+  private trackReaders(
+    paneId: number,
+    current: Bucket[] | undefined,
+    by: number,
+  ) {
+    const previous = this.lastScoped.get(paneId);
+    const cutoff = Math.min(by, this.lastSeq);
+    if (current?.length)
+      this.lastScoped.set(
+        paneId,
+        current.map((bucket) => ({ bucket, by: cutoff })),
+      );
+    else this.lastScoped.delete(paneId);
+    if (previous)
+      for (const reader of previous)
+        if (!current?.includes(reader.bucket))
+          this.notifyGap(reader.bucket, paneId, Math.min(reader.by, by));
+  }
+
+  private notifyGap(
+    bucket: Bucket | undefined,
+    paneId: number | undefined,
+    by: number,
+  ): void {
+    if (!bucket) return;
+    for (const sink of readers({ bucket, by })) sink.gap?.(paneId);
+  }
+
+  /** Pane and server readers always receive output immediately. */
+  directGap(paneId: number | undefined): void {
+    const by = this.lastSeq;
+    if (paneId === undefined)
+      for (const [id, bucket] of this.paneAttachments)
+        this.notifyGap(bucket, id, by);
+    else this.notifyGap(this.paneAttachments.get(paneId), paneId, by);
+    this.notifyGap(this.serverAttachments, paneId, by);
+  }
+  scopedPaneIds() {
+    return this.lastScoped.keys();
+  }
+
+  /** Readers with an earlier prefix may end before a held gap replays. */
+  *scopedReaders(paneId: number, by: number): Iterable<BytesSink> {
+    for (const { bucket, by: cutoff } of this.lastScoped.get(paneId) ?? [])
+      yield* readers({ bucket, by: Math.min(cutoff, by) });
+  }
+
+  /** Previous readers can still have a prefix. Current members also
+   * need the break even when they joined after the last write. */
+  scopedGap(
+    paneId: number,
+    by = this.lastSeq,
+    meta?: PaneMeta,
+    notified?: ReadonlySet<BytesSink>,
+  ): void {
+    const current = meta && this.scopedBuckets(meta);
+    this.trackReaders(paneId, current, by);
+    this.lastScoped.delete(paneId);
+    if (current)
+      for (const bucket of current)
+        for (const sink of readers({ bucket, by }))
+          if (!notified?.has(sink)) sink.gap?.(paneId);
   }
 
   /**
@@ -546,6 +686,27 @@ export class SinkRegistry {
     }
   }
 
+  // [LAW:one-source-of-truth] Both lifecycle notifications reach every
+  // scope. Snapshot before delivery so callbacks cannot extend the sweep.
+  private buckets(): Bucket[] {
+    return [
+      this.serverAttachments,
+      ...this.sessionAttachments.values(),
+      ...this.windowAttachments.values(),
+      ...this.paneAttachments.values(),
+    ];
+  }
+
+  /** Notify attachments that survived the loss of the previous stream. */
+  gap(attachedBy: number): void {
+    this.lastScoped.clear();
+    // [LAW:no-ambient-temporal-coupling] The sequence excludes new
+    // arrivals. Live Set iteration skips a sibling disposed mid-delivery.
+    for (const bucket of this.buckets()) {
+      this.notifyGap(bucket, undefined, attachedBy);
+    }
+  }
+
   /**
    * End every attached sink and clear all buckets.
    *
@@ -559,27 +720,16 @@ export class SinkRegistry {
    * transport adapter re-implements the sweep.
    */
   endAll(): void {
-    // Collect inner bucket references before clearing outer maps.
-    const innerBuckets: Bucket[] = [
-      ...this.sessionAttachments.values(),
-      ...this.windowAttachments.values(),
-      ...this.paneAttachments.values(),
-    ];
-    // Collect all sinks before any bucket is mutated.
-    const allSinks: BytesSink[] = [
-      ...this.serverAttachments.values(),
-      ...innerBuckets.flatMap((b) => [...b.values()]),
-    ].map((a) => a.sink);
-    // Clear inner buckets first — existing disposers see empty bucket and
-    // become no-ops, preventing double-end on concurrent disposal.
-    for (const b of innerBuckets) b.clear();
-    // Clear server bucket and outer maps.
-    this.serverAttachments.clear();
+    this.lastScoped.clear();
+    const buckets = this.buckets();
+    const attached = buckets.flatMap((bucket) => [...bucket]);
+    // Clear the buckets first so existing disposers cannot double-end.
+    for (const bucket of buckets) bucket.clear();
     this.sessionAttachments.clear();
     this.windowAttachments.clear();
     this.paneAttachments.clear();
     // Call end() on collected sinks exactly once each.
-    for (const sink of allSinks) sink.end();
+    for (const { sink } of attached) sink.end();
   }
 
   private pruneEmptyBucket(scope: PaneScope): void {
@@ -588,9 +738,11 @@ export class SinkRegistry {
         return; // serverAttachments is never pruned
       case "session":
         this.sessionAttachments.delete(scope.sessionId);
+        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
         return;
       case "window":
         this.windowAttachments.delete(scope.windowId);
+        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
         return;
       case "pane":
         this.paneAttachments.delete(scope.paneId);
@@ -675,7 +827,7 @@ export interface PaneInterestListener {
  * ```
  * admit(p) = paneAttachmentCount(p)
  *          + windowAttachmentCount(window(p))
- *          + sessionAttachmentCount(session(p))
+ *          + sum(sessionAttachmentCount(s) for s in sessions(p))
  *          + serverAttachmentCount()
  * ```
  *
@@ -747,14 +899,14 @@ export class PaneInterestTracker {
 
   private isInteresting(paneId: number, serverCount: number): boolean {
     const meta = this.topology.get(paneId);
-    const admit =
-      this.registry.paneAttachmentCount(paneId) +
-      serverCount +
-      (meta !== undefined
-        ? this.registry.windowAttachmentCount(meta.windowId) +
-          this.registry.sessionAttachmentCount(meta.sessionId)
-        : 0);
-    return admit > 0;
+    if (serverCount || this.registry.paneAttachmentCount(paneId)) return true;
+    if (!meta) return false;
+    return (
+      this.registry.windowAttachmentCount(meta.windowId) > 0 ||
+      (meta.sessionIds ?? [meta.sessionId]).some(
+        (id) => this.registry.sessionAttachmentCount(id) > 0,
+      )
+    );
   }
 }
 

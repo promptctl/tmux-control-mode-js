@@ -12,6 +12,9 @@
 //   passed where a `WindowId` is wanted, and `string` cannot be passed for
 //   either.
 
+import { paneIdOf, windowIdOf } from "../protocol/targets.js";
+export { paneIdOf, windowIdOf };
+
 export type WindowId = `@${number}`;
 export type PaneId = `%${number}`;
 
@@ -39,14 +42,6 @@ export function parsePaneId(raw: unknown): PaneId {
   return paneIdOf(parseId(raw, PANE_ID, "a pane id"));
 }
 
-export function windowIdOf(n: number): WindowId {
-  return `@${n}`;
-}
-
-export function paneIdOf(n: number): PaneId {
-  return `%${n}`;
-}
-
 /** The number tmux's messages carry for this window. */
 export function windowNumber(id: WindowId): number {
   return Number(id.slice(1));
@@ -55,4 +50,11 @@ export function windowNumber(id: WindowId): number {
 /** The number tmux's messages carry for this pane. */
 export function paneNumber(id: PaneId): number {
   return Number(id.slice(1));
+}
+
+export function terminalPane(id: number | PaneId): PaneId {
+  return typeof id === "number" ? paneIdOf(id) : parsePaneId(id);
+}
+export function terminalWindow(id: number | WindowId): WindowId {
+  return typeof id === "number" ? windowIdOf(id) : parseWindowId(id);
 }

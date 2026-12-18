@@ -23,6 +23,8 @@ export function fakeBridge(overrides: Partial<TmuxBridge> = {}): TmuxBridge {
   const unmodeled = (name: string) => () =>
     Promise.reject(new Error(`${name}: not modeled`));
   return {
+    subscribeRaw: () => Promise.resolve(OK),
+    unsubscribe: () => Promise.resolve(OK),
     execute: () => Promise.resolve(OK),
     sendKeys: () => Promise.resolve(OK),
     connect: noop,

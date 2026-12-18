@@ -4,6 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 @AGENTS.md
 
+## Working on examples
+
+**The library is the deliverable.** Use the priorities in [AGENTS.md](AGENTS.md)
+when planning, implementing, and reviewing the demo. Keep each example small
+enough for a reader to trace the public API calls. Use it to find friction in
+the library. Production deployment is outside the demo's scope. Preserve
+the safety of the user's tmux session.
+
+For example, if showing a successful attach requires every consumer to coordinate
+several events in a precise order, investigate the library's startup contract
+before adding a coordinator to the demo. A test should prove the outcome a
+reader sees. Receiving bytes after reconnect proves delivery resumed. Claiming
+that a recording resumed also requires evidence that the recorder saved those bytes.
+
 ## Commands
 
 Build / typecheck:
@@ -54,7 +68,10 @@ Layered architecture, built as TS project references and shipped as subpath expo
 - `src/transport/` — Node-only. `spawnTmux()` forks `tmux -C` via `child_process`; `TmuxTransport` is the interface every consumer writes against (so tests can substitute a fake transport).
 - `src/client.ts` — `TmuxClient` orchestrates transport + parser + `TypedEmitter`. Owns the **sole** command-correlation state: `execute()` numbers each command line and follows it with a sentinel line, and every block up to that sentinel's parse error answers that line's caller, however many commands tmux ran for it (`SPEC.md` §5.6).
 
-Public API is declared only in `src/index.ts`; everything else is internal. The demo's page runs on this package's browser connectors (`./websocket/client`, `./electron/renderer`), the same ones a consumer would; only its Node side (the bridge, Electron main) spawns tmux.
+Use the public entry points in the `package.json` exports map, including the
+root entry point in `src/index.ts`. The demo page uses the package's browser
+connectors (`./websocket/client`, `./electron/renderer`). Only its Node hosts
+(the bridge and Electron main) spawn tmux.
 
 ### Non-obvious invariants
 

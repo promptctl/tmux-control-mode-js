@@ -3,10 +3,9 @@
 // open while something observes them, and the entities they report.
 
 import { computed, observable, runInAction, type IComputedValue } from "mobx";
-import { TmuxClient } from "../client.js";
+import type { TmuxClient } from "../client.js";
 import type { TmuxVersion } from "../tmux-compat.js";
-import { spawnTmux, type SpawnOptions } from "../transport/index.js";
-import { watchServerArgs, watchServerOptions } from "../watch-server.js";
+import { spawnWatcher, type ConnectOptions } from "../watch-server.js";
 import type {
   Client,
   Model,
@@ -42,11 +41,7 @@ import type { VariableName } from "./variable.js";
 export type { Focus } from "./focus.js";
 export type { Held } from "./reconcile.js";
 
-/** Where the watcher connects, as `spawnTmux` and `watchServerArgs` take it. */
-export interface WatchServerModelOptions extends SpawnOptions {
-  /** The session the watcher attaches to; see `watchServerArgs`. */
-  readonly targetSession?: string;
-}
+export type WatchServerModelOptions = ConnectOptions;
 
 /**
  * A tmux server, as MobX observables. A value costs tmux something only
@@ -83,9 +78,7 @@ export interface TmuxServer {
 
 /** Watch the tmux server `options` names, as a model of it. */
 export function watchServer(options: WatchServerModelOptions = {}): TmuxServer {
-  const { targetSession, ...spawn } = options;
-  const transport = spawnTmux(watchServerArgs(targetSession), spawn);
-  return new ServerModel(new TmuxClient(transport, watchServerOptions));
+  return new ServerModel(spawnWatcher(options));
 }
 
 /**

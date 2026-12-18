@@ -3,6 +3,7 @@
 // [LAW:single-enforcer] This file is the SOLE place where Action → tmux
 // command translation happens. No dispatcher logic lives elsewhere.
 
+import { deliver } from "../deliver.js";
 import type { Action } from "./actions.js";
 import type { KeyEvent } from "./key-event.js";
 import type { Keymap, KeymapState } from "./engine.js";
@@ -14,12 +15,36 @@ import { INITIAL_STATE, handleKey } from "./engine.js";
 // with a fake. TmuxClient and any thin WebSocket bridge client satisfy
 // this structurally — just `execute` for every named tmux command and
 // `detach` for the LF-on-stdin signal.
-export interface TmuxCommander {
-  execute(command: string): unknown;
-  detach(): void;
+export interface TmuxCommander<R = unknown, D = unknown> {
+  execute(command: string): R;
+  detach(): D;
 }
 
-export interface KeymapBinding {
+type CommandAction = Exclude<Action, { type: "detach" }>;
+
+// [LAW:types-are-the-program] Detach sends a newline with no tmux reply.
+// Preserve both return types, even for commanders with synchronous methods.
+export type ActionResult<R = unknown, D = unknown> =
+  | {
+      readonly kind: "command";
+      readonly action: CommandAction;
+      readonly response: Awaited<R>;
+    }
+  | {
+      readonly kind: "detach";
+      readonly action: Extract<Action, { type: "detach" }>;
+      readonly result: Awaited<D>;
+    }
+  | {
+      readonly kind: "error";
+      readonly action: Action;
+      readonly error: unknown;
+    };
+
+export interface KeymapBinding<R = unknown, D = unknown> {
+  /** Observe each dispatched action as it settles, in completion order. */
+  onResult(listener: (result: ActionResult<R, D>) => void): () => void;
+
   /**
    * Feed a key event. Returns `true` if the engine consumed the event
    * (prefix transition or bound chord, including unbound-in-prefix which is
@@ -60,10 +85,11 @@ export interface KeymapBinding {
  * [LAW:dataflow-not-control-flow] Every `handleKey` call runs the same
  * pipeline: engine → for-each action → dispatch. No short-circuit path.
  */
-export function bindKeymap(
-  client: TmuxCommander,
+export function bindKeymap<R, D>(
+  client: TmuxCommander<R, D>,
   keymap: Keymap,
-): KeymapBinding {
+): KeymapBinding<R, D> {
+  const results = new Set<(result: ActionResult<R, D>) => void>();
   let state: KeymapState = INITIAL_STATE;
   const listeners = new Set<(state: KeymapState) => void>();
 
@@ -79,13 +105,22 @@ export function bindKeymap(
       // reference changed — equal-by-reference is enough because the engine
       // returns the shared INITIAL_STATE singleton for root transitions.
       if (state !== prev) {
-        for (const l of listeners) l(state);
+        deliver(listeners, state);
       }
-      // Fire-and-forget: the dispatch loop runs synchronously, but each
-      // `client.execute` promise is discarded (`void`) — keystroke handling
-      // never blocks on tmux's round-trip acknowledgement.
-      for (const action of result.actions) dispatchAction(client, action);
+      // [LAW:no-ambient-temporal-coupling] Only the handling decision
+      // belongs to this keystroke. Commands can complete in any order.
+      for (const action of result.actions) {
+        void dispatchAction(client, action).then((outcome) => {
+          deliver(results, outcome);
+        });
+      }
       return result.handled;
+    },
+    onResult(listener) {
+      results.add(listener);
+      return () => {
+        results.delete(listener);
+      };
     },
     onStateChange(listener) {
       listeners.add(listener);
@@ -103,86 +138,70 @@ export function bindKeymap(
  * selectively override individual actions while forwarding the rest here.
  *
  * [LAW:single-enforcer] This is the sole canonical mapping from Action →
- * tmux command. Adding a new Action variant is a compile error here under
- * `strict` because the `never` default flags an inexhaustive switch.
+ * tmux command. The command builder must return a string for every non-detach action.
  */
-export function dispatchAction(client: TmuxCommander, action: Action): void {
+export async function dispatchAction<R, D>(
+  client: TmuxCommander<R, D>,
+  action: Action,
+): Promise<ActionResult<R, D>> {
+  // [LAW:no-silent-failure] The caller receives the original refusal even
+  // when a structural commander throws before it returns a promise.
+  try {
+    if (action.type === "detach")
+      return { kind: "detach", action, result: await client.detach() };
+    return {
+      kind: "command",
+      action,
+      response: await client.execute(commandFor(action)),
+    };
+  } catch (error) {
+    return { kind: "error", action, error };
+  }
+}
+
+function commandFor(action: CommandAction): string {
   switch (action.type) {
     case "new-window":
-      void client.execute("new-window");
-      return;
+      return "new-window";
     case "next-window":
-      void client.execute("next-window");
-      return;
+      return "next-window";
     case "previous-window":
-      void client.execute("previous-window");
-      return;
+      return "previous-window";
     case "last-window":
-      void client.execute("last-window");
-      return;
+      return "last-window";
     case "select-window":
-      void client.execute(`select-window -t :${action.index}`);
-      return;
+      return `select-window -t :${action.index}`;
     case "kill-window":
-      void client.execute("kill-window");
-      return;
+      return "kill-window";
     case "split":
       // tmux: `-v` stacks top/bottom, `-h` splits left/right. The command
       // takes no user-supplied arguments, so raw execute is safe — no
       // escaping required.
-      void client.execute(
-        `split-window -${action.orientation === "vertical" ? "v" : "h"}`,
-      );
-      return;
+      return `split-window -${action.orientation === "vertical" ? "v" : "h"}`;
     case "select-pane":
-      void client.execute(`select-pane -${DIRECTION_FLAG[action.direction]}`);
-      return;
+      return `select-pane -${DIRECTION_FLAG[action.direction]}`;
     case "next-pane":
       // tmux's C-b o default: cycle to next pane in current window.
-      void client.execute("select-pane -t :.+");
-      return;
+      return "select-pane -t :.+";
     case "kill-pane":
-      void client.execute("kill-pane");
-      return;
+      return "kill-pane";
     case "zoom-pane":
-      void client.execute("resize-pane -Z");
-      return;
+      return "resize-pane -Z";
     case "break-pane":
-      void client.execute("break-pane");
-      return;
+      return "break-pane";
     case "swap-pane":
       // tmux `{` → swap with previous (-U), `}` → swap with next (-D).
-      void client.execute(
-        `swap-pane -${action.direction === "next" ? "D" : "U"}`,
-      );
-      return;
+      return `swap-pane -${action.direction === "next" ? "D" : "U"}`;
     case "resize-pane":
-      void client.execute(
-        `resize-pane -${DIRECTION_FLAG[action.direction]} ${action.amount}`,
-      );
-      return;
-    case "detach":
-      client.detach();
-      return;
+      return `resize-pane -${DIRECTION_FLAG[action.direction]} ${action.amount}`;
     case "next-session":
-      void client.execute("switch-client -n");
-      return;
+      return "switch-client -n";
     case "previous-session":
-      void client.execute("switch-client -p");
-      return;
+      return "switch-client -p";
     case "choose-session":
-      void client.execute("choose-tree -s");
-      return;
+      return "choose-tree -s";
     case "command-prompt":
-      void client.execute("command-prompt");
-      return;
-    default: {
-      // Exhaustiveness check — never evaluated at runtime if the switch is
-      // complete.
-      const _exhaustive: never = action;
-      void _exhaustive;
-      return;
-    }
+      return "command-prompt";
   }
 }
 

@@ -9,6 +9,7 @@ import type { RequestOutcome, TmuxRequest } from "../../src/command-line.js";
 import {
   TmuxCommandError,
   TmuxInvalidCommandError,
+  TmuxProtocolError,
   TransportClosedError,
   TransportSendError,
   TransportThrewError,
@@ -132,6 +133,107 @@ describe("TmuxClient.request", () => {
       "a answered in batch 1",
       "renamed between",
       "b answered in batch 1",
+    ]);
+  });
+
+  it("keeps delivery order inside a synchronous send, including plain diagnostics", () => {
+    const { transport, client, request, log } = connected();
+    client.on("unguarded-line", (event) => log.push(event.line));
+    transport.answer = (sent) => {
+      transport.feed(
+        block(1, "end") +
+          "diagnostic\n" +
+          block(2, "end") +
+          sentinelBlock(3, lineNumberOf(sent)),
+      );
+      return { ok: true };
+    };
+    client.request([request("a", "a"), request("b", "b")]);
+    expect(log).toEqual([
+      "a answered in batch 1",
+      "diagnostic",
+      "b answered in batch 1",
+    ]);
+  });
+
+  it("uses the requests it sent if the caller reuses the array", () => {
+    const { transport, client, request, line, log } = connected();
+    const requests: [TmuxRequest, TmuxRequest] = [
+      request("a", "a"),
+      request("b", "b"),
+    ];
+    client.request(requests);
+    requests.pop();
+    transport.feed(
+      block(1, "end") + block(2, "end") + sentinelBlock(3, line()),
+    );
+    expect(log).toEqual(["a answered in batch 1", "b answered in batch 1"]);
+  });
+
+  it("routes output to a sink attached by an earlier answer in the chunk", () => {
+    const { transport, client, request, log, line } = connected();
+    client.request([
+      {
+        commands: [command("a")],
+        settle: () => {
+          client.attachBytesSink({
+            write: ({ data }) => log.push(new TextDecoder().decode(data)),
+            end: () => log.push("end"),
+          });
+        },
+      },
+      request("b", "b"),
+    ]);
+    transport.feed(
+      block(1, "end") +
+        "%output %1 hello\n" +
+        block(2, "end") +
+        sentinelBlock(3, line()),
+    );
+    expect(log).toEqual(["hello", "b answered in batch 1"]);
+  });
+
+  it("a damaged terminator does not say the following command never ran", () => {
+    const { transport, client, request, outcomes, line } = connected();
+    client.request([
+      request("a", "a"),
+      request("b", "b1", "b2"),
+      request("c", "c"),
+    ]);
+    transport.feed(
+      block(1, "end") +
+        "%begin 2 2 1\n%end 2 2 0\n" +
+        block(3, "end") +
+        block(4, "end", ["sent"]) +
+        sentinelBlock(5, line()),
+    );
+    expect(outcomes.get("b")).toEqual([
+      { kind: "failed", error: expect.any(TmuxProtocolError) },
+    ]);
+    expect(outcomes.get("c")).toMatchObject([
+      { kind: "answered", replies: [{ output: ["sent"] }] },
+    ]);
+  });
+
+  it("places flow changes after earlier answers in a mixed command line", () => {
+    const { transport, client, log, request, line } = connected();
+    client.on("output-disabled", (event) => log.push("off " + event.paneId));
+    client.request([
+      request("read", "display-message -p hello"),
+      request("off", "refresh-client -A '%2:off'"),
+      request("last", "display-message -p bye"),
+    ]);
+    transport.feed(
+      block(1, "end", ["hello"]) +
+        block(2, "end") +
+        block(3, "end", ["bye"]) +
+        sentinelBlock(4, line()),
+    );
+    expect(log).toEqual([
+      "read answered in batch 1",
+      "off answered in batch 1",
+      "off 2",
+      "last answered in batch 1",
     ]);
   });
 

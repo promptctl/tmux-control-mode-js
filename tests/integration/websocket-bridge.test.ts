@@ -6,6 +6,13 @@
 // integration tests. When tmux is installed, these tests prove the bridge
 // works end-to-end: browser API surface → JSON/binary over the wire → tmux.
 
+import {
+  attachLineSink,
+  setPaneAction,
+  PaneAction,
+  paneScope,
+} from "../../src/browser.js";
+import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, afterEach, beforeEach, expect } from "vitest";
 import { createServer, type Server } from "node:http";
 import {
@@ -229,6 +236,73 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
     await fx.shutdown();
   });
 
+  it("preserves repeated bytes in a viewer and a peer logger", async () => {
+    const { client } = createWsBackedClient(fx.url);
+    const { client: logger } = createWsBackedClient(fx.url);
+    try {
+      await Promise.all([
+        waitForStatus(client, "ready"),
+        waitForStatus(logger, "ready"),
+      ]);
+      await previewAcrossSessions(fx.socketName, client, logger);
+    } finally {
+      await client.close();
+      await logger.close();
+    }
+  }, 20000);
+  it("shares an explicit peer output interruption in order", async () => {
+    const { client } = createWsBackedClient(fx.url);
+    const { client: logger } = createWsBackedClient(fx.url);
+    try {
+      await Promise.all([
+        waitForStatus(client, "ready"),
+        waitForStatus(logger, "ready"),
+      ]);
+      await client.execute(
+        "new-window -d 'stty raw -echo; printf READY; exec cat'",
+      );
+      const screen = () => tmux(fx.socketName, ["capture-pane", "-pt", "%1"]);
+      await readUntil(screen, (text) => text.includes("READY"), "raw pane");
+      const lines: string[] = [];
+      const stop = attachLineSink(logger, (e) => lines.push(e.line), {
+        scope: paneScope(1),
+      });
+      let bytes = "";
+      const off = logger.attachBytesSink(
+        {
+          write: (e) => {
+            bytes += Buffer.from(e.data).toString();
+          },
+          end() {},
+        },
+        { scope: paneScope(1) },
+      );
+      await client.execute("send-keys -t %1 PRE");
+      await readUntil(
+        () => bytes,
+        (t) => t.endsWith("PRE"),
+        "prefix",
+      );
+      await withSecondClient(fx.socketName, fx.sessionName, async () => {
+        await setPaneAction(client, 1, PaneAction.Off);
+        await client.execute("send-keys -t %1 LOST");
+        await readUntil(screen, (t) => t.includes("PRELOST"), "interrupted");
+        await setPaneAction(client, 1, PaneAction.On);
+        await client.execute("send-keys -t %1 POST C-j");
+        await readUntil(
+          () => lines,
+          (l) => l.length === 1,
+          "suffix",
+        );
+        stop();
+        off();
+        expect(lines).toEqual(["POST"]);
+      });
+    } finally {
+      await client.close();
+      await logger.close();
+    }
+  }, 20000);
   it("handshake: client reaches 'ready' after welcome", async () => {
     const { client } = createWsBackedClient(fx.url);
     await waitForStatus(client, "ready");
@@ -245,6 +319,23 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
     expect(response.output.length).toBeGreaterThan(0);
 
     await client.close();
+  }, 10_000);
+
+  it("passes numeric pane zero through the string-target bridge", async () => {
+    const { client } = createWsBackedClient(fx.url);
+    await waitForStatus(client, "ready");
+    try {
+      await client.splitWindow({ target: 0 });
+      await client.sendKeys(0, "tmux-pane-zero");
+      await readUntil(
+        async () =>
+          (await client.execute("capture-pane -p -t %0")).output.join(""),
+        (screen) => screen.includes("tmux-pane-zero"),
+        "input never reached pane zero",
+      );
+    } finally {
+      await client.close();
+    }
   }, 10_000);
 
   it("%output rides a binary frame and arrives decoded as Uint8Array", async () => {

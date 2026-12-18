@@ -74,9 +74,8 @@ describe("WebGLGridSink", () => {
     sink.seed(bytes("new"), [bytes("!")]);
     expect(row(sink, 0)).toBe("new!");
 
-    // A resize replays the retained bytes: the replay starts at the seed, not
-    // at the bytes the seed already contains.
     sink.resize(12, 2);
-    expect(row(sink, 0)).toBe("new!");
+    sink.seed(bytes("replacement!"), []);
+    expect(row(sink, 0)).toBe("replacement!");
   });
 });

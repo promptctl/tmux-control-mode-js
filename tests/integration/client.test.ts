@@ -15,6 +15,12 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  capturePaneScreen,
+  watchServer,
+  type ServerState,
+  watchFormat,
+} from "@promptctl/tmux-control-mode-js/browser";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
@@ -29,7 +35,7 @@ import {
 } from "../helpers/integration.js";
 import { TmuxClient } from "../../src/client.js";
 import { WIRE_MESSAGE_TYPES } from "../../src/protocol/parser.js";
-import type { PaneRecord } from "../../src/protocol/types.js";
+import { PaneAction, type PaneRecord } from "../../src/protocol/types.js";
 import {
   listWindows,
   listPanes,
@@ -276,7 +282,6 @@ describe.skipIf(!RUN_INTEGRATION)("refresh-client surface", () => {
     const match = list.output.join("\n").match(/%(\d+)/);
     expect(match).not.toBeNull();
     const paneId = parseInt(match![1], 10);
-    const { PaneAction } = await import("../../src/protocol/types.js");
     const r = await setPaneAction(client, paneId, PaneAction.On);
     expect(r.success).toBe(true);
   }, 15000);
@@ -889,6 +894,34 @@ const COVERAGE: Readonly<Record<string, Coverage>> = {
     },
   },
 
+  pause: {
+    kind: "observed",
+    probe: async ({ client }) => {
+      const [{ paneId }] = await listPanes(client);
+      const paused = waitForEvent(
+        client,
+        "pause",
+        (event) => event.paneId === paneId,
+      );
+      await setPaneAction(client, paneId, PaneAction.Pause);
+      await paused;
+    },
+  },
+  continue: {
+    kind: "observed",
+    probe: async ({ client }) => {
+      const [{ paneId }] = await listPanes(client);
+      await setPaneAction(client, paneId, PaneAction.Pause);
+      const resumed = waitForEvent(
+        client,
+        "continue",
+        (event) => event.paneId === paneId,
+      );
+      await setPaneAction(client, paneId, PaneAction.Continue);
+      await resumed;
+    },
+  },
+
   // ---- Exemptions: not deterministically provokable from this harness ----
   // [LAW:no-silent-failure] Each records precisely WHY, so a green run never
   // overstates what was verified.
@@ -897,20 +930,10 @@ const COVERAGE: Readonly<Record<string, Coverage>> = {
     reason:
       "Runtime `source-file` of a bad config emits %config-error only on newer tmux (observed on 3.6a, silent on the 3.4 baseline the CI/publish path runs). Startup config-load errors do fire on 3.4, but before a control client can attach — and a notification arriving inside the attach greeting's %begin/%end block is captured as greeting output, not dispatched. So it is not deterministically observable across the supported range (floor 3.2).",
   },
-  pause: {
-    kind: "exempt",
-    reason:
-      "Server→client %pause fires only when tmux measures THIS control client's output as more than `pause-after` seconds behind (backpressure). A promptly-draining transport never falls behind; forcing it requires artificially stalling reads, which is timing-dependent and flaky. The client→server pause/continue commands this responds to are covered by tests/integration/idle-pane-suppression.test.ts.",
-  },
-  continue: {
-    kind: "exempt",
-    reason:
-      "Emitted only to resume a pane previously %pause'd by backpressure; unreachable without first provoking %pause (see the %pause exemption).",
-  },
   "extended-output": {
     kind: "exempt",
     reason:
-      "Emitted in place of %output only for a flow-controlled pane draining its backlog after a %pause; unreachable without first provoking %pause (see the %pause exemption).",
+      "The public client routes %extended-output through byte sinks. The event emitter does not expose raw pane output.",
   },
 };
 
@@ -1380,6 +1403,120 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     dispose();
     expect(received()).toContain("cmd-test-marker");
   }, 15000);
+
+  it("delivers multiline format values as a single change", async () => {
+    sessionName = uniqueName("format");
+    client = await attachSession(socketName, sessionName);
+    const value = "first\\literal\nsecond\tthird";
+    tmux(socketName, ["set-option", "-g", "@watch", value]);
+    const values: string[] = [];
+    const watch = watchFormat(
+      client,
+      { what: "", format: "value: #{@watch}" },
+      (state) => {
+        if (state.status === "value") values.push(state.value);
+      },
+    );
+    try {
+      await readUntil(
+        () => values,
+        (seen) => seen.length > 0,
+        "multiline format",
+      );
+      expect(values).toEqual(["value: " + value]);
+    } finally {
+      await watch.dispose();
+    }
+  }, 12000);
+
+  it("watches the attached session and title using only a borrowed connection", async () => {
+    sessionName = uniqueName("tree");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    let current: ServerState | undefined;
+    const server = watchServer(client, (s) => {
+      current = s;
+    });
+    const titles: string[] = [];
+    const title = watchFormat(
+      client,
+      { what: "%" + paneId, format: "#{pane_title}" },
+      (s) => {
+        if (s.status === "value") titles.push(s.value);
+      },
+    );
+    const view = () => {
+      if (current?.status === "error") throw current.error;
+      if (current?.status === "current") {
+        const { sessions, sessionId } = current;
+        return sessions.find((s) => s.id === sessionId);
+      }
+      return undefined;
+    };
+    try {
+      await readUntil(view, (s) => s?.name === sessionName, "initial tree");
+      await client.execute("rename-window 'one|two'");
+      await client.execute("select-pane -T 'title|one'");
+      const updated = await readUntil(
+        view,
+        (s) =>
+          s?.windows.some(
+            (w) =>
+              w.name === "one|two" &&
+              w.panes.some((p) => p.id === paneId && p.title === "title|one"),
+          ) === true,
+        "renamed window and title",
+      );
+      expect(updated?.attached).toBe(true);
+      await readUntil(
+        () => titles,
+        (t) => t.includes("title|one"),
+        "title report",
+      );
+    } finally {
+      await Promise.all([server.dispose(), title.dispose()]);
+    }
+    expect(await listPanes(client)).toHaveLength(1);
+  }, 15000);
+
+  it("captures a styled screen at its physical width, with optional history", async () => {
+    sessionName = uniqueName("screen");
+    client = await attachSession(socketName, sessionName);
+    const [{ paneId }] = await listPanes(client);
+    const target = "%" + paneId;
+    await client.execute("resize-window -t " + target + " -x 10 -y 3");
+    tmux(socketName, [
+      "respawn-pane",
+      "-k",
+      "-t",
+      target,
+      "sh",
+      "-c",
+      "printf '\\033[2J\\033[Hold\\n\\033[31mabcdefghijk\\033[0m\\ndone'; exec cat",
+    ]);
+    await waitForPaneText(client, paneId, "done");
+    const screen = await capturePaneScreen(client, paneId, { format: "plain" });
+    const text = (row: Uint8Array) => new TextDecoder().decode(row).trimEnd();
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+    expect(screen.lines.map(text)).toEqual(["abcdefghij", "k", "done"]);
+    const history = await capturePaneScreen(client, paneId, { history: "all" });
+    expect(history.lines.map(text).at(-4)).toContain("old");
+    expect(history.lines.map(text).at(-3)).toContain("\x1b[");
+    expect(
+      await capturePaneScreen(client, paneId, {
+        history: Number.MAX_SAFE_INTEGER,
+      }),
+    ).toEqual(history);
+    expect(text((await capturePane(client, paneId)).bytes)).toContain(
+      "abcdefghijk",
+    );
+    await client.execute("resize-window -t " + target + " -x 14 -y 4");
+    expect((await capturePaneScreen(client, paneId)).geometry).toEqual({
+      cols: 14,
+      rows: 4,
+    });
+    expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
+  });
 
   it("CMD-04: capturePane() returns the pane's full history as byte-faithful bytes with a matching line count", async () => {
     sessionName = uniqueName("cmd-cap");

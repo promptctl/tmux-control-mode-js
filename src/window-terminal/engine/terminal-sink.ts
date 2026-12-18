@@ -19,11 +19,8 @@
 //   snapshot — so that the snapshot→live ORDERING is one value's shape, not
 //   a convention re-enforced across separate `seed()`/`write()` calls.
 
-/** A grid's size in cells: a pane's (`pane_width`, `pane_height`) or a window's. */
-export interface Grid {
-  readonly cols: number;
-  readonly rows: number;
-}
+import type { Grid } from "../../pane-screen.js";
+export type { Grid } from "../../pane-screen.js";
 
 /**
  * Renderer-side seam consumed by `PaneStream`.
@@ -54,26 +51,23 @@ export interface TerminalSink {
    * Seed the view with a snapshot captured from tmux, followed by `trailing` —
    * the live bytes tmux wrote after it took that snapshot, in order. (Bytes
    * that reached the client during the capture but were written before it are
-   * inside the snapshot, and are not repeated here.) See the lifecycle above
-   * for when it is called.
+   * covered by the capture boundary.) See the lifecycle above for when it is
+   * called.
    *
    * `captured` is RAW BYTES: the `capture-pane` rows as tmux produced them,
    * wrapped in escapes the library synthesizes from the `display-message`
    * state (`buildSeed` lays them out). A sink owes those escapes what xterm.js
-   * gives them, among them: CSI s and CSI u save and restore the cursor with
-   * its pen's colours and attributes and its character set, and under origin
-   * mode a CUP addresses rows within the scroll region. The grid is the pane's
-   * history above its screen, and the seed's erase acts on the screen buffer
-   * it draws into: a main-screen seed replaces the sink's scrollback with
-   * tmux's, so a pane recaptured any number of times holds its history once.
-   * (The alternate screen has no scrollback; the main buffer keeps what it
-   * held until the next main-screen seed.) Each element of `trailing` is the
+   * gives them. Under origin mode a CUP addresses rows within the scroll
+   * region. A continuously observed rendition is carried after the copied
+   * cells so live output resumes with the pen in force at capture. A main-screen
+   * seed replaces its viewport and scrollback with tmux's. An alternate seed
+   * replaces only the alternate viewport, preserving the renderer's main
+   * buffer for the program's live exit. Each element of `trailing` is the
    * same raw byte stream `write()` carries, so the renderer is the single
-   * decoding authority; the library never interprets the captured grid bytes.
+   * authority for decoding text.
    *
-   * `captured` is the pane's whole picture as of the capture: every byte the
-   * sink was given before this call is already inside it, so nothing the sink
-   * received earlier needs to be applied after it.
+   * `captured` is the active screen as of the capture. Earlier output may
+   * have changed the inactive main buffer. Keep its state across seed writes.
    *
    * `trailing` makes the seed-before-live ordering a property of THIS value:
    * the snapshot and the bytes that immediately follow it cross the seam as one

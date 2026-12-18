@@ -8,9 +8,16 @@
 // version-gated commands.
 
 import { describe, it, expect } from "vitest";
+import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
-import { newWindow, respawnPane } from "../../src/commands/index.js";
+import {
+  newWindow,
+  splitPane,
+  respawnPane,
+  WindowSetupError,
+  closeWindow,
+} from "../../src/commands/index.js";
 import type { PaneProcess } from "../../src/commands/index.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
 import { displayMessageVersion } from "../../src/protocol/encoder.js";
@@ -19,24 +26,40 @@ const VERSION_PROBE = displayMessageVersion();
 
 // Records every command sent, so "nothing was sent" is the empty list. The
 // version probe is answered as tmux 3.8, every other command with `output`.
-function fakeConnection(output: readonly string[]): {
+function fakeConnection(
+  output: readonly string[],
+  version = "3.8",
+): {
   client: TmuxConnection;
   sent: string[];
 } {
   const sent: string[] = [];
-  const client: Pick<TmuxConnection, "execute"> = {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  Object.assign(client, {
     execute: (command: string): Promise<CommandResponse> => {
       sent.push(command);
       return Promise.resolve({
         commandNumber: sent.length,
         timestamp: Date.now(),
-        output: command === VERSION_PROBE ? ["3.8"] : output,
+        output: command === VERSION_PROBE ? [version] : output,
         success: true,
       });
     },
-  };
-  return { client: client as TmuxConnection, sent };
+  });
+  return { client, sent };
 }
+
+it("never splits the active pane when the required numeric ID is absent or raw", async () => {
+  const { client, sent } = fakeConnection([]);
+  for (const paneId of [undefined, "0"]) {
+    await expect(
+      // @ts-expect-error exercise JavaScript callers
+      splitPane(client, { paneId, orientation: "horizontal" }),
+    ).rejects.toThrow(RangeError);
+  }
+  expect(sent).toEqual([]);
+});
 
 const NEW_WINDOW = "new-window -d -t '$4:' -P -F '#{window_id}\t#{pane_id}\t'";
 
@@ -49,6 +72,9 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
   [{ cwd: "/tmp/a\0b" }, "PaneProcess.cwd"],
   [{ command: "" }, "PaneProcess.command"],
   [{ command: "a\0b" }, "PaneProcess.command"],
+  [{ command: [""] }, "PaneProcess.command"],
+  [{ command: ["run", "a\0b"] }, "PaneProcess.command"],
+  [{ command: ["run", "\ud800"] }, "PaneProcess.command"],
   [{ environment: { "": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A=B": "v" } }, "PaneProcess.environment name"],
   [{ environment: { "A\0B": "v" } }, "PaneProcess.environment name"],
@@ -56,6 +82,18 @@ const REFUSED: readonly (readonly [PaneProcess, string])[] = [
 ];
 
 describe("newWindow", () => {
+  it("rejects missing program words and env assignments before retained allocation", async () => {
+    const { client, sent } = fakeConnection([]);
+    const sparse = ["tool"];
+    sparse.length = 2;
+    for (const command of [[], sparse, ["a=b"], ["-"], ["run", 2], null]) {
+      await expect(
+        // @ts-expect-error JavaScript callers can supply malformed vectors.
+        newWindow(client, { sessionId: 0, keepOnExit: "always", command }),
+      ).rejects.toThrow(RangeError);
+    }
+    expect(sent).toEqual([]);
+  });
   it("opens a background window in the session with that id, with cwd and command", async () => {
     const { client, sent } = fakeConnection(["@3\t%7\t"]);
     await newWindow(client, {
@@ -232,4 +270,166 @@ describe("respawnPane", () => {
       expect(sent).toEqual([]);
     },
   );
+});
+
+it.each([
+  ["new-window", 2],
+  ["set-option", 3],
+  ["respawn-pane", 4],
+] as const)(
+  "never carries a %s result across a reconnect",
+  async (step, count) => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
+    client.execute = (command) => {
+      const result = wire.execute(command);
+      if (command.startsWith(step)) {
+        client.setConnectionState({ status: "reconnecting", attempt: 1 });
+        client.setConnectionState({ status: "ready" });
+      }
+      return result;
+    };
+    await expect(
+      newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+    ).rejects.toMatchObject({
+      created: { windowId: 3, paneId: 7 },
+      cause: { message: "Connection ended during pane launch" },
+    });
+    expect(sent).toHaveLength(count);
+    expect(client.held().listeners).toEqual([]);
+  },
+);
+
+it("allows a queued probe to establish its first ready connection", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "reconnecting", attempt: 1 });
+  const { client: wire } = fakeConnection(["@3\t%7\t"]);
+  client.execute = (command) => {
+    if (command === VERSION_PROBE) {
+      client.setConnectionState({ status: "connecting" });
+      client.setConnectionState({ status: "ready" });
+    }
+    return wire.execute(command);
+  };
+  expect(
+    await newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).toEqual({ windowId: 3, paneId: 7 });
+  expect(client.held().listeners).toEqual([]);
+});
+
+it.each(["display-message", "respawn-pane"])(
+  "rejects a refused %s even if the adapter returns a reply",
+  async (prefix) => {
+    const { client } = fakeConnection([]);
+    const execute = client.execute;
+    client.execute = async (command) => ({
+      ...(await execute(command)),
+      success: !command.startsWith(prefix),
+    });
+    await expect(
+      respawnPane(client, 7, { command: ["tool"] }),
+    ).rejects.toMatchObject({ name: "TmuxCommandError" });
+  },
+);
+
+it("hands the allocated window to the caller when setup fails", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const cause = new Error("option refused");
+  const execute = client.execute;
+  client.execute = (cmd: string) =>
+    cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd);
+  const error: unknown = await newWindow(client, {
+    sessionId: 0,
+    keepOnFailure: true,
+    command: "run",
+  }).catch((e: unknown) => e);
+  if (!(error instanceof WindowSetupError))
+    throw new Error("missing setup error");
+  expect(error.cause).toBe(cause);
+  expect(error.created).toEqual({ windowId: 3, paneId: 7 });
+  await closeWindow(client, error.created.windowId);
+  expect(sent.at(-1)).toBe("kill-window -t @3");
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+it("stops before launching if the adapter returns a refused option as data", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"]);
+  const execute = client.execute;
+  client.execute = async (command) => {
+    const reply = await execute(command);
+    return command.startsWith("set-option")
+      ? { ...reply, success: false, output: ["refused"] }
+      : reply;
+  };
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true }),
+  ).rejects.toMatchObject({
+    created: { windowId: 3, paneId: 7 },
+    cause: { message: "refused" },
+  });
+  expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
+});
+
+it("refuses mixed or unknown retention before allocation", async () => {
+  const { client, sent } = fakeConnection([]);
+  await expect(
+    newWindow(client, {
+      sessionId: 0,
+      keepOnFailure: false,
+      keepOnExit: "always",
+    }),
+  ).rejects.toThrow(RangeError);
+  await expect(
+    // @ts-expect-error Exercise a JavaScript caller.
+    newWindow(client, { sessionId: 0, keepOnExit: "sometimes" }),
+  ).rejects.toThrow(RangeError);
+  expect(sent).toEqual([]);
+});
+
+it("refuses retention on older servers before opening a window", async () => {
+  const { client, sent } = fakeConnection([], "3.5");
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).rejects.toMatchObject({
+    name: "UnsupportedTmuxVersionError",
+    required: { major: 3, minor: 6 },
+  });
+  expect(sent).toEqual([VERSION_PROBE]);
+});
+
+it("returns the temporary window's cleanup IDs if a 3.6 launch cannot split", async () => {
+  const { client, sent } = fakeConnection(["@3\t%7\t"], "3.6");
+  const execute = client.execute;
+  const cause = new Error("no space for new pane");
+  client.execute = (command) =>
+    command.includes("split-window") ? Promise.reject(cause) : execute(command);
+  await expect(
+    newWindow(client, {
+      sessionId: 4,
+      keepOnExit: "always",
+      command: ["tool"],
+    }),
+  ).rejects.toMatchObject({ cause, created: { windowId: 3, paneId: 7 } });
+  expect(sent).toEqual([VERSION_PROBE, `${NEW_WINDOW} -- /bin/cat -u`]);
+});
+
+it("returns cleanup IDs on a refused retained respawn", async () => {
+  const { client } = fakeConnection(["@3\t%7\t"]);
+  const execute = client.execute;
+  const cause = new Error("respawn refused");
+  client.execute = (command) =>
+    command.startsWith("respawn-pane")
+      ? Promise.reject(cause)
+      : execute(command);
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnExit: "always" }),
+  ).rejects.toMatchObject({ cause, created: { windowId: 3, paneId: 7 } });
+});
+
+it("validates retained launch input before allocating a resource", async () => {
+  const { client, sent } = fakeConnection([]);
+  await expect(
+    newWindow(client, { sessionId: 0, keepOnFailure: true, command: "" }),
+  ).rejects.toThrow(RangeError);
+  expect(sent).toHaveLength(0);
 });

@@ -6,21 +6,12 @@
 import { escapeFreeTextField } from "../protocol/free-text.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
 import { parseUint } from "../protocol/uint.js";
-import { parseVariableName, type VariableName } from "./variable.js";
+import { numericId } from "../protocol/listing.js";
+import type { VariableName } from "./variable.js";
 
 // Subscriptions run no strftime, but no format here holds a literal `%`
 // either way: an id is compared without its sigil. A loop body holds no
 // top-level comma, which would split it.
-
-/** The variable names the formats here are built on. */
-export const SESSION_ID = parseVariableName("session_id");
-export const WINDOW_ID = parseVariableName("window_id");
-export const PANE_ID = parseVariableName("pane_id");
-
-/** `#{name}` with its sigil (`$`, `@`, `%`) dropped. */
-export function sigilFree(name: VariableName): string {
-  return `#{s/^.//:#{${name}}}`;
-}
 
 /** `#{name}` written to fit one field: see `escapeFreeTextField`. */
 export function freeText(name: VariableName): string {
@@ -50,10 +41,10 @@ function inClientSession(body: string): string {
 // Each kind of entity a subscription reads: the format of its id, and the
 // loop that visits every one on the server.
 const OWNERS = {
-  session: { id: sigilFree(SESSION_ID), every: (body) => `#{S:${body}}` },
-  window: { id: sigilFree(WINDOW_ID), every: (body) => `#{S:#{W:${body}}}` },
+  session: { id: numericId("session_id"), every: (body) => `#{S:${body}}` },
+  window: { id: numericId("window_id"), every: (body) => `#{S:#{W:${body}}}` },
   pane: {
-    id: sigilFree(PANE_ID),
+    id: numericId("pane_id"),
     every: (body) => `#{S:#{W:#{P:${body}}}}`,
   },
   // A client by its pid, in its own session.

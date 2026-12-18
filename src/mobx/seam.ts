@@ -6,6 +6,7 @@ import { observable, runInAction } from "mobx";
 import type { TmuxClient } from "../client.js";
 import type { ConnectionState } from "../connection-state.js";
 import type { EmitterMessage, TmuxEventMap } from "../emitter.js";
+import { TmuxCommandError } from "../errors.js";
 import type { AttachOptions, BytesSink } from "../pane-output.js";
 import {
   refreshClientSubscribe,
@@ -16,7 +17,7 @@ import type { CommandResponse } from "../protocol/types.js";
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
 import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
 
-/** One subscription held open on the server, and the ids it reads. */
+/** One subscription held open on the server and its explicitly named ids. */
 export interface HeldSubscription {
   readonly name: string;
   readonly ids: readonly number[];
@@ -106,16 +107,16 @@ export class Seam implements TerminalConnection {
     };
   }
 
-  /** @throws RangeError for a target that is not one pane. */
+  /** Observe one pane or the attached session's panes. A wildcard has no fixed ids. */
   subscribeRaw(
     name: string,
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    const paneId = paneNumber(parsePaneId(what));
+    const ids = what === "%*" ? [] : [paneNumber(parsePaneId(what))];
     return this.answered(
       () => refreshClientSubscribe(name, what, format),
-      () => this.held.set(name, [paneId]),
+      () => this.held.set(name, ids),
     );
   }
 
@@ -155,6 +156,10 @@ export class Seam implements TerminalConnection {
           commands: [command()],
           settle: (outcome) => {
             if (outcome.kind === "answered") {
+              if (!outcome.replies[0].success) {
+                reject(new TmuxCommandError(outcome.replies[0]));
+                return;
+              }
               runInAction(record);
               resolve(outcome.replies[0]);
             } else {

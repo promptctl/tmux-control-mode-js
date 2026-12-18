@@ -29,6 +29,8 @@ import type {
   ReconnectedMessage,
   TopologyErrorMessage,
 } from "./connection-state.js";
+import type { OutputChange } from "./protocol/encoder.js";
+export type { OutputChange };
 import type { CrossSessionLayoutMessage } from "./cross-session-layout.js";
 
 /**
@@ -57,6 +59,7 @@ export type EmitterTmuxMessage = Exclude<TmuxMessage, PaneOutputMessage>;
  * it up automatically via mapped type.
  */
 export type SyntheticEmitterMessage =
+  | OutputChange
   | ConnectionStateMessage
   | ReconnectedMessage
   | ProtocolErrorMessage
@@ -92,6 +95,8 @@ export type EmitterMessage = EmitterTmuxMessage | SyntheticEmitterMessage;
 const SYNTHETIC_EVENT_SUBJECTS = {
   "connection-state": "lifecycle",
   reconnected: "lifecycle",
+  "output-disabled": "reply-stream",
+  "output-enabled": "reply-stream",
   "protocol-error": "reply-stream",
   "unsolicited-response": "reply-stream",
   "unguarded-line": "reply-stream",
@@ -136,6 +141,18 @@ export function eventSubject(ev: EmitterMessage): EventSubject {
  */
 export function isTmuxMessage(ev: EmitterMessage): ev is EmitterTmuxMessage {
   return eventSubject(ev) === "tmux";
+}
+
+// [LAW:single-enforcer] Explicit suppression is a host fact that interrupts
+// pane bytes in wire order, just like a tmux pause.
+export function routesPaneOutput(
+  event: EmitterMessage,
+): event is EmitterTmuxMessage | OutputChange {
+  return (
+    isTmuxMessage(event) ||
+    event.type === "output-disabled" ||
+    event.type === "output-enabled"
+  );
 }
 
 /**

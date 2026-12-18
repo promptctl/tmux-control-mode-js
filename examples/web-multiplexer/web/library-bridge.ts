@@ -23,6 +23,7 @@ import type {
   ChunkPayload,
   ClientSizeSurface,
   ConnectionState,
+  SubscriptionSurface,
   EmitterMessage,
   EmitterTmuxMessage,
   TmuxConnection,
@@ -54,7 +55,8 @@ import { SYSTEM_CLOCK, type Clock } from "../shared/clock.ts";
 import { describeError } from "../shared/describe-error.ts";
 
 /** What both library connections offer the page. */
-export interface BridgeConnection extends TmuxConnection, ClientSizeSurface {
+export interface BridgeConnection
+  extends TmuxConnection, ClientSizeSurface, SubscriptionSurface {
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
   close(): void | Promise<void>;
 }
@@ -143,11 +145,28 @@ export class LibraryBridge implements TmuxBridge {
       (message) => this.reportError(message),
       this.onObserverError,
     );
+    this.states.subscribe((state) => {
+      if (state.status === "ready" && state === this.states.current)
+        this.firehose.resume();
+    });
   }
 
   // ---------------------------------------------------------------------------
   // Calls
   // ---------------------------------------------------------------------------
+
+  subscribeRaw(
+    name: string,
+    what: string,
+    format: string,
+  ): Promise<CommandResponse> {
+    return this.call({ kind: "subscribeRaw", name, what, format }, (c) =>
+      c.subscribeRaw(name, what, format),
+    );
+  }
+  unsubscribe(name: string): Promise<CommandResponse> {
+    return this.call({ kind: "unsubscribe", name }, (c) => c.unsubscribe(name));
+  }
 
   execute(command: string): Promise<CommandResponse> {
     return this.call({ kind: "execute", command }, (c) => c.execute(command));
@@ -227,9 +246,12 @@ export class LibraryBridge implements TmuxBridge {
 
   disconnect(): void {
     const previous = this.link;
-    if (previous.kind === "none") return;
+    if (previous.kind === "none" && this.states.current === DISPOSED) return;
     this.link = { kind: "none" };
-    this.letGo(previous);
+    // [LAW:no-ambient-temporal-coupling] A reader can predate connect().
+    // Stop capture here, even when state notifications are queued.
+    this.firehose.suspend();
+    if (previous.kind === "open") this.letGo(previous);
     this.states.announce(DISPOSED);
   }
 
@@ -388,6 +410,10 @@ function describeFailure(fact: ConnectionFact): string | null {
   switch (fact.type) {
     // The state transitions around a reconnect already told it.
     case "reconnected":
+      return null;
+    // Intentional flow control, accounted for by the pane readers.
+    case "output-disabled":
+    case "output-enabled":
       return null;
     case "protocol-error":
       return fact.kind === "terminator"

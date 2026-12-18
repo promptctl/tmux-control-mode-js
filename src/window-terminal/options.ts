@@ -11,6 +11,8 @@
 //   whose arm says who owns the window's size. `fit` exists only where tmux
 //   owns it, the floors only where the box does, so no field is ever dead.
 
+import { historyCount } from "../pane-screen.js";
+
 /** One font size in CSS px, or the range the solver picks from. */
 export type FontRange = number | { readonly min: number; readonly max: number };
 
@@ -143,13 +145,7 @@ export function parseSizing(raw: Sizing): ResolvedSizing {
 
 /** Scrollback lines per pane: xterm's scrollback, refilled from tmux on each capture. */
 export function parseHistory(raw: number | undefined): number {
-  const n = raw ?? DEFAULT_HISTORY;
-  if (!Number.isInteger(n) || n < 0) {
-    throw new RangeError(
-      `history must be a non-negative integer; got ${String(raw)}`,
-    );
-  }
-  return n;
+  return historyCount(raw ?? DEFAULT_HISTORY);
 }
 
 // tmux's default `history-limit`, so a pane arrives with as much history as

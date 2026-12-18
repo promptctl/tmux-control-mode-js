@@ -29,6 +29,7 @@
 // runs, and the client sends commands in call order, so tmux applies the
 // claims in the order they were recorded here.
 
+import { isResourceId } from "./protocol/targets.js";
 import { TmuxInvalidCommandError } from "./errors.js";
 import {
   refreshClientClearFlags,
@@ -155,7 +156,7 @@ function parseSize(command: string, width: number, height: number): Size {
 }
 
 function parseWindow(command: string, windowId: number): number {
-  if (!Number.isInteger(windowId) || windowId < 0) {
+  if (!isResourceId(windowId)) {
     throw new TmuxInvalidCommandError(
       command,
       `window id ${String(windowId)}: must be a non-negative integer`,

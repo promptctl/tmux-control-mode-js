@@ -27,10 +27,19 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
 import { asCommandResponse } from "../shared/command-response.ts";
-import type { TmuxBridge } from "./bridge.ts";
+import {
+  TmuxCommandError,
+  readFormat,
+  watchFormat,
+  paneScope,
+  windowScope,
+  type FormatQuery,
+  type TmuxConnection,
+  type SubscriptionSurface,
+  type TmuxEventMap,
+} from "@promptctl/tmux-control-mode-js/browser";
 import type { UiStore } from "./ui-store.ts";
 import {
-  PLAYGROUND_SUB,
   REPL_RING_CAP,
   type PlaygroundMode,
   type PlaygroundResult,
@@ -49,34 +58,21 @@ function decodeLine(line: string): string {
 }
 
 function errorMessage(err: unknown): string {
+  if (err instanceof TmuxCommandError)
+    return (
+      asCommandResponse(err).output.map(decodeLine).join("\n") || err.message
+    );
   return err instanceof Error ? err.message : String(err);
 }
 
-/**
- * Quote one argument for tmux's control-mode command lexer: wrap in single
- * quotes and escape any embedded single quote as the `'\''` sequence (close
- * quote, backslash-escaped literal quote, reopen). Verified against tmux 3.6a
- * control mode — `it's` round-trips through both `display-message -p` and
- * `refresh-client -B`. [LAW:single-enforcer] every tmux command the Playground
- * builds runs its dynamic parts through this one helper, so format strings reach
- * tmux intact regardless of embedded quotes. [FRAMING:representation] quoting is
- * a property of the wire encoding, applied only at the command callsite — the
- * persisted format string never carries it.
- */
-export function quoteTmuxArg(arg: string): string {
-  return `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-/**
- * The tmux `<what>` selector for a subscription / one-shot target. `active` maps
- * to the empty selector (session scope), which tmux evaluates against the
- * client's active pane — so `active` naturally tracks whatever pane is current.
- * An explicit target carries its concrete pane token (e.g. `%3`). A pane context
- * can resolve session/window/pane formats alike, so one target shape serves
- * every format. [LAW:one-type-per-behavior]
- */
-function targetWhat(target: PlaygroundTarget): string {
-  return target.kind === "active" ? "" : target.target;
+// The target dropdown persists pane tokens from earlier sessions.
+function query(target: PlaygroundTarget, format: string): FormatQuery {
+  if (target.kind === "active") return { format };
+  const id = Number(target.target.slice(1));
+  return {
+    format,
+    target: target.target.startsWith("@") ? windowScope(id) : paneScope(id),
+  };
 }
 
 /**
@@ -90,7 +86,7 @@ function targetWhat(target: PlaygroundTarget): string {
  * state is data; refresh reconciles current → desired, not a branch on history.
  */
 function subscriptionSig(target: PlaygroundTarget, format: string): string {
-  return `${targetWhat(target)} ${format}`;
+  return `${target.kind === "active" ? "" : target.target} ${format}`;
 }
 
 export class ConsoleStore {
@@ -101,7 +97,7 @@ export class ConsoleStore {
 
   // The command seam. The REPL and Playground panes drive tmux through
   // this bridge (submit / evaluate / subscribe land in 25.2 and 25.3).
-  private readonly bridge: TmuxBridge;
+  private readonly bridge: TmuxConnection & SubscriptionSurface;
   // Persistence authority. ConsoleStore reads the persisted slice from
   // here and (in later slices) writes it back through UiStore mutators.
   private readonly uiStore: UiStore;
@@ -115,11 +111,9 @@ export class ConsoleStore {
   // survives view re-mounts (tab switches) untouched rather than being torn down
   // and rebuilt. [LAW:dataflow-not-control-flow]
   private liveSig: string | null = null;
-  // Connection-state listener teardown. The store owns the "subscribe once the
-  // bridge is ready" coupling: on `ready` it reconciles to the desired
-  // Playground state, so booting straight into subscribed mode installs the
-  // subscription when the transport can carry it. [LAW:no-ambient-temporal-coupling]
-  private disposeState: (() => void) | null = null;
+  private readonly onState = ({ state }: TmuxEventMap["connection-state"]) => {
+    if (state.status === "ready") this.refresh();
+  };
   // Monotonic token guarding one-shot evaluations against out-of-order
   // resolution: only the latest issued one-shot may write the result, so a slow
   // earlier request can never clobber a newer one. [LAW:no-ambient-temporal-coupling]
@@ -136,7 +130,7 @@ export class ConsoleStore {
   private readonly now: () => number;
 
   constructor(
-    bridge: TmuxBridge,
+    bridge: TmuxConnection & SubscriptionSurface,
     uiStore: UiStore,
     now: () => number = Date.now,
   ) {
@@ -144,23 +138,13 @@ export class ConsoleStore {
     this.uiStore = uiStore;
     this.now = now;
     makeAutoObservable(this);
-    // Reconcile the Playground to its desired state whenever the transport
-    // reaches `ready`. The common case (user opens the tab long after boot)
-    // is driven by the view calling refresh() on mount; this handler covers
-    // the boot-into-subscribed case where the persisted mode wants a live
-    // subscription before the bridge can carry one. refresh() is idempotent,
-    // so the two paths never double-subscribe. [LAW:no-ambient-temporal-coupling]
-    this.disposeState = bridge.onState((state) => {
-      if (state.status === "ready") this.refresh();
-    });
+    bridge.on("connection-state", this.onState);
+    if (this.playgroundMode === "subscribed") this.refresh();
   }
 
   dispose(): void {
     this.teardownSubscription();
-    if (this.disposeState !== null) {
-      this.disposeState();
-      this.disposeState = null;
-    }
+    this.bridge.off("connection-state", this.onState);
   }
 
   // ---------------------------------------------------------------------------
@@ -355,7 +339,7 @@ export class ConsoleStore {
    * Reconcile the live evaluation to the persisted (mode, target, format). In
    * subscribed mode an unchanged signature is a no-op so the subscription
    * survives view re-mounts; otherwise the old flow is torn down and the new one
-   * started. In one-shot mode every call issues a fresh `display-message`.
+   * started. In one-shot mode every call issues a fresh read.
    * [LAW:dataflow-not-control-flow] the same reconcile runs regardless of which
    * setter (or the ready handler, or the view on mount) called it — the inputs
    * are data, not a per-caller branch.
@@ -375,121 +359,61 @@ export class ConsoleStore {
     void this.runOneShot(target, format, token);
   }
 
-  /**
-   * Evaluate the format once via `display-message -p`. tmux resolves `-t` against
-   * the target pane (omitted for `active`, which uses the client's active pane).
-   * A `%error` becomes `success: false` carrying the diagnostic (via
-   * `asCommandResponse`); a transport failure rejects — both land in the error
-   * variant. [LAW:no-silent-failure] the real message rides the result.
-   *
-   * The token guard drops a stale resolution: if a newer evaluation was issued
-   * (mode/target/format changed) while this one was in flight, its result is
-   * discarded rather than overwriting the newer state.
-   */
+  // [LAW:no-ambient-temporal-coupling] A late result belongs to the
+  // evaluation that requested it, even when the controls have changed.
   private async runOneShot(
     target: PlaygroundTarget,
     format: string,
     token: number,
   ): Promise<void> {
-    const targetArg = target.kind === "active" ? "" : ` -t ${target.target}`;
-    const command = `display-message -p${targetArg} ${quoteTmuxArg(format)}`;
-    const result = await this.evalOneShot(command);
+    let result: PlaygroundResult;
+    try {
+      const value = await readFormat(this.bridge, query(target, format));
+      result = { status: "value", value, updateCount: 1 };
+    } catch (error) {
+      result = { status: "error", message: errorMessage(error) };
+    }
     runInAction(() => {
       if (token === this.evalToken) this.playgroundResult = result;
     });
   }
 
-  private async evalOneShot(command: string): Promise<PlaygroundResult> {
-    try {
-      const resp = await this.bridge.execute(command).catch(asCommandResponse);
-      if (resp.success) {
-        return {
-          status: "value",
-          value: resp.output.map(decodeLine).join("\n"),
-          updateCount: 1,
-        };
-      }
-      return {
-        status: "error",
-        message:
-          resp.output.map(decodeLine).join("\n") ||
-          "evaluation failed (%error)",
-      };
-    } catch (err) {
-      return { status: "error", message: errorMessage(err) };
-    }
-  }
-
-  /**
-   * Install the single Playground subscription via `refresh-client -B
-   * <name>:<what>:<format>`. tmux reports each change as `%subscription-changed`
-   * (at most once per second, only when the value changes), with the first value
-   * arriving on the ~1s timer — so the result stays `idle` until the first fire,
-   * which is what distinguishes "hasn't fired yet" from an evaluated-empty value.
-   * The teardown closes over both the event listener removal and the tmux-side
-   * `refresh-client -B <name>` removal, so dispose()/re-subscribe drop the
-   * subscription completely.
-   */
   private startSubscription(
     target: PlaygroundTarget,
     format: string,
     sig: string,
   ): void {
-    const off = this.bridge.onEvent((ev) => {
-      if (ev.type !== "subscription-changed" || ev.name !== PLAYGROUND_SUB)
-        return;
+    this.liveSig = sig;
+    this.playgroundResult = { status: "idle" };
+    const watch = watchFormat(this.bridge, query(target, format), (state) => {
       runInAction(() => {
-        const prev = this.playgroundResult;
-        const updateCount =
-          (prev.status === "value" ? prev.updateCount : 0) + 1;
-        this.playgroundResult = {
-          status: "value",
-          value: decodeLine(ev.value),
-          updateCount,
-        };
+        if (state.status === "value") {
+          const prev = this.playgroundResult;
+          this.playgroundResult = {
+            status: "value",
+            value: state.value,
+            updateCount: (prev.status === "value" ? prev.updateCount : 0) + 1,
+          };
+        } else if (state.status === "unavailable") {
+          this.playgroundResult = { status: "unavailable" };
+        } else if (state.status === "waiting" || state.status === "loading") {
+          this.playgroundResult = { status: "idle" };
+        } else if (state.status === "error") {
+          this.teardownSubscription();
+          this.playgroundResult = {
+            status: "error",
+            message: errorMessage(state.error),
+          };
+        }
       });
     });
-    // [LAW:no-silent-failure] Fire-and-forget by design — the result is never
-    // consumed and a bridge-closed rejection is already reported via
-    // onState/onError — but log it so a future non-BRIDGE_CLOSED rejection
-    // (validation, timeout, ...) doesn't vanish with zero diagnostic.
     this.disposeSubscription = () => {
-      off();
-      void this.bridge
-        .execute(`refresh-client -B ${PLAYGROUND_SUB}`)
+      void watch
+        .dispose()
         .catch((err: unknown) =>
           console.warn("[console] unsubscribe failed", err),
         );
     };
-    this.liveSig = sig;
-    this.playgroundResult = { status: "idle" };
-    const what = targetWhat(target);
-    void this.bridge
-      .execute(
-        `refresh-client -B ${quoteTmuxArg(`${PLAYGROUND_SUB}:${what}:${format}`)}`,
-      )
-      .catch((err: unknown) => {
-        console.warn("[console] subscribe failed", err);
-        // [LAW:no-ambient-temporal-coupling] Only unwind if this attempt is
-        // still the live one — a rejection for a subscribe that a later
-        // refresh() already tore down must not stomp the newer
-        // subscription's state. Otherwise the store would believe a
-        // subscription is live forever (refresh() no-ops on an unchanged
-        // signature) when tmux never actually installed one.
-        if (this.liveSig !== sig) return;
-        off();
-        runInAction(() => {
-          this.liveSig = null;
-          this.disposeSubscription = null;
-          // [LAW:no-silent-failure] Otherwise the user sees "idle" forever
-          // with no indication the subscribe command was ever rejected —
-          // runOneShot's catch surfaces the same {status:"error"} variant.
-          this.playgroundResult = {
-            status: "error",
-            message: errorMessage(err),
-          };
-        });
-      });
   }
 
   /** Drop the live subscription if any: remove the listener and tell tmux to

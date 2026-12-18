@@ -271,7 +271,10 @@ describe.skipIf(!RUN_INTEGRATION)("window terminal — real tmux", () => {
     // takes again on when it differs from the picture.
     let reported = false;
     c.on("subscription-changed", (ev) => {
-      if (`%${ev.paneId}` === added && /^\d+\t\d+\t\d*\t$/.test(ev.value)) {
+      if (
+        `%${ev.paneId}` === added &&
+        /^\d+\t\d+\t\d*\t[01]\t[01]\t$/.test(ev.value)
+      ) {
         reported = true;
       }
     });
