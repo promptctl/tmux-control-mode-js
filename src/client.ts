@@ -399,8 +399,16 @@ export class TmuxClient
     //   read brings, so its messages are one batch: what its listeners
     //   change, a wrapper sees changed together.
     const feed = (chunk: string): void => this.parser.feed(chunk);
+    // A listener may send a request whose transport answers inside send.
+    // Finish this chunk's deliveries before parsing that next chunk.
+    const chunks: string[] = [];
     transport.onData((chunk) => {
-      this.delivery.batch(feed, chunk);
+      if (chunks.push(chunk) > 1) return;
+      try {
+        for (const next of chunks) this.delivery.batch(feed, next);
+      } finally {
+        chunks.length = 0;
+      }
     });
     transport.onClose((reason) => {
       // [LAW:one-source-of-truth] This classifies the TRANSPORT's own close

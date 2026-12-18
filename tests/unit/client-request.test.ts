@@ -170,6 +170,34 @@ describe("TmuxClient.request", () => {
     expect(log).toEqual(["a answered in batch 1", "b answered in batch 1"]);
   });
 
+  it("finishes a listener before parsing its synchronous reply and subsequent output", () => {
+    const { client, transport, log } = connected();
+    transport.answer = (sent) => {
+      transport.feed(
+        block(1, "end") +
+          "%output %1 hello\n" +
+          sentinelBlock(2, lineNumberOf(sent)),
+      );
+      return { ok: true };
+    };
+    client.on("window-renamed", () => {
+      client.request([
+        {
+          commands: [command("a")],
+          settle: () => {
+            client.attachBytesSink({
+              write: ({ data }) => log.push(new TextDecoder().decode(data)),
+              end: () => log.push("end"),
+            });
+          },
+        },
+      ]);
+      log.push("listened");
+    });
+    transport.feed(renamed("first"));
+    expect(log).toEqual(["renamed first", "listened", "hello"]);
+  });
+
   it("routes output to a sink attached by an earlier answer in the chunk", () => {
     const { transport, client, request, log, line } = connected();
     client.request([
