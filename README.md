@@ -187,6 +187,33 @@ client reconnects. Each `readText()` transfers and decodes the whole visible
 pane and all available scrollback. tmux's `history-limit` bounds the rows
 it keeps in memory. Older output may already have scrolled out.
 
+To share the same running process for review, choose a destination session
+ID on the job's server. Neither session changes its selected window.
+
+~~~ts
+const job = await startCommand(watcher, { sessionId, command: "npm test" });
+const shared = await job.linkWindow(reviewSessionId);
+try {
+  const preview = await followPane(shared, { onText: render });
+  try {
+    await reviewFinished();
+  } finally {
+    preview.dispose();
+  }
+} finally {
+  await unlinkWindow(shared);
+}
+~~~
+
+The original job remains yours. Sharing links the entire window. It rejects
+a missing source link or pane, a missing destination, a repeat link or a
+destination that would also share with other group members. A watcher
+returns a selection. Other connections return IDs for explicit operations.
+If the connection ends after tmux confirms sharing, `WindowLinkSetupError.linked`
+reports the link on the original server. Reconnect to that server and
+confirm the link before removing it. If the reply itself was lost, check
+the server before retrying.
+
 `job.wait()` uses `waitForPaneExit`, also available for an existing pane.
 It inspects immediately, then 250 ms after each running
 reply on the same ready connection. It returns a status or signal. A missing

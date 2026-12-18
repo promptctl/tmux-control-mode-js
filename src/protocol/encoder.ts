@@ -809,6 +809,12 @@ function guardedAction(
   return `if-shell -F -t ${tmuxEscape(target)} ${tmuxEscape(condition)} ${tmuxEscape(action)} 'display-message -p refused'`;
 }
 
+// A qualified %pane can resolve outside the named window. Inspect
+// the window's actual panes, including pane-local option overrides.
+function paneMember(paneId: number, value: string) {
+  return `#{P:#{?#{==:#{pane_id},${paneIdOf(paneId)}},${value},}}`;
+}
+
 export function sendToPaneOnly(
   { sessionId, windowId, paneId }: PaneLocation,
   text: string,
@@ -818,26 +824,44 @@ export function sendToPaneOnly(
   if (!send) return null;
   const session = sessionIdOf(sessionId);
   const window = windowIdOf(windowId);
-  // A qualified %pane can resolve outside the named window. Inspect
-  // that window's actual panes, including pane-local option overrides.
-  const pane = paneIdOf(paneId);
   const state =
     "#{?pane_pid,1,0}/#{pane_dead}/#{pane_in_mode}/#{pane_input_off}/#{pane_synchronized}";
-  const member = `#{P:#{?#{==:#{pane_id},${pane}},${state},}}`;
+  const member = paneMember(paneId, state);
   const allowed = `#{==:#{session_id}/#{window_id}/${member},${session}/${window}/1/0/0/0/0}`;
   return guardedAction(`${session}:${window}`, allowed, send);
+}
+
+// Group members share links. Count one x per matching index in this session.
+const groupSize = "#{?session_grouped,#{session_group_size},1}";
+function matchingLinks(window: string) {
+  return `#{W:#{?#{==:#{window_id},${window}},x,}}`;
+}
+
+export function linkWindow(
+  { sessionId, windowId, paneId }: PaneLocation,
+  destinationId: number,
+) {
+  const session = sessionIdOf(sessionId);
+  const window = windowIdOf(windowId);
+  const source = `${session}:${window}`;
+  const destination = sessionIdOf(destinationId);
+  // Only an existing destination with no such link can produce "1/".
+  const links = `#{S:#{?#{==:#{session_id},${destination}},${groupSize}/${matchingLinks(window)},}}`;
+  const state = `#{session_id}/#{window_id}/${paneMember(paneId, "x")}/${links}`;
+  return guardedAction(
+    source,
+    `#{==:${state},${session}/${window}/x/1/}`,
+    `link-window -d -s ${tmuxEscape(source)} -t ${tmuxEscape(destination + ":")}`,
+  );
 }
 
 export function unlinkWindow(sessionId: number, windowId: number): string {
   const session = sessionIdOf(sessionId);
   const window = windowIdOf(windowId);
   const target = `${session}:${window}`;
-  // A group synchronizes every member. Within a session, count one x for
-  // each matching index. window_linked counts actual links, whereas
+  // window_linked counts actual links, whereas
   // tmux 3.6's native unlink check also counts queued event references.
-  const members = "#{?session_grouped,#{session_group_size},1}";
-  const matches = `#{W:#{?#{==:#{window_id},${window}},x,}}`;
-  const state = `#{session_id}/#{window_id}/#{window_linked}/${members}/${matches}`;
+  const state = `#{session_id}/#{window_id}/#{window_linked}/${groupSize}/${matchingLinks(window)}`;
   const unique = `#{==:${state},${session}/${window}/1/1/x}`;
   return guardedAction(
     target,

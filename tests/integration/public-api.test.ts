@@ -302,6 +302,99 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       expect(await links()).toHaveLength(0);
     });
 
+    it("shares a job for review and removes only the returned link", async ({
+      skip,
+      onTestFinished,
+    }) => {
+      if (!(await canRetain())) return skip();
+      run("new-session", "-ds", "review", "sleep 60");
+      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
+      onTestFinished(() => watcher.close());
+      const focus = () =>
+        run("list-sessions", "-F", "#{session_id}:#{window_id}.#{pane_id}");
+      const before = focus();
+      const job = await startCommand(watcher, {
+        sessionId: 0,
+        command: 'echo READY; read answer; echo "reply:$answer"; exit 17',
+      });
+      const pid = (id: number) =>
+        run(
+          "display-message",
+          "-p",
+          "-t",
+          `$${id}:@${job.windowId}.%${job.paneId}`,
+          "#{pane_pid}",
+        );
+      const original = pid(0);
+      expect(Number(original)).toBeGreaterThan(0);
+      const refuse = async (id: number) => {
+        const inventory = links();
+        await expect(job.linkWindow(id)).rejects.toThrow();
+        expect(links()).toBe(inventory);
+      };
+      await refuse(99);
+      run("new-session", "-ds", "group", "-t", "review");
+      await refuse(1);
+      run("kill-session", "-t", "=group");
+      const shared: PaneSelection = await job.linkWindow(1);
+      expect(shared).toEqual({
+        sessionId: 1,
+        windowId: job.windowId,
+        paneId: job.paneId,
+      });
+      await refuse(1);
+      expect(pid(1)).toBe(original);
+      expect(focus()).toBe(before);
+      const states: PaneTextState[] = [];
+      const view = await followPane(shared, { onText: (s) => states.push(s) });
+      try {
+        await readUntil(
+          () => states.at(-1),
+          (s) => s?.status === "live" && s.rows.includes("READY"),
+          "same job",
+        );
+      } finally {
+        view.dispose();
+      }
+      await unlinkWindow(shared);
+      expect(focus()).toBe(before);
+      expect(pid(0)).toBe(original);
+      expect(
+        paneLocations(await readServer(watcher), job.paneId).map(
+          (p) => p.sessionId,
+        ),
+      ).toEqual([0]);
+      await sendKeys(client, job.paneId, "yes\r");
+      expect(await job.wait()).toEqual({ kind: "status", status: 17 });
+      expect(await job.readText()).toContain("reply:yes");
+      await job.closeWindow();
+    });
+
+    it("refuses to share after losing the launch link or moving the job pane", async ({
+      skip,
+    }) => {
+      if (!(await canRetain())) return skip();
+      run("new-session", "-ds", "review", "sleep 60");
+      run("new-session", "-ds", "other", "sleep 60");
+      const job = await browserCommand(client, {
+        sessionId: 0,
+        command: "sleep 60",
+      });
+      const shared = await job.linkWindow(1);
+      // @ts-expect-error A portable connection did not issue a watcher selection.
+      await expect(unlinkWindow(shared)).rejects.toThrow(/selection/);
+      await unlinkWindow(client, job);
+      const before = links();
+      await expect(job.linkWindow(2)).rejects.toThrow();
+      expect(links()).toBe(before);
+      run("link-window", "-d", "-s", "@" + job.windowId, "-t", "work:");
+      run("split-window", "-d", "-t", "%" + job.paneId, "sleep 60");
+      run("move-pane", "-d", "-s", "%" + job.paneId, "-t", "%0");
+      const moved = links();
+      await expect(job.linkWindow(2)).rejects.toThrow();
+      expect(links()).toBe(moved);
+    });
+
     it("retains immediate success and failure without changing a neighbor or focus", async () => {
       if (!(await canRetain())) {
         await expect(
