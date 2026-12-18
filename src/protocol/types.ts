@@ -530,20 +530,12 @@ export interface SessionRecord {
 }
 
 /**
- * One pane's full history from `capturePane()` — `capture-pane -p -e -J -S -`
- * for one pane. `bytes` are the raw captured bytes (escape sequences
- * included, soft-wrapped lines rejoined, lines separated by `\n`) — the
- * same latin1-container boundary as {@link CommandResponse.output}, already
- * unwrapped via `latin1ToBytes`. A caller that needs text decodes further,
- * e.g. `new TextDecoder().decode(bytes)`.
+ * One pane's full history from `capturePane()`. `bytes` includes escape
+ * sequences and joins the logical lines with `\n`, combining soft wraps.
+ * A caller that needs text can use `new TextDecoder().decode(bytes)`.
  *
- * `lineCount` is the authoritative captured-line count (tmux's own
- * `response.output.length`), not a value re-derivable from `bytes`: a
- * zero-line capture joins to an empty byte string, and decoding and
- * splitting that on `"\n"` yields one empty line, not zero — so `lineCount`
- * and "lines in `bytes`" agree for every non-empty capture but diverge at
- * the empty one. `bytes` is a join of the same lines `lineCount` counts,
- * not an independent value.
+ * `lineCount` counts the logical lines that form `bytes`. It distinguishes
+ * a capture of zero lines from a capture of one empty line.
  */
 export interface PaneCapture {
   readonly bytes: Uint8Array;

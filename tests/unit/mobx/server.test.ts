@@ -1651,10 +1651,10 @@ describe("a pane's screen", () => {
     let shown = "BEFORE";
     const { server, tmux, gate, report } = await model({
       respond: (c) =>
-        c.startsWith("capture-pane")
+        c.includes("capture-pane")
           ? { kind: "ok", output: [shown] }
-          : c === displayMessageFormat(SEED_STATE_FORMAT, "%0")
-            ? { kind: "ok", output: [seedStateLine()] }
+          : c.includes(SEED_STATE_FORMAT)
+            ? { kind: "ok", output: [`0\t${seedStateLine()}`] }
             : undefined,
     });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -1713,12 +1713,14 @@ describe("a pane's screen", () => {
     let resized = false;
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command.startsWith("capture-pane")
+        command.includes("capture-pane")
           ? { kind: "ok", output: [resized ? "Xello" : "hello"] }
-          : command === displayMessageFormat(SEED_STATE_FORMAT, "%0")
+          : command.includes(SEED_STATE_FORMAT)
             ? {
                 kind: "ok",
-                output: [seedStateLine({ pane_width: resized ? 40 : 80 })],
+                output: [
+                  `0\t${seedStateLine({ pane_width: resized ? 40 : 80 })}`,
+                ],
               }
             : undefined,
     });

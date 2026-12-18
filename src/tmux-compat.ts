@@ -71,6 +71,20 @@ export const CLIENT_LOOP_MIN_VERSION: TmuxVersion = { major: 3, minor: 4 };
  */
 export const PANE_CWD_MIN_VERSION: TmuxVersion = { major: 3, minor: 7 };
 
+/** `capture-pane -F` writes a flags field before every physical row. */
+export const CAPTURE_PANE_FRAMING_MIN_VERSION: TmuxVersion = {
+  major: 3,
+  minor: 7,
+};
+
+// [LAW:one-source-of-truth] The connected server chooses the capture flags
+// and reports that choice in the same request. Match stable release numbers
+// numerically: tmux's format comparison would sort 3.10 before 3.7.
+const captureVersion = CAPTURE_PANE_FRAMING_MIN_VERSION;
+const captureMinor = `[${captureVersion.minor}-9]|[1-9][0-9]+`;
+const laterMajor = `[${captureVersion.major + 1}-9]|[1-9][0-9]+`;
+export const CAPTURE_PANE_FRAMING_FORMAT = `#{m/r:^(${captureVersion.major}[.](${captureMinor})|(${laterMajor})[.][0-9]+)[a-z]?$,#{version}}`;
+
 /** newWindow can retain exits without respawning on tmux 3.6 and 3.7. */
 export const RETAIN_EXIT_MIN_VERSION: TmuxVersion = { major: 3, minor: 6 };
 

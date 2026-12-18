@@ -32,12 +32,10 @@ describe("MirrorRegistry liveness", () => {
           if (command.startsWith("list-panes")) {
             return { kind: "ok", output: listed };
           }
-          if (command.startsWith("capture-pane")) {
-            return {
-              kind: "ok",
-              output: [...Array<string>(24).fill(""), "80\t24\t0\t"],
-            };
-          }
+          if (command.includes("capture-pane"))
+            return { kind: "ok", output: Array<string>(24).fill("") };
+          if (command.startsWith("display-message"))
+            return { kind: "ok", output: ["0\t80\t24\t0\t"] };
           return undefined;
         },
       });

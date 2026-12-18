@@ -1,10 +1,12 @@
 import type { TmuxConnection } from "./client.js";
 import { successfulReply, TmuxReplyFormatError } from "./errors.js";
 import { latin1ToText, latin1ToBytes } from "./protocol/byte-codec.js";
-import { displayMessageFormat } from "./protocol/encoder.js";
+import { displayMessageFormat, tmuxEscape } from "./protocol/encoder.js";
+import { readFlag } from "./protocol/flag.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { paneIdOf } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
+import { CAPTURE_PANE_FRAMING_FORMAT } from "./tmux-compat.js";
 
 // [LAW:single-enforcer] Mount options and one-shot captures reject
 // unrepresentable line counts before acquiring any resources.
@@ -33,25 +35,110 @@ export interface ScreenCaptureOptions {
   readonly format?: "plain" | "ansi";
 }
 
-// [LAW:no-ambient-temporal-coupling] tmux runs both commands in one queue
-// item. The last line describes this grid, even if the pane resizes before
-// the caller receives it. Terminal seeds request richer state in that line.
-export function screenCommand(
-  paneId: number,
-  history: number | "all",
-  format: "plain" | "ansi",
-  state: string,
-): string {
-  const target = paneIdOf(paneId);
-  return `${capturePaneRowsCommand(target, history, format)} ; ${displayMessageFormat(state, target)}`;
+const CAPTURE_FLAGS = {
+  screen: { unframed: "qN", framed: "qNF" },
+  physical: { unframed: "", framed: "F" },
+  joined: { unframed: "J", framed: "FTN" },
+} as const;
+
+// [LAW:types-are-the-program] The request owns the reply layout. A physical
+// screen and joined text both carry a framing bit, but only joined text
+// consumes the soft-wrap flags.
+export interface CaptureRequest {
+  readonly command: string;
+  read(output: readonly string[]): { rows: string[]; state: string };
 }
 
-export function capturePaneRowsCommand(
-  target: ReturnType<typeof paneIdOf>,
-  history: number | "all",
-  format: "plain" | "ansi",
-): string {
-  return `capture-pane -p${format === "ansi" ? "e" : ""}qN${historyStart(history)} -t ${target}`;
+interface CaptureOptions {
+  readonly layout: keyof typeof CAPTURE_FLAGS;
+  readonly format: "plain" | "ansi";
+  readonly history: number | "all" | { readonly mainScreen: number };
+}
+
+export function prepareCapture(
+  paneId: number,
+  { layout, format, history }: CaptureOptions,
+  stateFormat = "",
+): CaptureRequest {
+  const target = paneIdOf(paneId);
+  const flags = CAPTURE_FLAGS[layout];
+  const sequences = format === "ansi" ? "e" : "";
+  const choose = (test: string, yes: string, no: string) =>
+    `if-shell -F -t ${target} ${tmuxEscape(test)} ${tmuxEscape(yes)} ${tmuxEscape(no)}`;
+  const capture = (options: string, range: number | "all") =>
+    `capture-pane -p${sequences}${options}${historyStart(range)} -t ${target}`;
+  const withHistory = (options: string) =>
+    typeof history === "object"
+      ? choose(
+          "#{alternate_on}",
+          capture(options, 0),
+          capture(options, history.mainScreen),
+        )
+      : capture(options, history);
+
+  // [LAW:no-ambient-temporal-coupling] tmux runs the quoted branch in the
+  // capture request. Native unframed captures stay available on 3.2–3.6,
+  // and the footer identifies the branch without inspecting pane text.
+  const footer = recordFormat([CAPTURE_PANE_FRAMING_FORMAT]) + stateFormat;
+  const command = `${choose(CAPTURE_PANE_FRAMING_FORMAT, withHistory(flags.framed), withHistory(flags.unframed))} ; ${displayMessageFormat(footer, target)}`;
+  return {
+    command,
+    read(output) {
+      const last = output.at(-1) ?? "";
+      const framed = readFlag(last.charAt(0));
+      const state = last.slice(2);
+      if (
+        framed === undefined ||
+        last[1] !== "\t" ||
+        (stateFormat === "" && !/^\r*$/.test(state))
+      )
+        throw new TmuxReplyFormatError(command, output.slice(-1));
+
+      const rows = output.slice(0, -1);
+      return {
+        rows: framed
+          ? decodeFramedRows(command, rows, layout === "joined")
+          : rows,
+        state,
+      };
+    },
+  };
+}
+
+const ROW_FLAGS = /^([A-Z]+|-) /;
+
+// [LAW:parse-dont-validate] Only the capture boundary consumes tmux's row
+// flags. A missing flags field is a malformed reply, including on a blank
+// row, for which tmux still writes the flags and their separating space.
+function decodeFramedRows(
+  command: string,
+  rows: readonly string[],
+  join: boolean,
+): string[] {
+  if (rows.length === 0) throw new TmuxReplyFormatError(command, rows);
+
+  const lines: string[] = [];
+  let line = "";
+  let cr = "";
+  for (const row of rows) {
+    const flags = ROW_FLAGS.exec(row);
+    if (flags === null) throw new TmuxReplyFormatError(command, [row]);
+    const data = row.slice(flags[0].length);
+    if (join && flags[1].includes("W")) {
+      // The physical newline and its transport CR disappear under native -J.
+      const text = data.replace(/\r+$/, "");
+      line += text;
+      cr = data.slice(text.length);
+    } else {
+      lines.push(line + data);
+      line = "";
+      cr = "";
+    }
+  }
+  // tmux prints one empty line for an entirely empty reply. A trailing
+  // wrapped row with no bytes contributes no new line after a hard break.
+  if (line || lines.length === 0) lines.push(line + cr);
+  return lines;
 }
 
 // [LAW:one-source-of-truth] Preserve genuine blank bottom rows. tmux's
@@ -97,25 +184,28 @@ export async function capturePaneScreen(
   paneId: number,
   { history = 0, format = "ansi" }: ScreenCaptureOptions = {},
 ): Promise<PaneScreen> {
-  const command = screenCommand(paneId, history, format, SCREEN_FORMAT);
-  const { output } = successfulReply(await client.execute(command));
+  const capture = prepareCapture(
+    paneId,
+    { history, format, layout: "screen" },
+    SCREEN_FORMAT,
+  );
+  const { output } = successfulReply(await client.execute(capture.command));
+  const { rows, state } = capture.read(output);
   // [LAW:parse-dont-validate] Metadata is the final line, never screen
   // text. Refuse a truncated reply instead of fabricating an empty pane.
-  const metadata = output.slice(-1);
-  const fields = recordFields(metadata.join(""));
+  const fields = recordFields(state);
   const geometry = fields && parseGrid(fields[0], fields[1]);
   const available = fields?.length === 3 ? parseUint(fields[2]) : undefined;
   if (!geometry || available === undefined)
-    throw new TmuxReplyFormatError(command, metadata);
+    throw new TmuxReplyFormatError(capture.command, [state]);
   const count =
     geometry.rows +
     (history === "all" ? available : Math.min(history, available));
-  const rows = output.slice(0, -1);
   if (
     rows.length !== count &&
     !(rows.length === count + 1 && rows.at(-1) === "")
   )
-    throw new TmuxReplyFormatError(command, metadata);
+    throw new TmuxReplyFormatError(capture.command, [state]);
   return {
     paneId,
     geometry,
@@ -139,19 +229,18 @@ export interface PaneTextOptions {
   readonly joinWrapped?: boolean;
 }
 
-// [LAW:single-enforcer] tmux alone knows whether a row ended at a soft wrap.
 export async function readPaneText(
   client: Pick<TmuxConnection, "execute">,
   paneId: number,
   { history = 0, joinWrapped = true }: PaneTextOptions = {},
 ): Promise<string> {
-  const command =
-    "capture-pane -p" +
-    (joinWrapped ? "J" : "") +
-    historyStart(history) +
-    " -t " +
-    paneIdOf(paneId);
-  const { output } = successfulReply(await client.execute(command));
-  if (!output.length) throw new TmuxReplyFormatError(command, output);
-  return output.map((row) => latin1ToText(row.replace(/ +$/, ""))).join("\n");
+  const capture = prepareCapture(paneId, {
+    history,
+    format: "plain",
+    layout: joinWrapped ? "joined" : "physical",
+  });
+  const { output } = successfulReply(await client.execute(capture.command));
+  const { rows } = capture.read(output);
+  if (!rows.length) throw new TmuxReplyFormatError(capture.command, rows);
+  return rows.map((row) => latin1ToText(row.replace(/ +$/, ""))).join("\n");
 }

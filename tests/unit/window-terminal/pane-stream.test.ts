@@ -2740,13 +2740,12 @@ describe("public watchPane", () => {
     };
     expect(current()).toBe("picture");
     expect(
-      client.commands().filter((c) => c.startsWith("capture-pane")),
+      client.commands().filter((c) => c.includes("capture-pane")),
     ).toHaveLength(1);
     client.injectOutput(PANE_ID, Buffer.from("uncertain"));
     await vi.runAllTimersAsync();
     const reads = () =>
-      client.commands().filter((c) => c.startsWith("capture-pane -p -t"))
-        .length;
+      client.commands().filter((c) => c.includes("capture-pane -p -t")).length;
     const before = reads();
     screen.text = "new";
     for (const s of ["1", "2", "3"])
@@ -2756,7 +2755,7 @@ describe("public watchPane", () => {
     expect(reads()).toBe(before + 2);
     expect(current()).toBe("new");
     client.setExecuteFailure((cmd) =>
-      cmd.startsWith("capture-pane -p -t") ? new Error("text refused") : null,
+      cmd.includes("capture-pane -p -t") ? new Error("text refused") : null,
     );
     client.injectOutput(PANE_ID, Buffer.from("4"));
     await vi.runAllTimersAsync();

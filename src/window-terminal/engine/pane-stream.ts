@@ -26,6 +26,7 @@
 //   External views (`get state()`) read from `currentState` directly.
 
 import type { Grid, TerminalSink } from "./terminal-sink.js";
+import type { CaptureRequest } from "../../pane-screen.js";
 import {
   observePaneFlow,
   type OutputBlock,
@@ -35,7 +36,7 @@ import {
   buildSeed,
   parseGrid,
   parseSeedState,
-  seedCaptureCommand,
+  prepareSeedCapture,
   type Seed,
   type SeedState,
 } from "./seed-builder.js";
@@ -926,10 +927,10 @@ export class PaneStream implements ReseedTarget {
 
     // [LAW:one-source-of-truth] Keep the capture command number for the
     // %begin cut. The final row includes cursor and modes as well as size.
-    const command = seedCaptureCommand(this.paneId, this.historyLines);
+    const request = prepareSeedCapture(this.paneId, this.historyLines);
     let outcome: Outcome<CommandResponse>;
     try {
-      const value = successfulReply(await this.client.execute(command));
+      const value = successfulReply(await this.client.execute(request.command));
       outcome = { ok: true, value };
     } catch (error) {
       outcome = { ok: false, error };
@@ -944,7 +945,7 @@ export class PaneStream implements ReseedTarget {
     if (this.currentState === "disposed") return;
     // Every failed capture reports, even one dropped below: a failure is true
     // of the pane whether or not this capture is used.
-    const reply = this.readCapture(cycle, command, outcome);
+    const reply = this.readCapture(cycle, request, outcome);
 
     // A capture taken while tmux has the pane paused misses what tmux dropped:
     // drop it and stay seeding. `%continue` reseeds.
@@ -1140,7 +1141,7 @@ export class PaneStream implements ReseedTarget {
    */
   private readCapture(
     cycle: Capturing,
-    command: string,
+    capture: CaptureRequest,
     outcome: Outcome<CommandResponse>,
   ): CaptureReply | null {
     if (!outcome.ok) {
@@ -1160,20 +1161,22 @@ export class PaneStream implements ReseedTarget {
       );
       return null;
     }
-    // The state reply is the reply's last line: display-message prints one.
-    const stateLine = output.slice(-1);
-    const state = parseSeedState(stateLine.join(""));
-    if (state === null) {
-      this.reportError("seed", new TmuxReplyFormatError(command, stateLine));
+    try {
+      const { rows, state: stateLine } = capture.read(output);
+      const state = parseSeedState(stateLine);
+      if (state === null)
+        throw new TmuxReplyFormatError(capture.command, [stateLine]);
+      return {
+        output: rows,
+        state,
+        begunAt: begin.at,
+        rendition: begin.rendition,
+        resumedAfter: begin.continues < cycle.continues,
+      };
+    } catch (error) {
+      this.reportError("seed", error);
       return null;
     }
-    return {
-      output: output.slice(0, -1),
-      state,
-      begunAt: begin.at,
-      rendition: begin.rendition,
-      resumedAfter: begin.continues < cycle.continues,
-    };
   }
 
   private handlePaneReport(

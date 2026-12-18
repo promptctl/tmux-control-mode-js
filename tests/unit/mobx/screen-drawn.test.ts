@@ -63,7 +63,7 @@ it("shows nothing once a capture fails, though its terminal parses the picture b
   // The first cell it hears of takes the picture again, and that capture
   // fails while the terminal has yet to parse the first.
   client.setExecuteFailure((command) =>
-    command.startsWith("capture-pane") ? refused : null,
+    command.includes("capture-pane") ? refused : null,
   );
   runInAction(() => screen.laidOut({ x: 0, y: 0, cols: 80, rows: 24 }));
   await ticks();

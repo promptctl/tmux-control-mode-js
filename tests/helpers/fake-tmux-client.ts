@@ -31,6 +31,7 @@ import type {
 import { SinkRegistry, serverScope } from "../../src/browser.js";
 import { seedStateLine } from "./seed-state.js";
 import { SEED_STATE_FORMAT } from "../../src/window-terminal/engine/seed-builder.js";
+import { CAPTURE_PANE_FRAMING_FORMAT } from "../../src/tmux-compat.js";
 import type {
   BeginMessage,
   OutputMessage,
@@ -258,7 +259,17 @@ export class FakeTmuxClient {
         try {
           output = command.split(" ; ").flatMap((cmd) => {
             const payload = this.captureHandler(cmd);
-            if (cmd.startsWith("display-message")) return [payload];
+            if (cmd.startsWith("display-message")) {
+              // Script an unframed server's metadata while tests own the
+              // capture and state payloads. Real tmux selects the branch.
+              if (cmd.includes(`${CAPTURE_PANE_FRAMING_FORMAT}\t'`))
+                return ["0\t"];
+              return [
+                cmd.includes(CAPTURE_PANE_FRAMING_FORMAT)
+                  ? `0\t${payload}`
+                  : payload,
+              ];
+            }
             return payload === "" ? [] : payload.split("\n");
           });
         } catch (err) {
