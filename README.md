@@ -156,6 +156,7 @@ and a new one on reconnect, as the built-in clients do.
 const { sessionId } = await readServer(client);
 const job = await startCommand(client, {
   sessionId,
+  requireCwd: "/home/me/project",
   command: ["npm", "test", "--", "specs/cost $5.test.js"],
 });
 const exit = await job.wait({
@@ -167,6 +168,16 @@ if (exit.kind === "status" && exit.status === 0) {
   console.log(exit, await job.readText()); // leave the failure for inspection
 }
 ~~~
+
+Use `requireCwd` for an absolute directory the command must start in.
+If the directory is missing, `wait()` reports a nonzero exit and
+`readText()` shows the diagnostic. The requested program never starts.
+This option uses `/usr/bin/env -C` on the tmux host. Shell strings also
+require `env -S` to invoke the pane's default shell. Because `env` reads
+assignments, neither the executable nor the shell path can contain `=`.
+A literal program name cannot be `-`. Arguments may contain either.
+Host restrictions on `env` apply, including macOS filtering of `DYLD_*`
+variables. Use `cwd` when tmux's usual directory fallback is acceptable.
 
 You own the retained window, including after canceling a wait. Close it
 only when everyone using it is finished. A setup failure after creation

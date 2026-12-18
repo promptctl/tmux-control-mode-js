@@ -372,13 +372,40 @@ function commandWords(command: PaneProcess["command"]): string[] {
     return index === 0 ? nonEmpty(field, word) : noNul(field, word);
   });
   if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
-  // [LAW:no-silent-failure] tmux runs a single word through default-shell.
-  // env preserves argv and environment, but treats NAME=VALUE as an assignment.
-  if (words[0].includes("=") || words[0] === "-")
+  // tmux runs a single word through default-shell. env preserves argv.
+  return ["--", "/usr/bin/env", "--", tmuxEscape(envProgram(words[0]))];
+}
+
+// [LAW:no-silent-failure] Even after --, env consumes assignments.
+function envProgram(program: string): string {
+  if (typeof program !== "string" || program.includes("=") || program === "-")
     throw new RangeError(
-      "A program without arguments cannot be '-' or contain '='",
+      "A program launched with env cannot be '-' or contain '='",
     );
-  return ["--", "/usr/bin/env", "--", tmuxEscape(words[0])];
+  return nonEmpty("PaneProcess.command", program);
+}
+
+// [LAW:no-ambient-temporal-coupling] tmux silently falls back to HOME
+// when -c fails. Change directory in the process that execs the command.
+export function inDirectory(
+  directory: string,
+  command: NonNullable<PaneProcess["command"]>,
+): NonNullable<PaneProcess["command"]> {
+  const path = absoluteDir("requireCwd", directory);
+  if (typeof command !== "string" && !Array.isArray(command))
+    throw new RangeError("PaneProcess.command needs a program");
+  // tmux sets SHELL to default-shell. Only this fixed argument goes
+  // through -S. An intermediate sh can strip variables such as build-id.
+  const words =
+    typeof command === "string"
+      ? [
+          "/usr/bin/env",
+          "-S",
+          '"${SHELL}" -c',
+          nonEmpty("PaneProcess.command", command),
+        ]
+      : [envProgram(command[0]), ...command.slice(1)];
+  return ["/usr/bin/env", "-C", path, "--", `PWD=${path}`, ...words];
 }
 
 // [LAW:one-source-of-truth] How a pane's process is written for tmux, shared
