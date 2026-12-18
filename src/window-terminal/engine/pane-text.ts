@@ -185,6 +185,8 @@ function observe(
   });
 }
 
+export type { PreviewTarget };
+
 type Source =
   | { readonly connection: PaneConnection; readonly open?: never }
   | {
