@@ -71,7 +71,7 @@ function sameFailures(
  * something observes it, and the ledger of what they hold and what failed.
  */
 export class Reconciler implements FeedHub {
-  readonly trace = new ModelTrace();
+  readonly trace: ModelTrace;
   readonly listing: Feed<Listing, 0>;
   readonly clients: Feed<ListedClients, 0>;
   readonly fields: Fields;
@@ -96,6 +96,7 @@ export class Reconciler implements FeedHub {
     private readonly registry: Registry,
     private readonly lifecycle: { readonly live: boolean },
   ) {
+    this.trace = new ModelTrace(lifecycle);
     this.listing = new Feed(LISTING, this, (feed) => {
       const listing = feed.get(0);
       if (listing === undefined) return;

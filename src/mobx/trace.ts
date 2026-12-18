@@ -59,6 +59,7 @@ export type ModelTraceEvent =
       readonly request: FeedRequest;
       readonly duration_ms: number;
       readonly outcome: RequestOutcome["kind"];
+      readonly afterClose: boolean;
       readonly error?: string;
       readonly read?: "written" | "invalid" | "dropped";
       readonly change?: Change;
@@ -115,6 +116,7 @@ function freezeSnapshot(value: unknown): void {
 // [LAW:nothing-unseen] A line and all of its settlements pass through
 // one boundary. Observers run after delivery, never inside a tmux batch.
 export class ModelTrace {
+  constructor(private readonly lifecycle: { readonly live: boolean }) {}
   private readonly observers = new Set<Observer>();
   private nextObserver = 0;
   private nextLine = 0;
@@ -194,11 +196,15 @@ export class ModelTrace {
     return {
       commands: step.commands,
       settle: (outcome) => {
-        const before = line && step.state?.();
-        if (outcome.kind !== "cut-off") runInAction(() => step.settle(outcome));
+        // A spawned process can drain buffered replies after dispose().
+        // Correlate them without reopening a closed model's generations.
+        const afterClose = !this.lifecycle.live;
+        const before = line && !afterClose ? step.state?.() : undefined;
+        if (!afterClose && outcome.kind !== "cut-off")
+          runInAction(() => step.settle(outcome));
         if (!line || !this.enabled) return;
         const request = line.requests[index];
-        const after = step.state?.();
+        const after = before && step.state?.();
         this.emit({
           event: "reply",
           trace_id: line.trace_id,
@@ -206,6 +212,7 @@ export class ModelTrace {
           request,
           duration_ms: Date.now() - line.started_at,
           outcome: outcome.kind,
+          afterClose,
           ...(outcome.kind === "answered"
             ? {}
             : {
@@ -218,7 +225,7 @@ export class ModelTrace {
           ...(request.operation === "read"
             ? {
                 read:
-                  outcome.kind !== "answered"
+                  afterClose || outcome.kind !== "answered"
                     ? "dropped"
                     : after?.fault
                       ? "invalid"

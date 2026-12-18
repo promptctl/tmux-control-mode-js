@@ -9,7 +9,7 @@ it("drops the entry of an unobserved computed at reconciliation", () => {
   const feed = new Feed(LISTING, {
     live: true,
     schedule,
-    trace: new ModelTrace(),
+    trace: new ModelTrace({ live: true }),
   });
   const listing = computed(() => feed.get(0));
   runInAction(() => listing.get());

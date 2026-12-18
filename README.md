@@ -465,7 +465,8 @@ A report with `answeredWant` satisfied a pending refresh. A `want` with
 outcome `not-held` names IDs outside the current subscription. Compare
 `change.before` and `change.after` for subscription generations and failures.
 
-A `closed` event ends all feed generations and their failures. Delivery runs in
+A `closed` event ends all feed generations and their failures. Replies still in
+transit carry `afterClose: true` and leave the model closed. Delivery runs in
 microtasks in model order. A listener that throws or rejects stops and appears in `server.failures` until you dispose it. Traces include feed and
 entity IDs, with local labels for custom variables. Values and pane output
 stay private. Your application chooses what to record.

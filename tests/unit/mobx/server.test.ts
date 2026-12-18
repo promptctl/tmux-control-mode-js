@@ -629,6 +629,46 @@ describe("what tmux wrote, as the model takes it", () => {
     off();
   });
 
+  it("correlates buffered replies after disposal without applying their values", async () => {
+    const { server, gate, tmux } = await model({
+      respond: (c) =>
+        c === LISTING_READ ? { kind: "ok", output: [LISTING] } : undefined,
+    });
+    const events: ModelTraceEvent[] = [];
+    const off = server.onTrace((e) => events.push(e));
+    vi.spyOn(gate, "close").mockImplementationOnce(() => undefined);
+    gate.hold();
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    server.dispose();
+    gate.release();
+    tmux.close();
+    await settle();
+    expect(events).toMatchObject([
+      { event: "line", trace_id: 1 },
+      { event: "closed", reason: "disposed" },
+      {
+        event: "reply",
+        trace_id: 1,
+        index: 0,
+        outcome: "answered",
+        afterClose: true,
+      },
+      {
+        event: "reply",
+        trace_id: 1,
+        index: 1,
+        outcome: "answered",
+        afterClose: true,
+        read: "dropped",
+      },
+    ]);
+    expect(events.slice(2).every((e) => !("change" in e))).toBe(true);
+    expect(server.sessions).toBeUndefined();
+    stop();
+    off();
+  });
+
   it("keeps a pending line intact and reports the end of settled subscriptions", async () => {
     const { server, gate } = await model({
       respond: (c) =>
