@@ -19,6 +19,7 @@ import {
   type TmuxCommand,
 } from "../protocol/encoder.js";
 import { sameIds } from "../protocol/id-list.js";
+import type { FeedRequest, FeedState, ModelTrace } from "./trace.js";
 import { memo } from "./memo.js";
 
 /**
@@ -42,6 +43,7 @@ export interface FeedSpec<V, Id extends number = number> {
 /** One subscription a feed opened on the server, and the ids it reads. */
 export interface Generation<Id extends number = number> {
   readonly name: string;
+  readonly number: number;
   readonly ids: readonly Id[];
   /** The command that opened it, whose format its reports answer. */
   readonly command: TmuxCommand;
@@ -60,11 +62,14 @@ export type StepOutcome<C extends CommandSequence = CommandSequence> = Exclude<
  *  and what to do with what became of them. */
 export interface Step<C extends CommandSequence = CommandSequence> {
   readonly commands: C;
+  describe(): FeedRequest;
+  state?(): FeedState;
   settle(outcome: StepOutcome<C>): void;
 }
 
 /** What a feed needs from the model that owns it. */
 export interface FeedHub {
+  readonly trace: ModelTrace;
   /** Whether the model is live: before, and once closed, nothing is read. */
   readonly live: boolean;
   /** A registry changed: reconcile once the current task's edits are done. */
@@ -170,7 +175,23 @@ export class Feed<V, Id extends number = number> {
     private readonly hub: FeedHub,
     // eslint-disable-next-line @typescript-eslint/no-empty-function -- most feeds have nothing to do once a report is written
     private readonly written: (feed: Feed<V, Id>) => void = () => {},
-  ) {}
+  ) {
+    this.label = spec.stem.startsWith("variable-")
+      ? hub.trace.variable()
+      : spec.stem;
+  }
+
+  private readonly label: string;
+
+  private state(): FeedState {
+    const { held, refusal, fault } = this.subscription.get();
+    return {
+      generation: held?.number ?? null,
+      wanted: this.readWanted,
+      refusal: refusal?.error.name ?? null,
+      fault: fault ? { source: fault.seam, error: fault.error.name } : null,
+    };
+  }
 
   /** The generation tmux holds for this feed, if any. */
   get held(): Generation<Id> | undefined {
@@ -212,7 +233,15 @@ export class Feed<V, Id extends number = number> {
    * notification for an id the feed does not read changes nothing.
    */
   set(id: Id, value: V): void {
-    if (!this.held?.ids.includes(id)) return;
+    const held = this.held?.ids.includes(id);
+    if (this.hub.trace.enabled)
+      this.hub.trace.emit({
+        event: "notification",
+        feed: this.label,
+        id,
+        outcome: held ? "written" : "not-held",
+      });
+    if (!held) return;
     this.boxes.get(id)?.set(value);
   }
 
@@ -224,8 +253,21 @@ export class Feed<V, Id extends number = number> {
    * tmux wrote this notification before it ran the read.
    */
   want(ids: readonly Id[]): void {
-    if (!ids.some((id) => this.held?.ids.includes(id))) return;
-    if (this.readWanted) return;
+    const held = ids.some((id) => this.held?.ids.includes(id));
+    if (this.hub.trace.enabled)
+      this.hub.trace.emit({
+        event: "want",
+        feed: this.label,
+        ids: [...ids],
+        outcome: !held
+          ? "not-held"
+          : this.readSent
+            ? "in-flight"
+            : this.readWanted
+              ? "already-wanted"
+              : "queued",
+      });
+    if (!held || this.readWanted) return;
     this.readWanted = true;
     this.hub.schedule();
   }
@@ -254,7 +296,14 @@ export class Feed<V, Id extends number = number> {
       // tmux holds what is observed, so a refusal of other ids no longer
       // keeps anything from being read.
       if (refusal !== undefined) {
+        const before = this.hub.trace.enabled && this.state();
         this.subscription.set({ ...subscription, refusal: undefined });
+        if (before)
+          this.hub.trace.emit({
+            event: "refusal-cleared",
+            feed: this.label,
+            change: { before, after: this.state() },
+          });
       }
       return held && this.readWanted ? [this.reading(held, true)] : [];
     }
@@ -280,10 +329,20 @@ export class Feed<V, Id extends number = number> {
     ].filter((part) => part !== undefined);
     this.generation += 1;
     const next =
-      subscribe === undefined ? undefined : { name, ids, command: subscribe };
+      subscribe === undefined
+        ? undefined
+        : { name, ids, number: this.generation, command: subscribe };
     this.subscription.set({ ...subscription, requested: { next } });
     const move: Step = {
       commands: [first, ...rest],
+      state: () => this.state(),
+      describe: () => ({
+        operation: "move",
+        feed: this.label,
+        generation: next?.number ?? null,
+        added: ids.filter((id) => !held?.ids.includes(id)),
+        dropped: held?.ids.filter((id) => !ids.includes(id)) ?? [],
+      }),
       settle: (outcome) => this.settle(ids, next, outcome),
     };
     // [LAW:one-source-of-truth] A move and its first read are separate
@@ -304,6 +363,18 @@ export class Feed<V, Id extends number = number> {
     const read = displayMessageFormat(this.spec.format(generation.ids));
     return {
       commands: refresh ? [generation.command, read] : [read],
+      state: () => this.state(),
+      describe: () => ({
+        operation: "read",
+        feed: this.label,
+        generation: generation.number,
+        ids: [...generation.ids],
+        reason: refresh
+          ? "refresh"
+          : this.readWanted
+            ? "initial-and-refresh"
+            : "initial",
+      }),
       settle: (outcome) => {
         this.readSent = false;
         this.hub.schedule();
@@ -352,10 +423,22 @@ export class Feed<V, Id extends number = number> {
     const next = subscription.requested?.next;
     const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
+    const before = this.hub.trace.enabled && this.state();
     this.write(held, value, { seam: "report", command: held.command });
     // tmux wrote the report after every notification before it, so it
     // answers a read they wanted. A read sent is answered after it.
     this.readWanted = false;
+    if (before) {
+      const after = this.state();
+      this.hub.trace.emit({
+        event: "report",
+        feed: this.label,
+        generation: held.number,
+        outcome: after.fault ? "invalid" : "written",
+        answeredWant: before.wanted,
+        change: { before, after },
+      });
+    }
     return true;
   }
 

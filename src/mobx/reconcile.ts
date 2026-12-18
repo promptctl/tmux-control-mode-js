@@ -13,7 +13,7 @@ import {
 } from "mobx";
 import { sameIds } from "../protocol/id-list.js";
 import type { TmuxClient } from "../client.js";
-import type { TmuxRequest } from "../command-line.js";
+import { ModelTrace } from "./trace.js";
 import { paneNumber } from "../window-terminal/ids.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
@@ -57,20 +57,6 @@ const NOTHING_HELD: Held = { subscriptions: [], panes: [] };
 
 const ascending = (ids: Iterable<number>): number[] =>
   [...ids].sort((a, b) => a - b);
-// A feed's step as one request of the reconcile's line. Its settle writes in
-// an action of its own, which joins the action of the chunk that brought the
-// answer.
-function request(step: Step): TmuxRequest {
-  return {
-    commands: step.commands,
-    settle: (outcome) => {
-      // [LAW:no-silent-failure] A line the model's close cut off has no
-      //   verdict: the close is the model's, which its connection reports.
-      if (outcome.kind !== "cut-off") runInAction(() => step.settle(outcome));
-    },
-  };
-}
-
 function sameFailures(
   a: ReadonlyMap<string, Error>,
   b: ReadonlyMap<string, Error>,
@@ -85,6 +71,7 @@ function sameFailures(
  * something observes it, and the ledger of what they hold and what failed.
  */
 export class Reconciler implements FeedHub {
+  readonly trace = new ModelTrace();
   readonly listing: Feed<Listing, 0>;
   readonly clients: Feed<ListedClients, 0>;
   readonly fields: Fields;
@@ -174,6 +161,8 @@ export class Reconciler implements FeedHub {
   /** Write a subscription's report into the feed that holds it. */
   report(name: string, value: string): void {
     for (const feed of this.feeds()) if (feed.report(name, value)) return;
+    if (this.trace.enabled)
+      this.trace.emit({ event: "report", outcome: "ignored" });
   }
 
   schedule(): void {
@@ -191,7 +180,7 @@ export class Reconciler implements FeedHub {
       //   moment of tmux's, and reach the model together.
       const [first, ...rest] = this.feeds().flatMap((feed) => feed.step());
       if (first !== undefined) {
-        this.client.request([request(first), ...rest.map(request)]);
+        this.trace.send(this.client, [first, ...rest]);
       }
       for (const [key, feed] of this.variables) {
         if (feed.idle) this.variables.delete(key);
@@ -273,8 +262,9 @@ export class Reconciler implements FeedHub {
 
   private readFailures(): ReadonlyMap<string, Error> {
     this.members.reportObserved();
-    if (!this.live) return new Map();
+    if (!this.live) return new Map(this.trace.failures);
     const failures = new Map(this.feeds().flatMap((feed) => feed.failures));
+    for (const [key, error] of this.trace.failures) failures.set(key, error);
     for (const [key, error] of this.sources.failures) failures.set(key, error);
     for (const screen of this.registry.screens()) {
       const failure = screen.failure;

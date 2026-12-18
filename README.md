@@ -441,6 +441,35 @@ autorun(() => {
   startup read that failed (`startup`). A closed model reads every value as
   `undefined`. `server.dispose()` closes it.
 
+### Diagnose a late observable
+
+Subscribe before observing the value. Each line lists its feed requests in
+order. Match a reply by `trace_id` and its zero-based `index`.
+
+```ts
+const stopTrace = server.onTrace((event) => {
+  if (event.event === "reply" && event.read === "dropped") {
+    console.log(event.request.feed, event.trace_id, event.outcome);
+  }
+});
+const stopFocus = autorun(() => console.log(server.focus));
+
+function stopInvestigation() {
+  stopFocus();
+  stopTrace();
+}
+```
+
+A `not-run` read followed by a new line for that feed shows a retry.
+A report with `answeredWant` satisfied a pending refresh. A `want` with
+outcome `not-held` names IDs outside the current subscription. Compare
+`change.before` and `change.after` for subscription generations and failures.
+
+A `closed` event ends all feed generations and their failures. Delivery runs in
+microtasks in model order. A listener that throws or rejects stops and appears in `server.failures` until you dispose it. Traces include feed and
+entity IDs, with local labels for custom variables. Values and pane output
+stay private. Your application chooses what to record.
+
 ## Events over a bridge
 
 The Electron bridge (`TmuxClientProxy`) and the WebSocket bridge

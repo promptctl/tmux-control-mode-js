@@ -38,6 +38,7 @@ import type { Owner } from "./records.js";
 import { Registry } from "./registry.js";
 import type { ScreenHost } from "./screen.js";
 import { Seam } from "./seam.js";
+import type { ModelTraceEvent } from "./trace.js";
 import { Sources } from "./sources.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import type { VariableName } from "./variable.js";
@@ -77,6 +78,8 @@ export interface TmuxServer {
   readonly held: Held;
   /** The model's failures, by source, each until that source next succeeds. */
   readonly failures: ReadonlyMap<string, Error>;
+  /** Observe ordered feed decisions and replies. Call the returned function to stop. */
+  onTrace(listener: (event: ModelTraceEvent) => void): () => void;
   dispose(): void;
 }
 
@@ -232,6 +235,10 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
     return this.reconciler.failures;
   }
 
+  onTrace(listener: (event: ModelTraceEvent) => void): () => void {
+    return this.reconciler.trace.subscribe(listener);
+  }
+
   /** Close the model's connection; tmux drops all it held for it. */
   dispose(): void {
     this.close({ status: "closed", reason: "disposed" });
@@ -315,8 +322,12 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
   // buffered. A reply on the primary orders retirement after those reports.
   afterDetach(forget: () => void): void {
     if (!this.live || this.reconciler.clients.idle) return forget();
-    this.client.request([
-      { commands: [displayMessageServerPid()], settle: forget },
+    this.reconciler.trace.send(this.client, [
+      {
+        commands: [displayMessageServerPid()],
+        describe: () => ({ operation: "after-detach", feed: "clients" }),
+        settle: forget,
+      },
     ]);
   }
 
@@ -358,6 +369,11 @@ export class ServerModel implements TmuxServer, Model, ScreenHost {
     runInAction(() => {
       this.lifecycle.set(next);
       if (closing) {
+        if (this.reconciler.trace.enabled)
+          this.reconciler.trace.emit({
+            event: "closed",
+            reason: next.connection.reason,
+          });
         for (const screen of this.registry.screens()) screen.stop();
         this.sources.dispose();
       }
