@@ -38,7 +38,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
-import { seedStateLine } from "../helpers/seed-state.js";
+import { seedCaptureFooter } from "../helpers/seed-state.js";
 import { PaneStream } from "../../src/window-terminal/engine/pane-stream.js";
 import { BufferingSink } from "../../src/window-terminal/engine/terminal-sink.js";
 
@@ -82,7 +82,7 @@ describe("Gate 7 — reconnect burst with attached streams", () => {
     // Four lines per capture-pane response — non-trivial, won't skew timing.
     client.setExecuteResponse((cmd) =>
       cmd.startsWith("display-message")
-        ? seedStateLine()
+        ? seedCaptureFooter()
         : "row-0\nrow-1\nrow-2\nrow-3\n",
     );
 

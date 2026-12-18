@@ -8,7 +8,7 @@ import { TmuxCommandError } from "../../../src/errors.js";
 import type { Cell } from "../../../src/mobx/placement.js";
 import { PaneScreen } from "../../../src/mobx/screen.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { paneReport, seedStateLine } from "../../helpers/seed-state.js";
+import { paneReport, seedCaptureFooter } from "../../helpers/seed-state.js";
 
 const refused = new TmuxCommandError({
   commandNumber: 1,
@@ -37,7 +37,7 @@ it("draws the capture, and still lists the size subscription tmux refused", asyn
     /^refresh-client -B '[^']*':/.test(command) ? refused : null,
   );
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello",
   );
   const screen = screenOver(client);
   const stop = autorun(() => void screen.rows);
@@ -83,7 +83,7 @@ it("shows nothing once a capture fails, and lists why until one draws", async ()
 it("finds text at the cell it is drawn in, after a blank inserted into a wide character", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "",
+    command.startsWith("display-message") ? seedCaptureFooter() : "",
   );
   const screen = screenOver(client);
   const stop = autorun(() => void screen.find("b"));
@@ -104,7 +104,7 @@ it("finds text at the cell it is drawn in, after a blank inserted into a wide ch
 it("finds text at the cell it is drawn in, after an astral wide character and after a combining mark", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "",
+    command.startsWith("display-message") ? seedCaptureFooter() : "",
   );
   const screen = screenOver(client);
   const stop = autorun(() => void [screen.find("b"), screen.find("x")]);
@@ -125,7 +125,7 @@ it("finds text at the cell it is drawn in, after an astral wide character and af
 it("finds text on its first read, by a reaction new to it, outside any reaction, and in a computed no reaction tracks", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello world",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello world",
   );
   const screen = screenOver(client);
   const rows = autorun(() => void screen.rows);
@@ -146,7 +146,7 @@ it("finds text on its first read, by a reaction new to it, outside any reaction,
 it("knows its pane's cell from a layout heard before it drew, and takes nothing again for one that leaves the size alone", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello",
   );
   const screen = screenOver(client);
   const cell = { x: 0, y: 0, cols: 80, rows: 24 };
@@ -167,7 +167,7 @@ it("knows its pane's cell from a layout heard before it drew, and takes nothing 
 it("takes its picture again when its cell changes size, and not when a layout leaves the size alone", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello",
   );
   const screen = screenOver(client);
   const stop = autorun(() => void screen.rows);
@@ -194,7 +194,7 @@ it("takes its picture again when its cell changes size, and not when a layout le
 it("runs nothing that reads its rows again as a find starts or stops", async () => {
   const client = new FakeTmuxClient();
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello",
   );
   const screen = screenOver(client);
   let runs = 0;

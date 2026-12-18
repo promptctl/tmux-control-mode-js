@@ -739,7 +739,7 @@ describe("window terminal — dispose", () => {
 });
 
 import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
-import { seedStateLine } from "../../helpers/seed-state.js";
+import { seedCaptureFooter } from "../../helpers/seed-state.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 
 describe("one pane through the public mount", () => {
@@ -830,7 +830,7 @@ describe("one pane through the public mount", () => {
     const client = new FakeTmuxClient();
     client.setConnectionState({ status: "ready" });
     client.setExecuteResponse((cmd) =>
-      cmd.startsWith("display-message") ? seedStateLine({}) : "snapshot",
+      cmd.startsWith("display-message") ? seedCaptureFooter({}) : "snapshot",
     );
     const { terminal, errors, drawn } = viewer(client);
     const output = (id: number, text: string) =>

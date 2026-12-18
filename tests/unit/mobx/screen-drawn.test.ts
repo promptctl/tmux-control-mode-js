@@ -8,7 +8,7 @@ import { expect, it, vi } from "vitest";
 import { TmuxCommandError } from "../../../src/errors.js";
 import { PaneScreen } from "../../../src/mobx/screen.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import { paneReport, seedStateLine } from "../../helpers/seed-state.js";
+import { paneReport, seedCaptureFooter } from "../../helpers/seed-state.js";
 
 // The terminal's writes, held in order while `held` is set, as a terminal
 // still parsing a large picture holds what is written after it.
@@ -43,7 +43,7 @@ it("shows nothing once a capture fails, though its terminal parses the picture b
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
   client.setExecuteResponse((command) =>
-    command.startsWith("display-message") ? seedStateLine() : "hello",
+    command.startsWith("display-message") ? seedCaptureFooter() : "hello",
   );
   const screen: PaneScreen = new PaneScreen(0, {
     connectionFor: () => client,

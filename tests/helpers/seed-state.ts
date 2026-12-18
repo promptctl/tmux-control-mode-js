@@ -20,9 +20,9 @@ export const SEED_PANE_PID = 4242;
  * autowrap on, the other modes off, no history, and the scroll region the
  * whole screen.
  */
-export function seedStateFields(
+export function seedStateLine(
   fields: Partial<Record<SeedStateField, number>> = {},
-): string[] {
+): string {
   const rows = fields.pane_height ?? 24;
   const values: Record<SeedStateField, number> = {
     cursor_x: 0,
@@ -45,15 +45,15 @@ export function seedStateFields(
     alternate_saved_x: fields.alternate_on ? 0 : 0xffffffff,
     ...fields,
   };
-  return SEED_STATE_FIELDS.map((f) => String(values[f]));
+  return recordFormat(SEED_STATE_FIELDS.map((f) => String(values[f])));
 }
 
 /** The full state footer for the simulated server's capture format. */
-export function seedStateLine(
+export function seedCaptureFooter(
   fields: Partial<Record<SeedStateField, number>> = {},
   framed = false,
 ): string {
-  return recordFormat([framed ? "1" : "0", ...seedStateFields(fields)]);
+  return recordFormat([framed ? "1" : "0"]) + seedStateLine(fields);
 }
 
 /** PaneStream's subscription report of a pane's size and process. */

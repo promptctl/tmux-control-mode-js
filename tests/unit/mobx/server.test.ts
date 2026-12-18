@@ -35,7 +35,7 @@ import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import { SEED_STATE_FORMAT } from "../../../src/window-terminal/engine/seed-builder.js";
 import * as watchers from "../../../src/watch-server.js";
 import { watchServerOptions } from "../../../src/watch-server.js";
-import { seedStateLine } from "../../helpers/seed-state.js";
+import { seedCaptureFooter } from "../../helpers/seed-state.js";
 
 const OWN_CLIENT =
   "100 attached,control-mode,ignore-size,no-detach-on-destroy,UTF-8 client-100";
@@ -1654,7 +1654,7 @@ describe("a pane's screen", () => {
         c.includes("capture-pane")
           ? { kind: "ok", output: [shown] }
           : c.includes(SEED_STATE_FORMAT)
-            ? { kind: "ok", output: [seedStateLine()] }
+            ? { kind: "ok", output: [seedCaptureFooter()] }
             : undefined,
     });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -1718,7 +1718,7 @@ describe("a pane's screen", () => {
           : command.includes(SEED_STATE_FORMAT)
             ? {
                 kind: "ok",
-                output: [seedStateLine({ pane_width: resized ? 40 : 80 })],
+                output: [seedCaptureFooter({ pane_width: resized ? 40 : 80 })],
               }
             : undefined,
     });
