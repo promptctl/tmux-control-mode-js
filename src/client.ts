@@ -5,7 +5,7 @@
 //   TmuxClient implements it. All tmux commands are free functions over execute
 //   in src/commands/.
 // [LAW:one-source-of-truth] Command correlation state lives exclusively here.
-// [LAW:single-enforcer] The FIFO of callers, each command line ended by its
+// [LAW:single-enforcer] The FIFO of written lines, each ended by its
 //   numbered sentinel (SPEC §5.6), is the sole mechanism for matching
 //   responses.
 
@@ -13,7 +13,15 @@ import {
   sameConnectionState,
   type ConnectionState,
 } from "./connection-state.js";
-import { DeliveryQueue } from "./delivery-queue.js";
+import { DeliveryQueue, type BatchWrapper } from "./delivery-queue.js";
+import {
+  CountedLine,
+  OpaqueLine,
+  type BlockReply,
+  type LineRefusal,
+  type LineRequests,
+  type WrittenLine,
+} from "./command-line.js";
 import { TmuxParser } from "./protocol/parser.js";
 import {
   commandLine,
@@ -55,6 +63,7 @@ import {
   invalidCommand,
   TransportClosedError,
   TransportSendError,
+  TransportThrewError,
 } from "./errors.js";
 
 // Re-export for consumers that need it
@@ -131,24 +140,6 @@ export interface SubscriptionSurface {
 // Internal correlation state
 // ---------------------------------------------------------------------------
 
-// [LAW:types-are-the-program] The reject channel carries exactly four shapes:
-// tmux's %error receipt, a malformed %end/%error guard terminator, the
-// transport's refusal to send at all, or the transport dying before tmux ever
-// replied.
-interface PendingEntry {
-  readonly flow: ReturnType<typeof flowReplies>;
-  // Which command line this client wrote it is: its sentinel names it.
-  readonly lineNumber: number;
-  readonly resolve: (response: CommandResponse) => void;
-  readonly reject: (
-    err:
-      | TmuxCommandError
-      | TmuxProtocolError
-      | TransportSendError
-      | TransportClosedError,
-  ) => void;
-}
-
 // The reply block tmux is writing: its %begin, announced when it closes, and
 // its lines so far.
 interface OpenBlock {
@@ -157,10 +148,6 @@ interface OpenBlock {
 }
 
 type TerminatorError = Extract<ProtocolErrorMessage, { kind: "terminator" }>;
-
-// [LAW:types-are-the-program] How a block closed: %end (a reply), %error, or
-// a terminator the parser could not read.
-type BlockReply = CommandResponse | TmuxCommandError | TmuxProtocolError;
 
 /** Whether a host can hand out this client after its startup command.
  * A protocol-ready connection can have a failed command or an early %exit. */
@@ -194,36 +181,10 @@ function blockReply(
   }
 }
 
-// The command line tmux is answering: its caller, what its commands replied
-// so far, and the first that failed — tmux runs nothing after it, so it is
-// the line's outcome.
-interface AnsweringLine {
-  readonly caller: PendingEntry;
-  readonly responses: CommandResponse[];
-  failure: TmuxCommandError | TmuxProtocolError | null;
-}
-
-// A line's reply, once its sentinel closes it: its failure, or every
-// command's output, numbered by its first block — by the sentinel's when tmux
-// ran no command for the line.
-function settleLine(line: AnsweringLine, sentinel: BeginMessage): void {
-  if (line.failure !== null) {
-    line.caller.reject(line.failure);
-    return;
-  }
-  const first = line.responses[0] ?? sentinel;
-  line.caller.resolve({
-    commandNumber: first.commandNumber,
-    timestamp: first.timestamp,
-    output: line.responses.flatMap((response) => response.output),
-    success: true,
-  });
-}
-
-function answeringWhat(line: AnsweringLine | null): string {
+function answeringWhat(line: WrittenLine | null): string {
   return line === null
     ? "while no line was awaiting a reply"
-    : `while line ${line.caller.lineNumber} was awaiting its reply`;
+    : `while line ${line.lineNumber} was awaiting its reply`;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,22 +199,23 @@ export class TmuxClient
   private readonly emitter: TypedEmitter;
   // [LAW:single-enforcer] When listeners and sinks run: each message tmux
   //   sends, each transport close and each close() is one step, and what it
-  //   announced is delivered once the step has committed.
+  //   announced is delivered once the step has committed. Each chunk the
+  //   transport delivers is one batch.
   private readonly delivery = new DeliveryQueue();
   private readonly emit = (msg: EmitterMessage): void => this.emitter.emit(msg);
 
   // [LAW:single-enforcer] The FIFO, the line being answered and the open
-  // block are the sole correlation state. The FIFO holds one entry per
-  // execute() whose line no %begin has claimed yet.
-  private readonly pending: PendingEntry[] = [];
-  private answering: AnsweringLine | null = null;
+  // block are the sole correlation state. The FIFO holds each line sent
+  // whose first block tmux has not yet begun.
+  private readonly pending: WrittenLine[] = [];
+  private answering: WrittenLine | null = null;
   private openBlock: OpenBlock | null = null;
-  // How many command lines execute() has numbered.
-  private linesWritten = 0;
-  // Commands a closing transport refused: never sent, so outside the FIFO —
+  // How many command lines this client has numbered.
+  private linesNumbered = 0;
+  // Lines a closing transport refused: never sent, so outside the FIFO —
   // no reply can claim one, whatever the transport sends next — and settled
   // by the close, with the connection's true end.
-  private readonly awaitingClose: PendingEntry[] = [];
+  private readonly awaitingClose: WrittenLine[] = [];
 
   // [LAW:one-source-of-truth] connectionState is the single lifecycle field.
   private currentConnectionState: ConnectionState = { status: "connecting" };
@@ -392,8 +354,20 @@ export class TmuxClient
       };
       return (arg) => this.delivery.step(open, arg);
     };
+    const message = receive(this.handleMessage.bind(this));
     this.parser = new TmuxParser(
-      receive(this.handleMessage.bind(this)),
+      (msg) => {
+        // [LAW:no-ambient-temporal-coupling] An answer can attach or remove
+        // a sink. Commit it before the next notification chooses its sinks.
+        if (
+          this.answering &&
+          msg.type !== "begin" &&
+          msg.type !== "end" &&
+          msg.type !== "error"
+        )
+          this.delivery.step(() => this.answering?.deliverDue());
+        message(msg);
+      },
       receive(this.handleProtocolError.bind(this)),
     );
 
@@ -412,7 +386,8 @@ export class TmuxClient
     //   announced.
     this.parser.onUnguardedLine = receive((line: string) => {
       if (this.startup.status !== "pending") {
-        this.emit({ type: "unguarded-line", line });
+        this.answering?.deliverDue();
+        this.announce({ type: "unguarded-line", line });
       } else if (line !== "") {
         const previous = this.startup.diagnostic;
         this.startup.diagnostic =
@@ -420,10 +395,13 @@ export class TmuxClient
       }
     });
 
-    transport.onData((chunk) => {
-      this.parser.feed(chunk);
-    });
-    transport.onClose((reason) => {
+    // [LAW:no-ambient-temporal-coupling] A chunk is all of tmux's output one
+    //   read brings, so its messages are one batch: what its listeners
+    //   change, a wrapper sees changed together.
+    const feed = (chunk: string): void => this.parser.feed(chunk);
+    // A listener may send a request whose transport answers inside send.
+    // Finish this chunk's deliveries before parsing that next chunk.
+    const closed = (reason?: string) => {
       // [LAW:one-source-of-truth] This classifies the TRANSPORT's own close
       // signal (`reason`, the raw parameter above) — independent of, and
       // free to disagree with, whichever reason the 'exit' event carried.
@@ -438,7 +416,24 @@ export class TmuxClient
               : "transport-error",
         ),
       );
-    });
+    };
+    // [LAW:no-ambient-temporal-coupling] A transport close follows the
+    // chunks it delivered, even if they arrived inside a listener's send.
+    type Input = string | { readonly reason: string | undefined };
+    const pending: Input[] = [];
+    const accept = (input: Input): void => {
+      if (pending.push(input) > 1) return;
+      try {
+        for (const next of pending) {
+          if (typeof next === "string") this.delivery.batch(feed, next);
+          else closed(next.reason);
+        }
+      } finally {
+        pending.length = 0;
+      }
+    };
+    transport.onData(accept);
+    transport.onClose((reason) => accept({ reason }));
   }
 
   // ---------------------------------------------------------------------------
@@ -449,73 +444,50 @@ export class TmuxClient
     return this.currentConnectionState;
   }
 
-  // [LAW:single-enforcer] execute is the sole public command dispatch path.
-  // Plain command string in → response out. No sendRaw escape hatch for callers.
+  // Plain command string in → response out, however many commands tmux runs
+  // for it. No sendRaw escape hatch for callers.
   execute(command: string): Promise<CommandResponse> {
     return new Promise((resolve, reject) => {
-      // The command is judged before the connection, as the WebSocket client
-      // and the Electron renderer do, so a bad command gets one error type
-      // on every TmuxConnection, open or closed.
-      const invalid = invalidCommand(command);
-      if (invalid !== null) {
-        reject(invalid);
-        return;
-      }
-      // [LAW:no-silent-failure] 'closed' is terminal (see endConnection)
-      // and settlePendingOnClose already ran once, for good, when it happened
-      // — it will never run again. TmuxTransport is a public seam third
-      // parties implement (a trust boundary, same reasoning as the throwing-
-      // send catch below); a transport that incorrectly still reports
-      // {ok: true} after its own close would otherwise hang this promise
-      // forever with no diagnostic. currentConnectionState is already the
-      // one reliably-updated source of truth for "the transport told us it
-      // closed," so this consults it rather than trusting a third-party
-      // transport to get its own closed bookkeeping right.
-      if (this.currentConnectionState.status === "closed") {
-        // The same answer a command held at the close got: the connection
-        // ended before tmux could take it.
-        reject(new TransportClosedError(this.announcedExit?.reason));
-        return;
-      }
-      // Enqueue BEFORE send: a synchronous transport (the mock's trampoline)
-      // may deliver %begin within send() and must find this entry in the FIFO.
-      const entry: PendingEntry = {
-        flow: flowReplies(command),
-        lineNumber: ++this.linesWritten,
-        resolve,
-        reject,
-      };
-      this.pending.push(entry);
-      try {
-        const sent = this.transport.send(
-          commandLine(command, entry.lineNumber),
-        );
-        // [LAW:no-silent-failure] A refused send leaves the FIFO — the
-        // command never reached tmux, so no %begin will ever claim this
-        // entry. The `.ok` access stays inside this try: a contract-
-        // violating transport that returns a non-SendResult value throws
-        // here too, falling into the same rollback path below rather than
-        // leaking this entry via an uncaught TypeError.
-        // A closing transport's refusal waits for the close, like a command
-        // tmux took and never answered: the close settles it after the
-        // router has retired, so a dying connection never reads as one
-        // refused command.
-        if (!sent.ok) {
-          this.dropPending(entry);
-          if (sent.closing) this.awaitingClose.push(entry);
-          else reject(new TransportSendError(sent.reason));
-        }
-      } catch (err) {
-        // [LAW:no-defensive-null-guards] exception: TmuxTransport is a public
-        // seam consumers implement — a trust boundary. A throwing send
-        // violates the SendResult contract, but the FIFO's correlation
-        // integrity [LAW:one-source-of-truth] must not depend on outside code
-        // keeping promises: roll the entry back and stay loud — the rethrow
-        // rejects this promise with the original error.
-        this.dropPending(entry);
-        throw err;
-      }
+      this.writeLine(
+        command,
+        (lineNumber) =>
+          new OpaqueLine(lineNumber, resolve, reject, flowReplies(command)),
+      );
     });
+  }
+
+  /**
+   * Send every request's commands in one line, and settle each request
+   * once, in a step, with what became of it (`RequestOutcome`). tmux runs a
+   * line's commands in order and writes nothing between their replies
+   * unless one of them waits, so a line's answers are delivered together, at
+   * its last reply. What tmux does write between two replies is delivered
+   * after the answers due before it, and before those due after. Never
+   * throws.
+   */
+  request(requests: LineRequests): void {
+    // [LAW:no-ambient-temporal-coupling] The caller may reuse its arrays
+    // while tmux replies. Freeze the command boundaries and recipients at send.
+    const sent = requests.map((request) => ({
+      commands: [...request.commands] as const,
+      settle: request.settle.bind(request),
+    }));
+    this.writeLine(
+      sent.flatMap((request) => request.commands).join(" ; "),
+      (lineNumber) => new CountedLine(lineNumber, sent, this.delivery),
+    );
+  }
+
+  /**
+   * Run each batch of this client's deliveries inside `wrapper` until the
+   * returned function is called, which removes this registration alone. A
+   * batch is all that one chunk from the transport brings: each message it
+   * carries, heard by every listener and sink before the next is handled,
+   * and each request answer it places. Wrappers registered earlier run
+   * outside later ones.
+   */
+  wrapBatches(wrapper: BatchWrapper): () => void {
+    return this.delivery.wrapBatches(wrapper);
   }
 
   on<K extends keyof TmuxEventMap>(
@@ -621,14 +593,69 @@ export class TmuxClient
   // Internal — lifecycle state
   // ---------------------------------------------------------------------------
 
-  // Rolls an entry back out of the FIFO after a send that could not enqueue
-  // work with tmux; a no-op if a synchronous response already claimed it.
-  // [LAW:decomposition] execute() pushes `entry` and calls this synchronously
-  // with no intervening push, so `entry` is either still the tail (roll back
-  // with pop) or was already shifted off the head by a synchronous %begin
-  // (already claimed, nothing to do) — never anywhere else in the array.
-  private dropPending(entry: PendingEntry): void {
-    if (this.pending[this.pending.length - 1] === entry) this.pending.pop();
+  // [LAW:single-enforcer] The one writer of command lines, execute()'s and
+  // request()'s: it numbers the line, judges it, queues it for tmux's answer
+  // and sends it. A line it cannot send is refused at once, but a closing
+  // transport's refusal waits for the close, like a line tmux took and never
+  // answered: the close settles it after the router has retired, so a dying
+  // connection never reads as one refused line.
+  private writeLine(
+    text: string,
+    written: (lineNumber: number) => WrittenLine,
+  ): void {
+    const line = written(++this.linesNumbered);
+    const refusal = this.send(text, line);
+    // A transport can answer synchronously. Each received message must
+    // finish delivery before the next, even while send is on the stack.
+    if (refusal !== undefined) this.delivery.step(() => line.refuse(refusal));
+  }
+
+  private send(text: string, line: WrittenLine): LineRefusal | undefined {
+    // The line is judged before the connection, as the WebSocket client and
+    // the Electron renderer do, so a bad command gets one error type on
+    // every TmuxConnection, open or closed.
+    const invalid = invalidCommand(text);
+    if (invalid !== null) return invalid;
+    // [LAW:no-silent-failure] 'closed' is terminal (see endConnection) and
+    // settlePendingOnClose already ran, for good. A transport that wrongly
+    // still reports {ok: true} after its own close would otherwise leave the
+    // line unanswered forever: it gets the answer a line held at the close
+    // got.
+    if (this.currentConnectionState.status === "closed") {
+      return new TransportClosedError(this.announcedExit?.reason);
+    }
+    // Queued BEFORE send: a synchronous transport (the mock's trampoline)
+    // may deliver its %begin within send() and must find it in the FIFO.
+    this.pending.push(line);
+    // A refusal or throw after tmux began answering the line is moot: tmux
+    // took it, and its replies answer it.
+    try {
+      // The `.ok` access stays inside this try: a transport returning a
+      // non-SendResult value throws here too.
+      const sent = this.transport.send(commandLine(text, line.lineNumber));
+      if (sent.ok || !this.dropPending(line)) return undefined;
+      if (!sent.closing) return new TransportSendError(sent.reason);
+      this.awaitingClose.push(line);
+      return undefined;
+    } catch (thrown) {
+      // [LAW:no-defensive-null-guards] exception: TmuxTransport is a public
+      // seam consumers implement — a trust boundary. A throwing send breaks
+      // the SendResult contract, but the FIFO's correlation integrity
+      // [LAW:one-source-of-truth] must not depend on outside code keeping
+      // promises: the line leaves the FIFO, refused with what was thrown.
+      return this.dropPending(line)
+        ? new TransportThrewError(thrown)
+        : undefined;
+    }
+  }
+
+  // Takes a line back out of the FIFO after a send that did not reach tmux;
+  // false when tmux has begun answering it.
+  private dropPending(line: WrittenLine): boolean {
+    const at = this.pending.lastIndexOf(line);
+    if (at === -1) return false;
+    this.pending.splice(at, 1);
+    return true;
   }
 
   // [LAW:single-enforcer] The one way a connection ends: the transport's
@@ -651,6 +678,7 @@ export class TmuxClient
     >,
   ): void {
     if (this.currentConnectionState.status === "closed") return;
+    this.answering?.deliverDue();
     const exit = this.recordExit(reason);
     this.router.onTransportClose();
     this.settlePendingOnClose(exit.reason);
@@ -658,13 +686,12 @@ export class TmuxClient
   }
 
   // [LAW:no-silent-failure] The transport is gone — no %begin/%end/%error will
-  // ever arrive for these commands. Reject them now instead of leaving their
-  // promises unsettled forever; clearing the correlation state first means a
+  // ever arrive for these lines. Each is refused now instead of left
+  // unanswered forever; clearing the correlation state first means a
   // message that somehow arrives after close (see endConnection's
-  // terminal-state guard) cannot double-settle an already-rejected entry.
-  // A line whose sentinel never replied rejects with its failure when one
-  // came; otherwise tmux may have run some of its commands, and only the
-  // sentinel says it ran them all.
+  // terminal-state guard) cannot answer a line twice. tmux may have run
+  // some commands of the line it was answering, and only its replies say
+  // which.
   private settlePendingOnClose(reason: string | undefined): void {
     const line = this.answering;
     this.answering = null;
@@ -674,9 +701,9 @@ export class TmuxClient
       ...this.awaitingClose.splice(0, this.awaitingClose.length),
     ];
 
-    line?.caller.reject(line.failure ?? new TransportClosedError(reason));
-    for (const entry of queued) {
-      entry.reject(new TransportClosedError(reason));
+    line?.refuse(new TransportClosedError(reason));
+    for (const written of queued) {
+      written.refuse(new TransportClosedError(reason));
     }
   }
 
@@ -730,16 +757,14 @@ export class TmuxClient
   // ---------------------------------------------------------------------------
 
   // [LAW:single-enforcer] All FIFO correlation transitions happen here only.
+  // [LAW:no-ambient-temporal-coupling] Whatever tmux writes but a block of
+  //   the line it is answering is delivered after the answers due so far:
+  //   tmux wrote it after their replies.
   private handleMessage(msg: TmuxMessage): void {
     if (msg.type === "begin") {
-      // The first block of a line this client wrote claims the line's caller.
-      if (msg.flags === CONTROL_FLAGS && this.answering === null) {
-        const caller = this.pending.shift();
-        this.answering =
-          caller === undefined
-            ? null
-            : { caller, responses: [], failure: null };
-      }
+      // The first block of a line this client wrote claims the line.
+      if (msg.flags !== CONTROL_FLAGS) this.answering?.deliverDue();
+      else this.answering ??= this.pending.shift() ?? null;
       this.openBlock = { begin: msg, output: [] };
       return;
     }
@@ -747,6 +772,7 @@ export class TmuxClient
       this.closeBlock(msg);
       return;
     }
+    this.answering?.deliverDue();
     if (msg.type === "exit") {
       // %exit is announced when tmux says it (SPEC §23 requires it observable
       // on its own), not when the transport later closes. A failed startup
@@ -806,14 +832,14 @@ export class TmuxClient
       terminator.type === "end" ? null : sentinelLineNumber(block.output);
     if (ended !== null) {
       if (terminator.type === "protocol-error") this.announce(terminator);
-      if (line?.caller.lineNumber !== ended) {
+      if (line?.lineNumber !== ended) {
         this.lostLine(
           `tmux ended command line ${ended} ${answeringWhat(line)}`,
         );
         return;
       }
+      line.end(block.begin);
       this.answering = null;
-      settleLine(line, block.begin);
       return;
     }
     this.announce(block.begin);
@@ -824,14 +850,15 @@ export class TmuxClient
       );
       return;
     }
+    // A block beyond the line's commands answers one tmux expanded the line
+    // into, which no caller sent; the sentinel still ends the line.
     const reply = blockReply(block, terminator);
-    const flow = line.caller.flow?.next().value;
-    if (reply instanceof Error) line.failure ??= reply;
-    else {
-      line.responses.push(reply);
+    if (!line.take(reply)) this.announceUnsolicited(reply);
+    const flow = line.flow?.next().value;
+    if (flow && !(reply instanceof Error)) {
       // [LAW:single-enforcer] Normalize the inline notification before the
       // next wire message. Keep execute()'s original response intact.
-      if (!flow) return;
+      if (flow.changes.length) line.deliverDue();
       for (const change of flow.changes) {
         this.router.handleNotification(change);
         this.announce(change);
@@ -857,13 +884,16 @@ export class TmuxClient
   // a background command — becomes one `unsolicited-response`; whether it
   // failed and what it said are in the response.
   private settleUnsolicited(reply: BlockReply): void {
-    // A malformed terminator leaves no response; 'protocol-error' said so.
     this.startupReplied(reply);
+    this.announceUnsolicited(reply);
+  }
+
+  private announceUnsolicited(reply: BlockReply): void {
+    // A malformed terminator leaves no response; 'protocol-error' said so.
     if (reply instanceof TmuxProtocolError) return;
-    const failed = reply instanceof TmuxCommandError;
     this.announce({
       type: "unsolicited-response",
-      response: failed ? reply.response : reply,
+      response: reply instanceof TmuxCommandError ? reply.response : reply,
     });
   }
 
@@ -872,11 +902,13 @@ export class TmuxClient
   // ProtocolErrorMessage). The parser already recovered its own state before
   // calling this, so this method settles correlation state only.
   private handleProtocolError(error: ProtocolErrorMessage): void {
+    if (error.kind === "terminator") {
+      // A block that closed on a line the parser could not read.
+      this.closeBlock(error);
+      return;
+    }
+    this.answering?.deliverDue();
     switch (error.kind) {
-      case "terminator":
-        // A block that closed on a line the parser could not read.
-        this.closeBlock(error);
-        return;
       case "begin": {
         // No later reply can be matched to its command, so none is handed
         // to a caller: the connection ends, and the report is announced

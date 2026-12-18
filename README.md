@@ -398,6 +398,11 @@ autorun(() => {
 - **Undefined until reported.** Every value is `undefined` until tmux first
   reports it, and again once nothing observes it. `null` is a value tmux
   reports as none, such as a running pane's `exit`.
+- **Read ordering.** MobX applies replies and notifications in the order tmux
+  sends them. Reactions see one update for consecutive replies to a group of
+  reads, even across separate transport reads. If tmux sends a notification
+  in between, it takes effect between those replies. Format reports that
+  arrive in the same chunk update together.
 - **Switches at once.** A pane, window or session switch moves `focus` as tmux
   sends it; a size, a flag, a title or a path changes within about a second.
 - **The watcher is a client.** `watchServer` attaches as `connectWatcher`
