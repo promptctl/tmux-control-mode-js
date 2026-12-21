@@ -1119,6 +1119,7 @@ describe("inside-block routing (SPEC §4 invariant)", () => {
   it("keeps guard-like output in exec and never delivers its fake notifications", async () => {
     const rows = [
       "%error words",
+      "a real output line",
       "%exit fake",
       "%output %0 fabricated",
       "%end",

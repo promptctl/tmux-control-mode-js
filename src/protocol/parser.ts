@@ -342,7 +342,7 @@ type StreamPosition =
       readonly begin: BeginMessage;
       readonly startup: boolean;
       body: "empty" | "sentinel" | "data";
-      mismatch?: { line: string; notices: string[] };
+      mismatch?: { line: string; following: string[] };
     }
   | { readonly at: "lost-sync" };
 
@@ -521,26 +521,26 @@ export class TmuxParser {
     const isBlockTerminator = typeStr === "end" || typeStr === "error";
     if (position.at === "in-block") {
       const { begin, mismatch } = position;
-      // [LAW:no-ambient-temporal-coupling] A capture may print a guard
-      // and notifications verbatim. A subsequent %begin confirms a broken
-      // boundary. Otherwise those lines belong to this block's output.
+      // [LAW:no-ambient-temporal-coupling] Between guards, both a
+      // notification and unguarded run-shell output can also be captured
+      // text. Only the next guard tells us which side they belong to.
       if (mismatch) {
-        if (isNotification && !isBlockTerminator && typeStr !== "begin") {
-          mismatch.notices.push(line);
-          return;
-        }
-        position.mismatch = undefined;
         const next = typeStr === "begin" && guardFields(argsStr);
         if (next) {
           this.rejectTerminator(begin, mismatch.line);
-          for (const notice of mismatch.notices) this.processLine(notice);
+          for (const raw of mismatch.following) this.processLine(raw);
           this.openBlock({ type: "begin", ...next });
           return;
         }
+        if (!isBlockTerminator) {
+          mismatch.following.push(line);
+          return;
+        }
+        position.mismatch = undefined;
         position.body = "data";
         this.onOutputLine?.(begin.commandNumber, mismatch.line);
-        for (const notice of mismatch.notices)
-          this.onOutputLine?.(begin.commandNumber, notice);
+        for (const raw of mismatch.following)
+          this.onOutputLine?.(begin.commandNumber, raw);
       }
 
       if (isBlockTerminator) {
@@ -566,7 +566,7 @@ export class TmuxParser {
           this.rejectTerminator(begin, line);
           return;
         }
-        position.mismatch = { line, notices: [] };
+        position.mismatch = { line, following: [] };
         return;
       }
       position.body =

@@ -826,15 +826,16 @@ describe("TmuxClient — malformed guard terminator settles instead of wedging",
       const t = createFakeTransport();
       const client = new TmuxClient(t);
       t.feed(STARTUP_GREETING);
-      const events: number[] = [];
+      const events: (string | number)[] = [];
       client.on("window-add", ({ windowId }) => events.push(windowId));
-      const call = client.execute("list-windows");
+      client.on("unguarded-line", ({ line }) => events.push(line));
+      const call = client.execute('run-shell "echo unguarded-marker"');
       t.feed("%begin 2 2 1\na\n" + damaged + "\n");
-      t.feed("%window-add @7\n");
+      t.feed("%window-add @7\nunguarded-marker\n");
       t.feed(sentinelBlock(3, lineNumberOf(lastSent(t))));
       t.feed("%window-add @8\n");
       // [LAW:behavior-not-structure] No later request can rescue this one.
-      expect(events).toEqual([7, 8]);
+      expect(events).toEqual([7, "unguarded-marker", 8]);
       await expect(call).rejects.toMatchObject({
         commandNumber: 2,
         output: ["a"],
