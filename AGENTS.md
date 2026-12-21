@@ -43,3 +43,41 @@ This repository is configured for agent-native issue tracking with `lit`.
 Run `lit quickstart` to get instructions.
 
 <!-- END LINKS INTEGRATION -->
+
+## Repo objective — Make tmux a dependable foundation for programmable workspaces
+
+**Enable developers to discover, observe, and act on the work running in tmux through a straightforward, composable TypeScript API. Carry the meaning and identity of the user's choices through every operation, even as the workspace changes.**
+
+A consumer should be able to build a terminal application, workspace manager, development tool, or agent interface that works with existing tmux sessions and processes. The library should handle the protocol details, resource identity, and lifecycle behavior that would otherwise force each consumer to rediscover how tmux works.
+
+### What this means for the repo
+
+These capabilities form a complete consumer workflow.
+
+| Capability | What the consumer should be able to do |
+|---|---|
+| **Discover** | Find sessions, windows, panes, and running processes using meaningful properties such as working directory, command, and state. |
+| **Select** | Carry a chosen resource forward with its original server and location context. |
+| **Observe** | Follow output, state changes, and process completion through a consistent API. |
+| **Act** | Send input, launch commands, share windows, or change workspace state on the resource the user selected. |
+| **Manage ownership** | Understand which resources the consumer owns, which it borrows, and what cleanup will affect. |
+| **Recover from change** | Receive clear outcomes when a resource disappears, a connection ends, or tmux cannot fulfill the request. |
+
+### The architectural principle
+
+**Make the natural path through the API preserve the user's intent.**
+
+When a developer discovers a pane, the next operation should be able to use that result directly. When a command starts in a chosen directory, the library should respect that directory. When a user selects one destination for input, the operation should reach that destination. When a window is shared, removing a link should affect the chosen link.
+
+The library earns its abstraction by making these relationships reliable across operations.
+
+### How to judge future work
+
+I would use four questions to evaluate feature proposals and architectural changes.
+
+1. **Can a consumer express a real workflow naturally?** Follow the path from the user's intent through the public API to the visible result.
+2. **Does the library preserve the meaning of that intent?** Check resource identity, server identity, ownership, and the effects of concurrent changes.
+3. **Does the abstraction remove recurring protocol work?** Prefer improvements that benefit independent consumers and compose with existing capabilities.
+4. **Can the consumer understand the outcome?** Success, refusal, disappearance, and cleanup should have clear observable behavior.
+
+These questions help distinguish useful capabilities from additions that increase the API surface without improving a consumer's experience.

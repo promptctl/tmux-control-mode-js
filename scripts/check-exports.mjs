@@ -1,6 +1,6 @@
 // Guard: every file named in the published "exports" map must actually be in
-// the packed tarball. The package's public surface is the "exports" map (see
-// CLAUDE.md: it is the source of truth for what ships); a consumer's
+// the packed tarball. The package's public surface is the "exports" map in
+// package.json. A consumer's
 // `import "@promptctl/tmux-control-mode-js/websocket"` resolves to the file
 // named there, so a dangling target is a runtime ERR_MODULE_NOT_FOUND for that
 // consumer — a defect that npm pack/publish do NOT catch.
