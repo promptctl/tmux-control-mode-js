@@ -1,5 +1,19 @@
 # AGENTS
 
+## API design and retention
+
+**Every existing API in this project is disposable unless explicitly marked
+for retention.** Design as though we will delete the entire API surface.
+Mark an interface for retention only when we would choose it again from
+scratch and cannot design a better one. A published, widely used and
+thoroughly tested interface can still be the wrong design.
+
+**Get out of tmux’s way wherever its API already works well.** A tmux
+expert should be able to use familiar commands, targets and formats
+directly. Before introducing a library concept, show what the caller gains
+over using tmux directly. If it just makes them learn our spelling for
+something they already know, remove it.
+
 ## Priorities for implementation and review
 
 **The library is the deliverable.** Prioritize protocol correctness and a
@@ -77,7 +91,7 @@ I would use four questions to evaluate feature proposals and architectural chang
 
 1. **Can a consumer express a real workflow naturally?** Follow the path from the user's intent through the public API to the visible result.
 2. **Does the library preserve the meaning of that intent?** Check resource identity, server identity, ownership, and the effects of concurrent changes.
-3. **Does the abstraction remove recurring protocol work?** Prefer improvements that benefit independent consumers and compose with existing capabilities.
+3. **What does the library add over using tmux directly?** Prefer the native operation where it already fits. An abstraction earns its place by removing recurring work or providing a guarantee the caller would otherwise have to build.
 4. **Can the consumer understand the outcome?** Success, refusal, disappearance, and cleanup should have clear observable behavior.
 
 These questions help distinguish useful capabilities from additions that increase the API surface without improving a consumer's experience.
