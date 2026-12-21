@@ -11,11 +11,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The demo resolves the package to dist/; its client must come from there too.
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import {
-  TmuxClient,
   type TmuxTransport,
   type SendResult,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/transport";
 import { CollabInput } from "../../examples/web-multiplexer/server/collab-input.js";
 import {
   MirrorRegistry,

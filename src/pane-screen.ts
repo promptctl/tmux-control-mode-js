@@ -1,7 +1,12 @@
 import type { TmuxConnection } from "./client.js";
 import { successfulReply, TmuxReplyFormatError } from "./errors.js";
 import { latin1ToText, latin1ToBytes } from "./protocol/byte-codec.js";
-import { displayMessageFormat, tmuxEscape } from "./protocol/encoder.js";
+import {
+  displayMessageFormat,
+  tmuxEscape,
+  paneAddress,
+  type PaneLocation,
+} from "./protocol/encoder.js";
 import { readFlag } from "./protocol/flag.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { paneIdOf } from "./protocol/targets.js";
@@ -62,11 +67,16 @@ interface CaptureOptions {
 }
 
 export function prepareCapture(
-  paneId: number,
+  paneId: number | PaneLocation,
   { layout, format, history, mainScreenHistoryOnly }: CaptureOptions,
   stateFormat = "",
 ): CaptureRequest {
-  const target = paneIdOf(paneId);
+  const target =
+    typeof paneId === "number"
+      ? paneIdOf(paneId)
+      : tmuxEscape(
+          paneAddress(paneId.sessionId, paneId.windowId, paneId.paneId),
+        );
   const flags = CAPTURE_FLAGS[layout];
   const sequences = format === "ansi" ? "e" : "";
   const start = historyStart(history);
@@ -248,7 +258,7 @@ export interface PaneTextOptions {
 
 export async function readPaneText(
   client: Pick<TmuxConnection, "execute">,
-  paneId: number,
+  paneId: number | PaneLocation,
   { history = 0, joinWrapped = true }: PaneTextOptions = {},
 ): Promise<string> {
   const capture = prepareCapture(paneId, {

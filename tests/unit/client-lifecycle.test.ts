@@ -10,7 +10,12 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { setPaneAction, PaneAction } from "../../src/commands/index.js";
+import {
+  newWindow,
+  WindowSetupError,
+  setPaneAction,
+  PaneAction,
+} from "../../src/commands/index.js";
 import { attachLineSink } from "../../src/line-sink.js";
 import { TmuxClient } from "../../src/client.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
@@ -815,6 +820,33 @@ describe("TmuxClient — malformed guard terminator settles instead of wedging",
     await expect(second).resolves.toMatchObject({ success: true });
   });
 
+  it.each(["%end", "%end 2", "%end 2 2 1 extra", "%error 2 99 1"])(
+    "recovers a reply ending in %s at the sentinel, before another request",
+    async (damaged) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      t.feed(STARTUP_GREETING);
+      const events: (string | number)[] = [];
+      client.on("window-add", ({ windowId }) => events.push(windowId));
+      client.on("unguarded-line", ({ line }) => events.push(line));
+      const call = client.execute('run-shell "echo unguarded-marker"');
+      t.feed("%begin 2 2 1\na\n" + damaged + "\n");
+      t.feed("%window-add @7\nunguarded-marker\n");
+      t.feed(sentinelBlock(3, lineNumberOf(lastSent(t))));
+      t.feed("%window-add @8\n");
+      // [LAW:behavior-not-structure] No later request can rescue this one.
+      expect(events).toEqual([7, "unguarded-marker", 8]);
+      await expect(call).rejects.toMatchObject({
+        commandNumber: 2,
+        output: ["a"],
+        line: damaged,
+      });
+      const next = client.execute("list-panes");
+      t.feed(replyTo(lastSent(t), ["%9"], "end", 4));
+      await expect(next).resolves.toMatchObject({ output: ["%9"] });
+    },
+  );
+
   it("a malformed terminator on the startup greeting itself still reaches 'ready'", () => {
     // The startup reply settles like any other block, so every subsequent
     // guard block correlates normally.
@@ -1315,31 +1347,65 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     await expect(call).resolves.toMatchObject({ output: ["a"] });
   });
 
-  it("a sentinel whose terminator is unreadable still ends the line, and says so", async () => {
-    const { t, client } = ready();
-    const protocolErrors = vi.fn();
-    client.on("protocol-error", protocolErrors);
-    const call = client.execute("display -p a");
-    const callLine = lastSent(t);
-    const next = client.execute("display -p c");
-    t.feed(block(1, "end", ["a"]));
-    t.feed(
-      sentinelBlock(2, lineNumberOf(callLine)).replace(
-        "%error 2 2 1",
-        "%error 2 2",
-      ),
-    );
-    t.feed(replyTo(lastSent(t), ["c"], "end", 3));
+  it.each(["%error 2 2", "%error", "%error 2", "%error 2 99 1"])(
+    "a sentinel ending in %s still ends the line, and says so",
+    async (damaged) => {
+      const { t, client } = ready();
+      const protocolErrors = vi.fn();
+      client.on("protocol-error", protocolErrors);
+      const call = client.execute("display -p a");
+      const callLine = lastSent(t);
+      t.feed(block(1, "end", ["a"]));
+      t.feed(
+        sentinelBlock(2, lineNumberOf(callLine)).replace(
+          "%error 2 2 1",
+          damaged,
+        ),
+      );
 
-    await expect(call).resolves.toMatchObject({ output: ["a"] });
-    await expect(next).resolves.toMatchObject({ output: ["c"] });
-    expect(protocolErrors).toHaveBeenCalledWith({
-      type: "protocol-error",
-      kind: "terminator",
-      commandNumber: 2,
-      line: "%error 2 2",
-    });
-  });
+      await expect(call).resolves.toMatchObject({ output: ["a"] });
+      const next = client.execute("display -p c");
+      t.feed(replyTo(lastSent(t), ["c"], "end", 3));
+      await expect(next).resolves.toMatchObject({ output: ["c"] });
+      expect(protocolErrors).toHaveBeenCalledWith({
+        type: "protocol-error",
+        kind: "terminator",
+        commandNumber: 2,
+        line: damaged,
+      });
+    },
+  );
+
+  it.each(["3.6", "3.8"])(
+    "keeps the confirmed pane when %s drops before the creation sentinel",
+    async (version) => {
+      const { t, client } = ready();
+      // Use a synchronous fake at send, so no timers or scheduling assumptions
+      // can slip a sentinel into the connection before the disconnect.
+      t.send = (line) => {
+        if (line.startsWith("display-message"))
+          t.feed(replyTo(line, [version]));
+        else if (version === "3.6" && line.startsWith("new-window"))
+          t.feed(replyTo(line, ["@8\t%2\t"]));
+        else {
+          if (version === "3.6") t.feed(block(3, "end", []));
+          t.feed(block(4, "end", ["@8\t%3\t"]));
+          t.triggerClose("EOF");
+        }
+        return { ok: true };
+      };
+      const created = newWindow(client, {
+        sessionId: 0,
+        command: ["true"],
+        keepOnExit: "always",
+      });
+      await expect(created).rejects.toBeInstanceOf(WindowSetupError);
+      await expect(created).rejects.toMatchObject({
+        created: { windowId: 8, paneId: 3 },
+        cause: expect.any(TransportClosedError),
+      });
+    },
+  );
 
   it("a transport that closes before the sentinel's reply rejects the line: tmux may not have run it all", async () => {
     const { t, client } = ready();

@@ -6,12 +6,10 @@
 // integration tests. When tmux is installed, these tests prove the bridge
 // works end-to-end: browser API surface → JSON/binary over the wire → tmux.
 
-import {
-  attachLineSink,
-  setPaneAction,
-  PaneAction,
-  paneScope,
-} from "../../src/browser.js";
+import { attachLineSink } from "../../src/line-sink.js";
+import { setPaneAction } from "../../src/commands/index.js";
+import { PaneAction } from "../../src/protocol/types.js";
+import { paneScope } from "../../src/pane-output.js";
 import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, afterEach, beforeEach, expect } from "vitest";
 import { createServer, type Server } from "node:http";

@@ -31,12 +31,12 @@
 import { makeAutoObservable, runInAction } from "mobx";
 import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import { listPaneIds } from "./list-pane-ids.ts";
-import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/browser";
+import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   serverScope,
-  capturePaneScreen,
   TmuxCommandError,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import { LineAssembler } from "./ansi-text.ts";
 import { TrigramIndex } from "./trigram-index.ts";
 

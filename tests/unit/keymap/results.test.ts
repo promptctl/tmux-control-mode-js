@@ -6,7 +6,7 @@ import {
   dispatchAction,
   parseChord,
 } from "@promptctl/tmux-control-mode-js/keymap";
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import { deferred } from "../../helpers/deferred.js";
 
 it("accepts an unparameterized binding with a transport detach receipt", () => {

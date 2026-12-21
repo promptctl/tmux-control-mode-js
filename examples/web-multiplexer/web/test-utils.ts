@@ -11,23 +11,3 @@ export { deferred, type Deferred } from "../../../tests/helpers/deferred.ts";
 export function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
-
-/** A listPanes reply for a pane in a running shell. */
-export function paneRow(id: string): string {
-  return [
-    "$0",
-    "work",
-    "@0",
-    "shell",
-    id,
-    "0",
-    "/tmp",
-    "123",
-    "sh",
-    "sh",
-    "80",
-    "24",
-    "title",
-    "",
-  ].join("\t");
-}

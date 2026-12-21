@@ -11,7 +11,7 @@ import { app, BrowserWindow, ipcMain } from "electron";
 import {
   listTmuxSocketNames,
   isTmuxServerAlive,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/transport";
 import {
   createMainBridge,
   type MainBridgeOptions,

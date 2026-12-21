@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { TmuxReplyFormatError, type PaneRecord } from "../../../src/browser.js";
+import { TmuxReplyFormatError } from "../../../src/errors.js";
+import { type PaneRecord } from "../../../src/protocol/types.js";
 import {
   parseFlags,
   parseMembership,

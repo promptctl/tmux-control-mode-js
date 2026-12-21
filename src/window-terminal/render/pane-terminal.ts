@@ -1,5 +1,5 @@
 import { deliver } from "../../deliver.js";
-import { sendKeyBytes } from "../../browser.js";
+import { sendKeyBytes } from "../../commands/index.js";
 import {
   preparePaneWatch,
   type PaneConnection,

@@ -12,10 +12,7 @@ import {
   TWO_PANES,
   ZOOMED_0,
 } from "../../helpers/layout.js";
-import {
-  TmuxCommandError,
-  TransportClosedError,
-} from "../../../src/browser.js";
+import { TmuxCommandError, TransportClosedError } from "../../../src/errors.js";
 import {
   WindowEngine,
   type PaneSurfaces,

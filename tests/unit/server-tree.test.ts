@@ -4,10 +4,10 @@ import {
   uniquePanes,
   paneLocations,
   readServer,
-  watchServer,
   type ServerState,
   type ServerSnapshot,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "../../dist/server-tree.js";
+import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { deferred } from "../helpers/deferred.js";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";

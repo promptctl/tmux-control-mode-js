@@ -16,7 +16,7 @@ import { useEffect, useState } from "react";
 import { observer } from "mobx-react-lite";
 import { Badge, Group, Menu, Tooltip, Text } from "@mantine/core";
 
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { FirehoseStatus } from "../bridge.ts";
 import type { DemoStore } from "../store.ts";
 import type { HostConnection } from "../demo-ipc.ts";

@@ -292,7 +292,7 @@ describe("TmuxClient.attachBytesSink (server scope)", () => {
     ]);
   });
 
-  it("delivers both output and extended-output bytes as ChunkPayload — paneId and data only", () => {
+  it("delivers both output and extended-output bytes through the same sink, retaining age", () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);
     const sink = createRecordingSink();
@@ -304,6 +304,8 @@ describe("TmuxClient.attachBytesSink (server scope)", () => {
     expect(sink.messages).toHaveLength(2);
     expect(sink.messages[0]?.paneId).toBe(3);
     expect(sink.messages[1]?.paneId).toBe(3);
+    expect(sink.messages[0]?.age).toBeUndefined();
+    expect(sink.messages[1]?.age).toBe(12345);
     expect(new TextDecoder().decode(sink.messages[0]?.data)).toBe("plain");
     expect(new TextDecoder().decode(sink.messages[1]?.data)).toBe("with-age");
   });

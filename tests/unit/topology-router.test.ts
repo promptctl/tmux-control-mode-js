@@ -100,11 +100,12 @@ it.each([1, 2])(
     router.onTransportReady(async () =>
       makeOkResponse([first, 3 - first].map((id) => "%5 @3 $" + id + " 0")),
     );
-    router.dispatchBytes(makeChunk(5));
+    router.dispatchBytes({ ...makeChunk(5), age: 0 });
     await Promise.resolve();
     await Promise.resolve();
     expect(sinks.map((s) => s.chunks.length)).toEqual([1, 1, 0]);
     expect(direct.chunks).toHaveLength(3);
+    expect(sinks[0].chunks[0].age).toBe(0);
     stops[0]();
     router.dispatchBytes(makeChunk(5));
     expect(sinks.map((s) => s.chunks.length)).toEqual([1, 2, 0]);

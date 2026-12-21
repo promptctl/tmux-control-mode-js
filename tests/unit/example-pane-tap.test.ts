@@ -26,7 +26,7 @@ import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   TmuxCommandError,
   TransportClosedError,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { tapPaneToFifo } from "../../examples/web-multiplexer/server/pane-tap.js";
 import { PaneFirehose } from "../../examples/web-multiplexer/server/pane-firehose.js";
 import { deferred } from "../../examples/web-multiplexer/web/test-utils.js";

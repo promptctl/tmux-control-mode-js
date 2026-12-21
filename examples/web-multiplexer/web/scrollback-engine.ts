@@ -31,7 +31,7 @@
 //   [LAW:carrying-cost] the .5 model stays the single authority for "bytes up to
 //   a moment"; .9 adds only the seed and the unified position mapping on top.
 
-import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/browser";
+import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   type PaneGeometry,
   type Recording,

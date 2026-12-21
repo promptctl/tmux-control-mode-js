@@ -28,7 +28,7 @@
 // Skipped without TMUX_INTEGRATION=1.
 
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import type { TmuxClient } from "../../src/index.js";
+import type { TmuxClient } from "../../src/client.js";
 import { PaneStream } from "../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../src/window-terminal/engine/terminal-sink.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";

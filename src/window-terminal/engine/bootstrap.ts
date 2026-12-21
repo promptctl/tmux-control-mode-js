@@ -10,8 +10,8 @@
 //   `TmuxReplyFormatError` carrying the command and the reply; nothing returns
 //   a guessed or partial snapshot.
 
-import type { PaneRecord } from "../../browser.js";
-import { TmuxReplyFormatError } from "../../browser.js";
+import type { PaneRecord } from "../../protocol/types.js";
+import { TmuxReplyFormatError } from "../../errors.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
 import { escapeFreeTextField, readFreeText } from "../../protocol/free-text.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";

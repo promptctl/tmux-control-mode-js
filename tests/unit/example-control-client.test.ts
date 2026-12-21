@@ -11,7 +11,7 @@ import { MockTmuxServer } from "../../src/mock/index.js";
 import {
   TmuxClient,
   TransportClosedError,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import {
   DedicatedControlClient,
   STARTUP_DEADLINE_MS,

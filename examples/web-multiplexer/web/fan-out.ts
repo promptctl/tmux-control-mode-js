@@ -2,7 +2,7 @@
 // Handler sets: subscribe with a disposer, and deliver to each handler in
 // isolation.
 
-import { DeliveryQueue } from "@promptctl/tmux-control-mode-js/browser";
+import { DeliveryQueue } from "@promptctl/tmux-control-mode-js/protocol";
 
 /** One subscribe call's entry. */
 export interface Subscriber<H> {

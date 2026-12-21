@@ -36,7 +36,7 @@ import {
   createTextStreamSink,
   paneScope,
   type LineHandler,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { sessionScope } from "../../src/pane-output.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";

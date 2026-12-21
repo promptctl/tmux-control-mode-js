@@ -14,7 +14,7 @@
 // [LAW:no-silent-failure] "Lost with its connection" is recognised by the
 //   library's connection-gone predicate, not by assumption.
 
-import { isConnectionGone } from "@promptctl/tmux-control-mode-js";
+import { isConnectionGone } from "@promptctl/tmux-control-mode-js/protocol";
 import { describeError } from "../shared/describe-error.js";
 
 /** Report the failure of a command nobody awaits; `what` names the work. */

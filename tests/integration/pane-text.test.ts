@@ -3,14 +3,16 @@ import { runningTmuxVersion } from "../helpers/running-tmux.js";
 import {
   RESPAWN_PANE_MIN_VERSION,
   meetsTmuxVersion,
-  PaneAction,
+} from "../../dist/tmux-compat.js";
+import { PaneAction } from "@promptctl/tmux-control-mode-js/protocol";
+import {
   setPaneAction,
   pressKey,
-  readPaneText,
-  capturePaneScreen,
   setFlags,
   clearFlags,
-} from "@promptctl/tmux-control-mode-js";
+} from "../../dist/commands/index.js";
+import { readPaneText } from "../../dist/pane-screen.js";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import {
   watchPaneText,
   type PaneTextState,

@@ -27,12 +27,12 @@ import {
   paneScope,
   parsePaneListLine,
 } from "../../src/pane-output.js";
+import { PaneAction } from "../../src/protocol/types.js";
 import {
-  PaneAction,
   setPaneAction,
   setFlags,
   clearFlags,
-} from "../../src/index.js";
+} from "../../src/commands/index.js";
 import { attachLineSink } from "../../src/line-sink.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";

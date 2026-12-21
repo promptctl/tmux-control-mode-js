@@ -16,7 +16,7 @@ import {
   tmuxSocketDir,
   listTmuxSocketNames,
   isTmuxServerAlive,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/transport";
 
 export default function globalSetup(): void {
   const dir = tmuxSocketDir();

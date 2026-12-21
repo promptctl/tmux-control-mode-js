@@ -122,4 +122,4 @@ the original window is still there and the other project is untouched.
 
 See the [command examples](README.md#opening-a-window-in-a-session),
 [pane previews](README.md#follow-a-pane-in-another-session) and
-[public API tests](tests/integration/public-api.test.ts) for working cases.
+[public API tests](tests/integration/checked-panes.test.ts) for working cases.

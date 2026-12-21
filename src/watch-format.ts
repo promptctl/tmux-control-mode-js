@@ -15,12 +15,11 @@ import {
 } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
 import {
-  escapeFreeTextField,
   readFreeText,
+  textField,
   unescapeFreeTextField,
 } from "./protocol/free-text.js";
-import type { PaneScope } from "./pane-output.js";
-import { paneIdOf, windowIdOf } from "./protocol/targets.js";
+import { formatTarget } from "./protocol/targets.js";
 import { listFormat } from "./protocol/encoder.js";
 import { recordFormat, recordFields } from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
@@ -67,9 +66,8 @@ export interface ReportWatch extends Watch {
 
 // [LAW:types-are-the-program] A selector is either explicit tmux syntax
 // or one concrete resource. Omitting both follows the active context.
-export type FormatTarget = Extract<PaneScope, { kind: "pane" | "window" }>;
 export interface FormatQuery {
-  readonly target?: FormatTarget;
+  readonly target?: string;
   readonly format: string;
   readonly what?: never;
 }
@@ -77,29 +75,6 @@ interface RawQuery {
   readonly what: string;
   readonly format: string;
   readonly target?: never;
-}
-
-function formatTarget(target: FormatTarget): string {
-  return target.kind === "pane"
-    ? paneIdOf(target.paneId)
-    : windowIdOf(target.windowId);
-}
-
-// [LAW:one-source-of-truth] Use the same text encoding for one reply and
-// a live subscription. The empty literal makes even constant text an expression.
-function textField(format: string) {
-  // A literal closing brace outside a format becomes a delimiter when
-  // nested in the escaping expression. Keep tmux's own #} and ## escapes.
-  let depth = 0;
-  const nested = format.replace(/#[#{}]|}/g, (token) => {
-    if (token === "#{") depth++;
-    if (token === "}") {
-      if (!depth) return "#}";
-      depth--;
-    }
-    return token;
-  });
-  return escapeFreeTextField("#{l:}" + nested);
 }
 
 /** Read several named expressions together. Names stay in JavaScript. */
@@ -110,7 +85,7 @@ export async function readFormats<K extends string>(
     fields,
     what,
   }: {
-    readonly target?: FormatTarget;
+    readonly target?: string;
     readonly fields: Readonly<Record<K, string>>;
     readonly what?: never;
   },
@@ -122,7 +97,7 @@ export async function readFormats<K extends string>(
   const at = target === undefined ? undefined : formatTarget(target);
   const names = Object.keys(fields) as K[];
   // [LAW:parse-dont-validate] Check identity in this reply, never in a separate lookup.
-  const identity = target?.kind === "window" ? "#{window_id}" : "#{pane_id}";
+  const identity = at?.startsWith("@") ? "#{window_id}" : "#{pane_id}";
   const command = listFormat(
     recordFormat([identity, ...names.map((k) => textField(fields[k]))]),
     at,
@@ -173,10 +148,9 @@ export const membershipChanges = [
 
 // [LAW:no-silent-failure] An accepted subscription can be silent forever.
 // Only an empty, successful attached-session lookup establishes absence.
-async function available(client: Executor, target: FormatTarget) {
-  const id = formatTarget(target);
+async function available(client: Executor, id: string) {
   const command = listFormat(
-    target.kind === "pane" ? "#{pane_id}" : "#{window_id}",
+    id.startsWith("%") ? "#{pane_id}" : "#{window_id}",
     id,
   );
   const { output } = successfulReply(await client.execute(command));
@@ -205,7 +179,7 @@ export function watchFormat(
     (state) => {
       const start = ++revision;
       if (query.target && state.status === "ready") {
-        void available(client, query.target).then(
+        void available(client, what).then(
           (found) => {
             if (start === revision)
               publish(found ? state : { status: "unavailable" });
@@ -234,7 +208,7 @@ export function watchFormat(
         report: { ...state.report, value },
       });
     },
-    query.target?.kind === "window"
+    query.target && what.startsWith("@")
       ? windowMembershipChanges
       : query.target
         ? membershipChanges

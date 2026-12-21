@@ -9,7 +9,7 @@ import { describe, it, expect } from "vitest";
 import type {
   ChunkPayload,
   EmitterTmuxMessage,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { windowLayoutFields } from "@promptctl/tmux-control-mode-js/protocol";
 import { summarizeEvent, summarizeOutput } from "./event-summary.ts";
 

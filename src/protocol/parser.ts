@@ -7,7 +7,8 @@ import type {
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./types.js";
-import { isGuardFlags } from "./types.js";
+import { CONTROL_FLAGS, isGuardFlags } from "./types.js";
+import { sentinelLineNumber } from "./encoder.js";
 import { decodeOctalEscapes } from "./decode.js";
 import { windowLayoutFields } from "./layout.js";
 import { parseUint } from "./uint.js";
@@ -52,16 +53,6 @@ function parseSessionId(raw: string): number {
   return readPrefixedId("$", raw);
 }
 
-/** Parse an optional-ID field: `-` → -1, otherwise delegate to `parse`. */
-function parseOptionalId(raw: string, parse: (s: string) => number): number {
-  return raw === "-" ? -1 : parse(raw);
-}
-
-/** Parse an optional integer field: `-` → -1, otherwise an unsigned decimal. */
-function parseOptionalInt(raw: string): number {
-  return raw === "-" ? -1 : readUint(raw);
-}
-
 // ---------------------------------------------------------------------------
 // Per-type line parsers
 // [LAW:one-type-per-behavior] Guard messages share one parser (parseGuard).
@@ -72,22 +63,37 @@ function parseOptionalInt(raw: string): number {
 // A per-type parser returns its message or throws `MalformedLine`.
 type LineParseFn = (args: string) => TmuxMessage;
 
+function guardFields(args: string): Omit<BeginMessage, "type"> | undefined {
+  const parts = args.split(" ", 4);
+  // [LAW:parse-dont-validate] SPEC §5.1 defines exactly three fields.
+  if (parts.length !== 3) return undefined;
+  const timestamp = parseUint(parts[0]);
+  const commandNumber = parseUint(parts[1]);
+  const flags = parseUint(parts[2]);
+  return timestamp !== undefined &&
+    commandNumber !== undefined &&
+    isGuardFlags(flags)
+    ? { timestamp, commandNumber, flags }
+    : undefined;
+}
+
 function parseGuard(
   type: "begin" | "end" | "error",
   args: string,
 ): TmuxMessage {
-  const parts = args.split(" ");
-  // [LAW:parse-dont-validate] SPEC §5.1 defines exactly three fields.
-  // Only a control command (1) or an unsolicited block (0) can own a reply.
-  if (parts.length !== 3) malformed();
-  const flags = readUint(parts[2]);
-  if (!isGuardFlags(flags)) malformed();
-  return {
-    type,
-    timestamp: readUint(parts[0]),
-    commandNumber: readUint(parts[1]),
-    flags,
-  };
+  return { type, ...(guardFields(args) ?? malformed()) };
+}
+
+// A damaged guard still identifying this command must close the block.
+// tmux gives arbitrary reply text no escaping, so a line in this form
+// and an actual missing or damaged field are indistinguishable.
+function damagedGuard(begin: BeginMessage, args: string): boolean {
+  const [timestamp, number, flags, extra] = args.split(" ", 4);
+  return (
+    timestamp === String(begin.timestamp) &&
+    extra === undefined &&
+    (number === String(begin.commandNumber) || flags === String(begin.flags))
+  );
 }
 
 function parseOutput(args: string): TmuxMessage {
@@ -205,8 +211,8 @@ function parseSessionWindowChanged(args: string): TmuxMessage {
 }
 
 function parseClientSessionChanged(args: string): TmuxMessage {
-  const spaceIdx = args.indexOf(" ");
-  if (spaceIdx === -1) malformed();
+  const spaceIdx = args.indexOf(" $");
+  if (spaceIdx <= 0) malformed();
   const rest = args.slice(spaceIdx + 1);
   const spaceIdx2 = rest.indexOf(" ");
   if (spaceIdx2 === -1) malformed();
@@ -218,8 +224,7 @@ function parseClientSessionChanged(args: string): TmuxMessage {
   };
 }
 
-function parseClientDetached(args: string): TmuxMessage {
-  const clientName = args.split(" ")[0];
+function parseClientDetached(clientName: string): TmuxMessage {
   if (!clientName) malformed();
   return { type: "client-detached", clientName };
 }
@@ -227,29 +232,38 @@ function parseClientDetached(args: string): TmuxMessage {
 function parseNameOnly(
   type: "paste-buffer-changed" | "paste-buffer-deleted",
 ): LineParseFn {
-  return (args: string): TmuxMessage => {
-    const name = args.split(" ")[0];
+  return (name: string): TmuxMessage => {
     if (!name) malformed();
-    return { type, name } as TmuxMessage;
+    return { type, name };
   };
 }
 
+// <name> <session-id> <window-id> <window-index> <pane-id> [reserved...]
+const subscriptionHeader =
+  /^(.*) (?:\$(\d+)|-) (?:@(\d+)|-) (?:(\d+)|-) (?:%(\d+)|-)(?: .*)?$/s;
+
+// A '-' in a subscription leaves its numeric capture absent.
+function subscriptionNumber(digits: string | undefined): number {
+  return digits === undefined ? -1 : readUint(digits);
+}
+
 function parseSubscriptionChanged(args: string): TmuxMessage {
-  // Format: <name> <session-id> <window-id> <window-index> <pane-id> [reserved...] : <value>
+  // [LAW:parse-dont-validate] -B delimits the name with a colon, so it
+  // can contain spaces and even IDs. Find the last complete tuple before
+  // the first ' : '. Everything after it belongs to the format value.
   const colonIdx = args.indexOf(" : ");
   if (colonIdx === -1) malformed();
-  const head = args.slice(0, colonIdx);
-  const value = args.slice(colonIdx + 3);
-  const parts = head.split(" ");
-  if (parts.length < 5) malformed();
+  const fields = subscriptionHeader.exec(args.slice(0, colonIdx));
+  if (!fields) malformed();
+  const [, name, session, window, index, pane] = fields;
   return {
     type: "subscription-changed",
-    name: parts[0],
-    sessionId: parseOptionalId(parts[1], parseSessionId),
-    windowId: parseOptionalId(parts[2], parseWindowId),
-    windowIndex: parseOptionalInt(parts[3]),
-    paneId: parseOptionalId(parts[4], parsePaneId),
-    value,
+    name,
+    sessionId: subscriptionNumber(session),
+    windowId: subscriptionNumber(window),
+    windowIndex: subscriptionNumber(index),
+    paneId: subscriptionNumber(pane),
+    value: args.slice(colonIdx + 3),
   };
 }
 
@@ -321,10 +335,18 @@ export const WIRE_MESSAGE_TYPES: ReadonlySet<string> = new Set(PARSERS.keys());
 // not read. That block's lines cannot be tied to a command, nor told apart
 // from what follows it, so synchronization is lost until `reset()`.
 type StreamPosition =
+  | { readonly at: "before-startup" }
   | { readonly at: "between-blocks" }
-  | { readonly at: "in-block"; readonly begin: BeginMessage }
+  | {
+      readonly at: "in-block";
+      readonly begin: BeginMessage;
+      readonly startup: boolean;
+      body: "empty" | "sentinel" | "data";
+      mismatch?: { line: string; following: string[] };
+    }
   | { readonly at: "lost-sync" };
 
+const BEFORE_STARTUP: StreamPosition = { at: "before-startup" };
 const BETWEEN_BLOCKS: StreamPosition = { at: "between-blocks" };
 const LOST_SYNC: StreamPosition = { at: "lost-sync" };
 
@@ -353,7 +375,7 @@ export class TmuxParser {
   private readonly emit: (msg: TmuxMessage) => void;
   private readonly reportProtocolError: (error: ProtocolErrorMessage) => void;
   private buffer = "";
-  private position: StreamPosition = BETWEEN_BLOCKS;
+  private position: StreamPosition = BEFORE_STARTUP;
 
   /**
    * Optional callback for command output lines — every non-terminator line
@@ -397,7 +419,8 @@ export class TmuxParser {
   /**
    * Push a chunk of data into the parser. The chunk may contain zero, one,
    * or many complete lines, and may end mid-line. The parser buffers partial
-   * lines and processes complete ones immediately.
+   * lines. A mismatched %end or %error can be output. Its classification
+   * waits for evidence from the wire, independent of chunking.
    *
    * CRLF tolerance: this parser sits on tmux's *output* side, the opposite of
    * the input side tmux itself reads with `EVBUFFER_EOL_LF` (LF-terminated, no
@@ -428,7 +451,7 @@ export class TmuxParser {
    */
   reset(): void {
     this.buffer = "";
-    this.position = BETWEEN_BLOCKS;
+    this.position = BEFORE_STARTUP;
   }
 
   // -------------------------------------------------------------------------
@@ -448,16 +471,9 @@ export class TmuxParser {
    * begin with `%`, e.g. `%5` from `list-panes -F '#{pane_id}'`. The parser
    * routes by position (in-block + not-terminator → output), not by content.
    *
-   * Classification (is this a notification? which type? is it the block
-   * terminator?) always uses `cleanLine`, with any trailing `\r` run
-   * stripped — those fields are fixed protocol tokens or tmux-generated
-   * numeric values, never user data, so a trailing `\r` there is always
-   * transport noise. This also fixes a real wedge: a malformed, space-less
-   * terminator (`%end\r`, or `%end\r\r` from a doubled-up CRLF) must still
-   * compare equal to `"end"`, or the malformed-guard-terminator recovery
-   * below never fires, the block never closes, and every line
-   * for the rest of the connection — notifications included — misroutes as
-   * output for a command that will never settle.
+   * Classify guards using `cleanLine`, stripping all trailing `\r`s. Even a
+   * shortened startup terminator like `%end\r\r` must remain recognizable
+   * so a damaged handshake settles when no further input is coming.
    *
    * The output *payload* forwarded via `onOutputLine` and the line surfaced
    * to `onProtocolError` both use the raw, un-stripped `line` instead:
@@ -502,22 +518,64 @@ export class TmuxParser {
     const argsStr =
       !isNotification || spaceIdx === -1 ? "" : cleanLine.slice(spaceIdx + 1);
 
-    // Treating in-block `%5`-style lines as unknown notifications was the
-    // bug the example used to paper over with an `id=` prefix; the parser
-    // now follows the spec invariant directly.
     const isBlockTerminator = typeStr === "end" || typeStr === "error";
-    const treatAsOutput = inResponseBlock && !isBlockTerminator;
+    if (position.at === "in-block") {
+      const { begin, mismatch } = position;
+      // [LAW:no-ambient-temporal-coupling] Between guards, both a
+      // notification and unguarded run-shell output can also be captured
+      // text. Only the next guard tells us which side they belong to.
+      if (mismatch) {
+        const next = typeStr === "begin" && guardFields(argsStr);
+        if (next) {
+          this.rejectTerminator(begin, mismatch.line);
+          for (const raw of mismatch.following) this.processLine(raw);
+          this.openBlock({ type: "begin", ...next });
+          return;
+        }
+        if (!isBlockTerminator) {
+          mismatch.following.push(line);
+          return;
+        }
+        position.mismatch = undefined;
+        position.body = "data";
+        this.onOutputLine?.(begin.commandNumber, mismatch.line);
+        for (const raw of mismatch.following)
+          this.onOutputLine?.(begin.commandNumber, raw);
+      }
 
-    // [LAW:dataflow-not-control-flow] Output routing is determined by the
-    // (inResponseBlock, isBlockTerminator) tuple — the same `processLine`
-    // operation runs every call; only the data decides which side effect.
-    if (treatAsOutput) {
-      // Command-response lines pass through raw (Latin-1 byte-faithful). The
-      // library never re-interprets bytes as UTF-8 — capture-pane content is
-      // terminal data the renderer decodes, and other command output (list-*,
-      // display-message) is ASCII or consumer-decoded. One byte pipe, no lossy
-      // decode.
-      this.onOutputLine?.(position.begin.commandNumber, line);
+      if (isBlockTerminator) {
+        const fields = guardFields(argsStr);
+        if (
+          fields &&
+          fields.timestamp === begin.timestamp &&
+          fields.commandNumber === begin.commandNumber &&
+          fields.flags === begin.flags
+        ) {
+          this.position = BETWEEN_BLOCKS;
+          this.emit({ type: typeStr, ...fields });
+          return;
+        }
+        // [LAW:no-silent-failure] The handshake and the line's own
+        // sentinel (§5.6) can be the final input on an idle connection.
+        // Neither can rely on another request to settle its caller.
+        if (
+          position.startup ||
+          position.body === "sentinel" ||
+          (!fields && damagedGuard(begin, argsStr))
+        ) {
+          this.rejectTerminator(begin, line);
+          return;
+        }
+        position.mismatch = { line, following: [] };
+        return;
+      }
+      position.body =
+        position.body === "empty" &&
+        begin.flags === CONTROL_FLAGS &&
+        sentinelLineNumber([line]) !== null
+          ? "sentinel"
+          : "data";
+      this.onOutputLine?.(begin.commandNumber, line);
       return;
     }
 
@@ -530,63 +588,50 @@ export class TmuxParser {
     const parser = PARSERS.get(typeStr);
     if (parser === undefined) {
       // Unknown notification type — skip silently. The protocol may evolve
-      // and we must not crash on unrecognized messages. (Cannot reach this
-      // branch inside a response block — `treatAsOutput` already routed.)
+      // and we must not crash on unrecognized messages.
       return;
     }
 
     let msg: TmuxMessage;
     try {
       msg = parser(argsStr);
-      // [LAW:parse-dont-validate] Only the matching guard can confirm this
-      // command (SPEC §5.1). Recover exactly as for an unreadable terminator.
-      if (inResponseBlock && (msg.type === "end" || msg.type === "error")) {
-        const { timestamp, commandNumber, flags } = position.begin;
-        if (
-          msg.timestamp !== timestamp ||
-          msg.commandNumber !== commandNumber ||
-          msg.flags !== flags
-        )
-          malformed();
-      }
     } catch (err) {
       if (!(err instanceof MalformedLine)) throw err;
-      // [LAW:no-silent-failure] Every unreadable known-type line is reported.
-      // One that was positionally the open block's terminator must not leave
-      // the block open — that is the wedge (see this method's doc comment on
-      // malformed-guard-terminator tolerance) — so the block closes first. A
-      // %begin here is never inside a block: there it is output.
-      const [report, next]: readonly [ProtocolErrorMessage, StreamPosition] =
-        inResponseBlock && isBlockTerminator
-          ? [
-              {
-                type: "protocol-error",
-                kind: "terminator",
-                commandNumber: position.begin.commandNumber,
-                line,
-              },
-              BETWEEN_BLOCKS,
-            ]
-          : typeStr === "begin"
-            ? [{ type: "protocol-error", kind: "begin", line }, LOST_SYNC]
-            : [{ type: "protocol-error", kind: "line", line }, position];
-      this.position = next;
-      this.reportProtocolError(report);
-      if (!inResponseBlock && isBlockTerminator) this.onOrphanGuard?.(line);
+      if (typeStr === "begin") this.position = LOST_SYNC;
+      this.reportProtocolError({
+        type: "protocol-error",
+        kind: typeStr === "begin" ? "begin" : "line",
+        line,
+      });
+      if (isBlockTerminator) this.onOrphanGuard?.(line);
       return;
     }
 
-    // Update the stream position.
-    // [LAW:single-enforcer] Begin/end/error state transitions happen here only.
-    if (msg.type === "begin") {
-      // [LAW:one-source-of-truth] An observer can edit the emitted object.
-      // Keep the wire identity private until the matching terminator.
-      this.position = { at: "in-block", begin: { ...msg } };
-    } else if (msg.type === "end" || msg.type === "error") {
-      this.position = BETWEEN_BLOCKS;
-    }
+    if (msg.type === "begin") this.openBlock(msg);
+    else this.emit(msg);
+    if (isBlockTerminator) this.onOrphanGuard?.(line);
+  }
 
-    this.emit(msg);
-    if (!inResponseBlock && isBlockTerminator) this.onOrphanGuard?.(line);
+  private openBlock(begin: BeginMessage): void {
+    // [LAW:one-source-of-truth] An observer can edit the emitted object.
+    // Keep the wire identity private until the matching terminator.
+    this.position = {
+      at: "in-block",
+      begin: { ...begin },
+      body: "empty",
+      startup:
+        this.position.at === "before-startup" && begin.flags !== CONTROL_FLAGS,
+    };
+    this.emit(begin);
+  }
+
+  private rejectTerminator(begin: BeginMessage, line: string): void {
+    this.position = BETWEEN_BLOCKS;
+    this.reportProtocolError({
+      type: "protocol-error",
+      kind: "terminator",
+      commandNumber: begin.commandNumber,
+      line,
+    });
   }
 }

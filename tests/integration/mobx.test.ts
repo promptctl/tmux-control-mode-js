@@ -23,7 +23,7 @@ import {
   followPane,
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
-import { unlinkWindow } from "@promptctl/tmux-control-mode-js";
+import { unlinkWindow } from "../../dist/commands/index.js";
 import { deferred } from "../helpers/deferred.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runningTmuxVersion } from "../helpers/running-tmux.js";

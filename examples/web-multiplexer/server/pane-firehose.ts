@@ -25,7 +25,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isConnectionGone } from "@promptctl/tmux-control-mode-js";
+import { isConnectionGone } from "@promptctl/tmux-control-mode-js/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { reportDetachedFailure } from "./detached-failure.js";
 import { tapPaneToFifo } from "./pane-tap.js";

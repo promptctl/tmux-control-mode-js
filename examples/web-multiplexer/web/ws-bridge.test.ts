@@ -14,7 +14,7 @@ import {
   PANE_OUTPUT_MAGIC,
   encodeServerFrame,
 } from "@promptctl/tmux-control-mode-js/websocket/protocol";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   MockWebSocketHub,
   type MockWS,

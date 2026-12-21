@@ -248,17 +248,23 @@ const keys = bindKeymap({
 ### Node / CLI / headless scripts
 
 ```ts
-import { spawnTmux, TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
+import { spawnTmux } from "@promptctl/tmux-control-mode-js/transport";
 import { bindKeymap, defaultTmuxKeymap, parseChord } from "@promptctl/tmux-control-mode-js/keymap";
 
-const transport = spawnTmux(["attach-session", "-t", "main"]);
-const client = new TmuxClient(transport);
-const bound = bindKeymap(client, defaultTmuxKeymap());
-
-// Simulate: C-b c
-bound.handleKey(parseChord("C-b"));
-bound.handleKey(parseChord("c"));
-// tmux just created a new window in session "main"
+const client = new TmuxClient(spawnTmux(["-N", "attach-session", "-E", "-f", "ignore-size"]));
+try {
+  await client.waitForStartup();
+  const bound = bindKeymap(client, defaultTmuxKeymap());
+  const created = new Promise<void>((resolve, reject) => {
+    bound.onResult(result => result.kind === "error" ? reject(result.error) : resolve());
+  });
+  bound.handleKey(parseChord("C-b"));
+  bound.handleKey(parseChord("c"));
+  await created;
+} finally {
+  client.close();
+}
 ```
 
 ### Browser (xterm.js)
@@ -325,7 +331,8 @@ The trade-off: you're now responsible for the "is this a form input?" check, and
 Either way, xterm's input events fire after the keymap handler decides. xterm emits input on two events, and the pane needs both: `onData` carries text, sent as its UTF-8 bytes, and `onBinary` carries one byte per character, which is how a legacy mouse report (`CSI M Cb Cx Cy`, coordinates ≥ 0x80) arrives:
 
 ```ts
-import { latin1ToBytes, sendKeyBytes } from "@promptctl/tmux-control-mode-js";
+import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
+import { sendKeyBytes } from "@promptctl/tmux-control-mode-js/browser";
 
 // Reached only for input the keymap did NOT consume.
 const send = (bytes: Uint8Array) => sendKeyBytes(client, `%${paneId}`, bytes);

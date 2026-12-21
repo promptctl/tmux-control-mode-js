@@ -18,7 +18,7 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import type { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import { createWebSocketBridge } from "@promptctl/tmux-control-mode-js/websocket";
 import { PaneFirehose } from "./pane-firehose.js";
 import { FirehoseEndpoint, type StartFirehose } from "./firehose-endpoint.js";

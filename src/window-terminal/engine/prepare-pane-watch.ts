@@ -1,6 +1,7 @@
 import { watchServer, paneLocations } from "../../server-tree.js";
 import { deliver } from "../../deliver.js";
-import type { TmuxEventMap, PaneLocation } from "../../browser.js";
+import type { TmuxEventMap } from "../../emitter.js";
+import type { PaneLocation } from "../../commands/index.js";
 import {
   PaneStream,
   type PaneStreamErrorPhase,

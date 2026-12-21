@@ -29,12 +29,12 @@ import type {
   SubscriptionSurface,
   TmuxConnection,
   TmuxEventMap,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import {
   DeliveryQueue,
   TopologyRouter,
   isConnectionGone,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { PaneStream } from "./window-terminal-internals.ts";
 import type {
   PaneStreamOptions,

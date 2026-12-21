@@ -55,6 +55,7 @@ import {
   type ClientSizeClaim,
   type ClientSizeSurface,
 } from "./client-size.js";
+import { latin1ToText } from "./protocol/byte-codec.js";
 import { CONTROL_FLAGS, isPaneOutput } from "./protocol/types.js";
 import type { TmuxTransport, SendResult } from "./transport/types.js";
 import {
@@ -390,6 +391,7 @@ export class TmuxClient
         this.announce({ type: "unguarded-line", line });
       } else if (line !== "") {
         const previous = this.startup.diagnostic;
+        line = latin1ToText(line);
         this.startup.diagnostic =
           previous === undefined ? line : `${previous}\n${line}`;
       }
@@ -778,15 +780,20 @@ export class TmuxClient
       // on its own), not when the transport later closes. A failed startup
       // command explains the end better than tmux's bare %exit; the same
       // holds for the transport's close (constructor).
-      this.recordExit(this.startupFailure ?? msg.reason);
+      this.recordExit(
+        this.startupFailure ??
+          (msg.reason === undefined ? undefined : latin1ToText(msg.reason)),
+      );
       return;
     }
 
-    // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
-    // byte-dispatch path. ChunkPayload strips wire discriminator fields before
-    // dispatch — sinks receive only {paneId, data}. [LAW:types-are-the-program]
+    // [LAW:single-enforcer] Native notifications and terminal readers
+    // share one delivery order and the same output demand.
     if (isPaneOutput(msg)) {
-      const chunk: ChunkPayload = { paneId: msg.paneId, data: msg.data };
+      const chunk: ChunkPayload =
+        msg.type === "extended-output"
+          ? { paneId: msg.paneId, data: msg.data, age: msg.age }
+          : { paneId: msg.paneId, data: msg.data };
       this.router.dispatchBytes(chunk);
       return;
     }

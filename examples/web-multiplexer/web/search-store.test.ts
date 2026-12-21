@@ -6,8 +6,7 @@
 // `reconnected`.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { paneRow } from "./test-utils.ts";
-import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
+import { serverScope } from "@promptctl/tmux-control-mode-js/protocol";
 import { SearchStore, type SearchConnection } from "./search-store.ts";
 import { fakeSinkRegistry } from "./fake-sink-registry.ts";
 import { OK, fakeBridge } from "./fake-bridge.ts";
@@ -121,7 +120,7 @@ function historyConnection(history: string[]): {
     execute: (command) => {
       commands.push(command);
       const output = command.startsWith("list-panes")
-        ? [paneRow("%7"), paneRow("%7")]
+        ? ["%7", "%7"]
         : [...history, "", "0\t80\t1\t" + history.length + "\t"];
       return Promise.resolve({ ...OK, output });
     },

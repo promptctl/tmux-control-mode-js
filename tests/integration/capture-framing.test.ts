@@ -1,11 +1,8 @@
 import { expect, it } from "vitest";
 import { Terminal } from "@xterm/headless";
-import {
-  capturePane,
-  capturePaneScreen,
-  pressKey,
-  readPaneText,
-} from "@promptctl/tmux-control-mode-js";
+import { capturePane, pressKey } from "../../dist/commands/index.js";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import { readPaneText } from "../../dist/pane-screen.js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { supportsCapturePaneFraming } from "../../src/tmux-compat.js";
 import {

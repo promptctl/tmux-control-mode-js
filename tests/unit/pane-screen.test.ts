@@ -1,10 +1,10 @@
 import { expect, it, vi } from "vitest";
+import { readPaneText } from "../../dist/pane-screen.js";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import {
-  readPaneText,
-  capturePaneScreen,
   TmuxCommandError,
   TmuxReplyFormatError,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 
 function reply(...output: string[]) {
   return {

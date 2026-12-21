@@ -18,7 +18,7 @@ import {
   TmuxCommandError,
   isTmuxMessage,
   serverScope,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type {
   ChunkPayload,
   ClientSizeSurface,
@@ -27,7 +27,7 @@ import type {
   EmitterMessage,
   EmitterTmuxMessage,
   TmuxConnection,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import type {

@@ -15,6 +15,7 @@
 // [LAW:single-enforcer] One class for command failures; downstream
 // `instanceof TmuxCommandError` is the authoritative check.
 
+import { latin1ToText } from "./protocol/byte-codec.js";
 import { BridgeError } from "./bridge-error.js";
 import type { ConnectionState } from "./connection-state.js";
 import { commandLineFault } from "./protocol/encoder.js";
@@ -46,6 +47,8 @@ import type { TmuxVersion } from "./tmux-compat.js";
  */
 export class TmuxCommandError extends Error {
   readonly response: CommandResponse;
+  /** Decoded diagnostics. The protocol response retains the original bytes. */
+  readonly output: readonly string[];
 
   constructor(response: CommandResponse) {
     // First non-empty output line is usually tmux's diagnostic; fall back to
@@ -56,13 +59,15 @@ export class TmuxCommandError extends Error {
     // the line as the message, or a lone "\r\r" line would survive a
     // single-\r strip and silently become the headline instead of being
     // skipped as blank.
+    const output = response.output.map(latin1ToText);
     const headline =
-      response.output
+      output
         .map((line) => line.replace(/\r+$/, ""))
         .find((line) => line.length > 0) ?? "tmux command failed (%error)";
     super(headline);
     this.name = "TmuxCommandError";
     this.response = response;
+    this.output = output;
   }
 }
 
@@ -118,14 +123,17 @@ export class TransportClosedError extends Error {
   /**
    * The `reason` of the connection's `exit` event: tmux's text for a failed
    * startup command, else what its `%exit` said, else the transport's close
-   * reason. `undefined` when tmux gave none. tmux's text is in the byte
-   * container the transport delivers (latin1 for `spawnTmux`), not decoded.
+   * reason. `undefined` when tmux gave none. tmux's text is decoded as UTF-8.
    * Only the transport's reason can span lines: `spawnTmux` gives the end of
    * what a child that never reached a server wrote to stderr.
    */
   readonly reason: string | undefined;
 
-  constructor(reason: string | undefined) {
+  constructor(
+    reason: string | undefined,
+    /** Successful protocol blocks received before the line was cut off. */
+    readonly completed: readonly CommandResponse[] = [],
+  ) {
     super(
       reason === undefined
         ? "transport closed before command completed"
@@ -298,13 +306,14 @@ export function invalidCommand(
  * format the library sent with it (e.g. `newWindow`'s `@N\t%N`). The block
  * closed normally, so this is not a {@link TmuxProtocolError}; it means the
  * library's reply format and the running tmux disagree. Whatever the command
- * does (`newWindow` creates a window) did happen. `output` is the raw reply.
+ * does (`newWindow` creates a window) did happen. `output` is decoded as UTF-8.
  */
 export class TmuxReplyFormatError extends Error {
   readonly command: string;
   readonly output: readonly string[];
 
-  constructor(command: string, output: readonly string[], detail?: string) {
+  constructor(command: string, raw: readonly string[], detail?: string) {
+    const output = raw.map(latin1ToText);
     const context = detail === undefined ? "" : ` (${detail})`;
     super(
       `unexpected reply to ${JSON.stringify(command)}${context}: ${JSON.stringify(output)}`,

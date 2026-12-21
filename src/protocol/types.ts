@@ -397,7 +397,7 @@ export interface CommandResponse {
    * decode:
    *
    * ```ts
-   * import { latin1ToBytes } from "@promptctl/tmux-control-mode-js";
+   * import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
    * const text = new TextDecoder().decode(latin1ToBytes(response.output[0]));
    * ```
    *

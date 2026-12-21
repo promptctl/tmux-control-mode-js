@@ -9,8 +9,6 @@
 
 import { describe, it, expect } from "vitest";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
-import { deferred } from "../helpers/deferred.js";
-import { startCommand } from "../../src/command-run.js";
 import type { TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
@@ -22,113 +20,28 @@ import {
 } from "../../src/commands/index.js";
 import type { PaneProcess } from "../../src/commands/index.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
-import { displayMessageVersion } from "../../src/protocol/encoder.js";
+import {
+  displayMessageVersion,
+  inDirectory,
+} from "../../src/protocol/encoder.js";
 
 const VERSION_PROBE = displayMessageVersion();
 
-it("rejects a stale run even during the disconnect event and after an identical launch", async () => {
-  const client = new FakeTmuxClient();
-  client.setConnectionState({ status: "ready" });
-  const { client: wire, sent } = fakeConnection(["@3\t%7\t"]);
-  const capture = deferred<CommandResponse>();
-  client.execute = (command) => {
-    if (!command.includes("capture-pane")) return wire.execute(command);
-    sent.push(command);
-    return capture.promise;
-  };
-  const options = { sessionId: 0, command: "exit 0" };
-  let cleanup: Promise<void> | undefined;
-  // [LAW:no-ambient-temporal-coupling] Listeners registered before launch
-  // run before the library hears about the disconnect.
-  client.on("connection-state", ({ state }) => {
-    if (state.status === "reconnecting") {
-      client.setConnectionState({ status: "ready" });
-    } else if (state.status === "ready") cleanup = run.closeWindow();
-  });
-  const run = await startCommand(client, options);
-  const held = client.held().listeners;
-  const other = await startCommand(client, options);
-  expect(client.held().listeners).toEqual(held);
-  const pending = run.readText();
-  const prior = sent.length;
-  client.setConnectionState({ status: "reconnecting", attempt: 1 });
-  capture.resolve({
-    success: true,
-    timestamp: 0,
-    commandNumber: 7,
-    output: ["late", "0\t"],
-  });
-  await expect(pending).rejects.toThrow(/connection ended/);
-  await expect(cleanup).rejects.toThrow(/connection ended/);
-  expect(sent).toHaveLength(prior);
-  const fresh = await startCommand(client, options);
-  const before = sent.length;
-  await expect(run.wait()).rejects.toThrow(/connection ended/);
-  await expect(run.readText()).rejects.toThrow(/connection ended/);
-  await expect(run.linkWindow(1)).rejects.toThrow(/connection ended/);
-  await expect(other.closeWindow()).rejects.toThrow(/connection ended/);
-  expect(sent).toHaveLength(before);
-  await fresh.closeWindow();
-  expect(sent.at(-1)).toContain("kill-window");
-});
-
-it("reports an acknowledged link if the connection ends before delivery", async () => {
-  const client = new FakeTmuxClient();
-  client.setConnectionState({ status: "ready" });
-  client.execute = fakeConnection(["@3\t%7\t"]).client.execute;
-  const job = await startCommand(client, { sessionId: 0, command: "true" });
-  const reply = deferred<CommandResponse>();
-  client.execute = () => reply.promise;
-  const pending = job.linkWindow(1);
-  reply.resolve({ success: true, timestamp: 0, commandNumber: 8, output: [] });
-  client.setConnectionState({ status: "reconnecting", attempt: 1 });
-  await expect(pending).rejects.toMatchObject({
-    name: "WindowLinkSetupError",
-    linked: { sessionId: 1, windowId: 3, paneId: 7 },
-  });
-});
-
-it("rejects ambiguous and unusable required directories before sending", async () => {
+it("refuses unusable working directories and programs before allocating a pane", async () => {
   const { client, sent } = fakeConnection([]);
-  const options = { sessionId: 0, command: "true", requireCwd: "/project" };
-  await expect(startCommand(client, { ...options, cwd: "/" })).rejects.toThrow(
-    /requireCwd/,
-  );
-  for (const requireCwd of ["", "relative", "/a\0b", "/\ud800"]) {
-    await expect(
-      startCommand(client, { ...options, requireCwd }),
-    ).rejects.toThrow(RangeError);
+  const launch = async (directory: string, program: string) =>
+    newWindow(client, {
+      sessionId: 0,
+      command: inDirectory(directory, [program, "true"]),
+      keepOnExit: "always",
+    });
+  for (const directory of ["", "relative", "/a\0b", "/\ud800"]) {
+    await expect(launch(directory, "echo")).rejects.toThrow(RangeError);
   }
   for (const program of ["", "A=B", "-"]) {
-    await expect(
-      startCommand(client, { ...options, command: [program, "true"] }),
-    ).rejects.toThrow(RangeError);
+    await expect(launch("/project", program)).rejects.toThrow(RangeError);
   }
   expect(sent).toEqual([]);
-});
-
-it("distinguishes missing command, allocated launch failure and refused cleanup", async () => {
-  const { client, sent } = fakeConnection(["@3\t%7\t"]);
-  // @ts-expect-error JS callers must supply a command too.
-  await expect(startCommand(client, { sessionId: 0 })).rejects.toThrow(
-    /command/,
-  );
-  expect(sent).toHaveLength(0);
-  const options = { sessionId: 0, command: "true" };
-  const run = await startCommand(client, options);
-  const execute = client.execute;
-  client.execute = async (command) => ({
-    ...(await execute(command)),
-    success:
-      !command.startsWith("kill-window") && !command.startsWith("set-option"),
-  });
-  await expect(run.closeWindow()).rejects.toMatchObject({
-    name: "TmuxCommandError",
-  });
-  await expect(startCommand(client, options)).rejects.toMatchObject({
-    name: "WindowSetupError",
-    created: { windowId: 3, paneId: 7 },
-  });
 });
 
 // Records every command sent, so "nothing was sent" is the empty list. The
@@ -448,7 +361,7 @@ it("hands the allocated window to the caller when setup fails", async () => {
     cmd.startsWith("set-option") ? Promise.reject(cause) : execute(cmd);
   const error: unknown = await newWindow(client, {
     sessionId: 0,
-    keepOnFailure: true,
+    keepOnExit: "failed",
     command: "run",
   }).catch((e: unknown) => e);
   if (!(error instanceof WindowSetupError))
@@ -469,7 +382,7 @@ it("stops before launching if the adapter returns a refused option as data", asy
       : reply;
   };
   await expect(
-    newWindow(client, { sessionId: 0, keepOnFailure: true }),
+    newWindow(client, { sessionId: 0, keepOnExit: "failed" }),
   ).rejects.toMatchObject({
     created: { windowId: 3, paneId: 7 },
     cause: { message: "refused" },
@@ -477,15 +390,8 @@ it("stops before launching if the adapter returns a refused option as data", asy
   expect(sent.some((s) => s.startsWith("respawn-pane"))).toBe(false);
 });
 
-it("refuses mixed or unknown retention before allocation", async () => {
+it("refuses unknown retention before allocation", async () => {
   const { client, sent } = fakeConnection([]);
-  await expect(
-    newWindow(client, {
-      sessionId: 0,
-      keepOnFailure: false,
-      keepOnExit: "always",
-    }),
-  ).rejects.toThrow(RangeError);
   await expect(
     // @ts-expect-error Exercise a JavaScript caller.
     newWindow(client, { sessionId: 0, keepOnExit: "sometimes" }),
@@ -536,7 +442,7 @@ it("returns cleanup IDs on a refused retained respawn", async () => {
 it("validates retained launch input before allocating a resource", async () => {
   const { client, sent } = fakeConnection([]);
   await expect(
-    newWindow(client, { sessionId: 0, keepOnFailure: true, command: "" }),
+    newWindow(client, { sessionId: 0, keepOnExit: "failed", command: "" }),
   ).rejects.toThrow(RangeError);
   expect(sent).toHaveLength(0);
 });

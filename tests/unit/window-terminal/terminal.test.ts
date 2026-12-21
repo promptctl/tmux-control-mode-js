@@ -95,7 +95,7 @@ import {
   type WindowTerminalOptions,
   type WindowTerminalPorts,
 } from "../../../src/window-terminal/terminal.js";
-import { TmuxCommandError } from "../../../src/browser.js";
+import { TmuxCommandError } from "../../../src/errors.js";
 import type { Sizing } from "../../../src/window-terminal/options.js";
 import type { WindowTerminalError } from "../../../src/window-terminal/engine/window-model.js";
 

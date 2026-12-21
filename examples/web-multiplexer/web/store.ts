@@ -1,9 +1,7 @@
 // One server watch per page. The UI owns selection, labels, and error display.
 import { makeAutoObservable, runInAction } from "mobx";
-import {
-  watchServer,
-  type ConnectionState,
-} from "@promptctl/tmux-control-mode-js/browser";
+import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+import { type ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 import type { KeyEvent } from "@promptctl/tmux-control-mode-js/keymap";
 import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";

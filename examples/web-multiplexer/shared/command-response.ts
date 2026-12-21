@@ -20,7 +20,7 @@
 // [LAW:one-way-deps] Imported from the `/browser` subpath, which the page can
 //   bundle; it is the same `TmuxCommandError` class the root entry exports.
 
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
 /**
