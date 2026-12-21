@@ -2,6 +2,8 @@
 
 Node.js client for the tmux control mode protocol. Provides streaming access to tmux pane output and state change notifications. One connection can watch a whole server without disturbing it — see [Watching a whole server](#watching-a-whole-server).
 
+[Project direction](DIRECTION.md) follows an editor integration through a changing tmux workspace and explains how we choose what to improve.
+
 ## Install
 
 ```bash
