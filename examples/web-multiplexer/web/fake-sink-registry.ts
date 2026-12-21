@@ -8,7 +8,7 @@ import type {
   AttachOptions,
   BytesSink,
   TmuxConnection,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 
 export interface AttachedSink {
   readonly sink: BytesSink;

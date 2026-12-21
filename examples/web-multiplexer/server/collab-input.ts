@@ -15,7 +15,7 @@
 // [LAW:no-ambient-temporal-coupling] Every keystroke goes to a client
 //   `DedicatedControlClient.ready()` has settled (the cold-start race).
 
-import { sendKeyBytes } from "@promptctl/tmux-control-mode-js";
+import { sendKeyBytes } from "@promptctl/tmux-control-mode-js/browser";
 import { asCommandResponse } from "../shared/command-response.js";
 import { reportDetachedFailure } from "./detached-failure.js";
 import {

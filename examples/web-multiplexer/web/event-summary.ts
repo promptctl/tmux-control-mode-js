@@ -23,7 +23,7 @@
 import type {
   ChunkPayload,
   EmitterTmuxMessage,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type { WireEntry } from "./bridge.ts";
 import { prettyBytes } from "./format-bytes.ts";
 

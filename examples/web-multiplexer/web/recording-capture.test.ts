@@ -21,7 +21,7 @@ import {
   queryPaneGeometry,
   type CaptureConfig,
 } from "./recording-capture.ts";
-import { paneRow, deferred, tick, type Deferred } from "./test-utils.ts";
+import { deferred, tick, type Deferred } from "./test-utils.ts";
 
 const reply = (...output: string[]): CommandResponse => ({ ...OK, output });
 
@@ -96,7 +96,7 @@ const bytes = (...b: number[]): Uint8Array => new Uint8Array(b);
 
 /** Answer the seed pass: the panes listed, each captured. */
 async function seed(tmux: Tmux, panes: string[]): Promise<void> {
-  tmux.answer("list-panes", reply(...panes.map(paneRow)));
+  tmux.answer("list-panes", reply(...panes));
   await tick();
   panes.forEach(() =>
     tmux.answer(
@@ -177,7 +177,7 @@ describe("RecordingCapture", () => {
     capture.start();
     capture.startRecording();
 
-    tmux.answer("list-panes", reply(paneRow("%1"), "%bad"));
+    tmux.answer("list-panes", reply("%1", "%bad"));
     await tick();
 
     expect(capture.phase).toEqual({
@@ -195,7 +195,7 @@ describe("RecordingCapture", () => {
       (_, i) => `%${i}`,
     );
 
-    tmux.answer("list-panes", reply(...panes.map(paneRow)));
+    tmux.answer("list-panes", reply(...panes));
     await tick();
     tmux.answer("capture-pane -peqN -S - -t %0", new Error("can't find pane"));
     for (let i = 1; i < MAX_SEEDED_PANES; i++) {

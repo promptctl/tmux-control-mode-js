@@ -10,7 +10,7 @@
 
 import { describe, it, expect } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import { BroadcastStore } from "./broadcast-store.ts";
 import { DemoStore, type SessionInfo } from "./store.ts";
 import type { TmuxBridge } from "./bridge.ts";

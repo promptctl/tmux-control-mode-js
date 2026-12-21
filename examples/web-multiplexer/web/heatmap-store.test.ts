@@ -4,7 +4,7 @@
 // sink, whose chunks become a per-pane byte rate on the next tick.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
+import { serverScope } from "@promptctl/tmux-control-mode-js/protocol";
 import { HeatmapStore } from "./heatmap-store.ts";
 import { fakeSinkRegistry } from "./fake-sink-registry.ts";
 

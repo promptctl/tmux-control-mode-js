@@ -1,9 +1,4 @@
-import {
-  focusPane,
-  selectPane,
-  selectSession,
-  selectWindow,
-} from "@promptctl/tmux-control-mode-js/browser";
+import { exec } from "@promptctl/tmux-control-mode-js/browser";
 import type { TmuxBridge } from "./bridge.ts";
 import type { PaneInfo, TmuxModel } from "./tmux-model.ts";
 
@@ -14,27 +9,38 @@ export class SelectionController {
   ) {}
 
   selectSession(id: number): void {
-    this.select(id, () => selectSession(this.client, id));
+    this.select(id, () =>
+      exec(this.client, ["switch-client", "-E", "-t", `$${id}`]),
+    );
   }
 
   selectWindow(id: number): void {
     const session = this.model.currentSession;
     if (session?.windows.some((w) => w.id === id)) {
-      void selectWindow(this.client, id, session.id).catch((err: unknown) =>
+      void exec(this.client, [
+        "select-window",
+        "-t",
+        `$${session.id}:@${id}`,
+      ]).catch((err: unknown) =>
         console.warn("[selection] selectWindow failed", err),
       );
     }
   }
 
   selectPane(pane: PaneInfo): void {
-    void selectPane(this.client, pane.id).catch((err: unknown) =>
-      console.warn("[selection] selectPane failed", err),
+    void exec(this.client, ["select-pane", "-t", `%${pane.id}`]).catch(
+      (err: unknown) => console.warn("[selection] selectPane failed", err),
     );
   }
 
   jumpToPane(sessionId: number, windowId: number, paneId: number): void {
     this.select(sessionId, () =>
-      focusPane(this.client, { sessionId, windowId, paneId }),
+      exec(this.client, [
+        "switch-client",
+        "-E",
+        "-t",
+        `$${sessionId}:@${windowId}.%${paneId}`,
+      ]),
     );
   }
 

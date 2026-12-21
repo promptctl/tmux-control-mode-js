@@ -50,7 +50,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js";
+import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js/transport";
 
 import { e2eSocketName } from "./socket-naming.js";
 import { cleanSessionArgs } from "./tmux-shell.js";

@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The demo resolves the package to dist/; its client must come from there too.
-import { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import { ManualClock } from "../../src/chaos/index.js";
 import {

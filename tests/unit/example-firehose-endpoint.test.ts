@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { decodePaneOutput } from "@promptctl/tmux-control-mode-js/websocket/protocol";
-import { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import { truncateCloseReason } from "../../src/connectors/websocket/protocol.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import { deferred } from "../../examples/web-multiplexer/web/test-utils.js";

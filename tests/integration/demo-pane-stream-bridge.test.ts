@@ -12,16 +12,16 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import {
-  TmuxClient,
   spawnTmux,
   type TmuxTransport,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/transport";
 import {
   TmuxCommandError,
   serverScope,
   windowScope,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import { readUntil, tmux, waitForEvent } from "../helpers/integration.js";
 import { describeTopologyMoves } from "../helpers/topology-moves.js";

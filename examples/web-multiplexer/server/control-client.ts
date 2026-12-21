@@ -17,8 +17,8 @@
 import {
   TmuxClient,
   TransportClosedError,
-  spawnTmux,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/protocol";
+import { spawnTmux } from "@promptctl/tmux-control-mode-js/transport";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 import { describeError } from "../shared/describe-error.js";
 import { demoAttachArgs } from "./tmux-target.js";

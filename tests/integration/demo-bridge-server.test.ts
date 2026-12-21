@@ -13,12 +13,12 @@ import type { AddressInfo } from "node:net";
 import { WebSocket } from "ws";
 import { MockTmuxServer } from "../../src/mock/index.js";
 // The demo resolves the package to dist/, so its clients come from there too.
-import { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   WebSocketTmuxClient,
   type WebSocketTmuxClientOptions,
 } from "@promptctl/tmux-control-mode-js/websocket/client";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   startBridge,
   type BridgeHandle,

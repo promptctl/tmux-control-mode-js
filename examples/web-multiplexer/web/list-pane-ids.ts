@@ -1,12 +1,11 @@
+import { exec } from "@promptctl/tmux-control-mode-js/browser";
 import {
-  listPanes,
-  type TmuxConnection,
-} from "@promptctl/tmux-control-mode-js/browser";
+  paneNumber,
+  type Executor,
+} from "@promptctl/tmux-control-mode-js/protocol";
 
-// Capture each pane once even when a linked window appears in two sessions.
-export async function listPaneIds(
-  client: Pick<TmuxConnection, "execute">,
-): Promise<number[]> {
-  const panes = await listPanes(client);
-  return [...new Set(panes.map((p) => p.paneId))];
+// One seed per pane, keyed by the same number as the terminal byte stream.
+export async function listPaneIds(client: Executor): Promise<number[]> {
+  const ids = await exec(client, "list-panes -a -F '#{pane_id}'");
+  return [...new Set(ids)].map(paneNumber);
 }

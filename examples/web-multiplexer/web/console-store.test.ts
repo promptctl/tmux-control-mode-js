@@ -13,7 +13,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
-import type { EmitterTmuxMessage } from "@promptctl/tmux-control-mode-js/browser";
+import type { EmitterTmuxMessage } from "@promptctl/tmux-control-mode-js/protocol";
 import { UiStore } from "./ui-store.ts";
 import { ConsoleStore } from "./console-store.ts";
 import {
@@ -22,7 +22,7 @@ import {
   DEFAULT_MODE,
   REPL_RING_CAP,
 } from "./console-types.ts";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { EventHandler, StateHandler } from "./bridge.ts";
 import { BridgePaneStreamClient } from "./pane-stream-bridge.ts";
 import { deferred, tick, type Deferred } from "./test-utils.ts";

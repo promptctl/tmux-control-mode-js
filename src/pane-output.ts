@@ -20,7 +20,7 @@ import {
 import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
 import { recordFields as readRecordFields } from "./protocol/record.js";
-import { resourceId } from "./protocol/targets.js";
+import { resourceId, parseSigilId } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
 
@@ -44,15 +44,12 @@ import { TmuxReplyFormatError } from "./errors.js";
 /**
  * The pane-byte payload delivered to every BytesSink on each chunk.
  *
- * [LAW:types-are-the-program] The `type` discriminator (`'output'` vs
- * `'extended-output'`) and the `age` field from the wire protocol are consumed
- * by the substrate before dispatch and never reach the sink. This type encodes
- * exactly what a sink reads — nothing more.
- *
  * `data` is the same `Uint8Array` instance shared by every sink matching the
  * same chunk. Treat it as read-only. Copy before retention.
  */
 export interface ChunkPayload {
+  /** Milliseconds of buffering for %extended-output. Zero is still extended. */
+  readonly age?: number;
   readonly paneId: number;
   readonly data: Uint8Array;
 }
@@ -1126,16 +1123,6 @@ function unreadableReply(command: string, output: readonly string[]): never {
 // [LAW:one-source-of-truth] Every text field on WindowRecord/PaneRecord is
 // decoded once, at this boundary; no downstream consumer re-decodes.
 const decodeField = latin1ToText;
-
-// tmux's #{session_id}/#{window_id}/#{pane_id} format variables are always
-// sigil-prefixed ($N / @N / %N respectively — see SPEC.md and
-// parsePaneListLine's regex above).
-function parseSigilId(
-  sigil: "$" | "@" | "%",
-  field: string,
-): number | undefined {
-  return field.startsWith(sigil) ? parseUint(field.slice(1)) : undefined;
-}
 
 // The fields of one record line, or null when it does not have one per field
 // of its `-F` format in protocol/encoder.ts.

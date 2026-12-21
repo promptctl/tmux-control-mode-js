@@ -16,12 +16,12 @@
 // `pnpm run build` first.
 
 import { describe, it, expect } from "vitest";
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import type {
   BytesSink,
   ConnectionState,
   EmitterMessage,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";

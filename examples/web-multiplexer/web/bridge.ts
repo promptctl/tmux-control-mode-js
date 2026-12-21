@@ -18,7 +18,7 @@ import type {
   ConnectionState,
   SubscriptionSurface,
   EmitterTmuxMessage,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 
 /** One call the page made on its connection: a `TmuxBridge` method and its arguments. */

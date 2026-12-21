@@ -10,6 +10,7 @@ import {
   type PreviewTarget,
 } from "./pane-origin.js";
 import { getServerPid } from "./commands/index.js";
+import { requireUnicode } from "./protocol/encoder.js";
 import { sessionIdOf } from "./protocol/targets.js";
 import { TmuxClient, type TmuxClientOptions } from "./client.js";
 
@@ -121,6 +122,29 @@ export function spawnWatcher(options: WatcherOptions) {
     cwd: process.cwd(),
   };
   const { client } = spawnWatcherProcess(launch);
+  return { watcher: withPreviews(client, launch), launch };
+}
+
+// [LAW:domain-language] Pass the native target directly as an argv word.
+// Direct observers see tmux’s output without a size claim or idle pauses.
+export async function attachNative({
+  session,
+  ...spawn
+}: SpawnOptions & { session?: string }): Promise<Watcher> {
+  const launch = { ...spawn, cwd: process.cwd(), env: spawnEnvironment(spawn) };
+  const args = ["-N", "attach-session", "-E", "-f", SESSION_FLAGS];
+  if (session !== undefined) {
+    // tmux interprets a final semicolon even in argv as a separator.
+    requireUnicode("session", session);
+    args.push("-t", session.replace(/;$/, "\\;"));
+  }
+  const client = new TmuxClient(spawnTmuxIn(args, launch, launch.cwd), {
+    ignoreSize: true,
+  });
+  return ready(withPreviews(client, launch));
+}
+
+function withPreviews(client: TmuxClient, launch: WatcherLaunch): Watcher {
   function requireOrigin() {
     // close() retires a selection even before the process has exited.
     if (client.startupState.status !== "ready")
@@ -148,8 +172,7 @@ export function spawnWatcher(options: WatcherOptions) {
       throw cause;
     }
   }
-  const watcher = bindOrigin(client, { open, requireOrigin });
-  return { watcher, launch };
+  return bindOrigin(client, { open, requireOrigin });
 }
 
 export function spawnWatcherProcess({

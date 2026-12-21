@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { windowLayoutFields } from "../../../src/protocol/index.js";
-import type { ConnectionState } from "../../../src/browser.js";
+import type { ConnectionState } from "../../../src/connection-state.js";
 import {
   deriveView,
   factsFromSnapshot,

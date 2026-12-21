@@ -26,7 +26,7 @@ import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js";
+import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js/transport";
 
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { e2eSocketName } from "./socket-naming.js";

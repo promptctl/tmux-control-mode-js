@@ -1,9 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import {
-  inspectPane,
-  waitForPaneExit,
-  type CommandResponse,
-} from "@promptctl/tmux-control-mode-js/browser";
+import { inspectPane, waitForPaneExit } from "../../dist/commands/index.js";
+import { type CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 import { deferred } from "../helpers/deferred.js";
 

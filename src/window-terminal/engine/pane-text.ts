@@ -1,10 +1,7 @@
-import {
-  paneScope,
-  type PaneLocation,
-  type TmuxEventMap,
-  type LineHandler,
-  type LineSinkOptions,
-} from "../../browser.js";
+import { paneScope } from "../../pane-output.js";
+import { type PaneLocation } from "../../commands/index.js";
+import { type TmuxEventMap } from "../../emitter.js";
+import { type LineHandler, type LineSinkOptions } from "../../line-sink.js";
 import {
   observePaneFlow,
   type PaneFlowSink,
@@ -13,10 +10,12 @@ import {
 import { lineDecoder } from "../../line-sink.js";
 import { resourceId } from "../../protocol/targets.js";
 import {
+  paneSelection,
   previewOpener,
   type PaneSelection,
   type PreviewTarget,
 } from "../../pane-origin.js";
+import type { Pane } from "../../panes.js";
 import { deliver } from "../../deliver.js";
 import {
   preparePaneWatch,
@@ -238,6 +237,10 @@ function transcript(
  * an explicit borrowed connection or a dedicated opener.
  */
 export function followPane(
+  pane: Pane,
+  listener: (state: PaneTextState) => void,
+): Promise<PaneWatch>;
+export function followPane(
   location: PaneSelection,
   options: Handlers & { open?: never; connection?: never },
 ): Promise<PaneWatch>;
@@ -246,9 +249,15 @@ export function followPane(
   options: FollowPaneOptions,
 ): Promise<PaneWatch>;
 export async function followPane(
-  location: PaneLocation,
-  options: Handlers & Partial<Source>,
+  selected: PaneLocation | Pane,
+  receive: (Handlers & Partial<Source>) | ((state: PaneTextState) => void),
 ): Promise<PaneWatch> {
+  if (typeof receive === "function")
+    return followPane(paneSelection(selected), { onText: receive });
+  if (!("sessionId" in selected))
+    throw new TypeError("Expected a preview listener");
+  const location = selected;
+  const options = receive;
   const { sessionId, windowId, paneId } = location;
   resourceId("session", sessionId);
   resourceId("window", windowId);

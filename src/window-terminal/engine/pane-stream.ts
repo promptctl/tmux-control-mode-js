@@ -53,16 +53,13 @@ import {
 // (which pulls the Node-only transport and breaks browser bundlers).
 import type {
   ClientSizeSurface,
-  Outcome,
   SubscriptionSurface,
   TmuxConnection,
-  TmuxEventMap,
-} from "../../browser.js";
-import {
-  paneScope,
-  isConnectionGone,
-  TmuxReplyFormatError,
-} from "../../browser.js";
+} from "../../client.js";
+import type { Outcome } from "../../delivery-queue.js";
+import type { TmuxEventMap } from "../../emitter.js";
+import { paneScope } from "../../pane-output.js";
+import { isConnectionGone, TmuxReplyFormatError } from "../../errors.js";
 import { isLiveSendRefusal, successfulReply } from "../../errors.js";
 import { watchReports, type ReportWatch } from "../../watch-format.js";
 import type { CommandResponse } from "../../protocol/index.js";

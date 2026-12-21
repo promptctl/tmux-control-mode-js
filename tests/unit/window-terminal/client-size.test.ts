@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
-import {
-  TmuxCommandError,
-  TransportClosedError,
-} from "../../../src/browser.js";
+import { TmuxCommandError, TransportClosedError } from "../../../src/errors.js";
 import { ClientSizeDeclarer } from "../../../src/window-terminal/sizing/client-size.js";
 
 async function settle(): Promise<void> {

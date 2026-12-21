@@ -25,18 +25,17 @@
 // in the ring rather than mutating fields in place.
 
 import { makeAutoObservable, runInAction } from "mobx";
-import { latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
-import { asCommandResponse } from "../shared/command-response.ts";
 import {
   TmuxCommandError,
-  readFormat,
-  watchFormat,
-  paneScope,
-  windowScope,
-  type FormatQuery,
   type TmuxConnection,
   type SubscriptionSurface,
   type TmuxEventMap,
+} from "@promptctl/tmux-control-mode-js/protocol";
+import {
+  exec,
+  readFormat,
+  watchFormat,
+  type FormatQuery,
 } from "@promptctl/tmux-control-mode-js/browser";
 import type { UiStore } from "./ui-store.ts";
 import {
@@ -48,30 +47,16 @@ import {
   type ReplEntry,
 } from "./console-types.ts";
 
-// tmux command output crosses the wire as latin1-container byte-faithful
-// strings (see CommandResponse.output). Decode once here, at the boundary where
-// wire bytes enter the store, so every `ReplEntry` carries display-ready UTF-8
-// and the view never touches byte codecs. [FRAMING:representation]
-const utf8 = new TextDecoder();
-function decodeLine(line: string): string {
-  return utf8.decode(latin1ToBytes(line));
-}
-
 function errorMessage(err: unknown): string {
   if (err instanceof TmuxCommandError)
-    return (
-      asCommandResponse(err).output.map(decodeLine).join("\n") || err.message
-    );
+    return err.output.join("\n") || err.message;
   return err instanceof Error ? err.message : String(err);
 }
 
-// The target dropdown persists pane tokens from earlier sessions.
 function query(target: PlaygroundTarget, format: string): FormatQuery {
-  if (target.kind === "active") return { format };
-  const id = Number(target.target.slice(1));
   return {
     format,
-    target: target.target.startsWith("@") ? windowScope(id) : paneScope(id),
+    target: target.kind === "active" ? undefined : target.target,
   };
 }
 
@@ -200,15 +185,6 @@ export class ConsoleStore {
     runInAction(() => this.replaceEntry(resolved));
   }
 
-  /**
-   * Resolve one command into its terminal `ReplEntry` variant. The bridge's
-   * `execute` resolves a tmux `%end` with `success: true` and rejects a
-   * `%error`, which `asCommandResponse` turns back into `success: false` carrying the
-   * diagnostic, and a transport failure rejects. All three map to a single ok |
-   * error value — the source of the error is not represented separately, matching
-   * the `ReplEntry` error variant. [LAW:no-silent-failure] the rejection's real
-   * message rides the row; it is never swallowed to a console log.
-   */
   private async runCommand(
     id: number,
     command: string,
@@ -216,23 +192,13 @@ export class ConsoleStore {
   ): Promise<ReplEntry> {
     const common = { id, command, submittedAt };
     try {
-      const resp = await this.bridge.execute(command).catch(asCommandResponse);
-      const latencyMs = this.now() - submittedAt;
-      return resp.success
-        ? {
-            ...common,
-            status: "ok",
-            output: resp.output.map(decodeLine),
-            latencyMs,
-          }
-        : {
-            ...common,
-            status: "error",
-            message:
-              resp.output.map(decodeLine).join("\n") ||
-              "command failed (%error)",
-            latencyMs,
-          };
+      const output = await exec(this.bridge, command);
+      return {
+        ...common,
+        status: "ok",
+        output,
+        latencyMs: this.now() - submittedAt,
+      };
     } catch (err) {
       const latencyMs = this.now() - submittedAt;
       return {

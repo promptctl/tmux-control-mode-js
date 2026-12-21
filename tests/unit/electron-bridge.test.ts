@@ -1,4 +1,4 @@
-import { subscribeRaw, unsubscribe } from "../../src/browser.js";
+import { subscribeRaw, unsubscribe } from "../../src/commands/index.js";
 // tests/unit/electron-bridge.test.ts
 // Unit tests for the Electron IPC bridge: createMainBridge + createRendererBridge.
 //

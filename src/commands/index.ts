@@ -1,5 +1,5 @@
 // src/commands/index.ts
-// Free functions over TmuxConnection — the public tmux command surface.
+// Operations used by the workspace and terminal adapters.
 //
 // [LAW:types-are-the-program] All tmux commands are free functions over the
 // 5-method TmuxConnection interface. Nothing in this module requires the full
@@ -30,19 +30,15 @@ import type {
 } from "../protocol/encoder.js";
 import {
   displayMessageFormat,
+  paneAddress,
   type PaneLocation,
-  type CellSize,
   type SplitPaneOptions,
   splitPane as encodeSplitPane,
-  resize,
-  rename,
   closeResource,
   unlinkWindow as encodeUnlinkWindow,
   prepareRetainedWindow,
   exitRetention,
   switchClient,
-  selectWindow as encodeSelectWindow,
-  selectPane as encodeSelectPane,
   refreshClientPaneAction,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
@@ -91,6 +87,7 @@ import {
 } from "../tmux-compat.js";
 import {
   successfulReply,
+  TransportClosedError,
   PaneCwdUnavailableError,
   TmuxReplyFormatError,
   UnsupportedTmuxVersionError,
@@ -118,14 +115,21 @@ export async function inspectPane(
   return (await inspectProcess(client, paneId)).report;
 }
 
-async function inspectProcess(client: Executor, paneId: number) {
-  const target = paneIdOf(paneId);
+async function inspectProcess(client: Executor, pane: number | PaneLocation) {
+  const scoped = typeof pane !== "number";
+  const target = scoped
+    ? paneAddress(pane.sessionId, pane.windowId, pane.paneId)
+    : paneIdOf(pane);
+  // Check what display-message actually resolved on every inspection.
+  const identity = scoped
+    ? "#{session_id}:#{window_id}.#{pane_id}"
+    : "#{pane_id}";
   // [LAW:no-ambient-temporal-coupling] EOF on the pty can precede
   // waitpid. During that gap tmux 3.6 reports dead and 3.8 reports
   // empty. Both remember the tty until they record the retained exit.
   const pending = "#{?pane_tty,#{?pane_dead_time,0,1},0}";
   const command = displayMessageFormat(
-    recordFormat(["#{pane_id}", pending, ...PROCESS_FIELDS]),
+    recordFormat([identity, pending, ...PROCESS_FIELDS]),
     target,
   );
   const { output } = successfulReply(await client.execute(command));
@@ -141,7 +145,7 @@ async function inspectProcess(client: Executor, paneId: number) {
 
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
 // End its use on the first loss, even if ready returns before the next await.
-export function onConnectionEnd(client: TmuxConnection, end: () => void) {
+function onConnectionEnd(client: TmuxConnection, end: () => void) {
   // A probe queued before the first ready belongs to that first link.
   let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {
@@ -160,9 +164,10 @@ export function onConnectionEnd(client: TmuxConnection, end: () => void) {
  * A respawn replaces the evidence. Use a window you control for attribution. */
 export async function waitForPaneExit(
   client: TmuxConnection,
-  paneId: number,
+  pane: number | PaneLocation,
   { signal }: { signal?: AbortSignal } = {},
 ): Promise<PaneExit> {
+  const paneId = typeof pane === "number" ? pane : pane.paneId;
   signal?.throwIfAborted();
   if (client.connectionState.status !== "ready")
     throw new Error("Waiting for a pane exit requires a ready connection");
@@ -188,7 +193,7 @@ export async function waitForPaneExit(
       fail(new Error("Connection ended while waiting for pane exit"));
     }
     function inspect() {
-      void inspectProcess(client, paneId).then(
+      void inspectProcess(client, pane).then(
         ({ report: { status, exit }, awaitingExit }) => {
           // [LAW:effects-at-boundaries] A canceled read still occupies its
           // place in the connection's reply queue. Ignore its eventual result.
@@ -291,7 +296,17 @@ async function createResource(
   client: Executor,
   command: string,
 ): Promise<NewWindowResult> {
-  const response = successfulReply(await client.execute(command));
+  const response = successfulReply(
+    await client.execute(command).catch((cause: unknown) => {
+      if (cause instanceof TransportClosedError) {
+        const created = parseNewWindowReply(
+          cause.completed.flatMap((block) => block.output),
+        );
+        if (created) throw new WindowSetupError(created, cause);
+      }
+      throw cause;
+    }),
+  );
   const result = parseNewWindowReply(response.output);
   if (result === null) {
     // [LAW:effects-at-boundaries] The command arguments carry process environment values.
@@ -348,17 +363,23 @@ export async function newWindow(
         link,
         canRespawn ? plan.empty : plan.temporary,
       );
+      // [LAW:no-silent-failure] On 3.6–3.7 the split creates the
+      // actual job. Its receipt supersedes the temporary pane's.
+      let receipt = created;
       try {
         if (!canRespawn) {
-          const job = await createResource(link, plan.split(created));
-          successfulReply(await link.execute(plan.finish(created, job.paneId)));
-          return job;
+          receipt = await createResource(link, plan.split(created));
+          successfulReply(
+            await link.execute(plan.finish(created, receipt.paneId)),
+          );
+          return receipt;
         }
         successfulReply(await link.execute(plan.retain(created.paneId)));
         successfulReply(await link.execute(plan.start(created)));
         return created;
       } catch (cause) {
-        throw new WindowSetupError(created, cause);
+        if (cause instanceof WindowSetupError) throw cause;
+        throw new WindowSetupError(receipt, cause);
       }
     },
   );
@@ -745,7 +766,7 @@ export async function queryClipboard(
   return client.execute(refreshClientQueryClipboard());
 }
 
-export type { PaneLocation, CellSize, SplitPaneOptions };
+export type { PaneLocation, SplitPaneOptions };
 
 /** Switch this client without copying its environment to the destination. */
 export async function selectSession(
@@ -754,49 +775,14 @@ export async function selectSession(
 ): Promise<CommandResponse> {
   return client.execute(switchClient(sessionId));
 }
-/** Select a window, specifying its session for an unambiguous link. */
-export async function selectWindow(
-  client: Executor,
-  windowId: number,
-  sessionId?: number,
-): Promise<CommandResponse> {
-  return client.execute(encodeSelectWindow(windowId, sessionId));
-}
-/** Change the active pane in its window without switching sessions. */
-export async function selectPane(
-  client: Executor,
-  paneId: number,
-): Promise<CommandResponse> {
-  return client.execute(encodeSelectPane(paneId));
-}
-/** Switch to an exact session, window and pane in one tmux command. */
-export async function focusPane(
-  client: Executor,
-  location: PaneLocation,
-): Promise<CommandResponse> {
-  return client.execute(switchClient(location.sessionId, location));
-}
 
 export interface NewWindowOptions extends NewWindowPlacement, PaneProcess {
   /** Keep the pane after failure or after any exit (tmux 3.6+). Omit for tmux defaults. */
   readonly keepOnExit?: keyof typeof exitRetention;
-  // [LAW:types-are-the-program] exception: a union would break consumers
-  // extending this interface. Enforce exclusivity at the call boundary.
-  /** Legacy alternative to keepOnExit. True means "failed". */
-  readonly keepOnFailure?: boolean;
 }
 
-// [LAW:single-enforcer] Preserve the extensible options interface. Resolve
-// the legacy spelling here before either launch path can allocate a window.
-function windowRetention({ keepOnExit, keepOnFailure }: NewWindowOptions) {
-  if (keepOnExit === undefined) {
-    if (keepOnFailure === undefined || keepOnFailure === false)
-      return undefined;
-    if (keepOnFailure === true) return "failed";
-    throw new RangeError("keepOnFailure must be a boolean");
-  }
-  if (keepOnFailure !== undefined)
-    throw new RangeError("Choose either keepOnExit or keepOnFailure");
+function windowRetention({ keepOnExit }: NewWindowOptions) {
+  if (keepOnExit === undefined) return undefined;
   if (
     typeof keepOnExit !== "string" ||
     !Object.hasOwn(exitRetention, keepOnExit)
@@ -827,43 +813,14 @@ export async function splitPane(
 ): Promise<NewWindowResult> {
   return createResource(client, encodeSplitPane(options));
 }
-export async function resizePane(
-  client: Executor,
-  paneId: number,
-  size: CellSize,
-) {
-  return client.execute(resize("pane", paneId, size));
-}
-export async function resizeWindow(
-  client: Executor,
-  windowId: number,
-  size: CellSize,
-) {
-  return client.execute(resize("window", windowId, size));
-}
-export async function renameWindow(
-  client: Executor,
-  windowId: number,
-  name: string,
-) {
-  return client.execute(rename("window", windowId, name));
-}
-export async function renameSession(
-  client: Executor,
-  sessionId: number,
-  name: string,
-) {
-  return client.execute(rename("session", sessionId, name));
-}
-export async function closePane(client: Executor, paneId: number) {
-  return client.execute(closeResource("pane", paneId));
-}
 /** Close the window across all of its links. */
 export async function closeWindow(client: Executor, windowId: number) {
   return client.execute(closeResource("window", windowId));
 }
 
-type WindowLink = Pick<PaneLocation, "sessionId" | "windowId">;
+type WindowLink = Pick<PaneLocation, "sessionId" | "windowId"> & {
+  readonly windowIndex?: number;
+};
 type LinkClient = Pick<TmuxConnection, "connectionState" | "execute">;
 
 /** Remove just this link on its original watcher. The window must survive elsewhere. */
@@ -881,7 +838,7 @@ export async function unlinkWindow(
     return unlinkWindow(selectedClient(client), client);
   if (!link) throw new TypeError("A connection requires a window link");
   const { sessionId, windowId } = link;
-  const command = encodeUnlinkWindow(sessionId, windowId);
+  const command = encodeUnlinkWindow(sessionId, windowId, link.windowIndex);
   if (client.connectionState.status !== "ready")
     throw new Error("Unlinking a window requires a ready connection");
   const { output } = successfulReply(await client.execute(command));

@@ -216,19 +216,37 @@ interface FlowReply {
 // [LAW:single-enforcer] Direct and bridged commands meet as text at the
 // host. Consume one entry per reply block, including refused commands.
 export function flowReplies(command: string) {
-  if (!command.trimStart().startsWith("refresh-client")) return;
+  if (!command.includes("refresh-client")) return;
   const replies: (FlowReply | undefined)[] = [];
   // A subscription's format can contain literal semicolons and command
   // text. Match from the previous separator only, keeping quoted and
   // escaped characters together. Stop at an incomplete argument.
   const parts =
-    /\s*refresh-client\s+((?:[^;'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+)(?:;|$)/gy;
-  for (const [, args] of command.matchAll(parts)) replies.push(flowReply(args));
+    /\s*([a-zA-Z-]+)((?:[^;'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*)(?:;|$)/gy;
+  for (const [, verb, args] of command.matchAll(parts)) {
+    // [LAW:no-silent-failure] A command that can enqueue more commands
+    // breaks positional correlation. Track only plain, one-reply prefixes.
+    if (
+      verb !== "refresh-client" &&
+      (!/^(?:display-message|select-pane|select-window|switch-client|send-keys)$/.test(
+        verb,
+      ) ||
+        /(?:^|\s)[{#}]/.test(args.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "")))
+    )
+      break;
+    replies.push(verb === "refresh-client" ? flowReply(args) : undefined);
+  }
   return replies.values();
 }
 
 function flowReply(args: string): FlowReply | undefined {
-  const words = args.trim().split(/\s+/);
+  const words = args
+    .trim()
+    .split(/\s+/)
+    .flatMap((word) => {
+      const joined = /^(["']?)(-[fA])([^'"]+)\1$/.exec(word);
+      return joined ? [joined[2], joined[3]] : [word];
+    });
   if (words[0] !== "-A" && words[0] !== "-f") return;
   const notices = new Map<string, PauseMessage | ContinueMessage>();
   const changes: OutputChange[] = [];
@@ -354,7 +372,7 @@ function environmentEntry(name: string, value: string): string {
 
 // [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
 // could change a literal path or submit a different reply.
-function requireUnicode(field: string, value: string) {
+export function requireUnicode(field: string, value: string) {
   if (/[\uD800-\uDFFF]/u.test(value))
     throw new RangeError(`${field} must be valid Unicode`);
 }
@@ -393,23 +411,22 @@ function envProgram(program: string): string {
 // when -c fails. Change directory in the process that execs the command.
 export function inDirectory(
   directory: string,
-  command: NonNullable<PaneProcess["command"]>,
-): NonNullable<PaneProcess["command"]> {
-  const path = absoluteDir("requireCwd", directory);
-  if (typeof command !== "string" && !Array.isArray(command))
-    throw new RangeError("PaneProcess.command needs a program");
-  // tmux sets SHELL to default-shell. Only this fixed argument goes
-  // through -S. An intermediate sh can strip variables such as build-id.
-  const words =
-    typeof command === "string"
-      ? [
-          "/usr/bin/env",
-          "-S",
-          '"${SHELL}" -c',
-          nonEmpty("PaneProcess.command", command),
-        ]
-      : [envProgram(command[0]), ...command.slice(1)];
-  return ["/usr/bin/env", "-C", path, "--", `PWD=${path}`, ...words];
+  command: readonly string[],
+): readonly [string, ...string[]] {
+  const path = absoluteDir("directory", directory);
+  if (!Array.isArray(command))
+    throw new TypeError("Expected a program and its arguments");
+  // No shell processes application arguments. The same child changes
+  // directory and execs the program so a failed chdir prevents execution.
+  return [
+    "/usr/bin/env",
+    "-C",
+    path,
+    "--",
+    `PWD=${path}`,
+    envProgram(command[0]),
+    ...command.slice(1),
+  ];
 }
 
 // [LAW:one-source-of-truth] How a pane's process is written for tmux, shared
@@ -479,11 +496,8 @@ export function respawnPane(
 }
 
 // [LAW:parse-dont-validate] tmux splits `-B name:what:format` at the first two
-//   colons (cmd-refresh-client.c), and `%subscription-changed` reports the name
-//   as one space-delimited field, so a name holding either is a different
-//   subscription than the one asked for. Refused here, the one place every
-//   subscription name reaches the wire; a bridge's RPC parser asks the same
-//   question so a peer's bad name is its invalid argument.
+// colons. The subscription helpers and bridge RPCs also require one nonempty
+// word. Raw commands can use spaces, which the notification parser preserves.
 export function subscriptionNameFault(name: string): string | null {
   return /^[^:\s]+$/.test(name)
     ? null
@@ -684,23 +698,16 @@ export interface PaneLocation {
 
 // [LAW:one-source-of-truth] Linked windows share pane IDs. Include the
 // session so both focus and process environment come from the requested one.
-function paneAddress(sessionId: number, windowId: number, paneId: number) {
+export function paneAddress(
+  sessionId: number,
+  windowId: number,
+  paneId: number,
+) {
   return `${sessionIdOf(sessionId)}:${windowIdOf(windowId)}.${paneIdOf(paneId)}`;
 }
 
-export function switchClient(sessionId: number, target?: PaneLocation): string {
-  const at =
-    target === undefined
-      ? sessionIdOf(sessionId)
-      : paneAddress(sessionId, target.windowId, target.paneId);
-  return `switch-client -E -t ${tmuxEscape(at)}`;
-}
-export function selectWindow(windowId: number, sessionId?: number): string {
-  const session = sessionId === undefined ? "" : sessionIdOf(sessionId) + ":";
-  return `select-window -t ${tmuxEscape(session + windowIdOf(windowId))}`;
-}
-export function selectPane(paneId: number): string {
-  return `select-pane -t ${tmuxEscape(paneIdOf(paneId))}`;
+export function switchClient(sessionId: number): string {
+  return `switch-client -E -t ${tmuxEscape(sessionIdOf(sessionId))}`;
 }
 
 function respawn(target: string, args: string) {
@@ -765,36 +772,6 @@ export function splitPane(options: SplitPaneOptions): string {
   return `${split}${select ? "" : " -d"} ${createdIds}${paneProcessArgs(options)}`;
 }
 
-// [LAW:types-are-the-program] At least one axis must be intentional.
-export type CellSize =
-  | { readonly cols: number; readonly rows?: number }
-  | { readonly rows: number; readonly cols?: number };
-export function resize(
-  kind: "pane" | "window",
-  id: number,
-  { cols, rows }: CellSize,
-): string {
-  const at = kind === "pane" ? paneIdOf(id) : windowIdOf(id);
-  const side = (flag: string, n: number | undefined) => {
-    if (n === undefined) return "";
-    if (!Number.isSafeInteger(n) || n < 1)
-      throw new RangeError("Cell counts must be positive integers");
-    return ` ${flag} ${n}`;
-  };
-  const dimensions = side("-x", cols) + side("-y", rows);
-  if (!dimensions) throw new RangeError("Specify cols or rows");
-  return `resize-${kind} -t ${at}${dimensions}`;
-}
-
-export function rename(
-  kind: "window" | "session",
-  id: number,
-  name: string,
-): string {
-  const at = kind === "window" ? windowIdOf(id) : sessionIdOf(id);
-  return `rename-${kind} -t ${tmuxEscape(at)} -- ${tmuxFormatLiteral(nonEmpty("name", name))}`;
-}
-
 export function closeResource(kind: "pane" | "window", id: number): string {
   return `kill-${kind} -t ${kind === "pane" ? paneIdOf(id) : windowIdOf(id)}`;
 }
@@ -837,32 +814,21 @@ function matchingLinks(window: string) {
   return `#{W:#{?#{==:#{window_id},${window}},x,}}`;
 }
 
-export function linkWindow(
-  { sessionId, windowId, paneId }: PaneLocation,
-  destinationId: number,
-) {
-  const session = sessionIdOf(sessionId);
-  const window = windowIdOf(windowId);
-  const source = `${session}:${window}`;
-  const destination = sessionIdOf(destinationId);
-  // Only an existing destination with no such link can produce "1/".
-  const links = `#{S:#{?#{==:#{session_id},${destination}},${groupSize}/${matchingLinks(window)},}}`;
-  const state = `#{session_id}/#{window_id}/${paneMember(paneId, "x")}/${links}`;
-  return guardedAction(
-    source,
-    `#{==:${state},${session}/${window}/x/1/}`,
-    `link-window -d -s ${tmuxEscape(source)} -t ${tmuxEscape(destination + ":")}`,
-  );
-}
-
-export function unlinkWindow(sessionId: number, windowId: number): string {
+export function unlinkWindow(
+  sessionId: number,
+  windowId: number,
+  windowIndex?: number,
+): string {
   const session = sessionIdOf(sessionId);
   const window = windowIdOf(windowId);
   const target = `${session}:${window}`;
   // window_linked counts actual links, whereas
   // tmux 3.6's native unlink check also counts queued event references.
   const state = `#{session_id}/#{window_id}/#{window_linked}/${groupSize}/${matchingLinks(window)}`;
-  const unique = `#{==:${state},${session}/${window}/1/1/x}`;
+  // [LAW:no-ambient-temporal-coupling] A second link may have disappeared and made the wrong slot unique.
+  const slot = windowIndex === undefined ? "" : "/#{window_index}";
+  const expected = windowIndex === undefined ? "" : "/" + windowIndex;
+  const unique = `#{==:${state}${slot},${session}/${window}/1/1/x${expected}}`;
   return guardedAction(
     target,
     unique,

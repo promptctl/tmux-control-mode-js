@@ -18,9 +18,9 @@ import { join } from "node:path";
 import {
   capturePaneScreen,
   watchServer,
-  type ServerState,
   watchFormat,
 } from "@promptctl/tmux-control-mode-js/browser";
+import { type ServerState } from "../../dist/server-tree.js";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {

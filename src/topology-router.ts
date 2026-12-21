@@ -62,8 +62,7 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 // that may place them is outstanding. Each chunk carries the attach seq at
 // arrival so replay never reaches a sink attached afterwards. `bytes` is
 // their total, capped at HELD_BYTES_LIMIT.
-interface HeldEvent {
-  readonly paneId: number;
+interface HeldEvent extends Omit<ChunkPayload, "data"> {
   attachedBy: number;
   // [LAW:types-are-the-program] A gap has no data, distinct from a
   // zero-length write. Consecutive breaks for one pane coalesce.
@@ -605,7 +604,7 @@ export class TopologyRouter {
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
     const held = {
-      paneId: payload.paneId,
+      ...payload,
       data: new Uint8Array(payload.data),
       attachedBy: this.sinks.attachSeq(),
     };
@@ -682,7 +681,7 @@ export class TopologyRouter {
     }
     const unplaced: HeldEvent[] = [];
     for (const event of hold.events) {
-      const { paneId, data, attachedBy } = event;
+      const { paneId, data, attachedBy, age } = event;
       const meta = this.topology.get(paneId);
       if (meta === undefined) {
         unplaced.push(event);
@@ -692,7 +691,7 @@ export class TopologyRouter {
       if (data === null)
         this.sinks.scopedGap(paneId, attachedBy, meta, event.notified);
       else
-        this.sinks.dispatch({ paneId, data }, meta, {
+        this.sinks.dispatch({ paneId, data, age }, meta, {
           kind: "replay",
           attachedBy,
         });

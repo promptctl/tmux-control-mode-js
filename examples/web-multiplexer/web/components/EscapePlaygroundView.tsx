@@ -33,7 +33,7 @@ import {
   Code,
   Loader,
 } from "@mantine/core";
-import { isConnectionGone } from "@promptctl/tmux-control-mode-js/browser";
+import { isConnectionGone } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   mountPaneTerminal,
   type PaneTerminal,

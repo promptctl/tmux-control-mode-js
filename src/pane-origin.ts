@@ -61,3 +61,23 @@ export function selection<T extends PaneLocation>(
   selections.set(Object.freeze(location), origin);
   return location as T & PaneSelection;
 }
+
+// [LAW:types-are-the-program] Methods and live preview require an issued
+// object. A snapshot copied or deserialized by an application is plain data.
+export declare class IssuedPane {
+  private readonly issuedPane: never;
+}
+const issued = new WeakMap<object, PaneSelection>();
+export function bindPane<T extends object>(
+  pane: T,
+  at: PaneSelection,
+): T & IssuedPane {
+  issued.set(pane, at);
+  return Object.freeze(pane) as T & IssuedPane;
+}
+
+export function paneSelection(pane: object): PaneSelection {
+  const at = issued.get(pane);
+  if (!at) throw new TypeError("Expected the original pane snapshot");
+  return at;
+}

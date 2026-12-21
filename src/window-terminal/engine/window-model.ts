@@ -13,11 +13,8 @@
 //   command from the bootstrap, then their subscriptions. `WindowView` is
 //   derived from the facts on every read — never stored beside them.
 
-import type {
-  ConnectionState,
-  PaneGeometry,
-  WindowLayoutFields,
-} from "../../browser.js";
+import type { ConnectionState } from "../../connection-state.js";
+import type { PaneGeometry, WindowLayoutFields } from "../../protocol/types.js";
 import { paneIdOf, type PaneId, type WindowId } from "../ids.js";
 
 // ---------------------------------------------------------------------------

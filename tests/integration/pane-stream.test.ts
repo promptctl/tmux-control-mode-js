@@ -15,10 +15,8 @@
 import { previewAcrossSessions } from "../helpers/pane-preview.js";
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
 import { Terminal } from "@xterm/headless";
-import {
-  capturePaneScreen,
-  paneScope,
-} from "@promptctl/tmux-control-mode-js/browser";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import { paneScope } from "@promptctl/tmux-control-mode-js/protocol";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { draw, drawnSeed, rowsOf } from "../helpers/drawn-terminal.js";

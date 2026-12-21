@@ -85,10 +85,10 @@ export function spawnTmuxIn(
   // stderr explains nothing about a later exit (an `ssh` wrapper's
   // connect-time warning), so the `close` handler below is the one place
   // that decides whether the tail is used; reading it also keeps the pipe
-  // from filling. Same byte container as stdout, bounded to its tail.
+  // from filling. Only stdout carries control-mode byte containers.
   let spoke = false;
   let stderrTail = "";
-  child.stderr.setEncoding("latin1");
+  child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
     stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_LENGTH);
   });

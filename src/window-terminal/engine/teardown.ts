@@ -5,7 +5,7 @@
 // surfaces as an unhandled rejection; one that leaves the state the command
 // asked for is the expected outcome.
 
-import { isAlreadyUnsubscribed, isConnectionGone } from "../../browser.js";
+import { isAlreadyUnsubscribed, isConnectionGone } from "../../errors.js";
 
 /** A gone connection is the expected outcome. */
 export function rethrowUnlessGone(err: unknown): void {

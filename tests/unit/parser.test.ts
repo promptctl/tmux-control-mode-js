@@ -5,6 +5,10 @@ import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { join, dirname } from "path";
 import { TmuxParser } from "../../src/protocol/parser.js";
+import { TmuxClient } from "../../src/client.js";
+import { MockTmuxServer } from "../../src/mock/server.js";
+import { exec } from "../../src/native-command.js";
+import { subscribe } from "../../src/native-events.js";
 import type {
   ProtocolErrorMessage,
   TmuxMessage,
@@ -1112,6 +1116,105 @@ describe("very long line", () => {
 });
 
 describe("inside-block routing (SPEC §4 invariant)", () => {
+  it("keeps guard-like output in exec and never delivers its fake notifications", async () => {
+    const rows = [
+      "%error words",
+      "%exit fake",
+      "%output %0 fabricated",
+      "%end",
+      "%error",
+    ];
+    const server = new MockTmuxServer({
+      respond: (command) => ({
+        kind: "ok",
+        output: command === "capture-pane -p" ? rows : ["next"],
+      }),
+    });
+    const client = new TmuxClient(server);
+    server.start();
+    const events: unknown[] = [];
+    const unsubscribe = subscribe(client, "exit", (message) =>
+      events.push(message),
+    );
+    subscribe(client, "output", (message) => events.push(message));
+    client.on("protocol-error", (message) => events.push(message));
+    const replies = Promise.all([
+      exec(client, "capture-pane -p"),
+      exec(client, "list-panes"),
+    ]);
+    unsubscribe();
+    server.close();
+    await expect(replies).resolves.toEqual([rows, ["next"]]);
+    expect(events).toEqual([]);
+  });
+
+  it("preserves raw mismatches across chunks until the matching guard", () => {
+    const messages: TmuxMessage[] = [];
+    const output: string[] = [];
+    const parser = new TmuxParser(
+      (message) => messages.push(message),
+      unexpected,
+    );
+    parser.onOutputLine = (_command, line) => output.push(line);
+    const lines = [
+      "%end not a guard",
+      "%error 10 7 1",
+      "%exit fake",
+      "%end 11 8 1",
+      "%output %0 fabricated",
+      "%error 11 7 0\r",
+      "%begin words",
+      "%end 11 7 1 extra",
+      "%end 1 2 0",
+      "%error 9 7 1",
+    ];
+    parser.feed("%begin 11 7 1\n");
+    for (const line of lines) parser.feed(line + "\n");
+    parser.feed("%error 11 7 1\r\n%window-add @9\n");
+    expect(output).toEqual(lines);
+    expect(messages.map((m) => m.type)).toEqual([
+      "begin",
+      "error",
+      "window-add",
+    ]);
+  });
+
+  it("keeps a hook's printed text inside its own flags-zero reply after startup", () => {
+    const { messages, outputLines, protocolErrors } = collect(
+      "%begin 0 1 0\n%end 0 1 0\n%begin 2 3 0\n%error words\n%exit fake\n%end 2 3 0\n",
+    );
+    expect(messages.map((m) => m.type)).toEqual([
+      "begin",
+      "end",
+      "begin",
+      "end",
+    ]);
+    expect(outputLines.map(({ line }) => line)).toEqual([
+      "%error words",
+      "%exit fake",
+    ]);
+    expect(protocolErrors).toEqual([]);
+  });
+
+  it("recovers a damaged numeric guard before the next complete block", () => {
+    const { messages, outputLines, protocolErrors } = collect(
+      "%begin 7 1 1\nrow\n%end 7 99 1\n%begin 8 2 1\nnext\n%end 8 2 1\n",
+    );
+    expect(outputLines).toEqual([
+      { commandNumber: 1, line: "row" },
+      { commandNumber: 2, line: "next" },
+    ]);
+    expect(protocolErrors).toEqual([
+      {
+        type: "protocol-error",
+        kind: "terminator",
+        commandNumber: 1,
+        line: "%end 7 99 1",
+      },
+    ]);
+    expect(messages.map((m) => m.type)).toEqual(["begin", "begin", "end"]);
+  });
+
   it("non-% lines inside response block go to onOutputLine", () => {
     const input =
       "%begin 1699900000 7 0\nsome output line\n%end 1699900000 7 0\n";

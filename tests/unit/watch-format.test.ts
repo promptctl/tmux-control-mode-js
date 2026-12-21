@@ -2,18 +2,21 @@ import { it, expect, vi, afterEach } from "vitest";
 import {
   paneScope,
   windowScope,
+  TransportSendError,
+} from "@promptctl/tmux-control-mode-js/protocol";
+import {
   sendKeyBytes,
+  watchFormat,
+  readFormat,
+} from "@promptctl/tmux-control-mode-js/browser";
+import {
   pressKey,
   sendKeys,
   splitWindow,
-  TransportSendError,
-  watchFormat,
-  readFormat,
-  readFormats,
   subscribeRaw,
   unsubscribe,
-  type FormatState,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "../../dist/commands/index.js";
+import { readFormats, type FormatState } from "../../dist/watch-format.js";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
 import { deferred } from "../helpers/deferred.js";
 import { BridgeError } from "../../src/bridge-error.js";
@@ -108,7 +111,7 @@ it("distinguishes a missing pane from an empty value after it returns", async ()
   );
   const watch = watchFormat(
     client,
-    { target: paneScope(0), format: "#{pane_title}" },
+    { target: "%0", format: "#{pane_title}" },
     (s) => states.push(s),
   );
   await vi.runAllTimersAsync();
@@ -149,10 +152,8 @@ it("retires target lookups and reports on switches, connection loss and disposal
       : commands(cmd),
   );
   const seen: string[] = [];
-  const watch = watchFormat(
-    client,
-    { target: paneScope(0), format: "#{}" },
-    (s) => seen.push(s.status),
+  const watch = watchFormat(client, { target: "%0", format: "#{}" }, (s) =>
+    seen.push(s.status),
   );
   await vi.runAllTimersAsync();
   const old = client.subscriptionNamed("%0");
@@ -365,15 +366,12 @@ it("keeps pane and window zero distinct across input and subscriptions", async (
     "split-window -h -t '%0'",
   ]);
   const values: string[] = [];
-  const watch = (
-    target: ReturnType<typeof paneScope> | ReturnType<typeof windowScope>,
-  ) =>
+  const watch = (target: string) =>
     watchFormat(client, { target, format: "#{pane_title}" }, (state) => {
-      if (state.status === "value")
-        values.push(target.kind + " " + state.value);
+      if (state.status === "value") values.push(target + " " + state.value);
     });
-  const pane = watch(paneScope(0));
-  const win = watch(windowScope(0));
+  const pane = watch("%0");
+  const win = watch("@0");
   client.injectSubscriptionChanged(
     client.subscriptionNamed("@0"),
     1,
@@ -385,7 +383,7 @@ it("keeps pane and window zero distinct across input and subscriptions", async (
     0,
     "original\t",
   );
-  expect(values).toEqual(["window active", "pane original"]);
+  expect(values).toEqual(["@0 active", "%0 original"]);
   await Promise.all([win.dispose(), pane.dispose()]);
 });
 
@@ -409,3 +407,15 @@ it("refuses invalid ids before issuing a command", () => {
   }
   expect(client.commands()).toEqual([]);
 });
+
+it.each(["%00", "@01", "%4294967296", "@4294967296"])(
+  "rejects ambiguous or overflowing %s before subscribing",
+  async (target) => {
+    const client = new FakeTmuxClient();
+    const query = { target, format: "#{pane_title}" };
+    expect(() => watchFormat(client, query, () => {})).toThrow(RangeError);
+    await expect(readFormat(client, query)).rejects.toThrow(RangeError);
+    expect(client.held().subscriptions).toHaveLength(0);
+    expect(client.commands()).toEqual([]);
+  },
+);

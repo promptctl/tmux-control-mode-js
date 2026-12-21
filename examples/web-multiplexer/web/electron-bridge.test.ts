@@ -16,11 +16,12 @@
 // `pnpm run build` first.
 
 import { describe, it, expect } from "vitest";
-import { TmuxClient, spawnTmux } from "@promptctl/tmux-control-mode-js";
+import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
+import { spawnTmux } from "@promptctl/tmux-control-mode-js/transport";
 import {
   TmuxCommandError,
   windowScope,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { createMainBridge } from "@promptctl/tmux-control-mode-js/electron/main";
 import type {
   InvokeResultEnvelope,
@@ -50,7 +51,7 @@ import {
   textOf,
   type ArrivedChunk,
 } from "../../../tests/helpers/topology-moves.ts";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { WireEntry } from "./bridge.ts";
 import type { DemoIpc } from "./demo-ipc.ts";
 import { electronBridge } from "./electron-bridge.ts";

@@ -78,8 +78,8 @@ describe("spawnTmux lifecycle seam", () => {
   it.each([
     {
       child: "fails without writing to stdout: what it wrote to stderr",
-      script: "echo 'no server running on /tmp/x' >&2; exit 1",
-      reason: "no server running on /tmp/x",
+      script: "echo 'no server running on /tmp/Málaga' >&2; exit 1",
+      reason: "no server running on /tmp/Málaga",
     },
     {
       child: "fails after writing to stdout: its exit code",

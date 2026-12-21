@@ -22,13 +22,10 @@
 
 // [LAW:one-way-deps] Browser-safe core only (see pane-stream.ts) — never the
 // Node-coupled root entry.
-import type {
-  ConnectionState,
-  AttachOptions,
-  BytesSink,
-  TmuxEventMap,
-} from "../../src/browser.js";
-import { SinkRegistry, serverScope } from "../../src/browser.js";
+import type { ConnectionState } from "../../src/connection-state.js";
+import type { AttachOptions, BytesSink } from "../../src/pane-output.js";
+import type { TmuxEventMap } from "../../src/emitter.js";
+import { SinkRegistry, serverScope } from "../../src/pane-output.js";
 import { seedCaptureFooter } from "./seed-state.js";
 import { SEED_STATE_FORMAT } from "../../src/window-terminal/engine/seed-builder.js";
 import type {

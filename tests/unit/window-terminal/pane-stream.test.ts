@@ -33,14 +33,14 @@ import type {
   PaneStreamState,
 } from "../../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../../src/window-terminal/engine/terminal-sink.js";
+import { sendKeyBytes } from "../../../src/commands/index.js";
 import {
-  sendKeyBytes,
   TmuxCommandError,
   TmuxProtocolError,
   TmuxReplyFormatError,
   TransportClosedError,
   TransportSendError,
-} from "../../../src/browser.js";
+} from "../../../src/errors.js";
 import { BridgeError } from "../../../src/connectors/errors.js";
 
 // A live-tmux command failure (tmux replied %error). `reportError` must SURFACE

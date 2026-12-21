@@ -11,7 +11,7 @@
 //   (`DemoHostDeps`), so the lifecycle runs over a mock tmux in tests;
 //   `main.ts` is the composition root that binds the real ones.
 
-import type { TmuxClient } from "@promptctl/tmux-control-mode-js";
+import type { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import {
   livePage,
   type IpcMainEventLike,

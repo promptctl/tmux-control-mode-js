@@ -1,5 +1,5 @@
 import { makeAutoObservable } from "mobx";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/browser";
+import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 export class ConnectionController {
   // [LAW:one-source-of-truth] The library's ConnectionState, as the bridge

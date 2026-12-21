@@ -47,11 +47,7 @@ export function windowNumber(id: WindowId): number {
   return Number(id.slice(1));
 }
 
-/** The number tmux's messages carry for this pane. */
-export function paneNumber(id: PaneId): number {
-  return Number(id.slice(1));
-}
-
+export { paneNumber } from "../protocol/targets.js";
 export function terminalPane(id: number | PaneId): PaneId {
   return typeof id === "number" ? paneIdOf(id) : parsePaneId(id);
 }

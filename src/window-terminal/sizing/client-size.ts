@@ -30,12 +30,9 @@
 //   their own on it, so one page's release leaves the others' sizes
 //   (src/client-size.ts).
 
-import type {
-  ClientSizeSurface,
-  TmuxConnection,
-  TmuxEventMap,
-} from "../../browser.js";
-import { isConnectionGone } from "../../browser.js";
+import type { ClientSizeSurface, TmuxConnection } from "../../client.js";
+import type { TmuxEventMap } from "../../emitter.js";
+import { isConnectionGone } from "../../errors.js";
 import { rethrowUnlessGone } from "../engine/teardown.js";
 import { windowNumber, type WindowId } from "../ids.js";
 import type { SizeClaim } from "./solve.js";

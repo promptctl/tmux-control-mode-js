@@ -12,7 +12,7 @@
 
 import { describe, it, expect } from "vitest";
 import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import { DemoStore } from "./store.ts";
 import { parseChord } from "@promptctl/tmux-control-mode-js/keymap";
 import type { TmuxBridge } from "./bridge.ts";

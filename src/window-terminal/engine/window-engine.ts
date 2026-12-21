@@ -14,13 +14,9 @@
 // [LAW:no-silent-failure] A tmux command that fails while tmux is reachable
 //   reaches `onError`; a lost connection is the `stale` phase, never an error.
 
-import type { TmuxEventMap } from "../../browser.js";
-import {
-  TmuxReplyFormatError,
-  isConnectionGone,
-  listPanes,
-  sendKeyBytes,
-} from "../../browser.js";
+import type { TmuxEventMap } from "../../emitter.js";
+import { TmuxReplyFormatError, isConnectionGone } from "../../errors.js";
+import { listPanes, sendKeyBytes } from "../../commands/index.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
 import {
   paneIdOf,

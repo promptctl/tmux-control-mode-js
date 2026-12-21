@@ -24,8 +24,12 @@
       "default": "./dist/browser.js"
     },
     "./protocol": {
-      "types": "./dist/protocol/index.d.ts",
-      "default": "./dist/protocol/index.js"
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./transport": {
+      "types": "./dist/transport/index.d.ts",
+      "default": "./dist/transport/index.js"
     },
     "./keymap": {
       "types": "./dist/keymap/index.d.ts",

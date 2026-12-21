@@ -140,10 +140,15 @@ export class OpaqueLine implements WrittenLine {
   // A failure tmux already wrote explains the line better than its end. A
   // transport that threw rejects with what it threw.
   refuse(refusal: LineRefusal): void {
-    this.reject(
-      this.failure ??
-        (refusal instanceof TransportThrewError ? refusal.cause : refusal),
-    );
+    // [LAW:no-silent-failure] A complete block proves its effect even
+    // when the transport drops before the separate sentinel arrives.
+    if (this.failure) this.reject(this.failure);
+    else if (refusal instanceof TransportClosedError && this.responses.length)
+      this.reject(new TransportClosedError(refusal.reason, this.responses));
+    else
+      this.reject(
+        refusal instanceof TransportThrewError ? refusal.cause : refusal,
+      );
   }
 }
 

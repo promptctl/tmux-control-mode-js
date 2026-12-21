@@ -23,7 +23,7 @@ import {
   type Keymap,
   type KeymapState,
 } from "@promptctl/tmux-control-mode-js/keymap";
-import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/browser";
+import { TmuxCommandError } from "@promptctl/tmux-control-mode-js/protocol";
 import type { LogStore } from "./log-store.ts";
 
 export interface PendingConfirm {

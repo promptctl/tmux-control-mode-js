@@ -18,8 +18,8 @@
 // the accumulator), not by skipping work.
 
 import { makeAutoObservable, runInAction } from "mobx";
-import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/browser";
-import { serverScope } from "@promptctl/tmux-control-mode-js/browser";
+import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/protocol";
+import { serverScope } from "@promptctl/tmux-control-mode-js/protocol";
 
 const TICK_INTERVAL_MS = 200;
 /** Per-tick multiplier applied to existing rates so quiet panes fade. */

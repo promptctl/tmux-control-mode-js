@@ -24,10 +24,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isConnectionGone,
-  capturePaneScreen,
   TransportClosedError,
   type TmuxClient,
-} from "@promptctl/tmux-control-mode-js";
+} from "@promptctl/tmux-control-mode-js/protocol";
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import { asCommandResponse } from "../shared/command-response.js";
 import { tapPaneToFifo } from "./pane-tap.js";
 import { reportDetachedFailure } from "./detached-failure.js";

@@ -38,6 +38,25 @@ export function escapeFreeTextField(expr: string): string {
   return `#{s/${NEWLINE}/${BACKSLASH}${BACKSLASH}n/:${tabs}}`;
 }
 
+// [LAW:one-source-of-truth] Use the same text encoding for one reply and
+// a live subscription. The empty literal makes even constant text an expression.
+export function textField(format: string): string {
+  // A literal closing brace outside a format becomes a delimiter when
+  // nested in the escaping expression. Keep tmux's own #} and ## escapes.
+  let depth = 0;
+  const nested = format.replace(/#[#{}]|#$|}/g, (token) => {
+    // tmux ignores a final unpaired #. Inside s/// it would quote our }.
+    if (token === "#") return "";
+    if (token === "#{") depth++;
+    if (token === "}") {
+      if (!depth) return "#}";
+      depth--;
+    }
+    return token;
+  });
+  return escapeFreeTextField("#{l:}" + nested);
+}
+
 // The byte each escape letter stands for.
 const ESCAPED: ReadonlyMap<string | undefined, string> = new Map([
   [BACKSLASH, BACKSLASH],
@@ -77,8 +96,8 @@ export function unescapeFreeTextField(field: string): string | undefined {
  *
  * @returns undefined when the escape did not write the field.
  */
-// [LAW:one-source-of-truth] The one reader of a free-text field, for every
-//   record that carries one.
+// [LAW:one-source-of-truth] Use this reader for byte-container replies.
+//   Decoded text needs only unescapeFreeTextField.
 export function readFreeText(field: string): string | undefined {
   const bytes = unescapeFreeTextField(field);
   return bytes === undefined ? undefined : latin1ToText(bytes);

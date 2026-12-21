@@ -4,11 +4,11 @@ import {
   type PaneConnection,
   type PaneAvailability,
 } from "@promptctl/tmux-control-mode-js/pane-stream";
+import { selectSession } from "../../dist/commands/index.js";
 import {
-  selectSession,
   attachLineSink,
   paneScope,
-} from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { readUntil, tmux } from "./integration.js";
 import { drawnSeed } from "./drawn-terminal.js";
 
