@@ -54,6 +54,10 @@ const tmux = await connect({ socketPath: "default", session: "=work" });
 - `socketPath` is a socket name (`-L`) or a path containing `/` (`-S`).
   `tmuxPath` chooses the executable. `env` supplies the child environment
   in place of the default `process.env`.
+- `signal` cancels a pending attach. For example, use
+  `connect({ signal: AbortSignal.timeout(5_000) })` to wait up to five seconds.
+  Cancellation rejects with the signal's reason and closes the pending client.
+  If already canceled, nothing starts. After connection, use `close()` to detach.
 - The client attaches to an existing session. A missing server or failed
   attach rejects with the diagnostic. The client uses `-N` to avoid starting
   a server, `-E` to leave the session environment alone and `ignore-size` to

@@ -3,19 +3,19 @@ import { TransportClosedError } from "./errors.js";
 import { exec, type Words } from "./native-command.js";
 import { subscribe, type Notifications } from "./native-events.js";
 import { rows, type Fields, type Row } from "./rows.js";
-import { attachNative, type Watcher } from "./watch-server.js";
+import {
+  attachNative,
+  type NativeConnectOptions as ConnectOptions,
+  type Watcher,
+} from "./watch-server.js";
 import {
   watchFormat as observeFormat,
   type FormatState,
   type FormatQuery,
   type Watch,
 } from "./watch-format.js";
-import type { SpawnOptions } from "./transport/types.js";
 
-export interface ConnectOptions extends SpawnOptions {
-  /** Native attach-session -t target. Omit to let tmux choose. */
-  readonly session?: string;
-}
+export type { ConnectOptions };
 
 // [LAW:types-are-the-program] Spreading a client copies its methods and
 // loses its association with the underlying control connection.
