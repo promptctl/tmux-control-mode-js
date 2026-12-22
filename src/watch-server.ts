@@ -125,12 +125,23 @@ export function spawnWatcher(options: WatcherOptions) {
   return { watcher: withPreviews(client, launch), launch };
 }
 
+export interface NativeConnectOptions extends SpawnOptions {
+  /** Native attach-session -t target. Omit to let tmux choose. */
+  readonly session?: string;
+  /** Cancel a pending attach. Once connected, the caller owns the client. */
+  readonly signal?: AbortSignal;
+}
+
 // [LAW:domain-language] Pass the native target directly as an argv word.
 // Direct observers see tmux’s output without a size claim or idle pauses.
 export async function attachNative({
   session,
+  signal,
   ...spawn
-}: SpawnOptions & { session?: string }): Promise<Watcher> {
+}: NativeConnectOptions): Promise<Watcher> {
+  // [LAW:no-ambient-temporal-coupling] An attach can run hooks. Skip it
+  // entirely if canceled, and keep its deadline out of future previews.
+  signal?.throwIfAborted();
   const launch = { ...spawn, cwd: process.cwd(), env: spawnEnvironment(spawn) };
   const args = ["-N", "attach-session", "-E", "-f", SESSION_FLAGS];
   if (session !== undefined) {
@@ -141,7 +152,7 @@ export async function attachNative({
   const client = new TmuxClient(spawnTmuxIn(args, launch, launch.cwd), {
     ignoreSize: true,
   });
-  return ready(withPreviews(client, launch));
+  return ready(withPreviews(client, launch), signal);
 }
 
 function withPreviews(client: TmuxClient, launch: WatcherLaunch): Watcher {
@@ -189,10 +200,13 @@ export function spawnWatcherProcess({
   };
 }
 
-async function ready<T extends TmuxClient>(client: T): Promise<T> {
+async function ready<T extends TmuxClient>(
+  client: T,
+  signal?: AbortSignal,
+): Promise<T> {
   // [LAW:no-ambient-temporal-coupling] Ownership passes only on success.
   try {
-    await client.waitForStartup();
+    await client.waitForStartup(signal);
     return client;
   } catch (error) {
     client.close();

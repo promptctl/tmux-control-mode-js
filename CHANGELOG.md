@@ -27,6 +27,8 @@ All notable changes to this project are documented here. Format follows
 
 ### Added
 
+- `connect({ signal })` lets a caller cancel a pending attach without
+  imposing a deadline on the connected client.
 - `panes(client, args, formats)` accepts native filters and returns typed
   `fields` alongside the checked pane. Use the selection with
   `followPane(pane, { onText, onLine, onGap })` or
