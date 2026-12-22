@@ -77,11 +77,7 @@ const APP_ROOT = resolve(__dirname, "..", "..", "examples", "web-multiplexer");
 const PRELOAD = join(APP_ROOT, "dist-electron", "preload.cjs");
 const INDEX_HTML = join(APP_ROOT, "dist", "electron", "index.html");
 
-// [LAW:single-enforcer] Per-run unique socket name keeps the test's tmux
-// server fully isolated from any other server on the system. The Electron
-// app reads TMUX_DEMO_SOCKET (main.ts uses `tmux -L`) so the socket file
-// lands in /tmp/tmux-$UID/<name>. Globally-shared naming + classifier
-// live in socket-naming.ts.
+// Electron and the fixture share this worker's socket within TMUX_TMPDIR.
 const SOCKET = e2eSocketName(process.pid, Date.now());
 const SESSION = "web-multiplexer-demo";
 
