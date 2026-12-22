@@ -137,21 +137,12 @@ const subscriptions: { [K in keyof Notifications]: Subscription<K> } = {
     }),
   // [LAW:single-enforcer] The router knows when the stream was interrupted,
   // including when tmux accepted a request to disable output.
-  gap: (client, _, listener) => {
-    const detach = client.attachBytesSink({
+  gap: (client, _, listener) =>
+    client.attachBytesSink({
       write: () => undefined,
       gap: (id) => listener(id === undefined ? {} : { pane_id: paneIdOf(id) }),
       end: () => undefined,
-    });
-    // A switch changes which panes can be heard, even when the same
-    // window is visible again by the next byte.
-    const switched = () => listener({});
-    client.on("session-changed", switched);
-    return () => {
-      client.off("session-changed", switched);
-      detach();
-    };
-  },
+    }),
   pause: state(pane),
   continue: state(pane),
   "pane-mode-changed": state(pane),

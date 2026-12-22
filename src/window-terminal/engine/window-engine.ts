@@ -15,8 +15,12 @@
 //   reaches `onError`; a lost connection is the `stale` phase, never an error.
 
 import type { TmuxEventMap } from "../../emitter.js";
-import { TmuxReplyFormatError, isConnectionGone } from "../../errors.js";
-import { listPanes, sendKeyBytes } from "../../commands/index.js";
+import {
+  TmuxReplyFormatError,
+  isConnectionGone,
+  isLiveSendRefusal,
+} from "../../errors.js";
+import { listPanes } from "../../commands/index.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
 import {
   paneIdOf,
@@ -37,6 +41,7 @@ import {
   snapshotCommand,
 } from "./bootstrap.js";
 import { PaneStream, type TerminalConnection } from "./pane-stream.js";
+import { terminalInput } from "./terminal-input.js";
 import { rethrowUnlessUnsubscribed } from "./teardown.js";
 import type { TerminalSink } from "./terminal-sink.js";
 import { deliver, type Listener } from "../../deliver.js";
@@ -381,18 +386,31 @@ export class WindowEngine {
   }
 
   private createPane(id: PaneId): Report[] {
-    // The surface before the stream: a renderer that throws leaves nothing on
-    // the connection, and the keys go to the pane, not through its stream.
-    const surface = this.surfaces.create(id, (bytes) => {
-      void sendKeyBytes(this.connection, id, bytes).catch((err: unknown) => {
-        if (!isConnectionGone(err)) {
-          this.report({ seam: "send-keys", paneId: id, cause: err });
-        }
-      });
+    const paneId = paneNumber(id);
+    // [LAW:no-ambient-temporal-coupling] A membership check can be in
+    // flight with the old layout visible. A pane id can also be reused.
+    const live = (): boolean => {
+      const slot = this.panes.get(id);
+      return (
+        this.current.phase === "live" &&
+        this.queue === null &&
+        slot !== undefined &&
+        slot.surface === surface &&
+        slot.stream.hasPicture
+      );
+    };
+    const keys = terminalInput(this.connection, paneId, live, (cause) => {
+      if (
+        !isConnectionGone(cause) ||
+        isLiveSendRefusal(cause, this.connection.connectionState)
+      ) {
+        this.report({ seam: "send-keys", paneId: id, cause });
+      }
     });
+    const surface = this.surfaces.create(id, keys);
     const stream = new PaneStream({
       client: this.connection,
-      paneId: paneNumber(id),
+      paneId,
       historyLines: this.history,
     });
     stream.on("error", (e) =>

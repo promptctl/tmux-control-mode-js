@@ -19,9 +19,10 @@ export async function previewAcrossSessions(
 ) {
   const run = (...args: string[]) => tmux(socket, args);
   const errors: unknown[] = [];
-  const lines: string[] = [];
+  const lines: (string | number | undefined)[] = [];
   const stop = attachLineSink(logger, ({ line }) => lines.push(line), {
     scope: paneScope(1),
+    onGap: (id) => lines.push(id),
   });
   run("new-window", "-d", "stty raw -echo; printf PRE; exec cat");
   run("new-session", "-ds", "other", "sleep 30");
@@ -89,10 +90,12 @@ export async function previewAcrossSessions(
       await fresh.row("PREAWAYAWAYPOST");
       await readUntil(
         () => lines,
-        (ls) => ls.length > 0,
+        (ls) => typeof ls.at(-1) === "string",
         "logger",
       );
-      expect(lines).toEqual(["PREAWAYAWAYPOST"]);
+      // The grid retains PRE, but the recorder lost continuity twice.
+      // Both copies of AWAY really were delivered after the return.
+      expect(lines).toEqual([1, 1, "AWAYAWAYPOST"]);
       await selectSession(client, 1);
       await open.wait("snapshot-only");
       run("link-window", "-d", "-s", "@1", "-t", "other:5");

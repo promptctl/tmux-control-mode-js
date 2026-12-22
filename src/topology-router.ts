@@ -736,6 +736,27 @@ export class TopologyRouter {
     this.delivery.step(this.routeNotification, msg);
   }
 
+  // [LAW:single-enforcer] Keep a break ordered with held output, even
+  // when its session membership is still being discovered.
+  private interruptAll(): void {
+    this.sinks.directGap(undefined);
+    const panes = new Set(this.sinks.scopedPaneIds());
+    if (this.sinks.hasTopologyDependentSinks())
+      for (const id of this.topology.paneIds()) panes.add(id);
+    if (this.connection.phase === "live")
+      for (const id of this.connection.hold.last.keys()) panes.add(id);
+    for (const id of panes) this.interruptScoped(id);
+    if (
+      this.connection.phase === "live" &&
+      this.connection.inFlight.size &&
+      this.sinks.hasTopologyDependentSinks()
+    )
+      this.connection.hold.clientGap = {
+        by: this.sinks.attachSeq(),
+        covered: panes,
+      };
+  }
+
   private readonly routeNotification = (
     msg: TmuxMessage | OutputChange,
   ): void => {
@@ -754,25 +775,9 @@ export class TopologyRouter {
           else this.connection.flow.change(msg);
         }
         if (msg.paneId === undefined) {
-          this.sinks.directGap(undefined);
-          const panes = new Set(this.sinks.scopedPaneIds());
-          if (this.sinks.hasTopologyDependentSinks())
-            for (const id of this.topology.paneIds()) panes.add(id);
-          if (this.connection.phase === "live")
-            for (const id of this.connection.hold.last.keys()) panes.add(id);
-          for (const id of panes) this.interruptScoped(id);
-          if (
-            this.connection.phase === "live" &&
-            this.connection.inFlight.size &&
-            this.sinks.hasTopologyDependentSinks()
-          )
-            this.connection.hold.clientGap = {
-              by: this.sinks.attachSeq(),
-              covered: panes,
-            };
+          this.interruptAll();
           break;
         }
-
         // [LAW:no-ambient-temporal-coupling] Waiting for continue would
         // flush an interrupted prefix if the reader detaches first.
         this.sinks.directGap(msg.paneId);
@@ -819,6 +824,9 @@ export class TopologyRouter {
         break;
       case "session-changed":
       case "sessions-changed":
+        // Switching changes which output can be heard, without setting
+        // no-output. A change to the session list alone does neither.
+        if (msg.type === "session-changed") this.interruptAll();
         // Re-bootstrap on a real session change (switch-client, or a session
         // added/removed elsewhere) so the topology table reflects the newly
         // attached session or session list. Transport adapters now call

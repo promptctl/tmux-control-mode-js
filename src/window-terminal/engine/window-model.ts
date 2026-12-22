@@ -82,10 +82,8 @@ export type WindowTerminalState =
     };
 
 /**
- * A tmux command the terminal issued failed while tmux was reachable, or a
- * frame or a pane failed to draw (`render`: cells that measure as nothing, or
- * a host addon that threw as the pane opened, which leaves it empty). A lost
- * connection is never one of these: it is the `stale` phase.
+ * A command failed, input was refused (`send-keys`), or a frame or pane
+ * failed to draw. Connection loss itself is reported by the `stale` phase.
  */
 export interface WindowTerminalError {
   readonly seam:

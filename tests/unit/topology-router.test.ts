@@ -1019,6 +1019,23 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     await settle();
     expect(first.events).toEqual(["gap 5", "5:middle\n", "gap 5"]);
   });
+  it("keeps a switch between held bytes while session membership is unknown", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const session = trace(router, sessionScope(1));
+    router.onTransportReady(run);
+    write(router, 5, "PRE");
+    router.handleNotification({
+      type: "session-changed",
+      sessionId: 1,
+      name: "work",
+    });
+    write(router, 5, "POST");
+    for (const reply of replies) reply.resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(session.events).toEqual(["5:PRE", "gap 5", "5:POST"]);
+  });
+
   it("orders a client-wide break after held bytes for every affected pane", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();

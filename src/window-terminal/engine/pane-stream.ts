@@ -392,6 +392,7 @@ export class PaneStream implements ReseedTarget {
   private readonly boundFlushActivity: () => void;
   private readonly onPause: (ev: TmuxEventMap["pause"]) => void;
   private readonly onContinue: (ev: { paneId?: number }) => void;
+  private readonly onSessionChanged: () => void;
   private readonly onBegin: (ev: TmuxEventMap["begin"]) => void;
 
   // [LAW:one-source-of-truth] The byte path's only attach point. Set once in
@@ -493,6 +494,17 @@ export class PaneStream implements ReseedTarget {
     this.client.on("continue", this.onContinue);
     this.client.on("output-enabled", this.onContinue);
 
+    // [LAW:no-ambient-temporal-coupling] A session switch breaks output
+    // without disabling it. A quiet prompt can wait for input forever.
+    // Recheck flow control now, retaining the first-write boundary.
+    this.onSessionChanged = () => {
+      if (this.blockedUntil !== "write") return;
+      this.blockedUntil = block();
+      this.boundary = "first-write";
+      if (!this.snapshotOnly) void this.reseed();
+    };
+    this.client.on("session-changed", this.onSessionChanged);
+
     // A `begin` arrives in tmux's order with the pane bytes, and no byte
     // falls inside a reply block, so the buffer's length when it arrives is
     // where that reply sits in the pane's bytes.
@@ -519,6 +531,12 @@ export class PaneStream implements ReseedTarget {
 
   get state(): PaneStreamState {
     return this.currentState;
+  }
+
+  // [LAW:one-source-of-truth] Live bytes may flow after the initial
+  // capture failed. Only a successful, settled capture supplies a picture.
+  get hasPicture(): boolean {
+    return this.currentState === "live" && this.captured !== null;
   }
 
   get activity(): PaneActivity {
@@ -712,6 +730,7 @@ export class PaneStream implements ReseedTarget {
     this.client.off("pause", this.onPause);
     this.client.off("continue", this.onContinue);
     this.client.off("output-enabled", this.onContinue);
+    this.client.off("session-changed", this.onSessionChanged);
     this.client.off("begin", this.onBegin);
     // [LAW:no-silent-failure] A public mount retains its error callback
     // after the stream's listeners detach.
