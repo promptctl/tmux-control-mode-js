@@ -69,7 +69,7 @@ export function mountPaneTerminal(
         terminalInput(
           connection,
           pane.paneId,
-          () => !disposed && availability === "live",
+          () => (!disposed && availability === "live" ? sink : undefined),
           onError,
         ),
       )

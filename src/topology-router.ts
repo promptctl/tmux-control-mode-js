@@ -65,7 +65,8 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 interface HeldEvent extends Omit<ChunkPayload, "data"> {
   attachedBy: number;
   // [LAW:types-are-the-program] A gap has no data, distinct from a
-  // zero-length write. Consecutive breaks for one pane coalesce.
+  // zero-length write. Pauses can coalesce, but switches are distinct.
+  readonly switched?: boolean;
   readonly data: Uint8Array | null;
   readonly notified?: ReadonlySet<BytesSink>;
 }
@@ -74,7 +75,7 @@ interface Hold {
   // [LAW:one-source-of-truth] Index the final retained event per pane for
   // coalescing breaks without scanning the replay queue on each refusal.
   readonly last: Map<number, HeldEvent>;
-  clientGap?: { by: number; covered: Set<number> };
+  readonly clientGaps: { by: number; covered: Set<number> }[];
   bytes: number;
   refusedBytes: number;
 }
@@ -348,7 +349,13 @@ export class TopologyRouter {
         flow: new OutputFlow(),
         run: runCommand,
         located: new Set(),
-        hold: { events: [], last: new Map(), bytes: 0, refusedBytes: 0 },
+        hold: {
+          events: [],
+          last: new Map(),
+          clientGaps: [],
+          bytes: 0,
+          refusedBytes: 0,
+        },
         inFlight: new Set(),
       };
     }
@@ -589,18 +596,6 @@ export class TopologyRouter {
       return;
     }
     hold.bytes += size;
-    // The first byte identifies a previously unknown pane. Place its
-    // earlier break now, before another client-wide break can replace it.
-    const gap = hold.clientGap;
-    if (gap && !gap.covered.has(payload.paneId)) {
-      gap.covered.add(payload.paneId);
-      if (!hold.last.has(payload.paneId))
-        hold.events.push({
-          paneId: payload.paneId,
-          data: null,
-          attachedBy: gap.by,
-        });
-    }
     // ChunkPayload data is valid only until its step's drain has run; a held
     // chunk outlives the step, so it is copied.
     const held = {
@@ -614,7 +609,7 @@ export class TopologyRouter {
 
   // [LAW:no-ambient-temporal-coupling] Order a gap after the held
   // prefix, even when placement is still pending at the first pause.
-  private interruptScoped(paneId: number): void {
+  private interruptScoped(paneId: number, switched = false): void {
     const conn = this.connection;
     const by = this.sinks.attachSeq();
     const meta = this.topology.get(paneId);
@@ -626,7 +621,7 @@ export class TopologyRouter {
       (meta || !conn.inFlight.size || !this.sinks.hasTopologyDependentSinks())
     )
       return this.sinks.scopedGap(paneId, by, meta);
-    if (last?.data === null) {
+    if (last?.data === null && !last.switched && !switched) {
       // A reader joining between two pauses must hear the later one.
       last.attachedBy = by;
       return;
@@ -637,7 +632,7 @@ export class TopologyRouter {
       ? undefined
       : new Set(this.sinks.scopedReaders(paneId, by));
     if (notified?.size) this.sinks.scopedGap(paneId, by);
-    const gap = { paneId, data: null, attachedBy: by, notified };
+    const gap = { paneId, data: null, attachedBy: by, notified, switched };
     hold.events.push(gap);
     hold.last.set(paneId, gap);
     for (const reader of this.sinks.scopedReaders(paneId, by)) {
@@ -661,15 +656,14 @@ export class TopologyRouter {
     // [LAW:no-ambient-temporal-coupling] The first listing can reveal
     // panes with no prior bytes. Their client-wide break precedes any
     // bytes held since. Known panes already have their own ordered break.
-    if (hold.clientGap) {
-      const { by, covered } = hold.clientGap;
+    for (const { by, covered } of hold.clientGaps) {
       for (const id of this.topology.paneIds()) {
         if (covered.has(id)) continue;
         this.sinks.scopedGap(id, by, this.topology.get(id));
         covered.add(id);
       }
-      if (!conn.inFlight.size) delete hold.clientGap;
     }
+    if (!conn.inFlight.size) hold.clientGaps.length = 0;
     if (hold.refusedBytes > 0) {
       this.reportError(
         new Error(
@@ -738,23 +732,24 @@ export class TopologyRouter {
 
   // [LAW:single-enforcer] Keep a break ordered with held output, even
   // when its session membership is still being discovered.
-  private interruptAll(): void {
+  private interruptAll(cause: "session-changed" | "output-disabled"): void {
     this.sinks.directGap(undefined);
     const panes = new Set(this.sinks.scopedPaneIds());
     if (this.sinks.hasTopologyDependentSinks())
       for (const id of this.topology.paneIds()) panes.add(id);
     if (this.connection.phase === "live")
       for (const id of this.connection.hold.last.keys()) panes.add(id);
-    for (const id of panes) this.interruptScoped(id);
+    for (const id of panes)
+      this.interruptScoped(id, cause === "session-changed");
     if (
       this.connection.phase === "live" &&
       this.connection.inFlight.size &&
       this.sinks.hasTopologyDependentSinks()
     )
-      this.connection.hold.clientGap = {
+      this.connection.hold.clientGaps.push({
         by: this.sinks.attachSeq(),
         covered: panes,
-      };
+      });
   }
 
   private readonly routeNotification = (
@@ -775,7 +770,7 @@ export class TopologyRouter {
           else this.connection.flow.change(msg);
         }
         if (msg.paneId === undefined) {
-          this.interruptAll();
+          this.interruptAll("output-disabled");
           break;
         }
         // [LAW:no-ambient-temporal-coupling] Waiting for continue would
@@ -826,7 +821,7 @@ export class TopologyRouter {
       case "sessions-changed":
         // Switching changes which output can be heard, without setting
         // no-output. A change to the session list alone does neither.
-        if (msg.type === "session-changed") this.interruptAll();
+        if (msg.type === "session-changed") this.interruptAll(msg.type);
         // Re-bootstrap on a real session change (switch-client, or a session
         // added/removed elsewhere) so the topology table reflects the newly
         // attached session or session list. Transport adapters now call

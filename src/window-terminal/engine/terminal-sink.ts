@@ -47,6 +47,9 @@ export type { Grid } from "../../pane-screen.js";
  * re-derives that order from call sequencing.
  */
 export interface TerminalSink {
+  /** True while an asynchronous renderer is still applying its latest seed. */
+  readonly seedPending?: boolean;
+
   /**
    * Seed the view with a snapshot captured from tmux, followed by `trailing` —
    * the live bytes tmux wrote after it took that snapshot, in order. (Bytes

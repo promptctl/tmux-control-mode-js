@@ -112,6 +112,7 @@ vi.mock("@xterm/xterm", () => {
         "xterm-screen";
       container.appendChild(this.element);
     });
+    scrollToBottom = vi.fn();
     write = vi.fn<(d: string | Uint8Array) => void>();
     resize = vi.fn<(c: number, r: number) => void>();
     clear = vi.fn<() => void>();
@@ -205,20 +206,21 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("XtermSink: seed", () => {
-  it("applies captured, THEN trailing bytes, scrolling to the bottom once captured is parsed", () => {
+  it("acknowledges the whole picture only after the trailing bytes are parsed", () => {
     const { sink, term } = newSink();
     sink.resize(80, 24);
     const t1 = new Uint8Array([0x41]);
     const t2 = new Uint8Array([0x42]);
     sink.seed(enc("grid"), [t1, t2]);
     expect(term.write).toHaveBeenCalledTimes(3);
-    expect(term.write).toHaveBeenNthCalledWith(
-      1,
+    expect(term.write.mock.calls.map(([data]) => data)).toEqual([
       enc("grid"),
-      expect.any(Function),
-    );
-    expect(term.write).toHaveBeenNthCalledWith(2, t1);
-    expect(term.write).toHaveBeenNthCalledWith(3, t2);
+      t1,
+      t2,
+    ]);
+    expect(sink.seedPending).toBe(true);
+    term.write.mock.calls[2][1]();
+    expect(sink.seedPending).toBe(false);
     sink.dispose();
   });
 

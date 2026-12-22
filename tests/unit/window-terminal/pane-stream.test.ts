@@ -2652,6 +2652,28 @@ describe("public watchPane", () => {
     });
     watch.dispose();
   });
+  it("stops within a chunk when a complete line closes the preview", async () => {
+    const client = previewClient();
+    const log: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: () => {},
+        completeOnly: true,
+        onLine: ({ line }) => {
+          log.push(line);
+          if (line === "done") view.dispose();
+        },
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("\nfirst\ndone\nextra\n"));
+    expect(log).toEqual(["first", "done"]);
+    await vi.runAllTimersAsync();
+  });
+
   it("reports the routed session gap only once when a selected view also loses coverage", async () => {
     const client = previewClient();
     const log: string[] = [];

@@ -1,4 +1,6 @@
 import type { TmuxConnection } from "../../client.js";
+import { successfulReply } from "../../errors.js";
+import type { TerminalSink } from "./terminal-sink.js";
 import { sendKeyBytes } from "../../commands/index.js";
 
 // [LAW:single-enforcer] A bridge may queue commands across an outage.
@@ -7,14 +9,21 @@ import { sendKeyBytes } from "../../commands/index.js";
 export function terminalInput(
   connection: TmuxConnection,
   paneId: number,
-  live: () => boolean,
+  current: () => TerminalSink | undefined,
   onError: (cause: unknown) => void,
 ) {
   return (bytes: Uint8Array) => {
-    if (connection.connectionState.status !== "ready" || !live()) {
+    const sink = current();
+    if (
+      connection.connectionState.status !== "ready" ||
+      !sink ||
+      sink.seedPending
+    ) {
       onError(new Error(`Input refused for %${paneId}: wait for a live view`));
       return;
     }
-    void sendKeyBytes(connection, paneId, bytes).catch(onError);
+    void sendKeyBytes(connection, paneId, bytes)
+      .then(successfulReply)
+      .catch(onError);
   };
 }

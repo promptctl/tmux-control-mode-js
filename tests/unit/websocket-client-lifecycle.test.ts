@@ -560,6 +560,10 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
       await new Promise((r) => setImmediate(r));
 
       expect(deadlines).toEqual([1234]);
+      await expect(client.connect()).rejects.toMatchObject({
+        code: "BRIDGE_CLOSED",
+        message: expect.stringContaining("draining"),
+      });
       // The socket is still open and in-flight calls are still served;
       // reporting "closed" here would be a lie.
       expect(client.connectionState.status).toBe("ready");

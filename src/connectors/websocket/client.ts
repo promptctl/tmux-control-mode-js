@@ -285,6 +285,8 @@ export class WebSocketTmuxClient
    *  A scheduled retry keeps the wait pending. A permanent failure or close()
    *  rejects it. Calling connect() again after closure starts a new attempt. */
   connect(): Promise<void> {
+    const refusal = this.drainRefusal();
+    if (refusal) return Promise.reject(refusal);
     if (this.pendingConnect) return this.pendingConnect.promise;
     if (this.connection?.phase.kind === "ready") return Promise.resolve();
     // Register before opening. The socket factory can fail synchronously,
@@ -540,6 +542,17 @@ export class WebSocketTmuxClient
   // -------------------------------------------------------------------------
   // Internal: call dispatch
   // -------------------------------------------------------------------------
+  private drainRefusal(): BridgeError | undefined {
+    // [LAW:one-source-of-truth] A server-announced drain is a fact about the
+    //   connection that carried it, not a lifecycle phase — ConnectionState
+    //   has no draining variant, and the connection stays "ready" until the
+    //   server closes it. It only refuses new calls, and ends with its
+    //   connection, so calls made during backoff queue for the next one.
+    const phase = this.connection?.phase;
+    if (phase?.kind === "ready" && phase.draining)
+      return new BridgeError("BRIDGE_CLOSED", "server is draining");
+  }
+
   private call<M extends RpcMethod>(
     method: M,
     args: readonly unknown[],
@@ -552,17 +565,8 @@ export class WebSocketTmuxClient
         new BridgeError("BRIDGE_CLOSED", "client is closed"),
       );
     }
-    // [LAW:one-source-of-truth] A server-announced drain is a fact about the
-    //   connection that carried it, not a lifecycle phase — ConnectionState
-    //   has no draining variant, and the connection stays "ready" until the
-    //   server closes it. It only refuses new calls, and ends with its
-    //   connection, so calls made during backoff queue for the next one.
-    const phase = this.connection?.phase;
-    if (phase?.kind === "ready" && phase.draining) {
-      return Promise.reject(
-        new BridgeError("BRIDGE_CLOSED", "server is draining"),
-      );
-    }
+    const refusal = this.drainRefusal();
+    if (refusal) return Promise.reject(refusal);
 
     const id = this.id();
     const frame = encodeClientFrame({ k: "call", id, method, args });
@@ -832,7 +836,9 @@ export class WebSocketTmuxClient
 
   private readonly completeWelcome = (conn: Connection): void => {
     if (this.connection !== conn) return;
-    this.pendingConnect?.resolve();
+    const refusal = this.drainRefusal();
+    if (refusal) this.pendingConnect?.reject(refusal);
+    else this.pendingConnect?.resolve();
     this.pendingConnect = undefined;
   };
 

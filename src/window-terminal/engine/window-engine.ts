@@ -262,7 +262,11 @@ export class WindowEngine {
       if (epoch !== this.epoch) return;
       this.queue = null;
       // A lost connection re-bootstraps when it is ready again.
-      if (isConnectionGone(err)) return;
+      if (
+        isConnectionGone(err) &&
+        !isLiveSendRefusal(err, this.connection.connectionState)
+      )
+        return;
       this.sync = {
         kind: "gone",
         reason: "bootstrap-failed",
@@ -389,15 +393,15 @@ export class WindowEngine {
     const paneId = paneNumber(id);
     // [LAW:no-ambient-temporal-coupling] A membership check can be in
     // flight with the old layout visible. A pane id can also be reused.
-    const live = (): boolean => {
+    const live = () => {
       const slot = this.panes.get(id);
-      return (
-        this.current.phase === "live" &&
+      return this.current.phase === "live" &&
         this.queue === null &&
         slot !== undefined &&
         slot.surface === surface &&
         slot.stream.hasPicture
-      );
+        ? slot.surface.sink
+        : undefined;
     };
     const keys = terminalInput(this.connection, paneId, live, (cause) => {
       if (

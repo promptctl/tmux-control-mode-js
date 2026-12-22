@@ -538,6 +538,52 @@ describe("WindowEngine — keys and focus", () => {
     engine.dispose();
   });
 
+  it("reports a refused key reply from an adapter returning the command result", async () => {
+    const { client, engine, s, errors } = mount();
+    await settle();
+    vi.spyOn(client, "execute").mockResolvedValueOnce({
+      commandNumber: 10,
+      timestamp: 1,
+      success: false,
+      output: ["no pane"],
+    });
+    s.live.get("%0")!(enc("a"));
+    await settle();
+    expect(errors).toEqual([
+      {
+        windowId: "@1",
+        paneId: "%0",
+        seam: "send-keys",
+        cause: expect.any(TmuxCommandError),
+      },
+    ]);
+    engine.dispose();
+  });
+
+  it("retires the old picture if a still-connected membership check is refused", async () => {
+    const { client, engine, s, errors } = mount();
+    await settle();
+    const keys = s.live.get("%0")!;
+    const refusal = new TransportSendError("membership unavailable");
+    client.setExecuteFailure((cmd) =>
+      cmd.startsWith("list-windows") ? refusal : null,
+    );
+    client.injectNotification({ type: "window-close", windowId: 1 });
+    await settle();
+    keys(enc("yes"));
+    expect(client.commands().filter((c) => c.startsWith("send-keys"))).toEqual(
+      [],
+    );
+    expect(engine.state).toMatchObject({
+      phase: "gone",
+      reason: "bootstrap-failed",
+    });
+    expect(errors).toContainEqual(
+      expect.objectContaining({ seam: "bootstrap", cause: refusal }),
+    );
+    engine.dispose();
+  });
+
   it("withholds keys for a failed or interrupted picture without disabling the other pane", async () => {
     vi.useFakeTimers();
     try {

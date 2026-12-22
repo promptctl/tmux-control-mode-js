@@ -218,10 +218,19 @@ function transcript(
   if (!options.onLine) return;
   // This reader's history is tied to one verified interval.
   // An unrelated pane reader on this client keeps its prefix.
-  const decoder = lineDecoder(options.onLine, options);
-  const stop = connection.attachBytesSink(decoder, {
+  // A callback may close the watch in the middle of a multi-line chunk.
+  const onLine = options.onLine;
+  let active = true;
+  const decoder = lineDecoder((line) => {
+    if (active) onLine(line);
+  }, options);
+  const detach = connection.attachBytesSink(decoder, {
     scope: paneScope(paneId),
   });
+  function stop() {
+    active = false;
+    detach();
+  }
   return {
     stop,
     interrupt() {

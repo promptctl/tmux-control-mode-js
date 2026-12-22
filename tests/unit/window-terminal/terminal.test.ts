@@ -34,7 +34,7 @@ vi.mock("@xterm/xterm", () => {
     private textarea: HTMLTextAreaElement | null = null;
     focus = vi.fn(() => this.textarea?.focus());
     dispose = vi.fn(() => this.element?.remove());
-    write = vi.fn();
+    write = vi.fn((_bytes: Uint8Array, done?: () => void) => done?.());
     resize = vi.fn();
     clear = vi.fn();
     scrollToBottom = vi.fn();
@@ -916,6 +916,39 @@ describe("public terminal mounts", () => {
       expect(connection.connectionState.status).toBe("ready");
       drawn.type("yes\r");
       await vi.runAllTimersAsync();
+      drawn.type("no\r");
+      await vi.runAllTimersAsync();
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6e 6f 0d"]);
+      expect(errors).toHaveLength(1);
+      terminal.dispose();
+      await vi.runAllTimersAsync();
+      await connection.close();
+    });
+
+    it("keeps keys out until xterm has parsed the latest replacement picture", async () => {
+      const { connection, hub, terminal, errors, sends } = interactive(kind);
+      await vi.runAllTimersAsync();
+      const drawn = terminals[0];
+      const pending: (() => void)[] = [];
+      drawn.write.mockImplementation((_bytes, done) => {
+        if (done) pending.push(done);
+      });
+      hub.fireClose();
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      await vi.runAllTimersAsync();
+      const old = pending.splice(0);
+      expect(old.length).toBeGreaterThan(0);
+      hub.fireClose();
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      await vi.runAllTimersAsync();
+      expect(pending.length).toBeGreaterThan(0);
+      for (const finish of old) finish();
+      drawn.type("yes\r");
+      for (const finish of pending) finish();
       drawn.type("no\r");
       await vi.runAllTimersAsync();
       expect(sends()).toEqual(["send-keys -H -t '%0' 6e 6f 0d"]);

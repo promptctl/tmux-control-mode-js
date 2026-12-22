@@ -293,8 +293,9 @@ connection. A different server can reuse every ID.
   carriage return. It refuses synchronized panes, copy mode and panes that
   cannot accept input. Empty text without Enter skips the target check.
   Success means tmux accepted the input. Read the response to see what
-  the application did. A pane can host a new process or prompt between
-  inspection and input.
+  the application did. Like reading text, input and exit checks follow
+  the pane through window renumbering in its session. A pane can host a
+  new process or prompt between inspection and input.
 - `await pane.unlinkWindow()` removes the selected **window link**. It
   refuses a stale slot, multiple links to that window in the session,
   a change to another group member or removal of the last link. Removing

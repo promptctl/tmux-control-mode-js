@@ -194,7 +194,15 @@ describe.skipIf(!RUN_INTEGRATION)(
      */
     const attachTerminal = async (session: string, after = 0) => {
       const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t '=${session}'`;
-      const made = ["-P", "-F", "#{pane_id} #{pane_tty}", attach];
+      // Keep the fixture's PATH. A login shell can pick a different tmux.
+      const made = [
+        "-P",
+        "-F",
+        "#{pane_id} #{pane_tty}",
+        "/bin/sh",
+        "-c",
+        attach,
+      ];
       const [pane, tty] = (
         outer === undefined
           ? tmux((outer = uniqueSocket("mobx-host")), [
