@@ -4,6 +4,12 @@ import { exec, type Words } from "./native-command.js";
 import { subscribe, type Notifications } from "./native-events.js";
 import { rows, type Fields, type Row } from "./rows.js";
 import { attachNative, type Watcher } from "./watch-server.js";
+import {
+  watchFormat as observeFormat,
+  type FormatState,
+  type FormatQuery,
+  type Watch,
+} from "./watch-format.js";
 import type { SpawnOptions } from "./transport/types.js";
 
 export interface ConnectOptions extends SpawnOptions {
@@ -37,7 +43,7 @@ export function connectionFor(client: Client): Watcher {
   return ready(connection);
 }
 
-function ready<T extends TmuxClient>(connection: T): T {
+export function ready<T extends TmuxClient>(connection: T): T {
   const state = connection.startupState;
   if (state.status !== "ready")
     throw new TransportClosedError(
@@ -79,4 +85,13 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
   const issued = Object.freeze(client) as Client;
   connections.set(issued, connection);
   return issued;
+}
+
+/** Observe on the original attachment, without switching sessions. */
+export function watchFormat(
+  client: Client,
+  query: FormatQuery,
+  listener: (state: FormatState) => void,
+): Watch {
+  return observeFormat(connectionFor(client), query, listener);
 }

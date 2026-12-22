@@ -691,6 +691,7 @@ export function detachClient(): string {
 }
 
 export interface PaneLocation {
+  readonly windowIndex?: number;
   readonly sessionId: number;
   readonly windowId: number;
   readonly paneId: number;

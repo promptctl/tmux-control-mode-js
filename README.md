@@ -208,6 +208,27 @@ try {
   `close()` yourself releases listeners first. Use `pane.waitForPaneExit()`
   for the process inside a pane.
 
+### Watch a format on this connection
+
+```ts
+import { watchFormat } from "@promptctl/tmux-control-mode-js";
+
+const watch = watchFormat(tmux, { target: "%0", format: "#{@state}" }, state => {
+  if (state.status === "value") console.log(state.value);
+  else if (state.status === "error") console.error(state.error);
+  else console.log(state.status);
+});
+// When the panel closes
+await watch.dispose();
+```
+
+Use a pane ID, a window ID or omit `target` for the active context.
+The watch borrows your client. It never switches sessions or opens a
+second client. `loading` means registration is in progress. `ready` means
+tmux accepted the subscription and a value may follow. An empty string is
+a value. A target outside the attached session is `unavailable`. A lost
+connection reports `waiting` with its connection state.
+
 ## Keep a selected pane
 
 Use `panes(tmux)` when someone picks a location and acts on it later. Here
@@ -235,6 +256,28 @@ Each `Pane` is a snapshot of one location. It holds `session_id`,
 when tmux lacks that information. Linked windows give you one result per
 link, including multiple slots in one session.
 
+To label the choices yourself, pass the arguments to `list-panes` and
+a map of extra formats. Your `choose` function can return the selected
+object directly, even after another project takes focus.
+
+```ts
+const choices = await panes(tmux, ["-a", "-f", "#{@project}"], {
+  project: "#{@project}",
+  label: "#S:#I.#P #{pane_current_command}",
+});
+const selected = await choose(choices, p => p.fields.project + " " + p.fields.label);
+if (selected) {
+  const text = await selected.readText({ history: "all" });
+  if (await confirmRemoval(text)) await selected.unlinkWindow();
+}
+```
+
+Omitting the arguments lists all panes (`-a`). Passing `[]` lists the
+current window. Supply targets and filters just as in tmux and leave
+`-F` to the library. Extra fields are strings from the **same reply**
+as the location. They describe that moment. Actions do not recheck
+your filter or tags. Use `rows` for plain records.
+
 Keep the original object and call its methods on it. They use the issuing
 connection and check the location when they act. A copy or JSON round trip
 loses the binding. After disconnecting, discover the panes again on the new
@@ -256,7 +299,9 @@ connection. A different server can reuse every ID.
   refuses a stale slot, multiple links to that window in the session,
   a change to another group member or removal of the last link. Removing
   a session's only window can end the session. The window survives
-  through its other links.
+  through its other links. If someone removes a link and recreates
+  the same window at the same index, tmux gives both links the same
+  identity. A saved selection cannot prove who owns that link.
 
 Use `link-window` to share a **whole window** with the destination and
 any sessions in its group. This example shares `pane`'s window with a
@@ -299,6 +344,19 @@ try {
   throw error;
 }
 ```
+
+If the user already chose a pane, launch on its original server in
+its session, even after switching projects. Supply the checkout yourself.
+
+```ts
+const job = await launchPane(selected, {
+  directory: "/home/me/project",
+  command: ["node", "--test"],
+});
+```
+
+This form needs the original connection and session. It creates a new
+window independently of the selected pane's process and window link.
 
 **Launch and exit are separate outcomes.** Pass an absolute directory
 and a nonempty array containing a program and its literal arguments.
@@ -354,8 +412,27 @@ the original connection and the pane running.
 
 Wait for `live` before using the sampled physical rows. Intermediate
 pictures can be skipped. While `acquiring`, earlier rows are stale.
-Losing the session's link ends the view with `gone` even if another link
-survives. Connection loss ends it with `disconnected`.
+Losing the selected slot ends the view with `gone` even if the same
+window survives at another index. Connection loss ends it with
+`disconnected`.
+
+For a build monitor, give that same attachment both handlers.
+
+```ts
+const view = await followPane(pane, {
+  onText: render,
+  onLine: ({ line }) => console.log(line),
+  onGap: () => console.warn("Output interrupted"),
+  completeOnly: true,
+});
+// When the monitor closes
+view.dispose();
+```
+
+A preview samples the screen. Lines come from new output only.
+`completeOnly` skips the first line on attachment and after each
+interruption because it may have started before observation resumed.
+A session switch breaks continuity even if the same pane is still visible.
 
 ## Compatibility
 
@@ -455,11 +532,17 @@ or a gap, since the beginning may be missing. See the
   `/browser` give you decoded results. `watchFormat` and `watchServer` from
   `/browser` follow updates. Await the watch's `dispose()` to release its
   subscriptions. The bridge owner closes the connection.
+  With WebSockets, `await client.connect()` waits for the welcome,
+  including through retries. Closing or failing permanently rejects
+  a pending call. Automatic connection remains the default.
 - **Terminal rendering.** `/window-terminal` provides `mountPaneTerminal`
   and `mountWindowTerminal` for a protocol or bridge connection. Install
   `@xterm/xterm` 6 and import `@xterm/xterm/css/xterm.css`. The pane mount
   fits the existing grid and forwards input only with `input: "forward"`.
-  The window mount sends input and declares a size by default. Select
+  The window mount sends input and declares a size by default.
+  Both mounts refuse input through `onError` until the connection is
+  ready and the live view has a current picture. Keystrokes during
+  reconnect are discarded. Type again once the view is live. Select
   `sizing: { window: "tmux", font: 14, fit: "both" }` to fit tmux's grid.
   Dispose the mount when its element goes away. `/window-terminal/react`
   adds a React 18 or 19 component. For a custom renderer, `/pane-stream`
@@ -468,6 +551,12 @@ or a gap, since the beginning may be missing. See the
   work and apply a new snapshot after a gap.
 - **MobX.** `watchServer()` from `/mobx` owns a watcher and needs `mobx` 7
   and `@xterm/headless` 6. Values are `undefined` until first reported.
+  For a shortcut, save `focus.location` when `focus.kind === "client"`.
+  This `PaneTarget` is available only when the model can identify the
+  exact link. It supports the same actions, launch and preview as a
+  listed pane, without the listing's process fields. Save it before
+  opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
+  still addresses the chosen pane after focus moves.
   Observing pane content in another session can open an extra client.
   Release reactions and call `server.dispose()` when finished.
 - [Key bindings](KEYMAP.md) live under `/keymap`. `/streams/node` and

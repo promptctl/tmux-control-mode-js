@@ -44,7 +44,10 @@ export function preparePaneWatch(
   connection: PaneConnection,
   target: PaneId | number,
   lines?: number,
-  selection?: { location: PaneLocation; covered: (active: boolean) => void },
+  selection?: {
+    location: PaneLocation;
+    covered: (state: "live" | "lost" | "switched") => void;
+  },
 ) {
   const pane = terminalPane(target);
   const paneId = paneNumber(pane);
@@ -74,7 +77,6 @@ export function preparePaneWatch(
     }
     const visible = sink.isVisible?.bind(sink);
     let coverage: "live" | "snapshot-only" | undefined;
-    let seeded = false;
     let last: PaneAvailability | undefined;
     function publish(state: PaneAvailability) {
       if (onAvailability && last !== state && stream.state !== "disposed") {
@@ -93,7 +95,6 @@ export function preparePaneWatch(
       seed(bytes, trailing) {
         try {
           sink.seed(bytes, trailing);
-          seeded = true;
         } catch (error) {
           failed(error);
         }
@@ -122,8 +123,7 @@ export function preparePaneWatch(
         // [LAW:no-ambient-temporal-coupling] A capture already due for
         // replacement is drawn while still seeding. Only a settled stream
         // with a real picture can advertise coverage.
-        if (state === "live" && seeded && coverage) publish(coverage);
-        if (state !== "live") seeded = false;
+        if (stream.hasPicture && coverage) publish(coverage);
         if (state === "seeding" && coverage) publish("acquiring");
       });
     }
@@ -214,18 +214,18 @@ export function preparePaneWatch(
     // A session switch, unlink or pane move can be reversed before the next report.
     // Invalidate immediately even when both snapshots look identical.
     function switched(event?: TmuxEventMap["session-changed"]) {
-      suspend();
+      suspend(event ? "switched" : "lost");
       publish(
         selection && event && event.sessionId !== selection.location.sessionId
           ? "gone"
           : "acquiring",
       );
     }
-    function suspend() {
+    function suspend(reason: "switched" | "lost" = "lost") {
       windowId = undefined;
       coverage = undefined;
       suspendView();
-      selection?.covered(false);
+      selection?.covered(reason);
     }
     if (onAvailability) {
       connection.on("session-changed", switched);
@@ -238,7 +238,11 @@ export function preparePaneWatch(
           return;
         }
         if (state.status === "current") {
-          const locations = paneLocations(state, paneId);
+          const locations = paneLocations(
+            state,
+            paneId,
+            selection?.location.windowIndex,
+          );
           windowId = locations[0]?.windowId;
           // [LAW:one-source-of-truth] Admit text and lines from the same
           // tree. Moving a pane can preserve both its ID and its session.
@@ -265,7 +269,7 @@ export function preparePaneWatch(
           if (next && (coverage || last === "gone")) publish("acquiring");
           if (disposed) return;
           coverage = next;
-          if (selection) selection.covered(true);
+          if (selection) selection.covered("live");
           if (next) activate(next);
           else publish("gone");
           return;

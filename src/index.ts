@@ -1,4 +1,10 @@
-export { connect, type Client, type ConnectOptions } from "./native.js";
+export type { FormatQuery, FormatState, Watch } from "./watch-format.js";
+export {
+  connect,
+  watchFormat,
+  type Client,
+  type ConnectOptions,
+} from "./native.js";
 export type { Words } from "./native-command.js";
 export type { Fields, Row } from "./rows.js";
 export type {
@@ -22,6 +28,7 @@ export {
   launchPane,
   PaneLaunchError,
   type Pane,
+  type PaneTarget,
   type LaunchOptions,
 } from "./panes.js";
 export type { PaneExit } from "./protocol/pane-process.js";

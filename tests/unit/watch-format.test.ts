@@ -103,7 +103,7 @@ it("distinguishes a missing pane from an empty value after it returns", async ()
     cmd.startsWith("list-panes")
       ? {
           success: true,
-          output: present ? ["%0"] : [],
+          output: present ? ["%0", "%0"] : [],
           timestamp: 0,
           commandNumber: 1,
         }
