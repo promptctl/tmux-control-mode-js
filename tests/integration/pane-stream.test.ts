@@ -329,16 +329,19 @@ describe.skipIf(!RUN_INTEGRATION)(
 
           await pressKey(client, paneId, "Enter");
           await waitForPaneText(client, paneId, "MAIN-09");
+          // [LAW:no-ambient-temporal-coupling] tmux can report pane_dead
+          // at terminal EOF, before reaping the process draws the exit banner.
+          // Take the reference picture only after the fixture's exit is known.
           if (retained)
             await readUntil(
               async () =>
                 (
                   await client.execute(
-                    `display-message -p -t %${paneId} '#{pane_dead}'`,
+                    `display-message -p -t %${paneId} '#{pane_dead} #{pane_dead_status}'`,
                   )
                 ).output[0],
-              (value) => value === "1",
-              "pane was not retained after exit",
+              (value) => value === "1 0",
+              "tmux did not retain the fixture's successful exit",
             );
           const position = await client.execute(
             `display-message -p -t %${paneId} '#{cursor_x} #{cursor_y}'`,
