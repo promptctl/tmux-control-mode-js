@@ -43,6 +43,7 @@ import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
 
 function makeClient(
   opts: {
+    autoConnect?: boolean;
     reconnect?: boolean;
     onDraining?: (deadlineMs: number) => void;
     onError?: (error: BridgeError) => void;
@@ -54,7 +55,7 @@ function makeClient(
   const hub = new MockWebSocketHub();
   const client = new WebSocketTmuxClient({
     url: "ws://test/",
-    autoConnect: false,
+    autoConnect: opts.autoConnect ?? false,
     createWebSocket: hub.factory as unknown as (
       url: string,
     ) => BrowserWebSocketLike,
@@ -281,9 +282,13 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
       // The server reads any frame but hello before its handshake ends as a
       // protocol error, so a client that closes early has no session to end.
       const { client, hub } = makeClient();
-      void client.connect();
+      const opening = client.connect();
       hub.open();
       await client.close();
+      await expect(opening).rejects.toMatchObject({
+        code: "BRIDGE_CLOSED",
+        message: expect.stringContaining("client close"),
+      });
       expect(sentFrames(hub.latest()).map((f) => f.k)).toEqual(["hello"]);
 
       void client.connect();
@@ -300,7 +305,7 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
   describe("PR #29 review findings — close() during CONNECTING", () => {
     it("orphaned CONNECTING ws cannot re-transition a closed client", async () => {
       const { client, hub } = makeClient();
-      void client.connect();
+      const opening = client.connect();
       // ws exists but is CONNECTING. Previously close() in this state
       // left the socket alive and its open/message handlers could move
       // the client back to "open"/"ready" through the closure-bound
@@ -308,6 +313,7 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
       expect(hub.latest().readyState).toBe(0); // CONNECTING
 
       await client.close();
+      await expect(opening).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
       expect(client.connectionState.status).toBe("closed");
 
       // Now simulate the orphaned socket completing its handshake AFTER
@@ -324,7 +330,7 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
 
     it("close() during CONNECTING aborts the underlying socket", async () => {
       const { client, hub } = makeClient();
-      void client.connect();
+      const opening = client.connect();
       const ws = hub.latest();
       expect(ws.readyState).toBe(0); // CONNECTING
 
@@ -336,6 +342,7 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
       };
 
       await client.close();
+      await expect(opening).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
       // The fix: close() unconditionally calls ws.close() to abort the
       // handshake, regardless of readyState. Pre-fix the OPEN-only guard
       // would have left a leaked socket alive.
@@ -380,9 +387,10 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
     it("close() during CONNECTING then connect(): the first socket's late error and close are absorbed", async () => {
       const errors: BridgeError[] = [];
       const { client, hub } = makeClient({ onError: (e) => errors.push(e) });
-      void client.connect();
+      const first = client.connect();
       await client.close();
-      void client.connect();
+      const second = client.connect();
+      await expect(first).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
 
       // `ws` aborts the handshake of a socket closed while CONNECTING and
       // emits 'error' on the next tick, after the client has let it go.
@@ -392,65 +400,84 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
 
       hub.open(1);
       hub.welcome(1);
+      await second;
       expect(client.connectionState.status).toBe("ready");
     });
   });
 
-  describe("wwo.5.1: connect() gates on physical facts, not connectionState", () => {
-    it("connect() with autoConnect:false opens a socket despite the initial 'connecting' state", () => {
-      const { client, hub } = makeClient();
-      // The unified union has no idle variant; the pre-connect state reads
-      // "connecting" even though no socket exists yet. connect() must not
-      // trust it.
-      expect(client.connectionState.status).toBe("connecting");
-      expect(hub.sockets.length).toBe(0);
-      void client.connect();
-      expect(hub.sockets.length).toBe(1);
-    });
+  describe("connect() waits for a ready bridge", () => {
+    it.each([false, true])(
+      "concurrent callers wait for one welcome with autoConnect: %s",
+      async (autoConnect) => {
+        const { client, hub } = makeClient({ autoConnect });
+        expect(hub.sockets).toHaveLength(autoConnect ? 1 : 0);
+        const states: ConnectionState[] = [];
+        const connect = async () => {
+          await client.connect();
+          states.push(client.connectionState);
+        };
+        const first = connect();
+        await Promise.resolve();
+        expect(states).toEqual([]);
+        hub.open();
+        const second = connect();
+        await Promise.resolve();
+        expect(states).toEqual([]);
 
-    it("connect() is a no-op while a live socket exists", async () => {
-      const { client, hub } = makeClient();
-      void client.connect();
-      void client.connect(); // during CONNECTING
-      hub.open();
-      hub.welcome();
-      await new Promise((r) => setImmediate(r));
-      void client.connect(); // while ready
-      expect(hub.sockets.length).toBe(1);
-      await client.close();
-    });
+        hub.welcome();
+        await Promise.all([first, second]);
+        await connect(); // Already ready, no further welcome needed.
+        expect(states.map((s) => s.status)).toEqual([
+          "ready",
+          "ready",
+          "ready",
+        ]);
+        expect(hub.sockets).toHaveLength(1);
+        await client.close();
+      },
+    );
 
-    it("connect() during reconnect backoff does not create a second socket", async () => {
-      const { client, hub } = makeClient({ reconnect: true });
-      void client.connect();
-      hub.open();
-      hub.welcome();
-      await new Promise((r) => setImmediate(r));
-
-      // Sever the connection; the client enters backoff with the retry
-      // timer armed.
-      hub.fireClose(0, 1006, "abnormal");
-      expect(client.connectionState.status).toBe("reconnecting");
-      expect(hub.sockets.length).toBe(1);
-
-      // "Retry now" during backoff must not open a socket underneath the
-      // one the timer owns.
-      void client.connect();
-      expect(hub.sockets.length).toBe(1);
-
-      // The timer fires and opens exactly one new socket.
-      const deadline = Date.now() + 100;
-      while (hub.sockets.length < 2 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 2));
+    it("waits across a failed handshake and joins the scheduled retry during backoff", async () => {
+      vi.useFakeTimers();
+      try {
+        const { client, hub } = makeClient({ reconnect: true });
+        const first = client.connect().then(() => client.connectionState);
+        hub.fireClose();
+        expect(client.connectionState.status).toBe("reconnecting");
+        const second = client.connect().then(() => client.connectionState);
+        expect(hub.sockets).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(hub.sockets).toHaveLength(2);
+        hub.open();
+        hub.welcome();
+        await expect(Promise.all([first, second])).resolves.toEqual([
+          { status: "ready" },
+          { status: "ready" },
+        ]);
+        await client.close();
+      } finally {
+        vi.useRealTimers();
       }
-      expect(hub.sockets.length).toBe(2);
+    });
 
-      hub.open(1);
-      hub.welcome(1);
-      await new Promise((r) => setImmediate(r));
-      expect(client.connectionState.status).toBe("ready");
-      expect(hub.sockets.length).toBe(2);
-      await client.close();
+    it("rejects once the retry budget runs out", async () => {
+      vi.useFakeTimers();
+      try {
+        const { client, hub } = makeClient({ reconnect: true });
+        const opening = client.connect();
+        for (let attempt = 0; attempt < 3; ++attempt) {
+          hub.fireClose();
+          vi.advanceTimersByTime(1);
+        }
+        hub.fireClose();
+        await expect(opening).rejects.toMatchObject({
+          code: "BRIDGE_CLOSED",
+          message: expect.stringContaining("gave up after 3 attempts"),
+        });
+        expect(hub.sockets).toHaveLength(4);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("connect() after close() starts a fresh reconnect budget", async () => {
@@ -483,13 +510,14 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
       // Consumer ends the episode, then starts a new one. The stale count
       // (2) must not leak into the new episode's budget.
       await client.close();
-      void client.connect();
+      const opening = client.connect();
       hub.fireClose(hub.sockets.length - 1, 1006, "abnormal");
       expect(client.connectionState).toMatchObject({
         status: "reconnecting",
         attempt: 1,
       });
       await client.close();
+      await expect(opening).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
     });
 
     it("connect() after close() re-arms the client", async () => {
@@ -609,11 +637,11 @@ describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
   describe("M11: post-close calls reject; no queued frames survive", () => {
     it("queued call rejects and a subsequent call rejects immediately", async () => {
       const { client, hub } = makeClient();
-      void client.connect();
+      const opening = client.connect();
 
       const callA = client.execute("list-windows");
       await client.close();
-      await Promise.resolve();
+      await expect(opening).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
 
       await expect(callA).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
 
@@ -838,9 +866,10 @@ describe("pane streams across a reconnect", () => {
         data: encodePaneOutput({ paneId: 1, data: new Uint8Array(bytes) })
           .buffer,
       });
-    await client.connect();
+    const opening = client.connect();
     hub.open();
     hub.welcome();
+    await opening;
     output(0xc3);
     output(0xa9, 10, ...Buffer.from("mis"), 0xc3);
     hub.fireClose();
@@ -884,9 +913,10 @@ describe("pane streams across a reconnect", () => {
     const { client, hub } = makeClient();
     const lines: string[] = [];
     attachLineSink(client, ({ line }) => lines.push(line));
-    await client.connect();
+    const opening = client.connect();
     hub.open();
     hub.welcome();
+    await opening;
     hub.latest().fire("message", {
       data: encodePaneOutput({ paneId: 1, data: Buffer.from("tail") }).buffer,
     });
@@ -1352,8 +1382,9 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
   it("close() from a ready listener", async () => {
     const h = harness();
     onFirst(h.client, "ready", () => void h.client.close());
-    void h.client.connect();
+    const opening = h.client.connect();
     h.ready();
+    await expect(opening).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
     await expectStaysClosed(h.hub, h.client);
   });
 
@@ -1447,8 +1478,9 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
       void h.client.close();
       void h.client.connect();
     });
-    void h.client.connect();
+    const first = h.client.connect();
     h.ready(0);
+    await expect(first).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
     expect(h.hub.sockets).toHaveLength(2);
     expect(h.client.connectionState.status).toBe("connecting");
     h.ready(1);
@@ -1530,6 +1562,7 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
     await enableOnce();
     await enableOnce();
     h.hub.fireClose();
+    const opening = h.client.connect().then(() => h.client.connectionState);
     await vi.advanceTimersByTimeAsync(1);
     // The second connection dies on its first replayed enable, synchronously
     // inside send().
@@ -1545,7 +1578,7 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
     expect(h.client.connectionState.status).toBe("reconnecting");
     await vi.advanceTimersByTimeAsync(1);
     h.ready();
-    await vi.advanceTimersByTimeAsync(0);
+    await expect(opening).resolves.toEqual({ status: "ready" });
     const replays = sentFrames(h.hub.latest()).filter(
       (f) =>
         f.k === "call" &&
@@ -1584,9 +1617,9 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
     const errors: BridgeError[] = [];
     const { client, hub } = makeClient({
       ...opts,
+      autoConnect: true,
       onError: (e) => errors.push(e),
     });
-    void client.connect();
     const ws = hub.latest();
     const close = vi.spyOn(ws, "close");
     hub.open();
@@ -1716,6 +1749,7 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
     "under a reconnect policy, a %i refusal ends the connection refused at the close, with no retry",
     async (code, errorCode, message) => {
       const { client, hub, ws } = started({ reconnect: true });
+      const opening = client.connect();
       const states: ConnectionState[] = [];
       client.on("connection-state", (ev) => states.push(ev.state));
       ws.fire("message", {
@@ -1726,6 +1760,10 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
         }),
       });
       hub.fireClose(-1, code, message);
+      await expect(opening).rejects.toMatchObject({
+        code: errorCode,
+        message: `[${errorCode}] ${message}`,
+      });
 
       // The state carries the bridge's fatal error, so a consumer can tell
       // an auth denial from a target that is gone by its code.
@@ -1829,17 +1867,27 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
     await client.close();
   });
 
-  it("connect() from the onError a failed handshake raises opens a new socket", () => {
+  it("rejects a failed handshake even when onError reconnects immediately", async () => {
+    let retry: Promise<void> | undefined;
     const { client, hub } = makeClient({
-      onError: () => void client.connect(),
+      onError: () => {
+        retry = client.connect();
+      },
     });
-    void client.connect();
+    const opening = client.connect();
     hub.open();
     hub.latest().close = () => {};
     hub.latest().fire("message", { data: JSON.stringify({ k: "welcome" }) });
 
+    await expect(opening).rejects.toMatchObject({
+      code: "BRIDGE_PROTOCOL_ERROR",
+    });
     expect(hub.sockets).toHaveLength(2);
     expect(client.connectionState).toEqual({ status: "connecting" });
+    hub.open();
+    hub.welcome();
+    await expect(retry).resolves.toBeUndefined();
+    await client.close();
   });
 
   it("a second welcome once ready is reported and does not re-run the handshake", () => {
@@ -1856,18 +1904,16 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
     expect(client.connectionState.status).toBe("ready");
   });
 
-  it("a createWebSocket that throws is reported and reads transport-error", () => {
+  it("a synchronous socket failure reports transport-error and rejects an explicit connect", async () => {
     const errors: BridgeError[] = [];
     const client = new WebSocketTmuxClient({
       url: "ws://test/",
-      autoConnect: false,
       createWebSocket: () => {
         throw new Error("no sockets here");
       },
       onError: (e) => errors.push(e),
     });
-    void client.connect();
-
+    // Auto-start has no caller to receive a rejection.
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ code: "BRIDGE_INTERNAL" });
     expect(errors[0]?.message).toContain("no sockets here");
@@ -1875,6 +1921,11 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
       status: "closed",
       reason: "transport-error",
     });
+    await expect(client.connect()).rejects.toMatchObject({
+      code: "BRIDGE_INTERNAL",
+      message: expect.stringContaining("no sockets here"),
+    });
+    expect(errors).toHaveLength(2);
   });
 });
 
@@ -1973,8 +2024,11 @@ describe("WebSocketTmuxClient — a heartbeat timeout ends the connection when t
 
   it("connect() from the onError it raises opens a new socket", async () => {
     const box: { client?: WebSocketTmuxClient } = {};
+    let retry: Promise<void> | undefined;
     const { client, hub } = silentPeer({
-      onError: () => void box.client?.connect(),
+      onError: () => {
+        retry = box.client?.connect();
+      },
     });
     box.client = client;
     await vi.advanceTimersByTimeAsync(INTERVAL + TIMEOUT);
@@ -1982,6 +2036,7 @@ describe("WebSocketTmuxClient — a heartbeat timeout ends the connection when t
     expect(hub.sockets).toHaveLength(2);
     expect(client.connectionState).toEqual({ status: "connecting" });
     await client.close();
+    await expect(retry).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
   });
 });
 
@@ -2009,7 +2064,6 @@ describe("WebSocketTmuxClient — a welcome that never comes ends the connection
     const hub = new MockWebSocketHub();
     const client = new WebSocketTmuxClient({
       url: "ws://test/",
-      autoConnect: false,
       createWebSocket: hub.factory as unknown as (
         url: string,
       ) => BrowserWebSocketLike,
@@ -2017,7 +2071,6 @@ describe("WebSocketTmuxClient — a welcome that never comes ends the connection
       onError: (e) => errors.push(e),
       ...opts,
     });
-    void client.connect();
     const ws = hub.latest();
     ws.close = vi.fn(() => {
       ws.readyState = 2;
@@ -2060,7 +2113,12 @@ describe("WebSocketTmuxClient — a welcome that never comes ends the connection
 
   it("with no reconnect policy, reads transport-error", async () => {
     const { client } = silentServer();
+    const failure = expect(client.connect()).rejects.toMatchObject({
+      code: "BRIDGE_CLOSED",
+      message: expect.stringContaining("handshake timeout"),
+    });
     await vi.advanceTimersByTimeAsync(TIMEOUT);
+    await failure;
     expect(client.connectionState).toEqual({
       status: "closed",
       reason: "transport-error",
@@ -2072,14 +2130,12 @@ describe("WebSocketTmuxClient — a welcome that never comes ends the connection
     const hub = new MockWebSocketHub();
     const client = new WebSocketTmuxClient({
       url: "ws://test/",
-      autoConnect: false,
       createWebSocket: hub.factory as unknown as (
         url: string,
       ) => BrowserWebSocketLike,
       handshakeTimeoutMs: TIMEOUT,
       onError: (e) => errors.push(e),
     });
-    void client.connect();
     // An abort that never completes: the connection must end at the
     // decision, not at a close event.
     const ws = hub.latest();
@@ -2109,13 +2165,11 @@ describe("WebSocketTmuxClient — a welcome that never comes ends the connection
     const hub = new MockWebSocketHub();
     const client = new WebSocketTmuxClient({
       url: "ws://test/",
-      autoConnect: false,
       createWebSocket: hub.factory as unknown as (
         url: string,
       ) => BrowserWebSocketLike,
       onError: () => {},
     });
-    void client.connect();
     const close = vi.spyOn(hub.latest(), "close");
     await vi.advanceTimersByTimeAsync(9_999);
     expect(client.connectionState).toEqual({ status: "connecting" });
