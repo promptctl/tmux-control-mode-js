@@ -5,7 +5,7 @@
 import { computed, observable, runInAction, type IComputedValue } from "mobx";
 import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
-import { selection } from "../pane-origin.js";
+import { checkedPane } from "../panes.js";
 import type { TmuxVersion } from "../tmux-compat.js";
 import {
   spawnWatcher,
@@ -383,14 +383,15 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     )
       return focus;
     const session = listing.sessions.get(sessionId);
-    if (
-      session?.currentWindowId !== windowId ||
-      session.links.filter((link) => link.windowId === windowId).length !== 1
-    )
-      return focus;
-    const location = selection(this.client, {
+    if (session?.currentWindowId !== windowId) return focus;
+    const [link, ...others] = session.links.filter(
+      (candidate) => candidate.windowId === windowId,
+    );
+    if (!link || others.length) return focus;
+    const location = checkedPane(this.client, {
       sessionId,
       windowId,
+      windowIndex: link.index,
       paneId: focus.paneId,
     });
     return location ? { ...focus, location } : focus;

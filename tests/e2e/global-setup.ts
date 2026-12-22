@@ -1,43 +1,8 @@
-// tests/e2e/global-setup.ts
-// Playwright global setup — runs once before any spec.
-//
-// Cleans up dead tmux sockets in /tmp/tmux-$UID/ using the library's
-// liveness primitives. Policy:
-//
-//   1. Always skip `default` — the user's primary tmux server.
-//   2. For everything else: probe `tmux -L NAME list-sessions`. If a
-//      server answers, leave alone. If not, the file is dead residue
-//      from a process that exited without cleanup — unlink it.
+import { setup, teardown } from "../helpers/global-socket-reaper.js";
 
-import { existsSync, rmSync } from "node:fs";
-import { join } from "node:path";
-
-import {
-  tmuxSocketDir,
-  listTmuxSocketNames,
-  isTmuxServerAlive,
-} from "@promptctl/tmux-control-mode-js/transport";
-
-export default function globalSetup(): void {
-  const dir = tmuxSocketDir();
-  if (!existsSync(dir)) return;
-
-  const removed: string[] = [];
-  for (const name of listTmuxSocketNames()) {
-    if (name === "default") continue; // hard skip
-    if (isTmuxServerAlive(name)) continue; // server bound → in use
-
-    try {
-      rmSync(join(dir, name), { force: true });
-      removed.push(name);
-    } catch {
-      // Best effort — a failure here is informational, not blocking.
-    }
-  }
-
-  if (removed.length > 0) {
-    console.log(
-      `[e2e] removed ${removed.length} dead tmux socket(s) from ${dir}`,
-    );
-  }
+// Playwright workers and their Electron children inherit this run's
+// TMUX_TMPDIR. Only a test-owned namespace is evidence of ownership.
+export default function globalSetup() {
+  setup();
+  return teardown;
 }

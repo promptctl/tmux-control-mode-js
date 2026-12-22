@@ -152,18 +152,22 @@ export function uniquePanes({ sessions }: ServerSnapshot): PaneInfo[] {
 export function paneLocations(
   tree: WatcherSnapshot,
   paneId: number,
+  windowIndex?: number,
 ): PaneSelection[];
 export function paneLocations(
   tree: ServerSnapshot,
   paneId: number,
+  windowIndex?: number,
 ): PaneLocation[];
 export function paneLocations(
   tree: ServerSnapshot,
   paneId: number,
+  windowIndex?: number,
 ): PaneLocation[] {
   const locations: PaneLocation[] = [];
   for (const session of tree.sessions)
     for (const window of session.windows) {
+      if (windowIndex !== undefined && window.index !== windowIndex) continue;
       const pane = window.panes.find((p) => p.id === paneId);
       if (pane) locations.push(locate(tree, session, window, pane));
     }

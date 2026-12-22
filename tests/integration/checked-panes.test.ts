@@ -1,12 +1,14 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, type TestContext } from "vitest";
+import { describe, expect, expectTypeOf, it, type TestContext } from "vitest";
 import {
   connect,
   launchPane,
   PaneLaunchError,
   panes,
+  watchFormat,
+  type FormatState,
 } from "@promptctl/tmux-control-mode-js";
 import {
   followPane,
@@ -64,6 +66,17 @@ describe.skipIf(!version)("checked pane selections", () => {
     await expect(followPane(copy, () => {})).rejects.toThrow();
     // @ts-expect-error The method needs this pane's original connection.
     await expect(copy.readText()).rejects.toThrow();
+    // @ts-expect-error Object handlers require the same authority.
+    await expect(followPane(copy, { onText() {} })).rejects.toThrow();
+    await expect(
+      // @ts-expect-error An issued selection cannot be redirected.
+      followPane(original, {
+        onText() {},
+        open: async () => {
+          throw new Error("wrong server");
+        },
+      }),
+    ).rejects.toThrow(/already specifies/);
     expect(await original.readText()).toBeTypeOf("string");
   });
 
@@ -74,12 +87,45 @@ describe.skipIf(!version)("checked pane selections", () => {
     run("link-window", "-d", "-s", "@0", "-t", "review:8");
     const links = () =>
       run("list-windows", "-t", "review", "-F", "#{window_index}=#{window_id}");
-    const selected = (await panes(client)).filter(
-      (p) => p.session_id === "$1" && p.pane_id === "%0",
+    run("set-option", "-pt", "%0", "@project", "雪 and spaces");
+    const selected = await panes(
+      client,
+      ["-s", "-t", "review", "-f", "#{@project}"],
+      {
+        project: "#{@project}",
+        label: "#S:#I.#P",
+        session: "custom",
+        ["__proto__"]: "#{window_index}",
+      },
     );
+    expectTypeOf(selected[0].fields).toEqualTypeOf<{
+      readonly project: string;
+      readonly label: string;
+      readonly session: string;
+      readonly __proto__: string;
+    }>();
     expect(selected.map((p) => p.window_index).sort()).toEqual([5, 8]);
     const eighth = selected.find((p) => p.window_index === 8)!;
     const fifth = selected.find((p) => p.window_index === 5)!;
+    expect(eighth.session_id).toBe("$1");
+    expect(eighth.fields).toEqual({
+      project: "雪 and spaces",
+      label: "review:8.0",
+      session: "custom",
+      ["__proto__"]: "8",
+    });
+    run("set-option", "-pt", "%0", "@project", "updated");
+    expect(eighth.fields.project).toBe("雪 and spaces");
+    const states: string[] = [];
+    const view = await followPane(eighth, {
+      onText: (s) => states.push(s.status),
+    });
+    context.onTestFinished(() => view.dispose());
+    await readUntil(
+      () => states.at(-1),
+      (s) => s === "live",
+      "slot 8 live",
+    );
     await expect(eighth.unlinkWindow()).rejects.toThrow();
     expect(links()).toBe("0=@1\n5=@0\n8=@0");
 
@@ -87,6 +133,17 @@ describe.skipIf(!version)("checked pane selections", () => {
     // would now remove the link at 5 instead of refusing the old selection.
     run("unlink-window", "-t", "review:8");
     run("new-window", "-dt", "review:8", "sleep", "60");
+    await readUntil(
+      () => states.at(-1),
+      (s) => s === "gone",
+      "slot 8 gone",
+    );
+    await expect(followPane(eighth, () => {})).rejects.toThrow(/gone/);
+    await readUntil(
+      () => run("list-clients"),
+      (s) => s.split("\n").length === 1,
+      "both previews released",
+    );
     await expect(eighth.unlinkWindow()).rejects.toThrow();
     expect(links()).toBe("0=@1\n5=@0\n8=@2");
 
@@ -100,6 +157,90 @@ describe.skipIf(!version)("checked pane selections", () => {
     const source = (await panes(client)).find((p) => p.pane_id === "%0")!;
     await expect(source.unlinkWindow()).rejects.toThrow();
     expect(run("list-windows", "-t", "work", "-F", "#{window_id}")).toBe("@0");
+  });
+
+  it("observes a format on this client and reports remote coverage instead of attaching", async (context) => {
+    const { client, run } = await workspace(context);
+    run("new-session", "-ds", "other", "sleep", "60");
+    run("link-window", "-d", "-s", "@0", "-t", "work:4");
+    run("set-option", "-pt", "%0", "@state", "before");
+    const local: FormatState[] = [];
+    const remote: FormatState[] = [];
+    const state = watchFormat(
+      client,
+      { target: "%0", format: "#{@state}" },
+      (s) => local.push(s),
+    );
+    const other = watchFormat(
+      client,
+      { target: "%1", format: "#{@state}" },
+      (s) => remote.push(s),
+    );
+    const value = (text: string) =>
+      readUntil(
+        () => local.at(-1),
+        (s) => s?.status === "value" && s.value === text,
+        text,
+      );
+    await readUntil(
+      () => remote.at(-1),
+      (s) => s?.status === "unavailable",
+      "remote pane unavailable",
+    );
+    await value("before");
+    run("set-option", "-pt", "%0", "@state", "after");
+    await value("after");
+    expect(run("list-clients", "-F", "#{session_name}")).toBe("work");
+    await state.dispose();
+    client.close();
+    await readUntil(
+      () => remote.at(-1),
+      (s) => s?.status === "waiting",
+      "client closed",
+    );
+    expect(local.at(-1)).toMatchObject({ status: "value", value: "after" });
+    await other.dispose();
+  });
+
+  it("delivers a preview and complete output lines on one selected attachment", async (context) => {
+    const { client, run } = await workspace(context);
+    run(
+      "new-session",
+      "-ds",
+      "remote",
+      "/bin/sh",
+      "-c",
+      'stty -echo; echo READY; read answer; printf "sync\\nreply:%s\\n" "$answer"; exec sleep 60',
+    );
+    const [selected] = await panes(client, ["-t", "remote:"]);
+    const states: PaneTextState[] = [];
+    const lines: string[] = [];
+    const view = await followPane(selected, {
+      onText: (s) => states.push(s),
+      onLine: ({ line }) => lines.push(line),
+      onGap: () => lines.push("gap"),
+      completeOnly: true,
+    });
+    const screen = (text: string) =>
+      readUntil(
+        () => states.at(-1),
+        (s) => s?.status === "live" && s.rows.includes(text),
+        text,
+      );
+    try {
+      await screen("READY");
+      expect(run("list-clients").split("\n")).toHaveLength(2);
+      await selected.sendOnly("yes", { enter: true });
+      await screen("reply:yes");
+      expect(lines).toContain("reply:yes");
+    } finally {
+      view.dispose();
+    }
+    await readUntil(
+      () => run("list-clients"),
+      (s) => s.split("\n").length === 1,
+      "preview released",
+    );
   });
 
   it("reads through renumbering but refuses a moved pane even when both old targets still exist", async (context) => {
@@ -213,6 +354,43 @@ describe.skipIf(!version)("checked pane selections", () => {
 });
 
 describe.skipIf(!canRetain)("retained pane launches", () => {
+  it("launches on the original session and server when another project has identical IDs", async (context) => {
+    const first = await workspace(context);
+    const second = await workspace(context);
+    const [choice] = await panes(first.client, ["-a"], { session: "#S" });
+    const [other] = await panes(second.client);
+    expect(choice.pane_id).toBe(other.pane_id);
+    expect(choice.session_id).toBe(other.session_id);
+    first.run("set-environment", "-t", "work", "SOURCE", "first");
+    first.run("new-session", "-ds", "another", "sleep", "60");
+    await first.client.exec(["switch-client", "-t", "another"]);
+    const program = {
+      directory: checkout(context),
+      command: [
+        "/bin/sh",
+        "-c",
+        'echo "$SOURCE:$1"',
+        "sh",
+        "literal $HOME",
+      ] as const,
+    };
+    await expect(
+      // @ts-expect-error A checked target cannot have a second session.
+      launchPane(choice, { ...program, session: "another" }),
+    ).rejects.toThrow();
+    // @ts-expect-error A copy cannot issue a launch.
+    await expect(launchPane({ ...choice }, program)).rejects.toThrow();
+    const job = await launchPane(choice, program);
+    expect(job.session_id).toBe(choice.session_id);
+    expect(await job.waitForPaneExit()).toEqual({ kind: "status", status: 0 });
+    expect(await job.readText({ history: "all" })).toContain(
+      "first:literal $HOME",
+    );
+    first.client.close();
+    await expect(launchPane(choice, program)).rejects.toThrow();
+    expect(await panes(second.client)).toHaveLength(1);
+  });
+
   it("rediscovers an immediate failure through both links after the launching client closes", async (context) => {
     const { run, client, attach } = await workspace(context);
     const directory = checkout(context);

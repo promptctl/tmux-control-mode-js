@@ -169,6 +169,11 @@ export class XtermSink implements TerminalSink {
   // TerminalSink contract
   // ---------------------------------------------------------------------------
 
+  private pendingSeed?: symbol;
+  get seedPending(): boolean {
+    return this.pendingSeed !== undefined;
+  }
+
   seed(captured: Uint8Array, trailing: readonly Uint8Array[]): void {
     if (this.isDisposed) return;
     // The snapshot is authoritative by construction, WITHOUT terminal.clear():
@@ -182,14 +187,20 @@ export class XtermSink implements TerminalSink {
     // xterm.write accepts Uint8Array; the seed is raw bytes (same as the live
     // path) and xterm is the single decoding authority.
     //
-    // scrollToBottom via the write callback: terminal.write() is internally
-    // async (processes data in chunks across frames). The callback fires after
-    // the data is fully parsed, ensuring the viewport scrolls to the current
-    // screen AFTER the seed content is rendered — not before.
-    this.terminal.write(captured, () => {
-      if (!this.isDisposed) this.terminal.scrollToBottom();
-    });
-    for (const chunk of trailing) this.terminal.write(chunk);
+    // [LAW:no-ambient-temporal-coupling] A reconnect can queue a new
+    // picture while xterm still parses the old one. Only the final write
+    // of the current seed can make this terminal ready to answer.
+    const seed = (this.pendingSeed = Symbol());
+    const finish = () => {
+      if (this.isDisposed || this.pendingSeed !== seed) return;
+      this.terminal.scrollToBottom();
+      this.pendingSeed = undefined;
+    };
+    if (!trailing.length) return this.terminal.write(captured, finish);
+    this.terminal.write(captured);
+    for (let i = 0; i < trailing.length - 1; i++)
+      this.terminal.write(trailing[i]);
+    this.terminal.write(trailing[trailing.length - 1], finish);
   }
 
   // [HOT-PATH] live byte forwarding — must not allocate per call.

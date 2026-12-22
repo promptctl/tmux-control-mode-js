@@ -238,10 +238,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — round-trip", () => {
     const { client } = createWsBackedClient(fx.url);
     const { client: logger } = createWsBackedClient(fx.url);
     try {
-      await Promise.all([
-        waitForStatus(client, "ready"),
-        waitForStatus(logger, "ready"),
-      ]);
+      await Promise.all([client.connect(), logger.connect()]);
       await previewAcrossSessions(fx.socketName, client, logger);
     } finally {
       await client.close();
@@ -734,10 +731,10 @@ describe.skipIf(!RUN_INTEGRATION)(
         const firstClosed = new Promise<void>((r) => first.once("close", r));
 
         await client.close();
-        void client.connect();
+        const ready = client.connect();
         await firstClosed;
         expect(client.connectionState.status).not.toBe("closed");
-        await waitForStatus(client, "ready");
+        await ready;
 
         expect(sockets.length).toBe(2);
         const response = await client.execute("list-windows");
@@ -767,9 +764,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         const firstClosed = new Promise<void>((r) => first.once("close", r));
 
         await client.close();
-        void client.connect();
-        await firstClosed;
-        await waitForStatus(client, "ready");
+        await Promise.all([firstClosed, client.connect()]);
 
         const response = await client.execute("list-windows");
         expect(response.success).toBe(true);

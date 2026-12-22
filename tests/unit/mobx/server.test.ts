@@ -210,13 +210,13 @@ const fields = (...values: (string | number)[]): string =>
   values.map((value) => `${value}\t`).join("");
 
 // Session $0 "main", window @0 with panes %0 (active) and %1.
-const firstWindow = (active: 0 | 1) => [
+const firstWindow = (active: 0 | 1, index = 0) => [
   "S",
   0,
   "main",
   "W",
   0,
-  0,
+  index,
   active,
   "P",
   0,
@@ -997,11 +997,11 @@ describe("the model's values", () => {
     const { server, report } = await model();
     const open = vi.fn(async () => server.client);
     bindOrigin(server.client, { open, requireOrigin: () => server.client });
-    const seen: (number | undefined)[] = [];
+    const seen: (string | undefined)[] = [];
     const stop = autorun(() => {
       const focus = server.focus;
       seen.push(
-        focus?.kind === "client" ? focus.location?.sessionId : undefined,
+        focus?.kind === "client" ? focus.location?.session_id : undefined,
       );
     });
     expect(server.focus).toBeUndefined();
@@ -1021,12 +1021,17 @@ describe("the model's values", () => {
     report("mobx-clients.1", CLIENTS);
     const first = server.focus;
     if (first?.kind !== "client") throw new Error("missing focus");
-    expect(first.location).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+    expect(first.location).toMatchObject({
+      session_id: "$0",
+      window_id: "@0",
+      window_index: 0,
+      pane_id: "%0",
+    });
     const held = server.held;
     const moved = terminal(0, 24, 1);
     report("mobx-clients.1", fields(...OWN, ...moved));
-    expect(seen.slice(-2)).toEqual([0, 1]);
-    expect(first.location?.sessionId).toBe(0);
+    expect(seen.slice(-2)).toEqual(["$0", "$1"]);
+    expect(first.location?.session_id).toBe("$0");
     expect(server.held).toEqual(held);
     const count = seen.length;
     const unrelated = ["S", 2, "other", "W", 2, 0, 1, "P", 2, 1];
@@ -1053,6 +1058,38 @@ describe("the model's values", () => {
     expect(server.focus?.kind).toBe("ambiguous");
     expect(seen.at(-1)).toBeUndefined();
     expect(open).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("publishes a new selection when only the slot changes and none for a duplicate link", async () => {
+    const { server, report } = await model();
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
+    const location = () =>
+      server.focus?.kind === "client" ? server.focus.location : undefined;
+    const slots: (number | undefined)[] = [];
+    const stop = autorun(() => slots.push(location()?.window_index));
+    await settle();
+    report("mobx-clients.1", CLIENTS);
+    report("mobx-listing.1", LISTING);
+    await settle();
+    report("mobx-status.1", fields(0, "on", "bottom"));
+    report("mobx-geometry.1", fields(0, 0, 0, 39, 23));
+    expect(server.focus).toMatchObject({ cell: { row: 0, column: 0 } });
+    const saved = location();
+    report("mobx-listing.1", fields(...firstWindow(1, 4)));
+    expect(server.focus).toMatchObject({ cell: { row: 0, column: 0 } });
+    expect(slots.slice(-2)).toEqual([0, 4]);
+    expect(saved?.window_index).toBe(0);
+
+    report(
+      "mobx-listing.1",
+      fields(...firstWindow(1, 4), "W", 0, 7, 0, "P", 0, 1, "P", 1, 0),
+    );
+    expect(server.focus).toMatchObject({ kind: "client", paneId: 0 });
+    expect(slots.at(-1)).toBeUndefined();
     stop();
   });
 
@@ -1088,10 +1125,10 @@ describe("the model's values", () => {
     expect(location()).toBeUndefined();
     gate.release();
     await settle();
-    expect(location()?.sessionId).toBe(1);
+    expect(location()?.session_id).toBe("$1");
     tmux.emit({ type: "client-detached", clientName });
     expect(server.focus).toEqual({ kind: "none" });
-    expect(saved?.sessionId).toBe(0);
+    expect(saved?.session_id).toBe("$0");
     stop();
   });
 
@@ -1161,7 +1198,7 @@ describe("the model's values", () => {
     report("mobx-window-size.1", fields(0, 80, 23, 0, 1, 80, 23, 0));
     report("mobx-geometry.1", fields(0, 0, 0, 80, 23, 1, 0, 0, 80, 23));
     expect(onScreen()).toEqual([0]);
-    expect(location()?.windowId).toBe(0);
+    expect(location()?.window_id).toBe("@0");
 
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
     gate.hold();
@@ -1173,7 +1210,7 @@ describe("the model's values", () => {
     gate.release();
     await settle();
     expect(onScreen()).toEqual([1]);
-    expect(location()?.windowId).toBe(1);
+    expect(location()?.window_id).toBe("@1");
     stop();
   });
 
@@ -1311,8 +1348,8 @@ describe("the model's values", () => {
     gate.release();
     await settle();
     expect(
-      server.focus?.kind === "client" && server.focus.location?.paneId,
-    ).toBe(2);
+      server.focus?.kind === "client" && server.focus.location?.pane_id,
+    ).toBe("%2");
     expect(
       tmux.sentCommands.filter((command) => command === read),
     ).toHaveLength(2);

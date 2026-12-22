@@ -155,7 +155,8 @@ async function available(client: Executor, id: string) {
   );
   const { output } = successfulReply(await client.execute(command));
   if (!output.length) return false;
-  if (output.length !== 1 || output[0].replace(/\r+$/, "") !== id)
+  // list-panes -s returns one row per link, even within one session.
+  if (output.some((line) => line.replace(/\r+$/, "") !== id))
     throw new TmuxReplyFormatError(command, output);
   return true;
 }

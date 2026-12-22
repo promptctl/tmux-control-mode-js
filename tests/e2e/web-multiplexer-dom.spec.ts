@@ -101,6 +101,9 @@ async function disposeApp(handle: AppHandle): Promise<void> {
   // shutdown reject would otherwise leak the tmux server into
   // subsequent runs.
   try {
+    // Closing the last window runs the host's window-all-closed handler,
+    // which releases the bridge and control client before Electron quits.
+    await handle.page.close();
     await handle.app.close();
   } finally {
     killSocket(handle.socket);

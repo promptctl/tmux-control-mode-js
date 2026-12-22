@@ -6,7 +6,19 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- MobX `focus.location` now yields a checked `PaneTarget`. Use `pane_id`,
+  `window_id`, `session_id` and `window_index` for the saved address.
+- `WebSocketTmuxClient.connect()` waits for welcome across retries and
+  rejects on permanent failure or close.
+- Session switches interrupt byte and line readers. A checked preview ends
+  when its selected window slot disappears.
+
 ### Fixed
+
+- Pane and window terminals refuse keystrokes on stale pictures, including
+  input during reconnect. Hosts receive the failure through `onError`.
 
 - `./window-terminal` and `./pane-stream`: an alternate-screen refresh draws
   only the program's viewport. A view opened during the program restores the
@@ -14,6 +26,12 @@ All notable changes to this project are documented here. Format follows
   Views that already have a usable main buffer can restore it in place.
 
 ### Added
+
+- `panes(client, args, formats)` accepts native filters and returns typed
+  `fields` alongside the checked pane. Use the selection with
+  `followPane(pane, { onText, onLine, onGap })` or
+  `launchPane(pane, { directory, command })`.
+- `watchFormat(client, query, listener)` follows a format on a native client.
 
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
   reason needs to fit its close frame, for a host that closes its own sockets

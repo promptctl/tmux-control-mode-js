@@ -2652,6 +2652,56 @@ describe("public watchPane", () => {
     });
     watch.dispose();
   });
+  it("stops within a chunk when a complete line closes the preview", async () => {
+    const client = previewClient();
+    const log: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: () => {},
+        completeOnly: true,
+        onLine: ({ line }) => {
+          log.push(line);
+          if (line === "done") view.dispose();
+        },
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("\nfirst\ndone\nextra\n"));
+    expect(log).toEqual(["first", "done"]);
+    await vi.runAllTimersAsync();
+  });
+
+  it("reports the routed session gap only once when a selected view also loses coverage", async () => {
+    const client = previewClient();
+    const log: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: (s) => log.push(s.status),
+        onLine: ({ line }) => log.push(line),
+        onGap: () => log.push("gap"),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("partial"));
+    client.injectGap(PANE_ID);
+    client.injectNotification({
+      type: "session-changed",
+      sessionId: 1,
+      name: "other",
+    });
+    expect(log.at(-1)).toBe("gone");
+    expect(
+      log.filter((value) => value === "gap" || value === "partial"),
+    ).toEqual(["gap"]);
+    view.dispose();
+  });
+
   it("withholds obsolete main rows after a gap in an alternate program", async () => {
     const screen = { alternate: false, text: "old main" };
     const client = previewClient(screen);

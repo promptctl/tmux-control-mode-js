@@ -15,7 +15,7 @@ import {
   type PaneSelection,
   type PreviewTarget,
 } from "../../pane-origin.js";
-import type { Pane } from "../../panes.js";
+import type { PaneTarget } from "../../panes.js";
 import { deliver } from "../../deliver.js";
 import {
   preparePaneWatch,
@@ -218,10 +218,19 @@ function transcript(
   if (!options.onLine) return;
   // This reader's history is tied to one verified interval.
   // An unrelated pane reader on this client keeps its prefix.
-  const decoder = lineDecoder(options.onLine, options);
-  const stop = connection.attachBytesSink(decoder, {
+  // A callback may close the watch in the middle of a multi-line chunk.
+  const onLine = options.onLine;
+  let active = true;
+  const decoder = lineDecoder((line) => {
+    if (active) onLine(line);
+  }, options);
+  const detach = connection.attachBytesSink(decoder, {
     scope: paneScope(paneId),
   });
+  function stop() {
+    active = false;
+    detach();
+  }
   return {
     stop,
     interrupt() {
@@ -237,11 +246,11 @@ function transcript(
  * an explicit borrowed connection or a dedicated opener.
  */
 export function followPane(
-  pane: Pane,
+  pane: PaneTarget,
   listener: (state: PaneTextState) => void,
 ): Promise<PaneWatch>;
 export function followPane(
-  location: PaneSelection,
+  location: PaneTarget | PaneSelection,
   options: Handlers & { open?: never; connection?: never },
 ): Promise<PaneWatch>;
 export function followPane(
@@ -249,15 +258,16 @@ export function followPane(
   options: FollowPaneOptions,
 ): Promise<PaneWatch>;
 export async function followPane(
-  selected: PaneLocation | Pane,
+  selected: PaneLocation | PaneTarget,
   receive: (Handlers & Partial<Source>) | ((state: PaneTextState) => void),
 ): Promise<PaneWatch> {
-  if (typeof receive === "function")
-    return followPane(paneSelection(selected), { onText: receive });
-  if (!("sessionId" in selected))
-    throw new TypeError("Expected a preview listener");
-  const location = selected;
-  const options = receive;
+  const options = typeof receive === "function" ? { onText: receive } : receive;
+  const location = "sessionId" in selected ? selected : paneSelection(selected);
+  const opener = previewOpener(location);
+  if (opener && (options.open || options.connection))
+    throw new TypeError(
+      "An issued selection already specifies the preview connection",
+    );
   const { sessionId, windowId, paneId } = location;
   resourceId("session", sessionId);
   resourceId("window", windowId);
@@ -268,7 +278,7 @@ export async function followPane(
     throw new TypeError("Choose either open or connection");
   if (options.connection) connection = options.connection;
   else {
-    const open = options.open ?? previewOpener(location);
+    const open = options.open ?? opener;
     if (!open)
       throw new TypeError("A plain pane location requires open or connection");
     const owned = await open.call(options, {
@@ -323,13 +333,21 @@ export async function followPane(
         report(state);
       }
       view = observe(connection, paneId, receive, {
-        location: { sessionId, windowId, paneId },
-        covered(active) {
+        location: {
+          sessionId,
+          windowId,
+          paneId,
+          windowIndex: location.windowIndex,
+        },
+        covered(state) {
           if (disposed) return;
-          if (!active) {
+          if (state !== "live") {
             const previous = log;
             log = undefined;
-            previous?.interrupt();
+            // A switch already passed through the ordered byte stream.
+            // Losing this particular link is local to this reader.
+            if (state === "switched") previous?.stop();
+            else previous?.interrupt();
             return;
           }
           try {

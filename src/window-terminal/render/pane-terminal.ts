@@ -1,5 +1,5 @@
 import { deliver } from "../../deliver.js";
-import { sendKeyBytes } from "../../commands/index.js";
+import { terminalInput } from "../engine/terminal-input.js";
 import {
   preparePaneWatch,
   type PaneConnection,
@@ -17,7 +17,7 @@ export interface PaneTerminalOptions {
   /** Maximum font size in pixels. The grid belongs to tmux. */
   readonly fontSize?: number;
   readonly xterm?: XtermOptions;
-  /** Input stays local by default. */
+  /** Input stays local by default. Forwarding outside a live view reports onError. */
   readonly input?: "forward" | "read-only";
   readonly onError: (cause: unknown) => void;
 }
@@ -44,8 +44,18 @@ export function mountPaneTerminal(
     },
     onError,
   );
+  // [LAW:one-source-of-truth] Forwarding itself needs the watch's coverage,
+  // even when the host does not display an availability indicator.
+  const forward = options.input === "forward";
+  let availability: PaneAvailability = "acquiring";
+  let disposed = false;
   const watch = pane.attach({
-    onAvailability: options.onAvailability,
+    onAvailability: forward
+      ? (state) => {
+          availability = state;
+          options.onAvailability?.(state);
+        }
+      : options.onAvailability,
     sink,
     onError(cause, phase) {
       if (phase === "renderer") dispose();
@@ -54,15 +64,18 @@ export function mountPaneTerminal(
   });
   // [LAW:effects-at-boundaries] A viewer never sends keystrokes unless
   // the embedding application explicitly requests forwarding.
-  const offInput =
-    options.input === "forward"
-      ? sink.onInput((bytes) => {
-          void sendKeyBytes(connection, pane.paneId, bytes).catch(onError);
-        })
-      : undefined;
+  const offInput = forward
+    ? sink.onInput(
+        terminalInput(
+          connection,
+          pane.paneId,
+          () => (!disposed && availability === "live" ? sink : undefined),
+          onError,
+        ),
+      )
+    : undefined;
   // [LAW:no-ambient-temporal-coupling] Input and display end together,
   // including when the renderer fails before the host unmounts.
-  let disposed = false;
   function dispose() {
     if (disposed) return;
     disposed = true;

@@ -3,6 +3,8 @@ import { TmuxClient } from "../../src/client.js";
 import { TransportClosedError } from "../../src/errors.js";
 import { subscribe, type Notifications } from "../../src/native-events.js";
 import { bytesToLatin1 } from "../../src/protocol/byte-codec.js";
+import { attachLineSink } from "../../src/line-sink.js";
+import { paneScope } from "../../src/pane-output.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import {
   block,
@@ -175,6 +177,34 @@ it("keeps bytes, interruption and rename notifications separate from command tex
       data: Uint8Array.of(130, 172, 10),
     },
   ]);
+});
+
+it("interrupts native and complete-line readers once per switch, even back to the same pane", () => {
+  const { client, feed } = attached();
+  const seen: unknown[] = [];
+  const native: unknown[] = [];
+  subscribe(client, "gap", (gap) => native.push(gap));
+  attachLineSink(client, ({ line }) => seen.push(line), {
+    scope: paneScope(5),
+    completeOnly: true,
+    onGap: (id) => seen.push(id),
+  });
+  feed(
+    "%output %5 sync\\012DE\n%session-changed $1 other\n%session-changed $0 work\n%output %5 PLOY\\012done\\012\n",
+  );
+  expect(seen).toEqual([5, 5, "done"]);
+  expect(native).toEqual([{}, {}]);
+});
+
+it("keeps split UTF-8 across a session list update but discards it on switch", () => {
+  const { client, feed } = attached();
+  const lines: string[] = [];
+  attachLineSink(client, ({ line }) => lines.push(line));
+  feed(
+    "%output %5 price\\342\n%sessions-changed\n%output %5 \\202\\254\\012old\\342\n",
+  );
+  feed("%session-changed $1 other\n%output %5 new\\012\n");
+  expect(lines).toEqual(["price€", "new"]);
 });
 
 it("breaks a stream across session changes and output disabled in a simple command list", async () => {

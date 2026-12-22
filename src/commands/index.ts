@@ -844,6 +844,6 @@ export async function unlinkWindow(
   const { output } = successfulReply(await client.execute(command));
   if (output.length)
     throw new Error(
-      `Cannot unlink window ${windowId} in session ${sessionId}: missing, final or duplicate link, or grouped sessions`,
+      `Cannot unlink window ${windowId} in session ${sessionId}: missing, moved, final or duplicate link, or grouped sessions`,
     );
 }

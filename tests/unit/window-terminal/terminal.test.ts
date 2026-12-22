@@ -14,6 +14,7 @@ import { scriptedTmux, world } from "../../helpers/scripted-window.js";
 // One mock Terminal per pane. `open` puts xterm's helper textarea in the pane,
 // and `focus` focuses it, so DOM focus moves as it does with the real xterm.
 interface MockTerminal {
+  type(text: string): void;
   write: ReturnType<typeof vi.fn>;
   resize: ReturnType<typeof vi.fn>;
   element: HTMLElement | undefined;
@@ -33,11 +34,18 @@ vi.mock("@xterm/xterm", () => {
     private textarea: HTMLTextAreaElement | null = null;
     focus = vi.fn(() => this.textarea?.focus());
     dispose = vi.fn(() => this.element?.remove());
-    write = vi.fn();
+    write = vi.fn((_bytes: Uint8Array, done?: () => void) => done?.());
     resize = vi.fn();
     clear = vi.fn();
     scrollToBottom = vi.fn();
-    onData = vi.fn(() => ({ dispose: vi.fn() }));
+    private readonly listeners = new Set<(text: string) => void>();
+    onData(listener: (text: string) => void) {
+      this.listeners.add(listener);
+      return { dispose: () => this.listeners.delete(listener) };
+    }
+    type(text: string) {
+      for (const listener of this.listeners) listener(text);
+    }
     onBinary = vi.fn(() => ({ dispose: vi.fn() }));
     loadAddon = vi.fn((addon: { activate(t: unknown): void }) =>
       addon.activate(this),
@@ -738,11 +746,80 @@ describe("window terminal — dispose", () => {
   });
 });
 
-import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
+import {
+  mountPaneTerminal,
+  mountWindowTerminal,
+} from "@promptctl/tmux-control-mode-js/window-terminal";
+import { WebSocketTmuxClient } from "../../../src/connectors/websocket/client.js";
+import type { BrowserWebSocketLike } from "../../../src/connectors/websocket/types.js";
+import {
+  encodeServerFrame,
+  parseClientFrame,
+} from "../../../src/connectors/websocket/protocol.js";
+import { MockWebSocketHub } from "../_helpers/websocket-hub.js";
 import { seedCaptureFooter } from "../../helpers/seed-state.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 
-describe("one pane through the public mount", () => {
+function paneServer() {
+  const server = new FakeTmuxClient();
+  server.setExecuteResponse((cmd) =>
+    cmd.includes("#{S:")
+      ? "0\tS\t0\twork\t1\tW\t1\t0\t1\tname\t0\tP\t0\t1\t0\t80\t24\ttitle\tend\t"
+      : cmd.startsWith("display-message")
+        ? seedCaptureFooter()
+        : "",
+  );
+  return server;
+}
+
+// [LAW:behavior-not-structure] The hub records the commands that reached
+// each socket. Answer them in tmux order, including the capture's %begin.
+function bridge(server: FakeTmuxClient) {
+  const hub = new MockWebSocketHub();
+  const connection = new WebSocketTmuxClient({
+    url: "ws://test/",
+    reconnect: {
+      maxAttempts: 2,
+      initialDelayMs: 1,
+      maxDelayMs: 1,
+      factor: 1,
+      jitterMs: 0,
+    },
+    createWebSocket(url) {
+      const socket = hub.factory(url);
+      const send = socket.send;
+      socket.send = (data) => {
+        send(data);
+        const call = parseClientFrame(socket.sent.at(-1)!);
+        if (call.k !== "call") return;
+        const cmd = call.method === "execute" ? String(call.args[0]) : "";
+        void server.execute(cmd).then((response) => {
+          const { timestamp, commandNumber } = response;
+          socket.fire("message", {
+            data: encodeServerFrame({
+              k: "event",
+              msg: { type: "begin", timestamp, commandNumber, flags: 1 },
+            }),
+          });
+          socket.fire("message", {
+            data: encodeServerFrame({
+              k: "result",
+              id: call.id,
+              ok: true,
+              response,
+            }),
+          });
+        });
+      };
+      return socket as unknown as BrowserWebSocketLike;
+    },
+  });
+  hub.open();
+  hub.welcome();
+  return { connection, hub };
+}
+
+describe("public terminal mounts", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     Object.defineProperty(document, "fonts", {
@@ -767,6 +844,176 @@ describe("one pane through the public mount", () => {
   afterEach(() => {
     Reflect.deleteProperty(document, "fonts");
     vi.useRealTimers();
+  });
+
+  function interactive(kind: "pane" | "window") {
+    const server = kind === "pane" ? paneServer() : scriptedTmux(world());
+    const { connection, hub } = bridge(server);
+    const box = document.createElement("div");
+    document.body.appendChild(box);
+    const errors: unknown[] = [];
+    const onError = (e: unknown) => errors.push(e);
+    function mountWindow() {
+      const terminal = mountWindowTerminal(box, { connection, window: 1 });
+      terminal.onError(onError);
+      return terminal;
+    }
+    const terminal =
+      kind === "pane"
+        ? mountPaneTerminal(box, {
+            connection,
+            pane: 0,
+            input: "forward",
+            onError,
+          })
+        : mountWindow();
+    const sends = () =>
+      server.commands().filter((c) => c.startsWith("send-keys"));
+    return { connection, hub, terminal, errors, sends };
+  }
+
+  describe.each(["pane", "window"] as const)("%s input", (kind) => {
+    it("refuses disconnected input before disposal and preserves an explicit queued call", async () => {
+      const { connection, hub, terminal, errors, sends } = interactive(kind);
+      await vi.runAllTimersAsync();
+      const drawn = terminals[0];
+      drawn.type("ls\r");
+      await vi.runAllTimersAsync();
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6c 73 0d"]);
+      expect(errors).toEqual([]);
+
+      hub.fireClose();
+      drawn.type("yes\r");
+      terminal.dispose();
+      const intentional = "send-keys -t %1 Enter";
+      const queued = connection.execute(intentional);
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      await vi.runAllTimersAsync();
+      await queued;
+      drawn.type("after disposal");
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6c 73 0d", intentional]);
+      const refusal = expect.objectContaining({
+        message: expect.stringMatching(/input.*live/i),
+      });
+      expect(errors).toEqual([
+        kind === "pane"
+          ? refusal
+          : { seam: "send-keys", windowId: "@1", paneId: "%0", cause: refusal },
+      ]);
+      await connection.close();
+    });
+
+    it("resumes input only after the replacement supplies its picture", async () => {
+      const { connection, hub, terminal, errors, sends } = interactive(kind);
+      await vi.runAllTimersAsync();
+      const drawn = terminals[0];
+      hub.fireClose();
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      expect(connection.connectionState.status).toBe("ready");
+      drawn.type("yes\r");
+      await vi.runAllTimersAsync();
+      drawn.type("no\r");
+      await vi.runAllTimersAsync();
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6e 6f 0d"]);
+      expect(errors).toHaveLength(1);
+      terminal.dispose();
+      await vi.runAllTimersAsync();
+      await connection.close();
+    });
+
+    it("keeps keys out until xterm has parsed the latest replacement picture", async () => {
+      const { connection, hub, terminal, errors, sends } = interactive(kind);
+      await vi.runAllTimersAsync();
+      const drawn = terminals[0];
+      const pending: (() => void)[] = [];
+      drawn.write.mockImplementation((_bytes, done) => {
+        if (done) pending.push(done);
+      });
+      hub.fireClose();
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      await vi.runAllTimersAsync();
+      const old = pending.splice(0);
+      expect(old.length).toBeGreaterThan(0);
+      hub.fireClose();
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open();
+      hub.welcome();
+      await vi.runAllTimersAsync();
+      expect(pending.length).toBeGreaterThan(0);
+      for (const finish of old) finish();
+      drawn.type("yes\r");
+      for (const finish of pending) finish();
+      drawn.type("no\r");
+      await vi.runAllTimersAsync();
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6e 6f 0d"]);
+      expect(errors).toHaveLength(1);
+      terminal.dispose();
+      await vi.runAllTimersAsync();
+      await connection.close();
+    });
+
+    it("can answer a quiet pane after the attached session switches away and back", async () => {
+      const { connection, hub, terminal, errors, sends } = interactive(kind);
+      await vi.runAllTimersAsync();
+      const drawn = terminals[0];
+      for (const sessionId of [2, 0]) {
+        hub.latest().fire("message", {
+          data: encodeServerFrame({
+            k: "event",
+            msg: { type: "session-changed", sessionId, name: "work" },
+          }),
+        });
+      }
+      drawn.type("yes\r");
+      await vi.runAllTimersAsync();
+      drawn.type("no\r");
+      await vi.runAllTimersAsync();
+      expect(sends()).toEqual(["send-keys -H -t '%0' 6e 6f 0d"]);
+      expect(errors).toHaveLength(1);
+      terminal.dispose();
+      await vi.runAllTimersAsync();
+      await connection.close();
+    });
+  });
+
+  it("tracks a forwarding pane even without a host availability listener", async () => {
+    const client = paneServer();
+    client.setConnectionState({ status: "ready" });
+    const errors: unknown[] = [];
+    const terminal = mountPaneTerminal(document.createElement("div"), {
+      connection: client,
+      pane: 0,
+      input: "forward",
+      onError: (e) => errors.push(e),
+    });
+    const drawn = terminals[0];
+    drawn.type("before capture");
+    await vi.runAllTimersAsync();
+    drawn.type("a");
+    client.injectSubscriptionChanged(
+      client.subscriptionNamed(""),
+      -1,
+      "2\tS\t2\taway\t1\tW\t3\t0\t1\tname\t0\tP\t3\t1\t0\t80\t24\ttitle\tS\t0\twork\t0\tW\t1\t0\t1\tname\t0\tP\t0\t1\t0\t80\t24\ttitle\tend\t",
+    );
+    await vi.runAllTimersAsync();
+    drawn.type("snapshot only");
+    expect(client.commands().filter((c) => c.startsWith("send-keys"))).toEqual([
+      "send-keys -H -t '%0' 61",
+    ]);
+    expect(errors).toHaveLength(2);
+    terminal.dispose();
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
   });
 
   function viewer(connection: FakeTmuxClient, letterSpacing = 0) {

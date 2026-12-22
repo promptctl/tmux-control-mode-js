@@ -109,12 +109,24 @@ import { isRefusal } from "./close-code.js";
 // How a connection the client did not keep ends: closed for good in the
 // state it names (the consumer closed it, or the server refused it), or the
 // reconnect controller's decision.
+type Closed = Extract<ConnectionState, { status: "closed" }>;
 type ConnectionEnding =
   | {
       readonly kind: "closed";
-      readonly state: Extract<ConnectionState, { status: "closed" }>;
+      readonly state: Closed;
     }
   | ReconnectDecision;
+
+// [LAW:no-ambient-temporal-coupling] Explicit callers wait for the same
+// welcome across retries. Automatic startup has no promise to reject.
+class PendingConnect {
+  resolve!: () => void;
+  reject!: (error: Error) => void;
+  readonly promise = new Promise<void>((resolve, reject) => {
+    this.resolve = resolve;
+    this.reject = reject;
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -221,6 +233,7 @@ export class WebSocketTmuxClient
   //   client reads this only for what it is between connections — closed for
   //   good, or reconnecting.
   private currentConnectionState: ConnectionState = { status: "connecting" };
+  private pendingConnect?: PendingConnect;
   private hasReachedReadyOnce = false;
   private lastError: Error | undefined = undefined;
 
@@ -254,7 +267,7 @@ export class WebSocketTmuxClient
       onRetry: () => this.delivery.step(() => this.openSocket()),
     });
     if (opts.autoConnect ?? true) {
-      void this.connect();
+      this.delivery.step(() => this.open());
     }
   }
 
@@ -268,8 +281,20 @@ export class WebSocketTmuxClient
   // -------------------------------------------------------------------------
   // Connection lifecycle
   // -------------------------------------------------------------------------
-  async connect(): Promise<void> {
+  /** Open or join the current connection and wait for the server's welcome.
+   *  A scheduled retry keeps the wait pending. A permanent failure or close()
+   *  rejects it. Calling connect() again after closure starts a new attempt. */
+  connect(): Promise<void> {
+    const refusal = this.drainRefusal();
+    if (refusal) return Promise.reject(refusal);
+    if (this.pendingConnect) return this.pendingConnect.promise;
+    if (this.connection?.phase.kind === "ready") return Promise.resolve();
+    // Register before opening. The socket factory can fail synchronously,
+    // and an error listener can already be opening the next connection.
+    const pending = new PendingConnect();
+    this.pendingConnect = pending;
     this.delivery.step(() => this.open());
+    return pending.promise;
   }
 
   private open(): void {
@@ -517,6 +542,17 @@ export class WebSocketTmuxClient
   // -------------------------------------------------------------------------
   // Internal: call dispatch
   // -------------------------------------------------------------------------
+  private drainRefusal(): BridgeError | undefined {
+    // [LAW:one-source-of-truth] A server-announced drain is a fact about the
+    //   connection that carried it, not a lifecycle phase — ConnectionState
+    //   has no draining variant, and the connection stays "ready" until the
+    //   server closes it. It only refuses new calls, and ends with its
+    //   connection, so calls made during backoff queue for the next one.
+    const phase = this.connection?.phase;
+    if (phase?.kind === "ready" && phase.draining)
+      return new BridgeError("BRIDGE_CLOSED", "server is draining");
+  }
+
   private call<M extends RpcMethod>(
     method: M,
     args: readonly unknown[],
@@ -529,17 +565,8 @@ export class WebSocketTmuxClient
         new BridgeError("BRIDGE_CLOSED", "client is closed"),
       );
     }
-    // [LAW:one-source-of-truth] A server-announced drain is a fact about the
-    //   connection that carried it, not a lifecycle phase — ConnectionState
-    //   has no draining variant, and the connection stays "ready" until the
-    //   server closes it. It only refuses new calls, and ends with its
-    //   connection, so calls made during backoff queue for the next one.
-    const phase = this.connection?.phase;
-    if (phase?.kind === "ready" && phase.draining) {
-      return Promise.reject(
-        new BridgeError("BRIDGE_CLOSED", "server is draining"),
-      );
-    }
+    const refusal = this.drainRefusal();
+    if (refusal) return Promise.reject(refusal);
 
     const id = this.id();
     const frame = encodeClientFrame({ k: "call", id, method, args });
@@ -801,7 +828,19 @@ export class WebSocketTmuxClient
       this.replayCrossSessionLayoutEnables(conn);
       this.outbox.flush();
     });
+    // [LAW:no-ambient-temporal-coupling] A replay or a ready listener can
+    // close this socket synchronously. Only a welcome that survived both
+    // leaves an explicit caller a connection it can use.
+    this.delivery.post(this.completeWelcome, conn);
   }
+
+  private readonly completeWelcome = (conn: Connection): void => {
+    if (this.connection !== conn) return;
+    const refusal = this.drainRefusal();
+    if (refusal) this.pendingConnect?.reject(refusal);
+    else this.pendingConnect?.resolve();
+    this.pendingConnect = undefined;
+  };
 
   private onResult(frame: ReceivedResultFrame): void {
     const violation = this.outbox.settle(frame);
@@ -896,31 +935,31 @@ export class WebSocketTmuxClient
         : this.reconnect.schedule();
     switch (ending.kind) {
       case "closed":
-        this.router.onTransportClose();
-        this.setConnectionState(ending.state);
+        this.closePermanently(ending.state, err);
         return;
       case "disabled":
-        this.router.onTransportClose();
         // [LAW:one-source-of-truth] lastError distinguishes an error-driven
         // close from a clean exit; onWelcome clears it on entry into ready.
-        this.setConnectionState({
-          status: "closed",
-          reason: this.lastError !== undefined ? "transport-error" : "exit",
-        });
-        return;
-      case "exhausted":
-        this.emitError(
-          new BridgeError(
-            "BRIDGE_CLOSED",
-            `reconnect gave up after ${ending.maxAttempts} attempts`,
-          ),
+        this.closePermanently(
+          {
+            status: "closed",
+            reason: this.lastError !== undefined ? "transport-error" : "exit",
+          },
+          this.lastError ?? err,
         );
-        this.router.onTransportClose();
-        this.setConnectionState({
-          status: "closed",
-          reason: "transport-error",
-        });
         return;
+      case "exhausted": {
+        const exhausted = new BridgeError(
+          "BRIDGE_CLOSED",
+          `reconnect gave up after ${ending.maxAttempts} attempts`,
+        );
+        this.emitError(exhausted);
+        this.closePermanently(
+          { status: "closed", reason: "transport-error" },
+          exhausted,
+        );
+        return;
+      }
       case "scheduled":
         this.setConnectionState({
           status: "reconnecting",
@@ -931,6 +970,17 @@ export class WebSocketTmuxClient
         });
         return;
     }
+  }
+
+  // [LAW:single-enforcer] A terminal close ends both the sinks and the
+  // explicit wait before an observer can start a new connection.
+  private closePermanently(state: Closed, error: Error): void {
+    this.router.onTransportClose();
+    this.setConnectionState(state);
+    this.pendingConnect?.reject(
+      state.reason === "refused" ? state.error : error,
+    );
+    this.pendingConnect = undefined;
   }
 
   // What an ended connection still holds outside itself: its listeners on the

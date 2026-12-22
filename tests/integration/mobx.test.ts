@@ -23,7 +23,6 @@ import {
   followPane,
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
-import { unlinkWindow } from "../../dist/commands/index.js";
 import { deferred } from "../helpers/deferred.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runningTmuxVersion } from "../helpers/running-tmux.js";
@@ -195,7 +194,15 @@ describe.skipIf(!RUN_INTEGRATION)(
      */
     const attachTerminal = async (session: string, after = 0) => {
       const attach = `sleep ${after}; exec env -u TMUX TERM=xterm-256color tmux -L ${inner} attach -t '=${session}'`;
-      const made = ["-P", "-F", "#{pane_id} #{pane_tty}", attach];
+      // Keep the fixture's PATH. A login shell can pick a different tmux.
+      const made = [
+        "-P",
+        "-F",
+        "#{pane_id} #{pane_tty}",
+        "/bin/sh",
+        "-c",
+        attach,
+      ];
       const [pane, tty] = (
         outer === undefined
           ? tmux((outer = uniqueSocket("mobx-host")), [
@@ -382,8 +389,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       }
     });
 
-    it("previews the focused link saved before a prompt and refuses its surviving twin", async () => {
-      start("source", "printf SAVED; exec sleep 60");
+    const linkedFocus = async (command: string) => {
+      start("source", command);
       start("work", "printf CURRENT; exec sleep 60");
       run("link-window", "-s", "@0", "-t", "work:4");
       const terminal = await attachTerminal("work");
@@ -394,44 +401,83 @@ describe.skipIf(!RUN_INTEGRATION)(
       });
       const location = () =>
         model.focus?.kind === "client" ? model.focus.location : undefined;
-      const stop = autorun(() => void location());
+      hold(location);
+      holds.push(() => model.dispose());
+      const saved = await until(
+        location,
+        (hit) => hit?.window_index === 4,
+        "linked focus",
+        STARTUP,
+      );
+      if (!saved) throw new Error("missing selection");
+      return { terminal, model, location, saved };
+    };
+
+    it("previews, answers and unlinks the focused pane saved before a prompt", async () => {
+      const { terminal, location, saved } = await linkedFocus(
+        'stty -echo; echo SAVED; read answer; echo "reply:$answer"; exit 23',
+      );
+      run("set-option", "-p", "-t", "%0", "remain-on-exit", "on");
+      expect(saved).toMatchObject({
+        session_id: "$1",
+        window_id: "@0",
+        window_index: 4,
+        pane_id: "%0",
+      });
+      const confirm = deferred<"confirmed">();
+      const states: PaneTextState[] = [];
+      const onText = (state: PaneTextState) => states.push(state);
+      const prompt = confirm.promise.then(() => followPane(saved, onText));
+      run("select-window", "-t", "work:0");
+      await until(location, (hit) => hit?.pane_id === "%1", "focus moved");
+      confirm.resolve("confirmed");
+      const preview = await prompt;
       try {
-        const saved = await until(
-          location,
-          equalTo({ sessionId: 1, windowId: 0, paneId: 0 }),
-          "linked focus",
-          STARTUP,
-        );
-        if (!saved) throw new Error("missing selection");
-        const confirm = deferred<"confirmed">();
-        const states: PaneTextState[] = [];
-        const onText = (state: PaneTextState) => states.push(state);
-        const prompt = confirm.promise.then(() =>
-          followPane(saved, { onText }),
-        );
-        run("select-window", "-t", "work:0");
-        await until(location, (hit) => hit?.paneId === 1, "focus moved");
-        confirm.resolve("confirmed");
-        const preview = await prompt;
-        try {
-          await readUntil(
+        const live = (row: string) =>
+          readUntil(
             () => states.at(-1),
-            (state) => state?.status === "live" && state.rows.includes("SAVED"),
-            "saved pane",
+            (state) => state?.status === "live" && state.rows.includes(row),
+            row,
           );
-          expect(clientPane(terminal.name)).toBe(1);
-          expect(location()?.paneId).toBe(1);
-        } finally {
-          preview.dispose();
-        }
-        await unlinkWindow(model.client, saved);
-        await expect(followPane(saved, { onText })).rejects.toThrow(/gone/);
-        expect(paneIdOf("source:0")).toBe(0);
+        await live("SAVED");
+        expect(await saved.readText()).toContain("SAVED");
+        await saved.sendOnly("yes", { enter: true });
+        await live("reply:yes");
+        await expect(saved.waitForPaneExit()).resolves.toEqual({
+          kind: "status",
+          status: 23,
+        });
         expect(clientPane(terminal.name)).toBe(1);
+        expect(location()?.pane_id).toBe("%1");
       } finally {
-        stop();
-        model.dispose();
+        preview.dispose();
       }
+      await saved.unlinkWindow();
+      await expect(followPane(saved, onText)).rejects.toThrow(/gone/);
+      expect(paneIdOf("source:0")).toBe(0);
+      expect(clientPane(terminal.name)).toBe(1);
+    });
+
+    it("refuses to unlink a reused slot or act through a disposed focus model", async () => {
+      const { model, location, saved } = await linkedFocus("sleep 60");
+      run("move-window", "-s", "work:4", "-t", "work:7");
+      const moved = await until(
+        location,
+        (hit) => hit?.window_index === 7 && hit.pane_id === saved.pane_id,
+        "focus after renumbering",
+      );
+      if (!moved) throw new Error("missing moved selection");
+      // [LAW:behavior-not-structure] Either window can legally be
+      // unlinked here. The saved choice must remove neither.
+      run("new-window", "-dt", "source:1", "sleep", "60");
+      run("link-window", "-d", "-s", "source:1", "-t", "work:4");
+      await expect(saved.unlinkWindow()).rejects.toThrow();
+      expect(paneIdOf("work:4")).toBe(2);
+      expect(paneIdOf("work:7")).toBe(0);
+
+      model.dispose();
+      await expect(moved.unlinkWindow()).rejects.toThrow(/original watcher/);
+      expect(paneIdOf("work:7")).toBe(0);
     });
 
     it("moves the focused pane on a pane, window and session switch", async () => {

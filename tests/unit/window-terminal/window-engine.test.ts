@@ -12,7 +12,11 @@ import {
   TWO_PANES,
   ZOOMED_0,
 } from "../../helpers/layout.js";
-import { TmuxCommandError, TransportClosedError } from "../../../src/errors.js";
+import {
+  TmuxCommandError,
+  TransportClosedError,
+  TransportSendError,
+} from "../../../src/errors.js";
 import {
   WindowEngine,
   type PaneSurfaces,
@@ -504,7 +508,7 @@ describe("WindowEngine — keys and focus", () => {
     engine.dispose();
   });
 
-  it("send-keys tmux refuses reaches onError(send-keys) with the pane; a lost connection does not", async () => {
+  it("reports tmux and transport refusals on a live connection but not a lost connection", async () => {
     const { client, engine, s, errors } = mount();
     await settle();
     client.setExecuteFailure((cmd) =>
@@ -521,11 +525,120 @@ describe("WindowEngine — keys and focus", () => {
     );
     s.live.get("%0")?.(enc("a"));
     s.live.get("%1")?.(enc("b"));
+    const refusal = new TransportSendError("unavailable");
+    client.setExecuteFailure(() => refusal);
+    s.live.get("%1")?.(enc("c"));
+    client.setExecuteFailure(() => null);
     await settle();
     expect(errors.map((e) => [e.seam, e.paneId])).toEqual([
       ["send-keys", "%0"],
+      ["send-keys", "%1"],
+    ]);
+    expect(errors[1].cause).toBe(refusal);
+    engine.dispose();
+  });
+
+  it("reports a refused key reply from an adapter returning the command result", async () => {
+    const { client, engine, s, errors } = mount();
+    await settle();
+    vi.spyOn(client, "execute").mockResolvedValueOnce({
+      commandNumber: 10,
+      timestamp: 1,
+      success: false,
+      output: ["no pane"],
+    });
+    s.live.get("%0")!(enc("a"));
+    await settle();
+    expect(errors).toEqual([
+      {
+        windowId: "@1",
+        paneId: "%0",
+        seam: "send-keys",
+        cause: expect.any(TmuxCommandError),
+      },
     ]);
     engine.dispose();
+  });
+
+  it("retires the old picture if a still-connected membership check is refused", async () => {
+    const { client, engine, s, errors } = mount();
+    await settle();
+    const keys = s.live.get("%0")!;
+    const refusal = new TransportSendError("membership unavailable");
+    client.setExecuteFailure((cmd) =>
+      cmd.startsWith("list-windows") ? refusal : null,
+    );
+    client.injectNotification({ type: "window-close", windowId: 1 });
+    await settle();
+    keys(enc("yes"));
+    expect(client.commands().filter((c) => c.startsWith("send-keys"))).toEqual(
+      [],
+    );
+    expect(engine.state).toMatchObject({
+      phase: "gone",
+      reason: "bootstrap-failed",
+    });
+    expect(errors).toContainEqual(
+      expect.objectContaining({ seam: "bootstrap", cause: refusal }),
+    );
+    engine.dispose();
+  });
+
+  it("withholds keys for a failed or interrupted picture without disabling the other pane", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, engine, s, errors } = mount();
+      client.setExecuteFailure((cmd) =>
+        cmd.includes("capture-pane") && cmd.includes("-t %1")
+          ? new Error("capture refused")
+          : null,
+      );
+      await vi.runAllTimersAsync();
+      s.live.get("%1")!(enc("blind"));
+      client.setExecuteFailure(() => null);
+      client.injectNotification({ type: "pause", paneId: 1 });
+      s.live.get("%1")!(enc("paused"));
+      s.live.get("%0")!(enc("a"));
+      client.injectNotification({ type: "continue", paneId: 1 });
+      s.live.get("%1")!(enc("seeding"));
+      await vi.runAllTimersAsync();
+      s.live.get("%1")!(enc("b"));
+      expect(
+        client.commands().filter((c) => c.startsWith("send-keys")),
+      ).toEqual(["send-keys -H -t '%0' 61", "send-keys -H -t '%1' 62"]);
+      expect(errors.map((e) => [e.seam, e.paneId])).toEqual([
+        ["seed", "%1"],
+        ["send-keys", "%1"],
+        ["send-keys", "%1"],
+        ["send-keys", "%1"],
+      ]);
+      engine.dispose();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a new surface with the same pane id never takes the old surface's keystrokes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, engine, s, errors } = mount();
+      await vi.runAllTimersAsync();
+      const stale = s.live.get("%1")!;
+      client.injectLayoutChange(1, ONE_PANE, ONE_PANE, "*");
+      client.injectLayoutChange(1, TWO_PANES, TWO_PANES, "*");
+      await vi.runAllTimersAsync();
+      stale(enc("yes\r"));
+      s.live.get("%1")!(enc("no\r"));
+      expect(
+        client.commands().filter((c) => c.startsWith("send-keys")),
+      ).toEqual(["send-keys -H -t '%1' 6e 6f 0d"]);
+      expect(errors.map((e) => e.seam)).toEqual(["send-keys"]);
+      engine.dispose();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("focus() pins this browser's focus; tmux's active pane moving does not move it", async () => {
