@@ -414,8 +414,9 @@ describe.skipIf(!RUN_INTEGRATION)(
     };
 
     it("previews, answers and unlinks the focused pane saved before a prompt", async () => {
+      // The preview samples live rows. Keep the pane alive until it sees the reply.
       const { terminal, location, saved } = await linkedFocus(
-        'stty -echo; echo SAVED; read answer; echo "reply:$answer"; exit 23',
+        'stty -echo; echo SAVED; read answer; echo "reply:$answer"; read finish; exit 23',
       );
       run("set-option", "-p", "-t", "%0", "remain-on-exit", "on");
       expect(saved).toMatchObject({
@@ -443,10 +444,12 @@ describe.skipIf(!RUN_INTEGRATION)(
         expect(await saved.readText()).toContain("SAVED");
         await saved.sendOnly("yes", { enter: true });
         await live("reply:yes");
+        await saved.sendOnly("finish", { enter: true });
         await expect(saved.waitForPaneExit()).resolves.toEqual({
           kind: "status",
           status: 23,
         });
+        expect(await saved.readText()).toContain("reply:yes");
         expect(clientPane(terminal.name)).toBe(1);
         expect(location()?.pane_id).toBe("%1");
       } finally {
