@@ -4,8 +4,8 @@
 // endpoint each own one for as long as the bridge runs, and tmux may restart
 // under them in that time.
 //
-// TmuxClient.waitForStartup owns the handshake. The demo owns how long
-// to wait and when to replace an ended connection.
+// [LAW:single-enforcer] TmuxClient owns startup and its deadline. The demo
+// decides when to replace an ended connection.
 //
 // THE CONNECTION'S LIFETIME: a client whose connection ends is dropped, and a
 // `ready()` after the respawn delay spawns a fresh one, so the owner recovers
@@ -37,9 +37,6 @@ export function spawnDemoClient(socket?: string): TmuxClient {
  * its failure per keystroke.
  */
 const RESPAWN_DELAY_MS = 1000;
-
-/** How long tmux has to answer a client's startup before the client is let go. */
-export const STARTUP_DEADLINE_MS = 10_000;
 
 interface Idle {
   readonly kind: "idle";
@@ -127,7 +124,7 @@ export class DedicatedControlClient {
       console.warn(`${this.label} tmux did not start: ${error.reason}`);
       return Promise.reject(error);
     }
-    const ready = startupFailure(client, this.clock).then((failure) => {
+    const ready = startupFailure(client).then((failure) => {
       const reason = failure ?? exitReason(client);
       if (reason !== undefined) {
         const error = new TransportClosedError(reason);
@@ -154,9 +151,7 @@ export class DedicatedControlClient {
     // Our own `close()` may already have let go of it.
     if (!this.isLive(client)) return;
     this.slot = { kind: "ended", error, at: this.clock.now() };
-    // `exit` can come on tmux's `%exit` line, before the transport closes,
-    // and a startup past its deadline has not closed at all: release the
-    // child rather than leave it to tmux.
+    // A live client can announce `%exit` before its transport closes.
     client.close();
     console.warn(
       `${this.label} tmux connection ended: ${error.reason ?? "no reason given"}`,
@@ -174,11 +169,8 @@ function exitReason(client: TmuxClient): string | undefined {
     : undefined;
 }
 
-export async function whenReady(
-  client: TmuxClient,
-  clock: Clock = SYSTEM_CLOCK,
-): Promise<TmuxClient> {
-  const reason = (await startupFailure(client, clock)) ?? exitReason(client);
+export async function whenReady(client: TmuxClient): Promise<TmuxClient> {
+  const reason = (await startupFailure(client)) ?? exitReason(client);
   if (reason !== undefined) {
     client.close();
     throw new Error(`tmux did not attach: ${reason}`);
@@ -186,24 +178,11 @@ export async function whenReady(
   return client;
 }
 
-async function startupFailure(
-  client: TmuxClient,
-  clock: Clock,
-): Promise<string | undefined> {
-  const deadline = new AbortController();
-  const cancel = clock.after(STARTUP_DEADLINE_MS, () =>
-    deadline.abort(
-      new Error(
-        `tmux did not answer its startup within ${STARTUP_DEADLINE_MS / 1000}s`,
-      ),
-    ),
-  );
+async function startupFailure(client: TmuxClient): Promise<string | undefined> {
   try {
-    await client.waitForStartup(deadline.signal);
+    await client.waitForStartup();
     return undefined;
   } catch (err) {
     return describeError(err);
-  } finally {
-    cancel();
   }
 }

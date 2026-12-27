@@ -971,10 +971,7 @@ class Connection<Identity> {
     const startup = client.startupState;
     if (upstream.status === "closed") {
       unwind();
-      this.closeForUpstream(
-        upstream,
-        startup.status === "ended" ? startup.reason : undefined,
-      );
+      this.closeForUpstream(upstream);
       return;
     }
     if (startup.status === "ended") {
@@ -1231,8 +1228,9 @@ class Connection<Identity> {
   // an idle tmux.
   private closeForUpstream(
     state: Extract<TmuxConnectionState, { status: "closed" }>,
-    diagnostic?: string,
   ): void {
+    const diagnostic =
+      state.reason === "refused" ? state.error.message : state.detail;
     // Emitted ahead of the fatal rather than behind its write-once guard:
     // when an earlier fatal already holds the wire, the upstream's death is
     // still a fact about this connection and still lands on its panel.

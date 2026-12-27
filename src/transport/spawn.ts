@@ -122,6 +122,9 @@ export function spawnTmuxIn(
   // exactly-once dispatch means the first (truest) reason wins — a
   // transport error is never re-reported as a clean exit.
   const closeGate = createCloseGate();
+  // [LAW:no-ambient-temporal-coupling] A close request stops sends immediately.
+  // Only the child can report when and why it actually exits.
+  let closeRequested = false;
 
   child.on("close", (code, signal) => {
     const failure =
@@ -167,6 +170,9 @@ export function spawnTmuxIn(
       if (stdinFailure !== undefined) {
         return refuseStdin(stdinFailure);
       }
+      if (closeRequested) {
+        return { ok: false, reason: "transport closing", closing: true };
+      }
       const terminated = terminateLine(command);
       // [LAW:types-are-the-program] send is total by its own contract; Node
       // stream internals have changed synchronous-throw behavior across
@@ -191,6 +197,12 @@ export function spawnTmuxIn(
     },
 
     close(): void {
+      if (closeRequested || closeGate.state().closed) return;
+      closeRequested = true;
+      // [LAW:effects-at-boundaries] With wait-exit, tmux can wait for EOF
+      // even after SIGTERM (SPEC §8). An attach stalled before reading stdin
+      // still needs the signal, so don't wait for queued writes to drain.
+      child.stdin.end();
       child.kill();
     },
   };

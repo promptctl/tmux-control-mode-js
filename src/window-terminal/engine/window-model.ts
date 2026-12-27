@@ -377,8 +377,9 @@ function staleReason(
       return conn.lastError === undefined
         ? `reconnecting (attempt ${conn.attempt})`
         : `reconnecting (attempt ${conn.attempt}): ${conn.lastError.message}`;
+    case "closing":
     case "connecting":
-      return "connecting";
+      return conn.status;
     case "ready":
       return "reconnected; resyncing the window";
   }

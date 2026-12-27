@@ -9,10 +9,7 @@
 //   numbered sentinel (SPEC §5.6), is the sole mechanism for matching
 //   responses.
 
-import {
-  sameConnectionState,
-  type ConnectionState,
-} from "./connection-state.js";
+import type { ConnectionState } from "./connection-state.js";
 import { DeliveryQueue, type BatchWrapper } from "./delivery-queue.js";
 import {
   CountedLine,
@@ -22,7 +19,7 @@ import {
   type LineRequests,
   type WrittenLine,
 } from "./command-line.js";
-import { TmuxParser } from "./protocol/parser.js";
+import { TmuxParser, type ReplyBlock } from "./protocol/parser.js";
 import {
   commandLine,
   flowReplies,
@@ -32,11 +29,7 @@ import {
   sentinelLineNumber,
 } from "./protocol/encoder.js";
 import type {
-  BeginMessage,
   CommandResponse,
-  EndMessage,
-  ErrorMessage,
-  ExitMessage,
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./protocol/types.js";
@@ -60,6 +53,7 @@ import { CONTROL_FLAGS, isPaneOutput } from "./protocol/types.js";
 import type { TmuxTransport, SendResult } from "./transport/types.js";
 import {
   TmuxCommandError,
+  TmuxStartupTimeoutError,
   TmuxProtocolError,
   invalidCommand,
   TransportClosedError,
@@ -141,27 +135,26 @@ export interface SubscriptionSurface {
 // Internal correlation state
 // ---------------------------------------------------------------------------
 
-// The reply block tmux is writing: its %begin, announced when it closes, and
-// its lines so far.
-interface OpenBlock {
-  readonly begin: BeginMessage;
-  readonly output: string[];
-}
+// [LAW:types-are-the-program] Only a connecting client accumulates startup
+// diagnostics. A draining client can still read replies, but cannot write.
+type End = Exclude<
+  Extract<ConnectionState, { status: "closed" }>,
+  { reason: "refused" }
+>;
+type Phase =
+  | { status: "connecting"; diagnostic?: string }
+  | Extract<ConnectionState, { status: "ready" | "closing" }>
+  | End;
 
-type TerminatorError = Extract<ProtocolErrorMessage, { kind: "terminator" }>;
-
-/** Whether a host can hand out this client after its startup command.
- * A protocol-ready connection can have a failed command or an early %exit. */
+/** Whether a host can still hand out this client after its startup command. */
 export type StartupState =
   | { readonly status: "pending" }
   | { readonly status: "ready" }
   | { readonly status: "failed"; readonly reason: string }
   | { readonly status: "ended"; readonly reason: string | undefined };
 
-function blockReply(
-  block: OpenBlock,
-  terminator: EndMessage | ErrorMessage | TerminatorError,
-): BlockReply {
+function blockReply(block: ReplyBlock): BlockReply {
+  const { terminator } = block;
   const response: CommandResponse = {
     commandNumber: block.begin.commandNumber,
     timestamp: block.begin.timestamp,
@@ -205,48 +198,35 @@ export class TmuxClient
   private readonly delivery = new DeliveryQueue();
   private readonly emit = (msg: EmitterMessage): void => this.emitter.emit(msg);
 
-  // [LAW:single-enforcer] The FIFO, the line being answered and the open
-  // block are the sole correlation state. The FIFO holds each line sent
-  // whose first block tmux has not yet begun.
+  // [LAW:single-enforcer] Only tmux's first control block takes a line
+  // from the FIFO. The parser owns each block until its terminator.
   private readonly pending: WrittenLine[] = [];
   private answering: WrittenLine | null = null;
-  private openBlock: OpenBlock | null = null;
-  // How many command lines this client has numbered.
   private linesNumbered = 0;
-  // Lines a closing transport refused: never sent, so outside the FIFO —
-  // no reply can claim one, whatever the transport sends next — and settled
-  // by the close, with the connection's true end.
-  private readonly awaitingClose: WrittenLine[] = [];
 
-  // [LAW:one-source-of-truth] connectionState is the single lifecycle field.
-  private currentConnectionState: ConnectionState = { status: "connecting" };
-  private userClosed = false;
-
-  // [LAW:types-are-the-program] A startup reply replaces any earlier text.
-  // Keep the diagnostic itself, never an Error a listener could edit.
-  private startup:
-    | { status: "pending"; diagnostic?: string }
-    | { status: "ready" }
-    | { status: "failed"; reason: string; protocol: boolean } = {
-    status: "pending",
-  };
-
+  private phase: Phase = { status: "connecting" };
+  private readonly deadline: ReturnType<typeof setTimeout>;
   private readonly startupWaiters = new Set<() => void>();
 
   /** [LAW:one-source-of-truth] The latest known outcome, including exits
    * that preceded listener registration or followed a successful wait. */
   get startupState(): StartupState {
-    const start = this.startup;
-    if (this.announcedExit || this.userClosed) {
-      return {
-        status: "ended",
-        reason:
-          start.status === "failed" ? start.reason : this.announcedExit?.reason,
-      };
+    const state = this.phase;
+    switch (state.status) {
+      case "connecting":
+        return { status: "pending" };
+      case "ready":
+        return state;
+      case "closed":
+        if (state.reason === "startup-error")
+          return {
+            status: "failed",
+            reason: state.detail ?? "tmux refused startup",
+          };
+        return { status: "ended", reason: state.detail };
+      case "closing":
+        return { status: "ended", reason: state.detail };
     }
-    return start.status === "failed"
-      ? { status: "failed", reason: start.reason }
-      : { status: start.status };
   }
 
   /**
@@ -278,6 +258,11 @@ export class TmuxClient
         return;
       case "failed":
       case "ended":
+        if (
+          this.phase.status === "closed" &&
+          this.phase.reason === "startup-timeout"
+        )
+          throw new TmuxStartupTimeoutError();
         throw new Error(
           state.reason ?? "tmux ended the connection with no reason given",
         );
@@ -291,19 +276,8 @@ export class TmuxClient
     this.startupWaiters.clear();
   }
 
-  // A malformed reply explains a failed attach, but isn't tmux's exit text.
-  private get startupFailure(): string | undefined {
-    const start = this.startup;
-    if (start.status === "pending") return start.diagnostic;
-    return start.status === "failed" && !start.protocol
-      ? start.reason
-      : undefined;
-  }
-
-  // [LAW:single-enforcer] The 'exit' this connection announced, once: tmux's
-  // own %exit, or the transport's close when tmux never sent one. Whatever
-  // rejects because the connection ended carries this reason.
-  private announcedExit: ExitMessage | undefined;
+  // A topology query is stale as soon as the client stops accepting work.
+  private readonly run = (command: string) => this.execute(command);
 
   // [LAW:one-source-of-truth] All byte routing, topology, and bootstrap logic
   //   lives in TopologyRouter. TmuxClient injects execute() as the command runner.
@@ -351,7 +325,7 @@ export class TmuxClient
     //   correlation state is already cleared and settled.
     const receive = <A>(handle: (arg: A) => void): ((arg: A) => void) => {
       const open = (arg: A): void => {
-        if (this.currentConnectionState.status !== "closed") handle(arg);
+        if (this.phase.status !== "closed") handle(arg);
       };
       return (arg) => this.delivery.step(open, arg);
     };
@@ -370,6 +344,7 @@ export class TmuxClient
         message(msg);
       },
       receive(this.handleProtocolError.bind(this)),
+      receive(this.closeBlock.bind(this)),
     );
 
     // [LAW:no-ambient-temporal-coupling] A reply lacking its beginning
@@ -378,21 +353,18 @@ export class TmuxClient
       if (this.startupState.status === "pending")
         this.lostLine(`missing %begin before ${JSON.stringify(line)}`);
     });
-    this.parser.onOutputLine = (_commandNumber, line) => {
-      this.openBlock?.output.push(line);
-    };
     // [LAW:no-silent-failure] Before the connection is up such lines are why
     //   tmux refused its start, every one kept in the reason, unless tmux's
     //   reply to its start says why (see startupReplied); after, each is
     //   announced.
     this.parser.onUnguardedLine = receive((line: string) => {
-      if (this.startup.status !== "pending") {
+      if (this.phase.status !== "connecting") {
         this.answering?.deliverDue();
         this.announce({ type: "unguarded-line", line });
       } else if (line !== "") {
-        const previous = this.startup.diagnostic;
+        const previous = this.phase.diagnostic;
         line = latin1ToText(line);
-        this.startup.diagnostic =
+        this.phase.diagnostic =
           previous === undefined ? line : `${previous}\n${line}`;
       }
     });
@@ -400,22 +372,16 @@ export class TmuxClient
     // [LAW:no-ambient-temporal-coupling] A chunk is all of tmux's output one
     //   read brings, so its messages are one batch: what its listeners
     //   change, a wrapper sees changed together.
-    const feed = (chunk: string): void => this.parser.feed(chunk);
+    const feed = (chunk: string): void => {
+      if (this.phase.status !== "closed") this.parser.feed(chunk);
+    };
     // A listener may send a request whose transport answers inside send.
     // Finish this chunk's deliveries before parsing that next chunk.
     const closed = (reason?: string) => {
-      // [LAW:one-source-of-truth] This classifies the TRANSPORT's own close
-      // signal (`reason`, the raw parameter above) — independent of, and
-      // free to disagree with, whichever reason the 'exit' event carried.
-      // See ConnectionState's doc comment in connection-state.ts for why.
       this.delivery.step(() =>
         this.endConnection(
-          this.startupFailure ?? reason,
-          this.userClosed
-            ? "disposed"
-            : reason === undefined
-              ? "exit"
-              : "transport-error",
+          reason === undefined ? "exit" : "transport-error",
+          reason,
         ),
       );
     };
@@ -434,6 +400,14 @@ export class TmuxClient
         pending.length = 0;
       }
     };
+    // [LAW:no-ambient-temporal-coupling] Register before a transport
+    // can replay data or a close. All waiters share the same startup.
+    this.deadline = setTimeout(() => {
+      if (this.phase.status === "connecting")
+        this.delivery.step(() =>
+          this.stop("startup-timeout", new TmuxStartupTimeoutError().message),
+        );
+    }, TmuxStartupTimeoutError.timeoutMs);
     transport.onData(accept);
     transport.onClose((reason) => accept({ reason }));
   }
@@ -443,7 +417,9 @@ export class TmuxClient
   // ---------------------------------------------------------------------------
 
   get connectionState(): ConnectionState {
-    return this.currentConnectionState;
+    return this.phase.status === "connecting"
+      ? { status: "connecting" }
+      : this.phase;
   }
 
   // Plain command string in → response out, however many commands tmux runs
@@ -573,11 +549,7 @@ export class TmuxClient
   // ---------------------------------------------------------------------------
 
   close(): void {
-    this.delivery.step(() => {
-      this.userClosed = true;
-      this.wakeStartupWaiters();
-      this.transport.close();
-    });
+    this.delivery.step(() => this.stop("disposed"));
   }
 
   // Detach is NOT in TmuxConnection and NOT a free function — it sends a bare
@@ -597,10 +569,7 @@ export class TmuxClient
 
   // [LAW:single-enforcer] The one writer of command lines, execute()'s and
   // request()'s: it numbers the line, judges it, queues it for tmux's answer
-  // and sends it. A line it cannot send is refused at once, but a closing
-  // transport's refusal waits for the close, like a line tmux took and never
-  // answered: the close settles it after the router has retired, so a dying
-  // connection never reads as one refused line.
+  // and sends it. A refused line can never receive a reply.
   private writeLine(
     text: string,
     written: (lineNumber: number) => WrittenLine,
@@ -618,14 +587,8 @@ export class TmuxClient
     // every TmuxConnection, open or closed.
     const invalid = invalidCommand(text);
     if (invalid !== null) return invalid;
-    // [LAW:no-silent-failure] 'closed' is terminal (see endConnection) and
-    // settlePendingOnClose already ran, for good. A transport that wrongly
-    // still reports {ok: true} after its own close would otherwise leave the
-    // line unanswered forever: it gets the answer a line held at the close
-    // got.
-    if (this.currentConnectionState.status === "closed") {
-      return new TransportClosedError(this.announcedExit?.reason);
-    }
+    if (this.phase.status === "closed" || this.phase.status === "closing")
+      return new TransportClosedError(this.phase.detail);
     // Queued BEFORE send: a synchronous transport (the mock's trampoline)
     // may deliver its %begin within send() and must find it in the FIFO.
     this.pending.push(line);
@@ -637,8 +600,9 @@ export class TmuxClient
       const sent = this.transport.send(commandLine(text, line.lineNumber));
       if (sent.ok || !this.dropPending(line)) return undefined;
       if (!sent.closing) return new TransportSendError(sent.reason);
-      this.awaitingClose.push(line);
-      return undefined;
+      // Already accepted commands may still have replies in the pipe.
+      this.delivery.step(() => this.drain("transport-error", sent.reason));
+      return new TransportClosedError(sent.reason);
     } catch (thrown) {
       // [LAW:no-defensive-null-guards] exception: TmuxTransport is a public
       // seam consumers implement — a trust boundary. A throwing send breaks
@@ -660,31 +624,59 @@ export class TmuxClient
     return true;
   }
 
-  // [LAW:single-enforcer] The one way a connection ends: the transport's
-  // close, or a reply stream that can no longer be matched to its commands
-  // (handleProtocolError). It announces, after its caller's own cause, 'exit'
-  // when tmux never sent its own %exit (a killed server), the sinks' end, then
-  // 'closed'.
-  // [LAW:types-are-the-program] 'closed' is documented (connection-state.ts)
-  // as terminal for TmuxClient — no automatic transition leaves it. Enforced
-  // once, here, the one path into it: the transport's own close arriving
-  // after this end changes nothing.
-  // [LAW:no-ambient-temporal-coupling] The whole end commits within the
-  // caller's step, before any listener hears of it, so a command a listener
-  // issues meets execute's 'closed' refusal and never reaches tmux.
-  private endConnection(
-    reason: string | undefined,
-    closedReason: Exclude<
-      Extract<ConnectionState, { status: "closed" }>["reason"],
-      "refused"
-    >,
-  ): void {
-    if (this.currentConnectionState.status === "closed") return;
+  // [LAW:one-source-of-truth] Terminal transitions settle the queue even
+  // when transport.close() never reports back. Its callback can be synchronous.
+  private stop(reason: End["reason"], detail?: string): void {
+    if (this.phase.status === "closed") return;
+    this.endConnection(reason, detail);
+    this.transport.close();
+  }
+
+  // [LAW:no-ambient-temporal-coupling] tmux with wait-exit can deliver
+  // whole reply blocks after %exit. Retire writes without losing those replies.
+  private drain(reason: "exit" | "transport-error", detail?: string): void {
+    const state = this.phase;
+    if (
+      state.status === "closed" ||
+      (state.status === "closing" &&
+        (state.reason === "exit" || reason !== "exit"))
+    )
+      return;
+    const text =
+      state.status === "connecting" ? (state.diagnostic ?? detail) : detail;
+    if (reason === "exit")
+      this.announce(Object.freeze({ type: "exit", reason: text }));
+    this.transition({ status: "closing", reason, detail: text });
+    this.router.onTransportLost(this.run);
+  }
+
+  private endConnection(reason: End["reason"], detail?: string): void {
+    const state = this.phase;
+    if (state.status === "closed") return;
     this.answering?.deliverDue();
-    const exit = this.recordExit(reason);
+    if (
+      state.status === "connecting" &&
+      (reason === "transport-error" || reason === "exit")
+    )
+      detail = state.diagnostic ?? detail;
+    if (state.status === "closing" && state.reason === "exit") {
+      detail = state.detail;
+      if (reason === "disposed") reason = "exit";
+    } else {
+      if (state.status === "closing") {
+        detail ??= state.detail;
+        reason = "transport-error";
+      }
+      this.announce(Object.freeze({ type: "exit", reason: detail }));
+    }
+    this.parser.reset();
     this.router.onTransportClose();
-    this.settlePendingOnClose(exit.reason);
-    this.transition({ status: "closed", reason: closedReason });
+    this.settlePendingOnClose(detail);
+    this.transition({
+      status: "closed",
+      reason,
+      ...(detail === undefined ? {} : { detail }),
+    });
   }
 
   // [LAW:no-silent-failure] The transport is gone — no %begin/%end/%error will
@@ -697,57 +689,36 @@ export class TmuxClient
   private settlePendingOnClose(reason: string | undefined): void {
     const line = this.answering;
     this.answering = null;
-    this.openBlock = null;
-    const queued = [
-      ...this.pending.splice(0, this.pending.length),
-      ...this.awaitingClose.splice(0, this.awaitingClose.length),
-    ];
-
+    const queued = this.pending.splice(0);
     line?.refuse(new TransportClosedError(reason));
     for (const written of queued) {
       written.refuse(new TransportClosedError(reason));
     }
   }
 
-  // [LAW:single-enforcer] The one place this connection's 'exit' is recorded
-  // and announced, once: a second exit (the transport's close after a %exit,
-  // or a second %exit from a misbehaving transport) changes nothing.
-  private recordExit(reason: string | undefined): ExitMessage {
-    if (this.announcedExit !== undefined) return this.announcedExit;
-    this.announcedExit = Object.freeze({ type: "exit", reason });
-    this.wakeStartupWaiters();
-    this.announce(this.announcedExit);
-    return this.announcedExit;
-  }
-
-  // [LAW:no-ambient-temporal-coupling] The first reply tmux sends answers the
-  // command it was started with, so the unsolicited reply that closes while
-  // the state is still 'connecting' is that one. It is the one place readiness
-  // is asserted (when that guard block closes, not on first byte) and it alone
-  // names the startup failure: a line that came before a reply tmux did send
-  // is not its failure, and a later unsolicited reply finds 'ready' and
-  // changes neither.
+  // The first unsolicited reply belongs to the startup command. Later
+  // flags-zero replies can also come from hooks (SPEC §5.5).
   private startupReplied(reply: BlockReply): void {
-    if (this.startupState.status !== "pending") return;
-    this.startup =
-      reply instanceof Error
-        ? {
-            status: "failed",
-            reason: reply.message,
-            protocol: reply instanceof TmuxProtocolError,
-          }
-        : { status: "ready" };
-    this.wakeStartupWaiters();
+    if (this.phase.status !== "connecting") return;
+    if (reply instanceof Error) {
+      this.stop(
+        reply instanceof TmuxProtocolError ? "protocol-error" : "startup-error",
+        reply.message,
+      );
+      return;
+    }
     this.transition({ status: "ready" });
-    this.router.onTransportReady((cmd) => this.execute(cmd));
+    this.router.onTransportReady(this.run);
   }
 
-  // [LAW:single-enforcer] The one writer of connectionState, and the one
-  // announcer of its changes.
-  private transition(next: ConnectionState): void {
-    if (sameConnectionState(this.currentConnectionState, next)) return;
-    this.currentConnectionState = next;
-    this.announce({ type: "connection-state", state: next });
+  private transition(next: Exclude<Phase, { status: "connecting" }>): void {
+    const starting = this.phase.status === "connecting";
+    this.phase = Object.freeze(next);
+    if (starting) {
+      clearTimeout(this.deadline);
+      this.wakeStartupWaiters();
+    }
+    this.announce({ type: "connection-state", state: this.phase });
   }
 
   private announce(msg: EmitterMessage): void {
@@ -767,22 +738,18 @@ export class TmuxClient
       // The first block of a line this client wrote claims the line.
       if (msg.flags !== CONTROL_FLAGS) this.answering?.deliverDue();
       else this.answering ??= this.pending.shift() ?? null;
-      this.openBlock = { begin: msg, output: [] };
       return;
     }
     if (msg.type === "end" || msg.type === "error") {
-      this.closeBlock(msg);
+      // Orphan guard: the parser routes completed blocks to closeBlock.
+      this.announce(msg);
       return;
     }
     this.answering?.deliverDue();
     if (msg.type === "exit") {
-      // %exit is announced when tmux says it (SPEC §23 requires it observable
-      // on its own), not when the transport later closes. A failed startup
-      // command explains the end better than tmux's bare %exit; the same
-      // holds for the transport's close (constructor).
-      this.recordExit(
-        this.startupFailure ??
-          (msg.reason === undefined ? undefined : latin1ToText(msg.reason)),
+      this.drain(
+        "exit",
+        msg.reason === undefined ? undefined : latin1ToText(msg.reason),
       );
       return;
     }
@@ -816,20 +783,14 @@ export class TmuxClient
   // frames execute()'s line as its newline does, is never announced: no
   // notification falls inside a block, so the order of events is tmux's.
   // A protocol error is always announced.
-  private closeBlock(
-    terminator: EndMessage | ErrorMessage | TerminatorError,
-  ): void {
-    const block = this.openBlock;
-    this.openBlock = null;
-    // A guard tmux wrote with no block open closes nothing.
-    if (block === null) {
-      this.announce(terminator);
-      return;
-    }
+  private closeBlock(block: ReplyBlock): void {
+    const { terminator } = block;
     if (block.begin.flags !== CONTROL_FLAGS) {
       this.announce(block.begin);
-      this.settleUnsolicited(blockReply(block, terminator));
+      const reply = blockReply(block);
+      this.announceUnsolicited(reply);
       this.announce(terminator);
+      this.startupReplied(reply);
       return;
     }
     const line = this.answering;
@@ -859,7 +820,7 @@ export class TmuxClient
     }
     // A block beyond the line's commands answers one tmux expanded the line
     // into, which no caller sent; the sentinel still ends the line.
-    const reply = blockReply(block, terminator);
+    const reply = blockReply(block);
     if (!line.take(reply)) this.announceUnsolicited(reply);
     const flow = line.flow?.next().value;
     if (flow && !(reply instanceof Error)) {
@@ -882,19 +843,13 @@ export class TmuxClient
   // reply can be matched to its caller, so none is handed to one: the
   // connection ends, as on a malformed %begin.
   private lostLine(reason: string): void {
-    this.endConnection(reason, "transport-error");
-    this.transport.close();
+    this.stop("protocol-error", reason);
   }
 
   // [LAW:one-type-per-behavior] Every block tmux marks as not answering a
   // line this client wrote — the command line tmux was started with, a hook,
   // a background command — becomes one `unsolicited-response`; whether it
   // failed and what it said are in the response.
-  private settleUnsolicited(reply: BlockReply): void {
-    this.startupReplied(reply);
-    this.announceUnsolicited(reply);
-  }
-
   private announceUnsolicited(reply: BlockReply): void {
     // A malformed terminator leaves no response; 'protocol-error' said so.
     if (reply instanceof TmuxProtocolError) return;
@@ -910,8 +865,7 @@ export class TmuxClient
   // calling this, so this method settles correlation state only.
   private handleProtocolError(error: ProtocolErrorMessage): void {
     if (error.kind === "terminator") {
-      // A block that closed on a line the parser could not read.
-      this.closeBlock(error);
+      this.announce(error);
       return;
     }
     this.answering?.deliverDue();

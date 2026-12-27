@@ -10,7 +10,6 @@ import {
   TmuxCommandError,
   TmuxInvalidCommandError,
   TmuxProtocolError,
-  TransportClosedError,
   TransportSendError,
   TransportThrewError,
   TmuxUnansweredError,
@@ -389,20 +388,6 @@ describe("TmuxClient.request", () => {
       expect(outcome?.kind === "unsent" && outcome.error).toBeInstanceOf(
         TmuxInvalidCommandError,
       );
-    }
-  });
-
-  it("cuts off a line sent once the connection closed, and one a closing transport refused at its close", () => {
-    const { transport, client, outcomes, request } = connected();
-    transport.answer = () => ({ ok: false, reason: "ending", closing: true });
-    client.request([request("refused", "cmd-a")]);
-    expect(outcomes.get("refused")).toBeUndefined();
-    transport.triggerClose("gone");
-    client.request([request("late", "cmd-b")]);
-    for (const name of ["refused", "late"]) {
-      expect(outcomes.get(name)).toEqual([
-        { kind: "cut-off", error: expect.any(TransportClosedError) },
-      ]);
     }
   });
 

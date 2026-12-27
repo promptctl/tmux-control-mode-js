@@ -211,6 +211,7 @@ describe("window model — phaseFor", () => {
   const states: Record<ConnectionState["status"], ConnectionState> = {
     connecting: { status: "connecting" },
     ready: { status: "ready" },
+    closing: { status: "closing", reason: "exit" },
     reconnecting: { status: "reconnecting", attempt: 2 },
     closed: { status: "closed", reason: "exit" },
   };

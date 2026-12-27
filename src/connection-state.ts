@@ -12,11 +12,10 @@
  *                     established AND tmux running the command it was
  *                     started with (SPEC.md §5). For the WebSocket connector
  *                     this is "pre-welcome".
- * - `ready`         — tmux has answered. For spawn this is "the reply to the
- *                     command tmux was started with has closed", not merely
- *                     "first byte from stdout"; that reply, failed or not,
- *                     is also an `unsolicited-response` event. For the
- *                     WebSocket connector this is "post-welcome".
+ * - `ready`         — the startup command succeeded (or the WebSocket
+ *                     bridge welcomed the peer).
+ * - `closing`       — writes have ended. With tmux's wait-exit, commands
+ *                     already sent may still deliver complete replies.
  * - `reconnecting`  — connector is between attempts (only emitted by
  *                     transports that auto-reconnect, currently WebSocket).
  * - `closed`        — no live connection, and no automatic transition leaves
@@ -24,32 +23,22 @@
  *                     initiated close (`disposed`) from clean transport exit
  *                     (`exit`), from a server's refusal (`refused`, which
  *                     carries the server's account as `error`) and from
- *                     error-driven close (`transport-error`:
- *                     the transport failed, or the reply stream it carried
- *                     became unreadable — `TmuxClient`'s `protocol-error`
- *                     with kind `begin` says which line).
- *                     Connectors that expose an explicit `connect()` (the
- *                     WebSocket client) re-enter `connecting` when the
- *                     consumer calls it; nothing else exits `closed`.
+ *                     errors during startup, framing or transport.
+ *                     A connector with an explicit connect() can start
+ *                     another attempt. A native client cannot reopen.
  *
- *                     This `reason` classifies how the connection ended, not
- *                     tmux's account of it — it is independent of, and can
- *                     disagree with,
- *                     the `reason` on a client's `exit` event. `exit`'s
- *                     reason is tmux's own explanation: its text for a failed
- *                     startup command (`can't find session: main`), else what
- *                     its `%exit` said (SPEC.md "Exit Reasons": `detached`,
- *                     `lost tty`, …), falling back to the transport's signal
- *                     only when tmux never got the chance to announce (a
- *                     killed server). So a graceful `%exit` can still ride a
- *                     transport close that itself reports an error (a flaky
- *                     pipe closing right after tmux said goodbye) and land
- *                     here as `transport-error` while `exit` carried tmux's
- *                     benign reason, or vice versa.
+ * For a native client, detail preserves the UTF-8 diagnostic for observers
+ * that missed exit. The reason classifies the end independently of this
+ * text. For instance a pipe can fail after tmux reported "detached".
  */
 export type ConnectionState =
   | { readonly status: "connecting" }
   | { readonly status: "ready" }
+  | {
+      readonly status: "closing";
+      readonly reason: "exit" | "transport-error";
+      readonly detail?: string;
+    }
   | {
       readonly status: "reconnecting";
       readonly attempt: number;
@@ -57,7 +46,14 @@ export type ConnectionState =
     }
   | {
       readonly status: "closed";
-      readonly reason: "exit" | "transport-error" | "disposed";
+      readonly reason:
+        | "exit"
+        | "transport-error"
+        | "disposed"
+        | "startup-timeout"
+        | "startup-error"
+        | "protocol-error";
+      readonly detail?: string;
     }
   | {
       readonly status: "closed";
@@ -129,10 +125,15 @@ export function sameConnectionState(
   if (a.status === "reconnecting" && b.status === "reconnecting") {
     return a.attempt === b.attempt && a.lastError === b.lastError;
   }
+  if (a.status === "closing" && b.status === "closing")
+    return a.reason === b.reason && a.detail === b.detail;
   if (a.status === "closed" && b.status === "closed") {
     return a.reason === "refused" && b.reason === "refused"
       ? a.error === b.error
-      : a.reason === b.reason;
+      : a.reason !== "refused" &&
+          b.reason !== "refused" &&
+          a.reason === b.reason &&
+          a.detail === b.detail;
   }
   return true;
 }

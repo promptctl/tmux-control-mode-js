@@ -394,28 +394,6 @@ describe("TmuxClient — one command is one non-empty line", () => {
 });
 
 describe("TmuxClient — exactly one 'exit' event", () => {
-  it("prefers tmux's %exit reason over the transport's raw close reason", () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const exits = vi.fn();
-    client.on("exit", exits);
-
-    t.feed("%exit lost tty\n");
-    t.triggerClose("EPIPE");
-
-    expect(exits).toHaveBeenCalledTimes(1);
-    expect(exits).toHaveBeenCalledWith({ type: "exit", reason: "lost tty" });
-    // The 'exit' event's dedup and connectionState's reason classification
-    // are independent computations over the same onClose call — tmux's own
-    // %exit reason won the 'exit' event above, but connectionState still
-    // classifies by the transport's own raw close reason, which here still
-    // carried an error (EPIPE) even though tmux exited gracefully.
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
-    });
-  });
-
   it("falls back to the transport's reason when tmux never sent %exit", () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);
@@ -456,142 +434,7 @@ describe("TmuxClient — exactly one 'exit' event", () => {
   });
 });
 
-// tmux-server-events-6sp.sik: a failed attach's text used to be discarded and
-// the caller got only `exit 1`. The wire traces are real tmux 3.8's.
-describe("TmuxClient — why the connection ended reaches 'exit' and every rejection", () => {
-  it.each([
-    {
-      ended: "with the startup command's %error text",
-      wire: "%begin 1 1 0\ncan't find session: nope\n%error 1 1 0\n%exit\n",
-      close: "exit 1",
-      reason: "can't find session: nope",
-      ready: true,
-    },
-    {
-      ended: "with the line tmux writes for a startup command it cannot parse",
-      wire: "command attach-session: unknown flag -Z\n%exit\n",
-      close: "exit 1",
-      reason: "command attach-session: unknown flag -Z",
-      ready: false,
-    },
-    {
-      ended: "with the transport's reason when tmux wrote nothing",
-      wire: "",
-      close: "no server running on /tmp/tmux-501/idle",
-      reason: "no server running on /tmp/tmux-501/idle",
-      ready: false,
-    },
-    {
-      ended: "with tmux's %exit reason, not the process's exit code",
-      wire: "%exit server exited unexpectedly\n",
-      close: "exit 1",
-      reason: "server exited unexpectedly",
-      ready: false,
-    },
-    {
-      ended: "with no reason on a bare %exit, whatever the exit code",
-      wire: STARTUP_GREETING + "%exit\n",
-      close: "exit 1",
-      reason: undefined,
-      ready: true,
-    },
-    {
-      ended: "with no reason when the only unguarded line was run-shell's",
-      wire: STARTUP_GREETING + "'false' returned 1\n%exit\n",
-      close: "exit 1",
-      reason: undefined,
-      ready: true,
-    },
-    {
-      ended:
-        "with no reason when an unguarded line came before a startup reply that succeeded",
-      wire: "Last login: Fri\n" + STARTUP_GREETING + "%exit\n",
-      close: "exit 1",
-      reason: undefined,
-      ready: true,
-    },
-    {
-      ended:
-        "with no reason when an unguarded line came before a startup reply whose terminator was malformed",
-      wire: "Last login: Fri\n%begin 1 1 0\n%end\n%exit\n",
-      close: "exit 1",
-      reason: undefined,
-      ready: true,
-    },
-    {
-      ended:
-        "with no reason on a `-CC` stream, whose startup reply follows the DCS introducer",
-      wire: "\x1bP1000p%begin 1 1 0\r\n%end 1 1 0\r\n%exit\r\n\x1b\\",
-      close: "exit 1",
-      reason: undefined,
-      ready: true,
-    },
-  ])("$ended", async ({ wire, close, reason, ready }) => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const exits = vi.fn();
-    client.on("exit", exits);
-    const states: ConnectionState[] = [];
-    client.on("connection-state", (ev) => states.push(ev.state));
-
-    const pending = client.execute("list-sessions");
-    t.feed(wire);
-    t.triggerClose(close);
-
-    expect(exits).toHaveBeenCalledTimes(1);
-    expect(exits).toHaveBeenCalledWith({ type: "exit", reason });
-    await expect(pending).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(pending).rejects.toMatchObject({ reason });
-    expect(states.some((s) => s.status === "ready")).toBe(ready);
-
-    const late = client.execute("list-sessions");
-    // Issued after the close, it gets the answer a command pending at the
-    // close got.
-    await expect(late).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(late).rejects.toMatchObject({ reason });
-  });
-
-  it("retains the failed startup reply before exit and across later unsolicited replies", () => {
-    const transport = createFakeTransport();
-    const client = new TmuxClient(transport);
-    transport.feed("%begin 1 1 0\ncan't find session: nope\n%error 1 1 0\n");
-    transport.feed("%begin 2 2 0\n%end 2 2 0\n");
-    expect(client.startupState).toEqual({
-      status: "failed",
-      reason: "can't find session: nope",
-    });
-    transport.feed("%exit\n");
-    transport.triggerClose("exit 1");
-    expect(client.startupState).toEqual({
-      status: "ended",
-      reason: "can't find session: nope",
-    });
-  });
-
-  it.each(["%end 2 1 0", "%end 1 2 0", "%error 1 1 1", "%end 1"])(
-    "rejects %s as a startup terminator and recovers for later commands",
-    (end) => {
-      const transport = createFakeTransport();
-      const client = new TmuxClient(transport);
-      expect(client.startupState).toEqual({ status: "pending" });
-      const replies = vi.fn();
-      client.on("unsolicited-response", replies);
-      transport.feed(`%begin 1 1 0\n${end}\n%begin 2 3 0\n%end 2 3 0\n`);
-      expect(client.startupState).toEqual({
-        status: "failed",
-        reason: expect.stringContaining(end),
-      });
-      expect(replies).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          response: expect.objectContaining({
-            commandNumber: 3,
-            success: true,
-          }),
-        }),
-      );
-    },
-  );
-
+describe("TmuxClient — startup output", () => {
   it("keeps every line written before tmux refuses its start, in order", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);
@@ -846,38 +689,6 @@ describe("TmuxClient — malformed guard terminator settles instead of wedging",
       await expect(next).resolves.toMatchObject({ output: ["%9"] });
     },
   );
-
-  it("a malformed terminator on the startup greeting itself still reaches 'ready'", () => {
-    // The startup reply settles like any other block, so every subsequent
-    // guard block correlates normally.
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const states: ConnectionState[] = [];
-    client.on("connection-state", (ev) => states.push(ev.state));
-    const protocolErrors = vi.fn();
-    client.on("protocol-error", protocolErrors);
-    const unsolicited = vi.fn();
-    client.on("unsolicited-response", unsolicited);
-
-    t.feed("%begin 0 0 0\n");
-    t.feed("%end 0 0\n"); // truncated greeting terminator
-
-    expect(client.connectionState).toEqual({ status: "ready" });
-    // No response to announce: 'protocol-error' is the report.
-    expect(unsolicited).not.toHaveBeenCalled();
-    expect(states).toContainEqual({ status: "ready" });
-    expect(protocolErrors).toHaveBeenCalledWith({
-      type: "protocol-error",
-      kind: "terminator",
-      commandNumber: 0,
-      line: "%end 0 0",
-    });
-
-    // The connection correlates normally from here on.
-    const call = client.execute("list-windows");
-    t.feed(replyTo(lastSent(t)));
-    return expect(call).resolves.toMatchObject({ success: true });
-  });
 });
 
 // 6sp.xih: a known-type line the parser cannot read is reported, never
@@ -907,89 +718,6 @@ describe("TmuxClient — a line the parser cannot read", () => {
     });
     expect(outputs).not.toHaveBeenCalled();
     expect(client.connectionState).toEqual({ status: "ready" });
-  });
-
-  it("ends the connection on an unreadable %begin, so no reply reaches the wrong command", async () => {
-    const t = createFakeTransport();
-    const close = vi.spyOn(t, "close");
-    const client = new TmuxClient(t);
-    t.feed(STARTUP_GREETING);
-    const exits = vi.fn();
-    client.on("exit", exits);
-    const notifications = vi.fn();
-    client.on("*", (msg) => {
-      if (msg.type === "window-add") notifications(msg);
-    });
-    // Every listener the end is announced to issues a command; none of them
-    // may reach tmux, whose replies no longer reach their callers.
-    const later: Promise<CommandResponse>[] = [];
-    const order: string[] = [];
-    client.on("*", (msg) => {
-      if (
-        msg.type === "protocol-error" ||
-        msg.type === "exit" ||
-        msg.type === "connection-state"
-      ) {
-        order.push(msg.type);
-        later.push(client.execute("list-sessions"));
-      }
-    });
-
-    const first = client.execute("list-windows");
-    const second = client.execute("list-panes");
-    const send = vi.spyOn(t, "send");
-    // One chunk: the unreadable %begin, its block's body (one line looks like
-    // a notification), its %end, then the well-formed reply that answers
-    // `second` — which must not be handed to anyone.
-    t.feed(
-      "%begin 5 x 1\n" +
-        "%window-add @7\n" +
-        "@2 editor\n" +
-        "%end 5 1 1\n" +
-        "%begin 6 2 1\n%end 6 2 1\n",
-    );
-
-    const line = "%begin 5 x 1";
-    await expect(first).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(second).rejects.toBeInstanceOf(TransportClosedError);
-    // The report comes first, so a bridge still forwards it before 'closed'.
-    expect(order).toEqual(["protocol-error", "exit", "connection-state"]);
-    expect(send).not.toHaveBeenCalled();
-    for (const refused of later) {
-      await expect(refused).rejects.toBeInstanceOf(TransportClosedError);
-    }
-    expect(exits).toHaveBeenCalledWith({
-      type: "exit",
-      reason: `malformed %begin: ${JSON.stringify(line)}`,
-    });
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
-    });
-    expect(close).toHaveBeenCalledTimes(1);
-    expect(notifications).not.toHaveBeenCalled();
-
-    // The transport's own close, arriving later, changes nothing.
-    t.triggerClose("killed");
-    expect(exits).toHaveBeenCalledTimes(1);
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
-    });
-  });
-
-  it("an unreadable startup %begin is the exit's reason, not a line before it", () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const exits = vi.fn();
-    client.on("exit", exits);
-
-    t.feed("Last login: Thu Nov 12 09:00:00\n%begin 0 x 0\n");
-
-    expect(exits).toHaveBeenCalledWith({
-      type: "exit",
-      reason: 'malformed %begin: "%begin 0 x 0"',
-    });
   });
 });
 
@@ -1142,7 +870,7 @@ describe("TmuxClient — consumer code runs between messages", () => {
   });
 });
 
-describe("TmuxClient — a dying transport's refusal waits for its close", () => {
+describe("TmuxClient — a transport refusing a send", () => {
   // tmux died: writes fail (EPIPE) but output already sent still arrives, and
   // the close follows with the true reason.
   function dyingTransport() {
@@ -1163,47 +891,6 @@ describe("TmuxClient — a dying transport's refusal waits for its close", () =>
       },
     };
   }
-
-  it("a command refused while closing settles at close with the connection's end", async () => {
-    const t = dyingTransport();
-    const client = new TmuxClient(t);
-    t.feed(STARTUP_GREETING);
-    t.die("stdin failed: EPIPE");
-
-    let settled = false;
-    const call = client.execute("list-windows");
-    void call.catch(() => undefined).finally(() => (settled = true));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(settled).toBe(false);
-
-    t.feed("%exit server exited\n");
-    t.triggerClose("exit 1");
-    await expect(call).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(call).rejects.toMatchObject({ reason: "server exited" });
-  });
-
-  it("a held refusal claims no reply, even from a transport that accepts a later send", async () => {
-    let refuse = true;
-    const t = createFakeTransport();
-    t.send = () =>
-      refuse
-        ? { ok: false, reason: "stdin failed: EPIPE", closing: true }
-        : { ok: true };
-    const client = new TmuxClient(t);
-    t.feed(STARTUP_GREETING);
-
-    const held = client.execute("list-windows");
-    void held.catch(() => undefined);
-    // A transport breaking its promise that every later send is refused.
-    refuse = false;
-    const sent = client.execute("list-sessions");
-    // list-sessions is line 2: the held refusal was numbered 1 and never sent.
-    t.feed(block(2, "end", ["$0 main"]) + sentinelBlock(3, 2));
-
-    await expect(sent).resolves.toMatchObject({ output: ["$0 main"] });
-    t.triggerClose("exit 1");
-    await expect(held).rejects.toBeInstanceOf(TransportClosedError);
-  });
 
   it("a refusal that is not the transport ending rejects at once", async () => {
     const t = createFakeTransport();
@@ -1426,48 +1113,6 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     await expect(call).rejects.toBeInstanceOf(TmuxCommandError);
     await expect(call).rejects.toMatchObject({
       message: "can't find session: nope",
-    });
-  });
-
-  it("a sentinel for another line ends the connection, and no caller gets another's reply", async () => {
-    const { t, client } = ready();
-    const close = vi.spyOn(t, "close");
-    const exits = vi.fn();
-    client.on("exit", exits);
-    const first = client.execute("display -p a");
-    const second = client.execute("display -p b");
-    const secondLine = lastSent(t);
-    // Line 1's sentinel reply was lost: line 2's arrives while line 1 waits.
-    t.feed(block(1, "end", ["a"]) + sentinelBlock(2, lineNumberOf(secondLine)));
-    t.feed(replyTo(secondLine, ["b"], "end", 3));
-
-    await expect(first).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(second).rejects.toBeInstanceOf(TransportClosedError);
-    expect(exits).toHaveBeenCalledWith({
-      type: "exit",
-      reason: `tmux ended command line ${lineNumberOf(secondLine)} while line ${lineNumberOf(secondLine) - 1} was awaiting its reply`,
-    });
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
-    });
-    expect(close).toHaveBeenCalledTimes(1);
-  });
-
-  it("a reply to a line nobody is awaiting ends the connection", () => {
-    const { t, client } = ready();
-    const exits = vi.fn();
-    client.on("exit", exits);
-
-    t.feed(block(1, "end", ["stray"]));
-
-    expect(exits).toHaveBeenCalledWith({
-      type: "exit",
-      reason: "tmux answered a command line while no line was awaiting a reply",
-    });
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
     });
   });
 

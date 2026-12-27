@@ -15,11 +15,13 @@ export type {
 } from "./native-events.js";
 export {
   TmuxCommandError,
+  TmuxStartupTimeoutError,
   TmuxInvalidCommandError,
   TmuxProtocolError,
   TmuxReplyFormatError,
   TransportClosedError,
   TransportSendError,
+  TransportThrewError,
   UnsupportedTmuxVersionError,
   UnrecognizedTmuxVersionError,
 } from "./errors.js";

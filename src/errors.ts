@@ -121,7 +121,8 @@ export class TransportThrewError extends Error {
  */
 export class TransportClosedError extends Error {
   /**
-   * The `reason` of the connection's `exit` event: tmux's text for a failed
+   * For a send refused during shutdown, the immediate refusal. Otherwise
+   * the reason of the connection’s exit event: tmux's text for a failed
    * startup command, else what its `%exit` said, else the transport's close
    * reason. `undefined` when tmux gave none. tmux's text is decoded as UTF-8.
    * Only the transport's reason can span lines: `spawnTmux` gives the end of
@@ -403,4 +404,15 @@ export const asError = (value: unknown): Error =>
 export function successfulReply(reply: CommandResponse): CommandResponse {
   if (!reply.success) throw new TmuxCommandError(reply);
   return reply;
+}
+
+/** The initial tmux command never finished. The owned transport has been released. */
+export class TmuxStartupTimeoutError extends Error {
+  static readonly timeoutMs = 10_000;
+  constructor() {
+    super(
+      `tmux did not answer its startup within ${TmuxStartupTimeoutError.timeoutMs / 1000}s`,
+    );
+    this.name = "TmuxStartupTimeoutError";
+  }
 }
