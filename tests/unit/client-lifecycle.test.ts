@@ -24,6 +24,8 @@ import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   TmuxCommandError,
   TmuxInvalidCommandError,
+  TmuxStartupTimeoutError,
+  TransportThrewError,
   TmuxProtocolError,
   TransportClosedError,
   TransportSendError,
@@ -1162,4 +1164,168 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     await expect(next).resolves.toMatchObject({ output: ["c"] });
     expect(client.connectionState).toEqual({ status: "ready" });
   });
+});
+
+describe("native attach and shutdown", () => {
+  it("bounds the handshake from construction even without an initial waiter", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = createFakeTransport();
+      const close = vi.spyOn(t, "close");
+      const client = new TmuxClient(t);
+      const pending = client.execute("list-windows");
+      t.feed("%begin 1 1 0\npartial\n");
+      vi.advanceTimersByTime(9999);
+      expect(client.connectionState.status).toBe("connecting");
+      const waiting = client.waitForStartup();
+      vi.advanceTimersByTime(1);
+      await expect(waiting).rejects.toBeInstanceOf(TmuxStartupTimeoutError);
+      await expect(client.waitForStartup()).rejects.toBeInstanceOf(
+        TmuxStartupTimeoutError,
+      );
+      await expect(pending).rejects.toMatchObject({
+        reason: expect.stringContaining("10s"),
+      });
+      t.feed("%end 1 1 0\n");
+      client.close();
+      expect(close).toHaveBeenCalledOnce();
+      expect(client.connectionState).toMatchObject({
+        status: "closed",
+        reason: "startup-timeout",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    [
+      "%begin 1 1 0\ncan't find session: work\n%error 1 1 0\n",
+      "startup-error",
+      "can't find session: work",
+    ],
+    ["%begin 1 1 0\n%end 1 2 0\n", "protocol-error", "%end 1 2 0"],
+    ["banner\n%begin broken\n", "protocol-error", "%begin broken"],
+    ["before\nsecond\n%exit\n", "exit", "before\nsecond"],
+    [STARTUP_GREETING + "%exit detached\n", "exit", "detached"],
+  ])(
+    "keeps the cause for early and late observers of %j",
+    async (wire, category, diagnostic) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      const states: string[] = [];
+      const exits: (string | undefined)[] = [];
+      client.on("connection-state", ({ state }) => states.push(state.status));
+      client.on("exit", ({ reason }) => exits.push(reason));
+      const waiting = client.waitForStartup();
+      const cmd = client.execute("list-panes");
+      t.feed(wire);
+      t.triggerClose();
+      await expect(waiting).rejects.toThrow(diagnostic);
+      await expect(client.waitForStartup()).rejects.toThrow(diagnostic);
+      await expect(cmd).rejects.toMatchObject({
+        reason: expect.stringContaining(diagnostic),
+      });
+      expect(client.connectionState).toEqual({
+        status: "closed",
+        reason: category,
+        detail: expect.stringContaining(diagnostic),
+      });
+      expect(exits).toEqual([expect.stringContaining(diagnostic)]);
+      if (category !== "exit") expect(states).not.toContain("ready");
+    },
+  );
+
+  it("admits no writes after exit but still delivers an earlier command's reply", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    t.feed("discard this banner\n" + STARTUP_GREETING);
+    const accepted = client.execute("list-sessions");
+    const line = lastSent(t);
+    t.feed("%exit detached\n");
+    expect(client.connectionState.status).toBe("closing");
+    await expect(client.execute("list-windows")).rejects.toMatchObject({
+      reason: "detached",
+    });
+    expect(t.sent).toEqual([line]);
+    t.feed(replyTo(line, ["work"]));
+    await expect(accepted).resolves.toMatchObject({ output: ["work"] });
+    t.triggerClose("EPIPE");
+    client.close();
+    expect(client.connectionState).toEqual({
+      status: "closed",
+      reason: "transport-error",
+      detail: "detached",
+    });
+  });
+
+  it("closes incomplete and queued lines once without a transport callback", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const close = vi.spyOn(t, "close");
+    t.feed(STARTUP_GREETING);
+    const partial = client.execute("list-panes ; list-windows");
+    const queued = client.execute("list-sessions");
+    t.feed(block(1, "end", ["%1"]) + "%begin 2 2 1\npartial\n");
+    client.close();
+    client.close();
+    await expect(partial).rejects.toMatchObject({
+      completed: [expect.objectContaining({ output: ["%1"] })],
+    });
+    await expect(queued).rejects.toBeInstanceOf(TransportClosedError);
+    await expect(client.execute("list-clients")).rejects.toBeInstanceOf(
+      TransportClosedError,
+    );
+    expect(t.sent).toHaveLength(2);
+    expect(close).toHaveBeenCalledOnce();
+    t.triggerClose("late");
+    expect(client.connectionState).toEqual({
+      status: "closed",
+      reason: "disposed",
+    });
+  });
+
+  it("reports a throwing send without losing a nested caller or consuming its reply", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    t.feed(STARTUP_GREETING);
+    const failure = new Error("pipe broke");
+    let nested: Promise<CommandResponse> | undefined;
+    // [LAW:no-ambient-temporal-coupling] A transport may deliver a notification
+    // whose listener writes a second command before the first send returns.
+    client.on("window-add", () => {
+      nested = client.execute("list-windows");
+    });
+    vi.spyOn(t, "send").mockImplementationOnce(() => {
+      t.feed("%window-add @3\n");
+      throw failure;
+    });
+    const outer = client.execute("list-clients");
+    t.feed(replyTo(lastSent(t), ["@3"]));
+    await expect(outer).rejects.toBeInstanceOf(TransportThrewError);
+    await expect(outer).rejects.toMatchObject({ cause: failure });
+    await expect(nested).resolves.toMatchObject({ output: ["@3"] });
+  });
+
+  it.each(["%begin broken\n", sentinelBlock(2, 999)])(
+    "ends an untrustworthy reply stream on %j",
+    async (bad) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      t.feed(STARTUP_GREETING);
+      const first = client.execute("list-panes");
+      const next = client.execute("list-windows");
+      const exits = vi.fn();
+      client.on("exit", exits);
+      t.feed(bad + replyTo(lastSent(t), ["wrong"]));
+      await expect(first).rejects.toBeInstanceOf(TransportClosedError);
+      await expect(next).rejects.toBeInstanceOf(TransportClosedError);
+      expect(client.connectionState).toMatchObject({
+        status: "closed",
+        reason: "protocol-error",
+        detail: expect.any(String),
+      });
+      expect(exits).toHaveBeenCalledOnce();
+    },
+  );
 });

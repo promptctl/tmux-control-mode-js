@@ -1919,6 +1919,41 @@ describe("WebSocket bridge — a frame kind named by Object.prototype", () => {
 });
 
 describe("WebSocket bridge — upstream close", () => {
+  it("reports an upstream write refusal before the transport announces its close", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const ws = connectRunning(
+      createWebSocketBridge({ createClient: () => client }),
+    );
+    await flush();
+    t.transport.send = () => ({
+      ok: false,
+      closing: true,
+      reason: "broken pipe",
+    });
+    ws.feedClient({
+      k: "call",
+      id: "windows",
+      method: "execute",
+      args: ["list-windows"],
+    });
+    await flush();
+    expect(readJsonFrames(ws)).toContainEqual(
+      expect.objectContaining({
+        k: "result",
+        id: "windows",
+        ok: false,
+        error: expect.objectContaining({
+          code: "BRIDGE_CLOSED",
+          message: expect.stringContaining("broken pipe"),
+        }),
+      }),
+    );
+    t.transport.close();
+    await flush();
+    expect(fatalFrames(ws)).toHaveLength(1);
+  });
   it("closes the socket with a fatal naming the upstream; the in-flight call's reply is recorded but never reaches the closing socket", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);

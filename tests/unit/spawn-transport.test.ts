@@ -121,6 +121,32 @@ describe("spawnTmux lifecycle seam", () => {
     });
   });
 
+  it("close releases a wait-exit child through EOF and refuses sends immediately", async () => {
+    // [LAW:no-ambient-temporal-coupling] %exit proves the child now ignores
+    // SIGTERM. read returns 1 on EOF and 0 on a line. Bash's -t bounds the
+    // child's lifetime beyond the test's deadline if close fails.
+    const transport = shTransport(
+      `exec bash -c 'trap "" TERM; echo %exit; read -r -t 5 line'`,
+    );
+    const reasons = collectCloses(transport);
+    let output = "";
+    transport.onData((chunk) => {
+      output += chunk;
+    });
+    await until(() => output.includes("%exit\n"), "child waiting for EOF");
+
+    transport.close();
+    transport.close();
+    expect(transport.send("list-windows")).toMatchObject({
+      ok: false,
+      closing: true,
+    });
+    expect(reasons).toEqual([]);
+
+    await until(() => reasons.length > 0, "child to receive EOF");
+    expect(reasons).toEqual(["exit 1"]);
+  });
+
   it("(b) an EPIPE-window write does not crash the process and turns sends loud", async () => {
     // The child closes its stdin (the pipe's read end) but stays alive, so the
     // transport's `close` has NOT fired — writes land squarely in the window

@@ -54,6 +54,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   warn.mockRestore();
+  vi.useRealTimers();
 });
 
 describe("whenReady", () => {
@@ -107,6 +108,32 @@ describe("whenReady", () => {
 });
 
 describe("DedicatedControlClient", () => {
+  it("reports a refusal delivered during spawn once and retains it through the respawn delay", async () => {
+    vi.useFakeTimers();
+    const reason = "can't find session: workshop";
+    const server = new MockTmuxServer();
+    // [LAW:no-ambient-temporal-coupling] Replay the refusal before the
+    // owner can subscribe to the client's exit.
+    server.onData = (receive) =>
+      receive(`%begin 1 1 0\n${reason}\n%error 1 1 0\n%exit\n`);
+    const lost = vi.fn();
+    const owner = new DedicatedControlClient(
+      "[test]",
+      lost,
+      () => new TmuxClient(server),
+    );
+
+    const first = owner.ready();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(first).rejects.toMatchObject({ reason });
+    await expect(owner.ready()).rejects.toMatchObject({ reason });
+    expect(lost).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      `[test] tmux connection ended: ${reason}`,
+    );
+    owner.close();
+  });
+
   it("lets go of a client tmux ends at startup, once, refuses within the respawn delay, then spawns afresh", async () => {
     const clock = new ManualClock();
     const spawns: TmuxClient[] = [];
