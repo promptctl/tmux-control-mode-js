@@ -41,6 +41,7 @@ import {
   TmuxInvalidCommandError,
   TransportClosedError,
   TransportSendError,
+  TransportThrewError,
 } from "../errors.js";
 import type { CommandResponse } from "../protocol/types.js";
 import type { BridgeConnection, Peer } from "./bridge-connection.js";
@@ -175,7 +176,10 @@ function classifyDispatchError(method: RpcMethod, err: unknown): BridgeOutcome {
       error: new BridgeError("BRIDGE_INVALID_ARG", err.message),
     };
   }
-  return { kind: "bridge-error", error: internalError(method, err) };
+  // [LAW:no-silent-failure] The wire has no Error.cause. Preserve the
+  // exception and stack that explain why the transport could not send.
+  const cause = err instanceof TransportThrewError ? err.cause : err;
+  return { kind: "bridge-error", error: internalError(method, cause) };
 }
 
 // ---------------------------------------------------------------------------

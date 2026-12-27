@@ -140,7 +140,10 @@ export class Sources {
         if (state.status === "closed")
           fail(
             new Error(
-              "Watch of session $" + id + " ended (" + state.reason + ")",
+              (state.reason === "refused"
+                ? state.error.message
+                : state.detail) ??
+                "Watch of session $" + id + " ended (" + state.reason + ")",
             ),
           );
       });

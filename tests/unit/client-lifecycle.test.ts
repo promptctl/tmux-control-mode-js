@@ -31,7 +31,7 @@ import {
   TransportSendError,
 } from "../../src/errors.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import { paneScope, sessionScope } from "../../src/pane-output.js";
+import { paneScope, sessionScope, windowScope } from "../../src/pane-output.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import {
   block,
@@ -1285,27 +1285,45 @@ describe("native attach and shutdown", () => {
     });
   });
 
-  it("reports a throwing send without losing a nested caller or consuming its reply", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    t.feed(STARTUP_GREETING);
-    const failure = new Error("pipe broke");
-    let nested: Promise<CommandResponse> | undefined;
-    // [LAW:no-ambient-temporal-coupling] A transport may deliver a notification
-    // whose listener writes a second command before the first send returns.
-    client.on("window-add", () => {
-      nested = client.execute("list-windows");
-    });
-    vi.spyOn(t, "send").mockImplementationOnce(() => {
-      t.feed("%window-add @3\n");
-      throw failure;
-    });
-    const outer = client.execute("list-clients");
-    t.feed(replyTo(lastSent(t), ["@3"]));
-    await expect(outer).rejects.toBeInstanceOf(TransportThrewError);
-    await expect(outer).rejects.toMatchObject({ cause: failure });
-    await expect(nested).resolves.toMatchObject({ output: ["@3"] });
-  });
+  it.each(["throw", "undefined", "refuse"])(
+    "preserves an immediate nested reply when the outer send fails (%s)",
+    async (mode) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      t.feed(STARTUP_GREETING);
+      const failure = new Error("pipe broke");
+      let nested: Promise<CommandResponse> | undefined;
+      // [LAW:no-ambient-temporal-coupling] A transport may deliver a notification
+      // whose listener writes a second command before the first send returns.
+      client.on("window-add", () => {
+        nested = client.execute("list-windows");
+      });
+      vi.spyOn(t, "send")
+        .mockImplementationOnce(() => {
+          t.feed("%window-add @3\n");
+          if (mode === "throw") throw failure;
+          if (mode === "refuse")
+            return { ok: false, closing: false, reason: "busy" };
+          // @ts-expect-error A JavaScript transport forgot to return a SendResult.
+          const missing: ReturnType<typeof t.send> = undefined;
+          return missing;
+        })
+        .mockImplementationOnce((sent) => {
+          t.feed(replyTo(sent, ["@3"]));
+          return { ok: true };
+        });
+      const outer = client.execute("list-clients");
+      if (mode === "refuse")
+        await expect(outer).rejects.toBeInstanceOf(TransportSendError);
+      else {
+        await expect(outer).rejects.toBeInstanceOf(TransportThrewError);
+        await expect(outer).rejects.toMatchObject({
+          cause: mode === "throw" ? failure : expect.any(TypeError),
+        });
+      }
+      await expect(nested).resolves.toMatchObject({ output: ["@3"] });
+    },
+  );
 
   it.each(["%begin broken\n", sentinelBlock(2, 999)])(
     "ends an untrustworthy reply stream on %j",
@@ -1328,4 +1346,128 @@ describe("native attach and shutdown", () => {
       expect(exits).toHaveBeenCalledOnce();
     },
   );
+});
+
+describe("control stream with a closed write side", () => {
+  const broken = () => ({ ok: false, closing: true, reason: "EPIPE" }) as const;
+
+  it.each(["before", "after"])(
+    "routes tail bytes to scoped readers with a listing answered %s refusal",
+    async (timing) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      const window: string[] = [];
+      const session: string[] = [];
+      for (const [scope, seen] of [
+        [windowScope(3), window],
+        [sessionScope(1), session],
+      ] as const) {
+        client.attachBytesSink(
+          {
+            write: ({ data }) => seen.push(new TextDecoder().decode(data)),
+            end: () => seen.push("end"),
+          },
+          { scope },
+        );
+      }
+      t.feed(STARTUP_GREETING);
+      const listing = replyTo(lastSent(t), ["%5 @3 $1 0"]);
+      if (timing === "before") {
+        t.feed(listing);
+      }
+      t.send = broken;
+      await expect(client.execute("list-clients")).rejects.toMatchObject({
+        reason: "EPIPE",
+      });
+      t.feed("%output %5 tail\n");
+      if (timing === "after") t.feed(listing);
+      t.triggerClose();
+      expect(window).toEqual(["tail", "end"]);
+      expect(session).toEqual(["tail", "end"]);
+    },
+  );
+
+  it("shares the accepted listing when another reader joins before a write failure", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const seen: string[] = [];
+    const late = vi.fn();
+    client.attachBytesSink(
+      {
+        write: ({ data }) => seen.push(new TextDecoder().decode(data)),
+        end: () => seen.push("end"),
+      },
+      { scope: windowScope(3) },
+    );
+    t.feed(STARTUP_GREETING);
+    const listing = replyTo(lastSent(t), ["%5 @3 $1 0"]);
+    t.feed("%output %5 tail\n");
+    t.send = broken;
+    client.attachBytesSink(
+      { write: late, end: vi.fn() },
+      { scope: sessionScope(1) },
+    );
+    await expect(client.execute("list-clients")).rejects.toMatchObject({
+      reason: "EPIPE",
+    });
+    t.feed(listing);
+    t.feed("%output %5 last\n");
+    t.triggerClose();
+    expect(seen).toEqual(["tail", "last", "end"]);
+    expect(late).toHaveBeenCalledTimes(1);
+    expect(new TextDecoder().decode(late.mock.calls[0][0].data)).toBe("last");
+  });
+
+  it.each([
+    "command attach-session: unknown flag -Z\n%exit\n",
+    "%begin 1 1 0\ncommand attach-session: unknown flag -Z\n%error 1 1 0\n",
+  ])(
+    "keeps an attach diagnostic buffered behind a refused command",
+    async (wire) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      t.send = broken;
+      await expect(client.execute("list-panes")).rejects.toMatchObject({
+        reason: "EPIPE",
+      });
+      t.feed(wire);
+      t.triggerClose("exit 1");
+      await expect(client.waitForStartup()).rejects.toThrow("unknown flag -Z");
+      expect(client.connectionState).toMatchObject({
+        status: "closed",
+        detail: expect.stringContaining("unknown flag -Z"),
+      });
+    },
+  );
+
+  it("reports lost framing even if writes already failed", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    t.feed(STARTUP_GREETING);
+    const call = client.execute("list-windows");
+    t.send = broken;
+    await expect(client.execute("list-panes")).rejects.toMatchObject({
+      reason: "EPIPE",
+    });
+    t.feed("%begin broken\n");
+    await expect(call).rejects.toThrow("malformed %begin");
+    expect(client.connectionState).toMatchObject({
+      status: "closed",
+      reason: "protocol-error",
+    });
+  });
+
+  it("cancels the startup deadline when the handshake succeeds", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      t.feed(STARTUP_GREETING);
+      await client.waitForStartup();
+      expect(vi.getTimerCount()).toBe(0);
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

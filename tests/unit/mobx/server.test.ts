@@ -637,41 +637,28 @@ describe("what tmux wrote, as the model takes it", () => {
     off();
   });
 
-  it("correlates buffered replies after disposal without applying their values", async () => {
+  it("cuts off pending reads on dispose even when the pipe is still open", async () => {
     const { server, gate, tmux } = await model({
       respond: (c) =>
         c === LISTING_READ ? { kind: "ok", output: [LISTING] } : undefined,
     });
     const events: ModelTraceEvent[] = [];
-    const off = server.onTrace((e) => events.push(e));
+    const off = server.onTrace((event) => events.push(event));
     vi.spyOn(gate, "close").mockImplementationOnce(() => undefined);
     gate.hold();
     const stop = autorun(() => void server.sessions);
     await settle();
     server.dispose();
+    await settle();
+    expect(events.filter((event) => event.event === "reply")).toMatchObject([
+      { index: 0, outcome: "cut-off" },
+      { index: 1, outcome: "cut-off" },
+    ]);
+    const atClose = [...events];
     gate.release();
     tmux.close();
     await settle();
-    expect(events).toMatchObject([
-      { event: "line", trace_id: 1 },
-      { event: "closed", reason: "disposed" },
-      {
-        event: "reply",
-        trace_id: 1,
-        index: 0,
-        outcome: "answered",
-        afterClose: true,
-      },
-      {
-        event: "reply",
-        trace_id: 1,
-        index: 1,
-        outcome: "answered",
-        afterClose: true,
-        read: "dropped",
-      },
-    ]);
-    expect(events.slice(2).every((e) => !("change" in e))).toBe(true);
+    expect(events).toEqual(atClose);
     expect(server.sessions).toBeUndefined();
     stop();
     off();
@@ -1767,6 +1754,33 @@ describe("the model's connection", () => {
 
 describe("a pane's screen", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("reports tmux's reason when a secondary session disappears during attach", async () => {
+    const remote = new MockTmuxServer(replies({}));
+    const client = new TmuxClient(remote, watchServerOptions);
+    vi.spyOn(watchers, "spawnWatcherProcess").mockReturnValue({
+      client,
+      transport: remote,
+    });
+    const { server, tmux, report } = await model();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "second", "W", 1, 0, 1, "P", 2, 1),
+    );
+    const content = autorun(() => void server.pane(2)?.content);
+    await settle();
+    remote.emit({ type: "exit", reason: "can't find session: 1" });
+    remote.close();
+    await settle();
+    expect(server.failures.get("session $1")?.message).toBe(
+      "can't find session: 1",
+    );
+    content();
+    stop();
+  });
 
   it("cancels an unfinished attachment and hides it through the final stale clients report", async () => {
     const remote = new MockTmuxServer(replies({}));

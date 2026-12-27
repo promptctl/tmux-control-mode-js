@@ -142,7 +142,7 @@ type End = Exclude<
   { reason: "refused" }
 >;
 type Phase =
-  | { status: "connecting"; diagnostic?: string }
+  | { status: "connecting"; diagnostic?: string; refusal?: string }
   | Extract<ConnectionState, { status: "ready" | "closing" }>
   | End;
 
@@ -203,6 +203,7 @@ export class TmuxClient
   private readonly pending: WrittenLine[] = [];
   private answering: WrittenLine | null = null;
   private linesNumbered = 0;
+  private readonly writes: { text: string; line: WrittenLine }[] = [];
 
   private phase: Phase = { status: "connecting" };
   private readonly deadline: ReturnType<typeof setTimeout>;
@@ -276,11 +277,8 @@ export class TmuxClient
     this.startupWaiters.clear();
   }
 
-  // A topology query is stale as soon as the client stops accepting work.
-  private readonly run = (command: string) => this.execute(command);
-
   // [LAW:one-source-of-truth] All byte routing, topology, and bootstrap logic
-  //   lives in TopologyRouter. TmuxClient injects execute() as the command runner.
+  //   lives in TopologyRouter. Listings use request() to follow wire order.
   private readonly router: TopologyRouter;
 
   // [LAW:effects-at-boundaries] The relay describes cross-session layout
@@ -313,6 +311,7 @@ export class TmuxClient
       this.delivery,
       (error) => this.emit({ type: "topology-error", error }),
       options,
+      this,
     );
     // [LAW:no-ambient-temporal-coupling] Each message tmux sends is one step,
     //   heard before the next commits, so what a listener does about a
@@ -574,11 +573,20 @@ export class TmuxClient
     text: string,
     written: (lineNumber: number) => WrittenLine,
   ): void {
-    const line = written(++this.linesNumbered);
-    const refusal = this.send(text, line);
-    // A transport can answer synchronously. Each received message must
-    // finish delivery before the next, even while send is on the stack.
-    if (refusal !== undefined) this.delivery.step(() => line.refuse(refusal));
+    // [LAW:no-ambient-temporal-coupling] A listener may write again
+    // inside send. Resolve the first send's admission before a nested
+    // send can synchronously answer and take the first caller's place.
+    const next = { text, line: written(++this.linesNumbered) };
+    if (this.writes.push(next) > 1) return;
+    try {
+      for (const { text, line } of this.writes) {
+        const refusal = this.send(text, line);
+        if (refusal !== undefined)
+          this.delivery.step(() => line.refuse(refusal));
+      }
+    } finally {
+      this.writes.length = 0;
+    }
   }
 
   private send(text: string, line: WrittenLine): LineRefusal | undefined {
@@ -589,6 +597,8 @@ export class TmuxClient
     if (invalid !== null) return invalid;
     if (this.phase.status === "closed" || this.phase.status === "closing")
       return new TransportClosedError(this.phase.detail);
+    if (this.phase.status === "connecting" && this.phase.refusal !== undefined)
+      return new TransportClosedError(this.phase.refusal);
     // Queued BEFORE send: a synchronous transport (the mock's trampoline)
     // may deliver its %begin within send() and must find it in the FIFO.
     this.pending.push(line);
@@ -600,8 +610,9 @@ export class TmuxClient
       const sent = this.transport.send(commandLine(text, line.lineNumber));
       if (sent.ok || !this.dropPending(line)) return undefined;
       if (!sent.closing) return new TransportSendError(sent.reason);
-      // Already accepted commands may still have replies in the pipe.
-      this.delivery.step(() => this.drain("transport-error", sent.reason));
+      // Before startup, the attach reply may still explain the refusal.
+      if (this.phase.status === "connecting") this.phase.refusal = sent.reason;
+      else this.delivery.step(() => this.drain("transport-error", sent.reason));
       return new TransportClosedError(sent.reason);
     } catch (thrown) {
       // [LAW:no-defensive-null-guards] exception: TmuxTransport is a public
@@ -643,11 +654,12 @@ export class TmuxClient
     )
       return;
     const text =
-      state.status === "connecting" ? (state.diagnostic ?? detail) : detail;
+      state.status === "connecting"
+        ? (state.diagnostic ?? detail ?? state.refusal)
+        : (detail ?? (state.status === "closing" ? state.detail : undefined));
     if (reason === "exit")
       this.announce(Object.freeze({ type: "exit", reason: text }));
     this.transition({ status: "closing", reason, detail: text });
-    this.router.onTransportLost(this.run);
   }
 
   private endConnection(reason: End["reason"], detail?: string): void {
@@ -658,12 +670,15 @@ export class TmuxClient
       state.status === "connecting" &&
       (reason === "transport-error" || reason === "exit")
     )
-      detail = state.diagnostic ?? detail;
+      detail = state.diagnostic ?? detail ?? state.refusal;
     if (state.status === "closing" && state.reason === "exit") {
       detail = state.detail;
       if (reason === "disposed") reason = "exit";
     } else {
-      if (state.status === "closing") {
+      if (
+        state.status === "closing" &&
+        (reason === "exit" || reason === "disposed")
+      ) {
         detail ??= state.detail;
         reason = "transport-error";
       }
@@ -707,8 +722,12 @@ export class TmuxClient
       );
       return;
     }
+    if (this.phase.refusal !== undefined) {
+      this.drain("transport-error", this.phase.refusal);
+      return;
+    }
     this.transition({ status: "ready" });
-    this.router.onTransportReady(this.run);
+    this.router.onTransportReady((cmd) => this.execute(cmd));
   }
 
   private transition(next: Exclude<Phase, { status: "connecting" }>): void {

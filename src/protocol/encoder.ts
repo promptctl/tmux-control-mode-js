@@ -177,6 +177,25 @@ export const SESSION_RECORD_FIELDS: readonly string[] = [
   "#{session_attached}",
 ];
 
+/**
+ * The `list-panes -F` format `parsePaneListLine` reads, unquoted: a tmux
+ * command string quotes it, an argv passes it as is. The floating flag is
+ * empty on tmux without floating panes.
+ */
+export const PANE_LIST_FORMAT =
+  "#{pane_id} #{window_id} #{session_id} #{pane_floating_flag}";
+
+export function listPaneTopology(
+  target?: { windowId: number } | { paneId: number },
+): TmuxCommand {
+  const flags = !target
+    ? "-a"
+    : "windowId" in target
+      ? `-t @${target.windowId} -a -f '#{==:#{window_id},@${target.windowId}}'`
+      : `-t %${target.paneId} -a`;
+  return command(`list-panes ${flags} -F '${PANE_LIST_FORMAT}'`);
+}
+
 function listCommand(name: string, fields: readonly string[]): TmuxCommand {
   return command(`${name} -F ${tmuxEscape(recordFormat(fields))}`);
 }

@@ -186,13 +186,7 @@ export interface PaneListEntry {
   readonly floating: boolean;
 }
 
-/**
- * The `list-panes -F` format `parsePaneListLine` reads, unquoted: a tmux
- * command string quotes it, an argv passes it as is. The floating flag is
- * empty on tmux without floating panes.
- */
-export const PANE_LIST_FORMAT =
-  "#{pane_id} #{window_id} #{session_id} #{pane_floating_flag}";
+export { PANE_LIST_FORMAT } from "./protocol/encoder.js";
 
 type PlacedPane = PaneMeta & { readonly floating: boolean };
 
