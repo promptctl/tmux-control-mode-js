@@ -10,7 +10,6 @@ import {
   TmuxCommandError,
   TmuxInvalidCommandError,
   TmuxProtocolError,
-  TransportClosedError,
   TransportSendError,
   TransportThrewError,
   TmuxUnansweredError,
@@ -92,6 +91,29 @@ const renamed = (name: string): string =>
   `${serializeMessage({ type: "window-renamed", windowId: 1, name })}\n`;
 
 describe("TmuxClient.request", () => {
+  it("settles a closing refusal immediately while an accepted request keeps its reply", () => {
+    const { transport, client, request, outcomes, line } = connected();
+    client.request([request("first", "cmd-a")]);
+    const accepted = line();
+    transport.answer = () => ({
+      ok: false,
+      closing: true,
+      reason: "write failed",
+    });
+    client.request([request("second", "cmd-b")]);
+    expect(outcomes.get("second")).toEqual([
+      {
+        kind: "cut-off",
+        error: expect.objectContaining({ reason: "write failed" }),
+      },
+    ]);
+    transport.feed(block(1, "end", ["A"]), sentinelBlock(2, accepted));
+    transport.triggerClose("pipe ended");
+    expect(outcomes.get("first")).toMatchObject([
+      { kind: "answered", replies: [{ output: ["A"] }] },
+    ]);
+    expect(outcomes.get("second")).toHaveLength(1);
+  });
   it("writes every request's commands as one line, followed by its sentinel", () => {
     const { transport, client, request, line } = connected();
     client.request([request("a", "cmd-a"), request("b", "cmd-b", "cmd-c")]);
@@ -389,20 +411,6 @@ describe("TmuxClient.request", () => {
       expect(outcome?.kind === "unsent" && outcome.error).toBeInstanceOf(
         TmuxInvalidCommandError,
       );
-    }
-  });
-
-  it("cuts off a line sent once the connection closed, and one a closing transport refused at its close", () => {
-    const { transport, client, outcomes, request } = connected();
-    transport.answer = () => ({ ok: false, reason: "ending", closing: true });
-    client.request([request("refused", "cmd-a")]);
-    expect(outcomes.get("refused")).toBeUndefined();
-    transport.triggerClose("gone");
-    client.request([request("late", "cmd-b")]);
-    for (const name of ["refused", "late"]) {
-      expect(outcomes.get(name)).toEqual([
-        { kind: "cut-off", error: expect.any(TransportClosedError) },
-      ]);
     }
   });
 

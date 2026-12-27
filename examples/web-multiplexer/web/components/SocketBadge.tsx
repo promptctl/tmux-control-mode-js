@@ -56,6 +56,7 @@ interface ReconnectView {
 function reconnectView(state: ConnectionState): ReconnectView {
   switch (state.status) {
     case "connecting":
+    case "closing":
     case "ready":
       return {
         label: `bridge: ${state.status}`,

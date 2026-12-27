@@ -1919,37 +1919,41 @@ describe("WebSocket bridge — a frame kind named by Object.prototype", () => {
 });
 
 describe("WebSocket bridge — upstream close", () => {
-  it("a call refused while the upstream tmux is dying gets no result frame; the upstream's close ends the connection", async () => {
+  it("reports an upstream write refusal before the transport announces its close", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
-    const bridge = createWebSocketBridge({ createClient: () => client });
-    const ws = connectRunning(bridge);
+    const ws = connectRunning(
+      createWebSocketBridge({ createClient: () => client }),
+    );
     await flush();
-
-    // tmux died: its stdin refuses writes until the child's close lands.
-    t.transport.send = (cmd) => {
-      t.sent.push(cmd);
-      return { ok: false, reason: "stdin failed: EPIPE", closing: true };
-    };
+    t.transport.send = () => ({
+      ok: false,
+      closing: true,
+      reason: "broken pipe",
+    });
     ws.feedClient({
       k: "call",
-      id: "x",
+      id: "windows",
       method: "execute",
       args: ["list-windows"],
     });
     await flush();
-    await flush();
-    const results = () => readJsonFrames(ws).filter((f) => f.k === "result");
-    expect(results()).toEqual([]);
-
+    expect(readJsonFrames(ws)).toContainEqual(
+      expect.objectContaining({
+        k: "result",
+        id: "windows",
+        ok: false,
+        error: expect.objectContaining({
+          code: "BRIDGE_CLOSED",
+          message: expect.stringContaining("broken pipe"),
+        }),
+      }),
+    );
     t.transport.close();
     await flush();
-    await flush();
-    expect(results()).toEqual([]);
-    expect(fatalFrames(ws).map((f) => f.error.code)).toEqual(["BRIDGE_CLOSED"]);
+    expect(fatalFrames(ws)).toHaveLength(1);
   });
-
   it("closes the socket with a fatal naming the upstream; the in-flight call's reply is recorded but never reaches the closing socket", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -2143,6 +2147,7 @@ describe("WebSocket bridge — upstream close", () => {
     expect(client.connectionState).toEqual({
       status: "closed",
       reason: "transport-error",
+      detail: "closed",
     });
 
     let disposeCalls = 0;

@@ -51,7 +51,7 @@ export type {
 
 export { PaneAction, emptyKeysResponse } from "./types.js";
 
-export { TmuxParser } from "./parser.js";
+export { TmuxParser, type ReplyBlock } from "./parser.js";
 
 export { serializeMessage } from "./serializer.js";
 

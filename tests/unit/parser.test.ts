@@ -4,7 +4,7 @@
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { join, dirname } from "path";
-import { TmuxParser } from "../../src/protocol/parser.js";
+import { TmuxParser, type ReplyBlock } from "../../src/protocol/parser.js";
 import { TmuxClient } from "../../src/client.js";
 import { MockTmuxServer } from "../../src/mock/server.js";
 import { exec } from "../../src/native-command.js";
@@ -845,6 +845,64 @@ describe("chunked feeding (one byte at a time)", () => {
   });
 });
 
+describe("callback failures during feed", () => {
+  function feedError(parser: TmuxParser, chunk: string): unknown {
+    try {
+      parser.feed(chunk);
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected feed to report a callback failure");
+  }
+
+  it("finishes the output and later messages before rethrowing, retaining the partial tail", () => {
+    const seen: string[] = [];
+    const failure = new Error("output listener");
+    const parser = new TmuxParser((msg) => seen.push(msg.type), unexpected);
+    parser.onOutputLine = (_, line) => {
+      seen.push(line);
+      if (line === "%end 1 9 1") throw failure;
+    };
+    parser.feed("%begin 1 2 1\n%end 1 9 1\nrow\n");
+    const error = feedError(parser, "%end 1 2 1\n%window-add @1\n%session");
+    expect(error).toBe(failure);
+    expect(seen).toEqual(["begin", "%end 1 9 1", "row", "end", "window-add"]);
+    seen.length = 0;
+    parser.feed("s-changed\n");
+    expect(seen).toEqual(["sessions-changed"]);
+  });
+
+  it("replays notifications and opens the next block despite multiple failures", () => {
+    const seen: string[] = [];
+    const report = new Error("protocol listener");
+    const event = new Error("window listener");
+    const parser = new TmuxParser(
+      (msg) => {
+        seen.push(msg.type);
+        if (msg.type === "window-add") throw event;
+      },
+      (error) => {
+        seen.push(error.kind);
+        throw report;
+      },
+    );
+    parser.feed(
+      "%begin 1 2 1\n%end 1 9 1\n%window-add @3\n%sessions-changed\n",
+    );
+    const error = feedError(parser, "%begin 2 3 1\n%end 2 3 1\n");
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual([report, event]);
+    expect(seen).toEqual([
+      "begin",
+      "terminator",
+      "window-add",
+      "sessions-changed",
+      "begin",
+      "end",
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Malformed input / fuzz tests
 // ---------------------------------------------------------------------------
@@ -853,6 +911,34 @@ describe("chunked feeding (one byte at a time)", () => {
 // NaN and `%12abc` became 12 in a message typed `number`. Every unreadable
 // line of a known type now yields no message and one report.
 describe("malformed input: a known-type line the parser cannot read", () => {
+  it.each([
+    { where: "directly", prefix: "", prior: [] },
+    {
+      where: "during replay",
+      prefix: "%begin 1 2 1\n%end 1 9 1\n",
+      prior: ["begin", "%end 1 9 1"],
+    },
+  ])(
+    "an unreadable %begin seen $where stops delivery across feeds until reset",
+    ({ prefix, prior }) => {
+      const seen: string[] = [];
+      const parser = new TmuxParser(
+        (msg) => seen.push(msg.type),
+        (error) => seen.push(error.line),
+      );
+      parser.onOutputLine = (_, line) => seen.push(line);
+      parser.onUnguardedLine = (line) => seen.push(line);
+      parser.feed(
+        prefix + "%begin bad\n%window-add @3\n%begin 2 3 1\nrow\n%end 2 3 1\n",
+      );
+      parser.feed("%sessions-changed\n");
+      expect(seen).toEqual([...prior, "%begin bad"]);
+      parser.reset();
+      parser.feed("%window-close @4\n");
+      expect(seen.at(-1)).toBe("window-close");
+    },
+  );
+
   const layout = "b25d,80x24,0,0,1";
   it.each([
     // too few fields
@@ -905,41 +991,6 @@ describe("malformed input: a known-type line the parser cannot read", () => {
         value: "v",
       },
     ]);
-  });
-
-  it("reads no line after a %begin it cannot read, until reset", () => {
-    // The block's lines cannot be tied to a command — its body line that
-    // looks like a notification must not become one. TmuxClient ends the
-    // connection on this report (see client-lifecycle.test.ts).
-    const messages: TmuxMessage[] = [];
-    const outputLines: string[] = [];
-    const protocolErrors: ProtocolErrorMessage[] = [];
-    const parser = new TmuxParser(
-      (msg) => messages.push(msg),
-      (error) => protocolErrors.push(error),
-    );
-    parser.onOutputLine = (_n, line) => outputLines.push(line);
-
-    parser.feed(
-      "%begin 1699900000 x 1\n" +
-        "%window-add @3\n" +
-        "%end 1699900000 5 1\n" +
-        "%begin 1699900001 6 1\n%end 1699900001 6 1\n" +
-        "%end 1\n",
-    );
-    expect(protocolErrors).toEqual([
-      {
-        type: "protocol-error",
-        kind: "begin",
-        line: "%begin 1699900000 x 1",
-      },
-    ]);
-    expect(outputLines).toEqual([]);
-    expect(messages).toEqual([]);
-
-    parser.reset();
-    parser.feed("%window-add @4\n");
-    expect(messages).toEqual([{ type: "window-add", windowId: 4 }]);
   });
 });
 
@@ -1116,6 +1167,41 @@ describe("very long line", () => {
 });
 
 describe("inside-block routing (SPEC §4 invariant)", () => {
+  it("delivers the original guards and raw rows to onBlock even when a listener edits %begin", () => {
+    const blocks: ReplyBlock[] = [];
+    const messages: string[] = [];
+    const parser = new TmuxParser(
+      (msg) => {
+        messages.push(msg.type);
+        if (msg.type === "begin") Object.assign(msg, { commandNumber: 99 });
+      },
+      unexpected,
+      (block) => blocks.push(block),
+    );
+    parser.feed("%begin 1 2 1\n%end 1 9 1\r\n%exit fake\r\n");
+    expect(messages).toEqual(["begin"]);
+    expect(blocks).toEqual([]);
+    parser.feed("%error 1 2 1\r\n%begin 2 3 1\nrow\r\n%end 2 3\r\n");
+    expect(messages).toEqual(["begin", "begin"]);
+    expect(blocks).toEqual([
+      {
+        begin: { type: "begin", timestamp: 1, commandNumber: 2, flags: 1 },
+        output: ["%end 1 9 1\r", "%exit fake\r"],
+        terminator: { type: "error", timestamp: 1, commandNumber: 2, flags: 1 },
+      },
+      {
+        begin: { type: "begin", timestamp: 2, commandNumber: 3, flags: 1 },
+        output: ["row\r"],
+        terminator: {
+          type: "protocol-error",
+          kind: "terminator",
+          commandNumber: 3,
+          line: "%end 2 3\r",
+        },
+      },
+    ]);
+  });
+
   it("keeps guard-like output in exec and never delivers its fake notifications", async () => {
     const rows = [
       "%error words",

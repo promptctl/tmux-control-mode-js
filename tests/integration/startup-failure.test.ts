@@ -65,22 +65,23 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect((await exit).reason).toBe("can't find session: nope");
     });
 
-    it("that tmux could not parse: the line it wrote instead of a reply is the reason, and the client is never ready", async () => {
+    it("makes a command-line parse failure readable after the client has exited", async () => {
       const { client, exit, command } = connect(["attach-session", "-Z"]);
-      const states: string[] = [];
-      client.on("connection-state", (ev) => states.push(ev.state.status));
-
-      // tmux's wording differs by version; every one names the command.
+      const readiness: string[] = [];
+      client.on("connection-state", ({ state }) =>
+        readiness.push(state.status),
+      );
       const { reason } = await exit;
-      expect(reason).toMatch(/attach-session/);
-      await expect(command).rejects.toBeInstanceOf(TransportClosedError);
       await expect(command).rejects.toMatchObject({ reason });
       await readUntil(
         () => client.connectionState.status,
         (status) => status === "closed",
-        "client never closed",
+        "parse failure closing",
       );
-      expect(states).toEqual(["closed"]);
+      expect(reason).toMatch(/attach-session/);
+      expect(readiness).not.toContain("ready");
+      expect(client.connectionState).toMatchObject({ detail: reason });
+      await expect(client.waitForStartup()).rejects.toThrow(reason);
     });
 
     it("a connection that worked ends with no reason, whatever a command or run-shell printed along the way", async () => {

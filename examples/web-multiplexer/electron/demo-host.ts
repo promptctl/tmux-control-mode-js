@@ -20,7 +20,7 @@ import {
 import { whenReady } from "../server/control-client.js";
 import type { Firehose, StartFirehose } from "../server/firehose-endpoint.js";
 import { suggest, type CompleteChat } from "../server/copilot.js";
-import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
+import type { Clock } from "../shared/clock.js";
 import {
   parseCopilotRequest,
   refusalResponse,
@@ -99,7 +99,6 @@ type Connection =
 
 export class DemoHost {
   private connection: Connection;
-  private readonly clock: Clock;
   /**
    * Settles once the first attach has: connected, or disconnected with why.
    * Never rejects; a later `switchTo` connects after a failed first attach.
@@ -107,7 +106,6 @@ export class DemoHost {
   readonly started: Promise<void>;
 
   constructor(private readonly deps: DemoHostDeps) {
-    this.clock = deps.clock ?? SYSTEM_CLOCK;
     const first = this.begin(demoSocket());
     this.connection = first;
     this.started = this.settle(first);
@@ -197,7 +195,7 @@ export class DemoHost {
     const parsed = parseCopilotRequest(payload);
     return parsed.kind === "refused"
       ? Promise.resolve(refusalResponse(parsed))
-      : suggest(parsed.request, this.deps.complete, this.clock);
+      : suggest(parsed.request, this.deps.complete, this.deps.clock);
   }
 
   /** Let go of the connection for good: the app is quitting. */
@@ -263,7 +261,7 @@ export class DemoHost {
     if (attempt.kind !== "connecting") return;
     const { socket, client } = attempt;
     try {
-      await whenReady(client, this.clock);
+      await whenReady(client);
     } catch (err) {
       if (this.connection === attempt) this.move(failed(socket, err));
       return;

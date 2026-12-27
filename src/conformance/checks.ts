@@ -109,6 +109,7 @@ function notificationCheck(sample: EmitterTmuxMessage): ConformanceCheck {
         captured ??= ev;
       });
       server.emit(sample);
+      client.close();
       if (captured === undefined) {
         return fail(
           `no "${type}" event emitted for ${serializeMessage(sample)}`,
@@ -152,6 +153,7 @@ function paneOutputCheck(sample: PaneOutputMessage): ConformanceCheck {
       };
       const detach = client.attachBytesSink(sink);
       server.emit(sample);
+      client.close();
       detach();
       if (chunks.length !== 1) {
         return fail(`expected 1 sink chunk, got ${chunks.length}`);

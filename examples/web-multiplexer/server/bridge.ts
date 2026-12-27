@@ -309,7 +309,7 @@ export function startBridge(options: BridgeOptions = {}): BridgeHandle {
   // server has, so no target can be refused for good: a tmux that ends first,
   // or never answers, is a failure the page retries, carrying tmux's reason.
   const tmuxBridge = createWebSocketBridge({
-    createClient: async () => whenReady(spawnClient(), clock),
+    createClient: async () => whenReady(spawnClient()),
     disposeClient: (client: TmuxClient) => client.close(),
   });
 

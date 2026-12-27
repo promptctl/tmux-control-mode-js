@@ -27,6 +27,7 @@ export {
 } from "./emitter.js";
 export {
   TmuxCommandError,
+  TmuxStartupTimeoutError,
   TmuxInvalidCommandError,
   TmuxProtocolError,
   TmuxReplyFormatError,

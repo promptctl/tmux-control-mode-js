@@ -1,10 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connect } from "../../src/index.js";
+import { connect, TmuxStartupTimeoutError } from "../../src/index.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import * as launcher from "../../src/transport/spawn.js";
 
-describe("canceling a native attach", () => {
-  afterEach(() => vi.restoreAllMocks());
+describe("native attach", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("times out a silent server and releases the transport without a caller signal", async () => {
+    vi.useFakeTimers();
+    const server = new MockTmuxServer();
+    vi.spyOn(launcher, "spawnTmuxIn").mockReturnValue(server);
+    const closed = vi.fn();
+    server.onClose(closed);
+
+    const pending = connect();
+    vi.advanceTimersByTime(TmuxStartupTimeoutError.timeoutMs);
+    await expect(pending).rejects.toBeInstanceOf(TmuxStartupTimeoutError);
+    expect(closed).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it("does not launch a process for an already canceled request", async () => {
     const launch = vi.spyOn(launcher, "spawnTmuxIn").mockImplementation(() => {

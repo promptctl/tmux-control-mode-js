@@ -117,19 +117,24 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
     });
 
-    it("a line that names another line's sentinel ends the connection; no caller gets another's reply", async () => {
-      const forged = client.execute(
-        "display-message -p k ; tmux-control-mode-js-sentinel-999999",
+    it("retains the protocol cause when tmux names a sentinel the client never issued", async () => {
+      const confused = client.execute(
+        "display-message -p before ; tmux-control-mode-js-sentinel-999999",
       );
-      const next = client.execute("display-message -p l");
-
-      await expect(forged).rejects.toBeInstanceOf(TransportClosedError);
-      await expect(next).rejects.toBeInstanceOf(TransportClosedError);
-      await expect(forged).rejects.toThrow("999999");
-      expect(client.connectionState).toEqual({
+      const other = client.execute("display-message -p other");
+      const failures = await Promise.allSettled([confused, other]);
+      for (const result of failures) {
+        expect(result).toMatchObject({
+          status: "rejected",
+          reason: expect.any(TransportClosedError),
+        });
+      }
+      expect(client.connectionState).toMatchObject({
         status: "closed",
-        reason: "transport-error",
+        reason: "protocol-error",
+        detail: expect.stringContaining("999999"),
       });
+      await expect(client.execute("list-windows")).rejects.toThrow("999999");
     });
   },
 );

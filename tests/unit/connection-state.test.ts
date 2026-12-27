@@ -59,6 +59,7 @@ describe("TmuxClient — connection state", () => {
   it("starts in connecting", () => {
     const client = new TmuxClient(createFakeTransport());
     expect(client.connectionState).toEqual({ status: "connecting" });
+    client.close();
   });
 
   it("transitions to ready on the first transport chunk", () => {
@@ -99,37 +100,6 @@ describe("TmuxClient — connection state", () => {
       reason: "exit",
     });
     expect(states.at(-1)).toEqual({ status: "closed", reason: "exit" });
-  });
-
-  it("closes with reason='transport-error' on an error close", () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const states: ConnectionState[] = [];
-    client.on("connection-state", (ev) => states.push(ev.state));
-
-    t.feed("%begin 1 1 0\n%end 1 1 0\n");
-    t.triggerClose("EPIPE");
-
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "transport-error",
-    });
-  });
-
-  it("closes with reason='disposed' when client.close() is called first", () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t);
-    const states: ConnectionState[] = [];
-    client.on("connection-state", (ev) => states.push(ev.state));
-
-    t.feed("%begin 1 1 0\n%end 1 1 0\n");
-    client.close();
-    t.triggerClose("EPIPE"); // even an error reason → disposed wins
-
-    expect(client.connectionState).toEqual({
-      status: "closed",
-      reason: "disposed",
-    });
   });
 
   it("never emits 'reconnected'", () => {
@@ -372,6 +342,7 @@ describe("TmuxClientProxy (Electron renderer) — connection state", () => {
     expect(proxy.connectionState).toEqual({
       status: "closed",
       reason: "transport-error",
+      detail: "EPIPE",
     });
 
     proxy.close();

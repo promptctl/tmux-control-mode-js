@@ -9,7 +9,7 @@
 import type { DeliveryQueue } from "./delivery-queue.js";
 import {
   TransportClosedError,
-  TransportThrewError,
+  type TransportThrewError,
   TmuxCommandError,
   type TmuxInvalidCommandError,
   TmuxUnansweredError,
@@ -137,18 +137,14 @@ export class OpaqueLine implements WrittenLine {
     // Nothing is due before the sentinel: the caller hears the line whole.
   }
 
-  // A failure tmux already wrote explains the line better than its end. A
-  // transport that threw rejects with what it threw.
+  // A failure tmux already wrote explains the line better than its end.
   refuse(refusal: LineRefusal): void {
     // [LAW:no-silent-failure] A complete block proves its effect even
     // when the transport drops before the separate sentinel arrives.
     if (this.failure) this.reject(this.failure);
     else if (refusal instanceof TransportClosedError && this.responses.length)
       this.reject(new TransportClosedError(refusal.reason, this.responses));
-    else
-      this.reject(
-        refusal instanceof TransportThrewError ? refusal.cause : refusal,
-      );
+    else this.reject(refusal);
   }
 }
 

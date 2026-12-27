@@ -54,6 +54,8 @@ const tmux = await connect({ socketPath: "default", session: "=work" });
 - `socketPath` is a socket name (`-L`) or a path containing `/` (`-S`).
   `tmuxPath` chooses the executable. `env` supplies the child environment
   in place of the default `process.env`.
+- If tmux does not answer within 10 seconds, the client releases the pending
+  attachment and `connect()` rejects with `TmuxStartupTimeoutError`.
 - `signal` cancels a pending attach. For example, use
   `connect({ signal: AbortSignal.timeout(5_000) })` to wait up to five seconds.
   Cancellation rejects with the signal's reason and closes the pending client.
@@ -68,6 +70,9 @@ const tmux = await connect({ socketPath: "default", session: "=work" });
 
 The caller owns the connection. Use `close()` in `finally` to release its
 subscriptions and detach. It leaves sessions, windows and processes to tmux.
+After tmux announces `%exit`, the client refuses new commands. With
+`wait-exit`, an earlier command can still finish. Calling `close()` releases
+the control process and rejects any commands still awaiting their answers.
 The examples below use a connected `tmux` inside that lifetime.
 
 ## Run a command

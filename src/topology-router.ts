@@ -1,3 +1,5 @@
+import type { LineRequests } from "./command-line.js";
+import type { ConnectionState } from "./connection-state.js";
 import type { OutputChange } from "./emitter.js";
 // src/topology-router.ts
 // TopologyRouter — the shared substrate component for pane-output routing.
@@ -8,17 +10,18 @@ import type { OutputChange } from "./emitter.js";
 // [LAW:single-enforcer] Bootstrap policy, race-protection, and notification routing live
 //   here only. Transport adapters call onTransportReady / handleNotification / dispatchBytes;
 //   they do NOT own a topology table, a sink registry, or a bootstrap method.
-// [LAW:effects-at-boundaries] TopologyRouter is a pure substrate: it issues commands via
-//   the injected RunCommand callback (provided by the transport adapter) and does nothing
-//   else to the outside world. It does NOT call the emitter — non-topology notifications
-//   are still passed by the transport adapter to its own emitter.
+// [LAW:effects-at-boundaries] Adapters issue the commands and own the emitter.
 
 import type {
   CommandResponse,
   PaneAction,
   TmuxMessage,
 } from "./protocol/types.js";
-import { refreshClientPaneAction } from "./protocol/encoder.js";
+import {
+  refreshClientPaneAction,
+  listPaneTopology,
+  type TmuxCommand,
+} from "./protocol/encoder.js";
 import {
   SinkRegistry,
   observePaneFlow,
@@ -27,7 +30,6 @@ import {
   PaneTopologyManager,
   PaneInterestTracker,
   TopologyEpochTracker,
-  PANE_LIST_FORMAT,
   type Contradiction,
   parsePaneListLine,
   parseListReply,
@@ -94,6 +96,7 @@ interface LiveConnection {
   readonly located: Set<number>;
   readonly hold: Hold;
   readonly inFlight: Set<symbol>;
+  bootstrap: symbol;
 }
 type Connection =
   | { readonly phase: "none" }
@@ -247,6 +250,12 @@ export class TopologyRouter {
     delivery: DeliveryQueue,
     reportTopologyError: ReportTopologyError,
     options?: TopologyRouterOptions,
+    // Native tmux can answer a listing in the same turn as EOF. The
+    // command stream delivers its answer in order with output and close.
+    private readonly stream?: {
+      readonly connectionState: ConnectionState;
+      request(requests: LineRequests): void;
+    },
   ) {
     this.delivery = delivery;
     this.reportTopologyError = reportTopologyError;
@@ -274,20 +283,26 @@ export class TopologyRouter {
     return this.sinks.hasTopologyDependentSinks() || this.interest !== null;
   }
 
+  private canWrite(): boolean {
+    return !this.stream || this.stream.connectionState.status === "ready";
+  }
+
   // [LAW:single-enforcer] The one gate on starting a topology query: a live
   //   connection to ask, and something that reads the table. Without a
   //   reader the table goes unread until a reader's attach bootstraps it, so
   //   no caller checks before asking.
   private queryConnection(): LiveConnection | null {
     const conn = this.connection;
-    return conn.phase === "live" && this.needsTopology() ? conn : null;
+    return conn.phase === "live" && this.needsTopology() && this.canWrite()
+      ? conn
+      : null;
   }
 
   // [LAW:effects-at-boundaries] The single seam from suppression policy to tmux.
   //   Drops the action when no connection can carry it — a detached control-mode
   //   client's pauses are moot, so teardown-time continues simply do not fire.
   private sendPaneAction(paneId: number, action: PaneAction): void {
-    if (this.connection.phase !== "live") return;
+    if (this.connection.phase !== "live" || !this.canWrite()) return;
     const conn = this.connection;
     void this.delivery.settle(
       () => conn.run(refreshClientPaneAction(paneId, action)),
@@ -296,6 +311,7 @@ export class TopologyRouter {
         // cannot recover from a refusal on a still-live connection.
         if (
           this.connection !== conn ||
+          !this.canWrite() ||
           reply.ok ||
           action !== "continue" ||
           !conn.flow.paused.has(paneId) ||
@@ -357,6 +373,7 @@ export class TopologyRouter {
           refusedBytes: 0,
         },
         inFlight: new Set(),
+        bootstrap: Symbol(),
       };
     }
     // [LAW:single-enforcer] A new runner is a connection change even when
@@ -385,7 +402,7 @@ export class TopologyRouter {
     //   requires a delivered Pause, which cannot happen without a runner.
     //   The bootstrap below recomputes the full universe and pauses the
     //   genuinely-idle panes with the runner set.
-    void this.bootstrap();
+    this.bootstrap();
   }
 
   /**
@@ -453,9 +470,9 @@ export class TopologyRouter {
   /**
    * Attach a byte sink at the given scope. Returns an idempotent disposer.
    *
-   * If the scope is session- or window-scoped and the connection is ready,
-   * a topology bootstrap is triggered immediately (race-safe: the epoch tracker
-   * ensures only the most-recent bootstrap result is applied).
+   * On a serial tmux stream a second listing has to wait for the first.
+   * Let new readers share the pending one. Independent bridge RPCs can
+   * overtake a stalled request, so those still get a fresh listing.
    */
   attachBytesSink(sink: PaneFlowSink, options?: AttachOptions): () => void {
     return this.delivery.step(() => {
@@ -472,9 +489,11 @@ export class TopologyRouter {
       //   of the scope value and the connection's phase — not by a flag.
       if (
         (scope.kind === "session" || scope.kind === "window") &&
-        this.connection.phase === "live"
+        this.connection.phase === "live" &&
+        (!this.stream ||
+          !this.connection.inFlight.has(this.connection.bootstrap))
       ) {
-        void this.bootstrap();
+        this.bootstrap();
       }
       // Attaching changed this scope's admit count. Recompute against current
       // topology (covers server/pane scope immediately); a session/window
@@ -572,8 +591,12 @@ export class TopologyRouter {
     // before the attach-triggered bootstrap does, and a new pane's can land
     // before its %window-add or %layout-change refresh is asked.
     if (meta !== undefined) return;
-    const conn = this.queryConnection();
-    if (!conn) return;
+    const conn = this.connection;
+    if (conn.phase !== "live" || !this.needsTopology()) return;
+    if (!this.canWrite() && !conn.inFlight.size) {
+      this.sinks.scopedGap(payload.paneId);
+      return;
+    }
     // [LAW:no-ambient-temporal-coupling] Asking can synchronously deliver
     // more output, a pause, or a refusal. Commit the triggering bytes first.
     if (payload.data.byteLength && this.sinks.hasTopologyDependentSinks()) {
@@ -792,7 +815,7 @@ export class TopologyRouter {
         this.topology.removeWindow(msg.windowId);
         this.epoch.invalidateWindow(msg.windowId);
         this.interest?.recompute();
-        void this.refreshWindow(msg.windowId);
+        this.refreshWindow(msg.windowId);
         break;
       case "layout-change":
         // A moved pane keeps its old entry, and tmux sends %output for it
@@ -813,7 +836,7 @@ export class TopologyRouter {
             );
           } else {
             this.epoch.forgetLayout(msg.windowId);
-            void this.refreshWindow(msg.windowId);
+            this.refreshWindow(msg.windowId);
           }
         }
         break;
@@ -832,7 +855,7 @@ export class TopologyRouter {
         // once, unconditionally, right after every attach's startup guard
         // block, so this still re-fires at startup too; the epoch tracker
         // makes that redundant-but-harmless rather than load-bearing.
-        void this.bootstrap();
+        this.bootstrap();
         break;
       default:
         // All other message types: no topology side effect.
@@ -846,29 +869,50 @@ export class TopologyRouter {
 
   // [LAW:single-enforcer] Only this connection's outstanding queries can
   // place its held output. A retired runner may never answer.
-  private async query(
+  private query(
     conn: LiveConnection,
-    command: string,
+    command: TmuxCommand,
     settle: (reply: Outcome<CommandResponse>) => void,
-  ): Promise<void> {
-    const query = Symbol();
+    query = Symbol(),
+  ): void {
     conn.inFlight.add(query);
-    await this.delivery.settle(
-      () => conn.run(command),
-      (reply) => {
-        try {
-          settle(reply);
-        } finally {
-          if (conn.inFlight.delete(query) && this.connection === conn)
-            this.releaseHeld(conn);
-        }
+    const complete = (reply: Outcome<CommandResponse>) => {
+      try {
+        if (reply.ok || this.canWrite()) settle(reply);
+      } finally {
+        if (conn.inFlight.delete(query) && this.connection === conn)
+          this.releaseHeld(conn);
+      }
+    };
+    if (!this.stream) {
+      void this.delivery.settle(() => conn.run(command), complete);
+      return;
+    }
+    // [LAW:no-ambient-temporal-coupling] Each listing is one tmux
+    // command. Apply it at its block, before the next wire message.
+    this.stream.request([
+      {
+        commands: [command],
+        settle: (outcome) =>
+          this.delivery.step(
+            complete,
+            outcome.kind === "answered"
+              ? { ok: true, value: outcome.replies[0] }
+              : {
+                  ok: false,
+                  error:
+                    outcome.kind === "not-run"
+                      ? outcome.failure
+                      : outcome.error,
+                },
+          ),
       },
-    );
+    ]);
   }
 
   // [LAW:single-enforcer] One bootstrap implementation. No transport adapter
   //   re-implements it.
-  private async bootstrap(): Promise<void> {
+  private bootstrap(): void {
     const conn = this.queryConnection();
     if (conn === null) return;
     // [LAW:single-enforcer] A full listing supersedes every earlier
@@ -876,11 +920,15 @@ export class TopologyRouter {
     const gen = this.epoch.startBootstrap();
     const retireMissing = conn.flow.retireMissing();
     conn.inFlight.clear();
-    const command = `list-panes -a -F '${PANE_LIST_FORMAT}'`;
+    conn.bootstrap = Symbol();
+    const command = listPaneTopology();
     // [LAW:no-ambient-temporal-coupling] The reply is an entry point: it
     //   settles as one step, so no sink or listener runs mid-settle.
-    await this.query(conn, command, (reply) =>
-      this.settleBootstrap(gen, command, reply, retireMissing),
+    this.query(
+      conn,
+      command,
+      (reply) => this.settleBootstrap(gen, command, reply, retireMissing),
+      conn.bootstrap,
     );
   }
 
@@ -900,7 +948,7 @@ export class TopologyRouter {
         // seed, so re-query: otherwise the topology stays empty and every held
         // chunk is dropped. The re-run counts itself in flight before this
         // finally releases, so held chunks wait for it.
-        if (this.epoch.isLatestBootstrap(gen)) void this.bootstrap();
+        if (this.epoch.isLatestBootstrap(gen)) this.bootstrap();
         return;
       }
       this.topology.seed(parseListReply(command, r.output, parsePaneListLine));
@@ -949,9 +997,9 @@ export class TopologyRouter {
   // it went to, but none is known to, and a redundant ask costs one reply.
   private requery(c: Contradiction, ...windows: number[]): void {
     for (const id of new Set([...c.leftWindows, ...windows])) {
-      void this.refreshWindow(id);
+      this.refreshWindow(id);
     }
-    for (const paneId of c.lostPanes) void this.ask(paneId);
+    for (const paneId of c.lostPanes) this.ask(paneId);
   }
 
   // [LAW:single-enforcer] The one place a window's listing is applied, from a
@@ -964,12 +1012,12 @@ export class TopologyRouter {
     this.interest?.recompute();
   }
 
-  private async refreshWindow(windowId: number): Promise<void> {
+  private refreshWindow(windowId: number): void {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startWindowRefresh(windowId);
-    const command = `list-panes -t @${windowId} -a -f '#{==:#{window_id},@${windowId}}' -F '${PANE_LIST_FORMAT}'`;
-    await this.query(conn, command, (reply) =>
+    const command = listPaneTopology({ windowId });
+    this.query(conn, command, (reply) =>
       this.settleWindowRefresh(windowId, gen, command, reply),
     );
   }
@@ -1001,7 +1049,7 @@ export class TopologyRouter {
       // expects; any other failure may have left a live window's panes
       // unplaced, so re-place them with the server-wide query and report it.
       if (!isTargetGone(err, "window")) {
-        void this.bootstrap();
+        this.bootstrap();
         this.reportError(topologyError(`refresh of @${windowId}`, err));
       }
     }
@@ -1023,18 +1071,18 @@ export class TopologyRouter {
     if (conn === null || conn.inFlight.size > 0 || conn.located.has(paneId))
       return;
     conn.located.add(paneId);
-    void this.ask(paneId);
+    this.ask(paneId);
   }
 
   // Ask tmux for the window a pane is in. tmux never reuses a pane id, so the
   // answer is final whenever it comes: a listing of the pane's window, or
   // "can't find pane" — gone, along with any output it could still print.
-  private async ask(paneId: number): Promise<void> {
+  private ask(paneId: number): void {
     const conn = this.queryConnection();
     if (conn === null) return;
     const gen = this.epoch.startLocate();
-    const command = `list-panes -t %${paneId} -a -F '${PANE_LIST_FORMAT}'`;
-    await this.query(conn, command, (reply) =>
+    const command = listPaneTopology({ paneId });
+    this.query(conn, command, (reply) =>
       this.settleLocate(paneId, gen, command, reply),
     );
   }
@@ -1071,7 +1119,7 @@ export class TopologyRouter {
         if (this.connection.phase === "live")
           this.connection.flow.retire(paneId);
       } else {
-        void this.bootstrap();
+        this.bootstrap();
         this.reportError(topologyError(`locate of %${paneId}`, err));
       }
     }

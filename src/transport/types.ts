@@ -44,8 +44,9 @@ export interface TmuxTransport {
   onClose(callback: (reason?: string) => void): void;
 
   /**
-   * Disconnect from tmux. Idempotent: `client.close()` may call it after the
-   * transport already closed, as it always could.
+   * Request disconnection from tmux. Further sends are refused immediately,
+   * even if `onClose` reports the outcome later. Safe to call repeatedly or
+   * after the transport has already closed.
    */
   close(): void;
 }

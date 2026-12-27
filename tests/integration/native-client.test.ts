@@ -12,7 +12,7 @@ import {
   uniqueSocket,
   withSecondClient,
 } from "../helpers/integration.js";
-import { killTmuxServer } from "../helpers/reap-test-sockets.js";
+import { killTmuxServer, processAlive } from "../helpers/reap-test-sockets.js";
 
 // [LAW:effects-at-boundaries] Only the fixture creates a server. Each client
 // uses the built package's public entry point and borrows that session.
@@ -234,6 +234,49 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         "client detached",
       );
       expect(run("list-panes", "-F", "#{pane_id} #{pane_dead}")).toBe("%0 0");
+    });
+
+    it("keeps a wait-exit reply across detach and releases only the client on close", async (context) => {
+      const { run, attach } = server(context);
+      const client = await attach();
+      const pid = Number(run("list-clients", "-F", "#{client_pid}"));
+      expect(pid).toBeGreaterThan(0);
+      await client.exec("refresh-client -f wait-exit");
+      const exits: unknown[] = [];
+      client.on("exit", (event) => exits.push(event));
+
+      // [LAW:no-ambient-temporal-coupling] The server has accepted the
+      // line. It cannot print the last reply until we have observed %exit.
+      const answer = client.exec(
+        "set -g @started yes ; wait-for resume ; display-message -p late",
+      );
+      await readUntil(
+        () => run("show-options", "-gqv", "@started"),
+        (v) => v === "yes",
+        "command reached the gate",
+      );
+      run("detach-client", "-s", "work");
+      await readUntil(
+        () => exits.length,
+        (n) => n === 1,
+        "tmux exit announcement",
+      );
+      await expect(client.exec("list-panes")).rejects.toBeInstanceOf(
+        TransportClosedError,
+      );
+      run("wait-for", "-S", "resume");
+      await expect(answer).resolves.toEqual(["late"]);
+      expect(processAlive(pid)).toBe(true);
+      client.close();
+      await readUntil(
+        () => processAlive(pid),
+        (alive) => !alive,
+        "control process to exit",
+      );
+      expect(exits).toHaveLength(1);
+      expect(
+        run("list-panes", "-t", "work", "-F", "#{pane_id} #{pane_dead}"),
+      ).toBe("%0 0");
     });
 
     it("reports exit and rejects an unanswered command after an external detach", async (context) => {

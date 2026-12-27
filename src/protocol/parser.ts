@@ -4,6 +4,8 @@
 
 import type {
   BeginMessage,
+  EndMessage,
+  ErrorMessage,
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./types.js";
@@ -330,6 +332,26 @@ const PARSERS: ReadonlyMap<string, LineParseFn> = new Map<string, LineParseFn>([
  */
 export const WIRE_MESSAGE_TYPES: ReadonlySet<string> = new Set(PARSERS.keys());
 
+/** One complete response, including the raw output and the guard that closed it. */
+export interface ReplyBlock {
+  readonly begin: BeginMessage;
+  readonly output: string[];
+  readonly terminator:
+    | EndMessage
+    | ErrorMessage
+    | Extract<ProtocolErrorMessage, { kind: "terminator" }>;
+}
+
+interface OpenBlock {
+  readonly at: "in-block";
+  readonly begin: BeginMessage;
+  readonly startup: boolean;
+  body: "empty" | "sentinel" | "data";
+  mismatch?: { line: string; following: string[] };
+  // [LAW:types-are-the-program] Streaming callers retain no copy of the output.
+  readonly reply?: { output: string[]; onBlock: (block: ReplyBlock) => void };
+}
+
 // [LAW:types-are-the-program] Where the stream stands: between response
 // blocks, inside the block a %begin opened, or past a %begin the parser could
 // not read. That block's lines cannot be tied to a command, nor told apart
@@ -337,14 +359,13 @@ export const WIRE_MESSAGE_TYPES: ReadonlySet<string> = new Set(PARSERS.keys());
 type StreamPosition =
   | { readonly at: "before-startup" }
   | { readonly at: "between-blocks" }
-  | {
-      readonly at: "in-block";
-      readonly begin: BeginMessage;
-      readonly startup: boolean;
-      body: "empty" | "sentinel" | "data";
-      mismatch?: { line: string; following: string[] };
-    }
+  | OpenBlock
   | { readonly at: "lost-sync" };
+
+type Deliver = <Args extends unknown[]>(
+  callback: (...args: Args) => void,
+  ...args: Args
+) => void;
 
 const BEFORE_STARTUP: StreamPosition = { at: "before-startup" };
 const BETWEEN_BLOCKS: StreamPosition = { at: "between-blocks" };
@@ -367,21 +388,18 @@ const DCS_INTRODUCER = "\x1bP1000p";
  * Response block tracking: every non-terminator line that arrives while a
  * `%begin` is active — regardless of leading byte — is a command output line
  * (see SPEC_MANIFEST §4 Invariant 4.1, Block Purity). These are forwarded via
- * the optional `onOutputLine` callback with the associated command number,
- * allowing the client layer to aggregate them into `CommandResponse` objects.
+ * the optional `onOutputLine` callback with the associated command number.
+ * Supplying `onBlock` also collects those lines into a `ReplyBlock`.
  */
 export class TmuxParser {
   // [LAW:single-enforcer] Response-block state is tracked exclusively here.
-  private readonly emit: (msg: TmuxMessage) => void;
-  private readonly reportProtocolError: (error: ProtocolErrorMessage) => void;
   private buffer = "";
   private position: StreamPosition = BEFORE_STARTUP;
 
   /**
    * Optional callback for command output lines — every non-terminator line
    * that arrives between %begin and %end/%error, including ones that happen
-   * to begin with %. The client layer sets this to aggregate output into
-   * CommandResponse objects.
+   * to begin with %.
    */
   onOutputLine: ((commandNumber: number, line: string) => void) | null = null;
 
@@ -400,27 +418,28 @@ export class TmuxParser {
   onUnguardedLine: ((line: string) => void) | null = null;
 
   /**
-   * `onProtocolError` receives every line of a known `%` type that the parser
-   * cannot read, its `kind` saying what the line was (see
-   * `ProtocolErrorMessage`). Distinct from `onMessage` because this is not a
-   * `TmuxMessage` — see `ProtocolErrorMessage`'s doc for why.
-   * [LAW:types-are-the-program] Required, not an optional field like the
-   * others: after a `begin` report the parser reads no further line, so a
-   * parser that could not hear it would fall silent with no signal.
+   * `onProtocolError` receives a `ProtocolErrorMessage` for each unreadable
+   * line of a known `%` type. Its `kind` identifies the affected guard or line.
+   * [LAW:types-are-the-program] This callback is required because an
+   * unreadable `%begin` stops all further delivery until `reset()`.
+   *
+   * With `onBlock`, the opening guard still goes to `onMessage` immediately.
+   * Only `onBlock` receives the closing guard, including a malformed one.
+   * Orphan guards still go to `onMessage` or `onProtocolError`.
    */
   constructor(
-    onMessage: (msg: TmuxMessage) => void,
-    onProtocolError: (error: ProtocolErrorMessage) => void,
-  ) {
-    this.emit = onMessage;
-    this.reportProtocolError = onProtocolError;
-  }
+    private readonly onMessage: (msg: TmuxMessage) => void,
+    private readonly onProtocolError: (error: ProtocolErrorMessage) => void,
+    private readonly onBlock?: (block: ReplyBlock) => void,
+  ) {}
 
   /**
    * Push a chunk of data into the parser. The chunk may contain zero, one,
    * or many complete lines, and may end mid-line. The parser buffers partial
    * lines. A mismatched %end or %error can be output. Its classification
    * waits for evidence from the wire, independent of chunking.
+   * Callback exceptions propagate after the complete lines have been read.
+   * Multiple exceptions surface in delivery order in an `AggregateError`.
    *
    * CRLF tolerance: this parser sits on tmux's *output* side, the opposite of
    * the input side tmux itself reads with `EVBUFFER_EOL_LF` (LF-terminated, no
@@ -433,6 +452,17 @@ export class TmuxParser {
   feed(chunk: string): void {
     this.buffer += chunk;
 
+    // [LAW:no-silent-failure] One line can trigger several callbacks, even
+    // a replay of earlier lines. A fault costs none of those deliveries.
+    const faults: unknown[] = [];
+    const deliver: Deliver = (callback, ...args) => {
+      try {
+        Reflect.apply(callback, this, args);
+      } catch (error) {
+        faults.push(error);
+      }
+    };
+
     // [LAW:dataflow-not-control-flow] The loop processes every complete line
     // unconditionally; variability lives in the line content, not in whether
     // the processing step runs.
@@ -440,9 +470,12 @@ export class TmuxParser {
     while (newlineIdx !== -1) {
       const line = this.buffer.slice(0, newlineIdx);
       this.buffer = this.buffer.slice(newlineIdx + 1);
-      this.processLine(line);
+      this.processLine(line, deliver);
       newlineIdx = this.buffer.indexOf("\n");
     }
+    if (faults.length === 1) throw faults[0];
+    if (faults.length > 1)
+      throw new AggregateError(faults, "TmuxParser callbacks threw");
   }
 
   /**
@@ -491,7 +524,7 @@ export class TmuxParser {
    * line's `%`. It is dropped from any line outside a response block, not
    * only the stream's first: a PTY can deliver a login banner before it.
    */
-  private processLine(raw: string): void {
+  private processLine(raw: string, deliver: Deliver): void {
     const position = this.position;
     // [LAW:no-silent-failure] The 'begin' report that lost synchronization
     // already said every later line is unreadable; none is guessed at.
@@ -525,11 +558,11 @@ export class TmuxParser {
       // notification and unguarded run-shell output can also be captured
       // text. Only the next guard tells us which side they belong to.
       if (mismatch) {
-        const next = typeStr === "begin" && guardFields(argsStr);
-        if (next) {
-          this.rejectTerminator(begin, mismatch.line);
-          for (const raw of mismatch.following) this.processLine(raw);
-          this.openBlock({ type: "begin", ...next });
+        if (typeStr === "begin" && guardFields(argsStr)) {
+          this.rejectTerminator(position, mismatch.line, deliver);
+          for (const raw of mismatch.following) this.processLine(raw, deliver);
+          // A malformed %begin in the replay may have lost synchronization.
+          this.processLine(line, deliver);
           return;
         }
         if (!isBlockTerminator) {
@@ -538,9 +571,9 @@ export class TmuxParser {
         }
         position.mismatch = undefined;
         position.body = "data";
-        this.onOutputLine?.(begin.commandNumber, mismatch.line);
+        this.outputLine(position, mismatch.line, deliver);
         for (const raw of mismatch.following)
-          this.onOutputLine?.(begin.commandNumber, raw);
+          this.outputLine(position, raw, deliver);
       }
 
       if (isBlockTerminator) {
@@ -551,8 +584,7 @@ export class TmuxParser {
           fields.commandNumber === begin.commandNumber &&
           fields.flags === begin.flags
         ) {
-          this.position = BETWEEN_BLOCKS;
-          this.emit({ type: typeStr, ...fields });
+          this.closeBlock(position, { type: typeStr, ...fields }, deliver);
           return;
         }
         // [LAW:no-silent-failure] The handshake and the line's own
@@ -563,7 +595,7 @@ export class TmuxParser {
           position.body === "sentinel" ||
           (!fields && damagedGuard(begin, argsStr))
         ) {
-          this.rejectTerminator(begin, line);
+          this.rejectTerminator(position, line, deliver);
           return;
         }
         position.mismatch = { line, following: [] };
@@ -575,13 +607,13 @@ export class TmuxParser {
         sentinelLineNumber([line]) !== null
           ? "sentinel"
           : "data";
-      this.onOutputLine?.(begin.commandNumber, line);
+      this.outputLine(position, line, deliver);
       return;
     }
 
     // Outside a response block, a non-% line is no protocol message.
     if (!isNotification) {
-      this.onUnguardedLine?.(cleanLine);
+      if (this.onUnguardedLine) deliver(this.onUnguardedLine, cleanLine);
       return;
     }
 
@@ -592,46 +624,78 @@ export class TmuxParser {
       return;
     }
 
-    let msg: TmuxMessage;
+    let msg: TmuxMessage | ProtocolErrorMessage;
     try {
       msg = parser(argsStr);
     } catch (err) {
       if (!(err instanceof MalformedLine)) throw err;
       if (typeStr === "begin") this.position = LOST_SYNC;
-      this.reportProtocolError({
+      msg = {
         type: "protocol-error",
         kind: typeStr === "begin" ? "begin" : "line",
         line,
-      });
-      if (isBlockTerminator) this.onOrphanGuard?.(line);
-      return;
+      };
     }
 
-    if (msg.type === "begin") this.openBlock(msg);
-    else this.emit(msg);
-    if (isBlockTerminator) this.onOrphanGuard?.(line);
+    if (msg.type === "begin") this.openBlock(msg, deliver);
+    else this.emit(msg, deliver);
+    if (isBlockTerminator && this.onOrphanGuard)
+      deliver(this.onOrphanGuard, line);
   }
 
-  private openBlock(begin: BeginMessage): void {
+  private emit(
+    msg: TmuxMessage | ProtocolErrorMessage,
+    deliver: Deliver,
+  ): void {
+    if (msg.type === "protocol-error") deliver(this.onProtocolError, msg);
+    else deliver(this.onMessage, msg);
+  }
+
+  private openBlock(begin: BeginMessage, deliver: Deliver): void {
     // [LAW:one-source-of-truth] An observer can edit the emitted object.
     // Keep the wire identity private until the matching terminator.
     this.position = {
       at: "in-block",
       begin: { ...begin },
       body: "empty",
+      reply: this.onBlock && { output: [], onBlock: this.onBlock },
       startup:
         this.position.at === "before-startup" && begin.flags !== CONTROL_FLAGS,
     };
-    this.emit(begin);
+    deliver(this.onMessage, begin);
   }
 
-  private rejectTerminator(begin: BeginMessage, line: string): void {
+  private outputLine(block: OpenBlock, line: string, deliver: Deliver): void {
+    block.reply?.output.push(line);
+    if (this.onOutputLine)
+      deliver(this.onOutputLine, block.begin.commandNumber, line);
+  }
+
+  private rejectTerminator(
+    block: OpenBlock,
+    line: string,
+    deliver: Deliver,
+  ): void {
+    this.closeBlock(
+      block,
+      {
+        type: "protocol-error",
+        kind: "terminator",
+        commandNumber: block.begin.commandNumber,
+        line,
+      },
+      deliver,
+    );
+  }
+
+  private closeBlock(
+    { begin, reply }: OpenBlock,
+    terminator: ReplyBlock["terminator"],
+    deliver: Deliver,
+  ): void {
     this.position = BETWEEN_BLOCKS;
-    this.reportProtocolError({
-      type: "protocol-error",
-      kind: "terminator",
-      commandNumber: begin.commandNumber,
-      line,
-    });
+    if (reply)
+      deliver(reply.onBlock, { begin, output: reply.output, terminator });
+    else this.emit(terminator, deliver);
   }
 }

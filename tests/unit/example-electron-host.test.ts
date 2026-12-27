@@ -12,7 +12,6 @@ import { MockTmuxServer } from "../../src/mock/index.js";
 import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import { ManualClock } from "../../src/chaos/index.js";
 import * as control from "../../examples/web-multiplexer/server/control-client.js";
-import { STARTUP_DEADLINE_MS } from "../../examples/web-multiplexer/server/control-client.js";
 import type { CompleteChat } from "../../examples/web-multiplexer/server/copilot.js";
 import type { FirehoseSink } from "../../examples/web-multiplexer/server/pane-firehose.js";
 import {
@@ -62,7 +61,6 @@ interface HostRig {
   readonly pushed: HostConnection[];
   readonly attaches: Attach[];
   readonly sinks: FirehoseSink[];
-  readonly clock: ManualClock;
 }
 
 const noLlm: CompleteChat = () =>
@@ -76,7 +74,6 @@ function hostRig(
   const pushed: HostConnection[] = [];
   const attaches: Attach[] = [];
   const sinks: FirehoseSink[] = [];
-  const clock = new ManualClock();
   const socketOf = (client: TmuxClient): string => {
     const found = attaches.find((a) => a.client === client);
     if (found === undefined) throw new Error("a client the rig never made");
@@ -113,7 +110,7 @@ function hostRig(
       hostConnection: (connection) => pushed.push(connection),
     },
     complete: opts.complete ?? noLlm,
-    clock,
+    clock: new ManualClock(),
   });
   const page = createIpcHub().createRenderer();
   const invoke = invokeHandlers(host);
@@ -126,7 +123,6 @@ function hostRig(
     pushed,
     attaches,
     sinks,
-    clock,
   };
 }
 
@@ -197,6 +193,7 @@ describe("DemoHost: the first attach", () => {
   it("reads as connecting until tmux answers its startup", () => {
     const r = hostRig();
     expect(r.host.view()).toEqual({ kind: "connecting", socket: "a" });
+    r.host.shutdown();
   });
 
   it("refuses an exit between a successful attach and installing the bridge", async () => {
@@ -271,17 +268,6 @@ describe("DemoHost: the first attach", () => {
     expect(await r.handlers.listSockets()).toEqual(["a", "b", "c"]);
     expect(r.attaches).toHaveLength(1);
   });
-
-  it("fails at the startup deadline when tmux never answers", async () => {
-    const r = hostRig();
-    r.clock.advance(STARTUP_DEADLINE_MS);
-    await r.host.started;
-    expect(r.host.view()).toMatchObject({
-      kind: "disconnected",
-      reason: expect.stringContaining(`within ${STARTUP_DEADLINE_MS / 1000}s`),
-    });
-    expect(attach(r, 0).client.connectionState.status).toBe("closed");
-  });
 });
 
 describe("DemoHost.switchTo", () => {
@@ -338,6 +324,7 @@ describe("DemoHost.switchTo", () => {
       'still connecting to socket "a"',
     );
     expect(r.attaches).toHaveLength(1);
+    r.host.shutdown();
   });
 
   it("refuses a socket name that is a path, before tmux sees it", async () => {
