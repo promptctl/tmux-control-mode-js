@@ -1,10 +1,8 @@
 // src/commands/index.ts
 // Operations used by the workspace and terminal adapters.
 //
-// [LAW:types-are-the-program] All tmux commands are free functions over the
-// 5-method TmuxConnection interface. Nothing in this module requires the full
-// TmuxClient class. Anything that needs to issue tmux commands types against
-// TmuxConnection, not TmuxClient.
+// [LAW:types-are-the-program] Commands take the connection capabilities they
+// use. Waiting for a retained exit needs replies ordered with disconnects.
 // [LAW:one-source-of-truth] Command string construction delegates entirely to
 // src/protocol/encoder.ts. This module is pure dispatch: typed params in,
 // CommandResponse out.
@@ -12,7 +10,8 @@
 // subscription owner. Only a direct connection issues raw commands here.
 
 import { selectedClient, type PaneSelection } from "../pane-origin.js";
-import type { Executor, TmuxConnection } from "../client.js";
+import type { Executor, TmuxClient, TmuxConnection } from "../client.js";
+import type { RequestOutcome } from "../command-line.js";
 import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
   CommandResponse,
@@ -87,6 +86,7 @@ import {
 } from "../tmux-compat.js";
 import {
   successfulReply,
+  PaneActionError,
   TransportClosedError,
   PaneCwdUnavailableError,
   TmuxReplyFormatError,
@@ -112,10 +112,11 @@ export async function inspectPane(
   client: Executor,
   paneId: number,
 ): Promise<ProcessReport> {
-  return (await inspectProcess(client, paneId)).report;
+  const inspection = processInspection(paneId);
+  return inspection.read(await client.execute(inspection.command)).report;
 }
 
-async function inspectProcess(client: Executor, pane: number | PaneLocation) {
+function processInspection(pane: number | PaneLocation) {
   const scoped = typeof pane !== "number";
   const target = scoped
     ? paneAddress(pane.sessionId, pane.windowId, pane.paneId)
@@ -132,20 +133,28 @@ async function inspectProcess(client: Executor, pane: number | PaneLocation) {
     recordFormat([identity, pending, ...PROCESS_FIELDS]),
     target,
   );
-  const { output } = successfulReply(await client.execute(command));
-  const row = output.length === 1 ? recordFields(output[0]) : undefined;
-  if (!output.length || (row && row[0] !== target))
-    throw new Error(`tmux could not resolve pane ${target}`);
-  const awaitingExit = row && readFlag(row[1]);
-  const report = row && readProcessReport(row.slice(2));
-  if (!report || typeof awaitingExit !== "boolean")
-    throw new TmuxReplyFormatError(command, output);
-  return { report, awaitingExit };
+  function read(response: CommandResponse) {
+    const { output } = successfulReply(response);
+    const row = output.length === 1 ? recordFields(output[0]) : undefined;
+    if (!output.length || (row && row[0] !== target))
+      throw new PaneActionError(
+        "unresolved",
+        `tmux could not resolve pane ${target}`,
+      );
+    const awaitingExit = row && readFlag(row[1]);
+    const report = row && readProcessReport(row.slice(2));
+    if (!report || typeof awaitingExit !== "boolean")
+      throw new TmuxReplyFormatError(command, output);
+    return { report, awaitingExit };
+  }
+  return { command, read };
 }
+
+type ConnectionEvents = Pick<TmuxConnection, "on" | "off" | "connectionState">;
 
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
 // End its use on the first loss, even if ready returns before the next await.
-function onConnectionEnd(client: TmuxConnection, end: () => void) {
+function onConnectionEnd(client: ConnectionEvents, end: () => void) {
   // A probe queued before the first ready belongs to that first link.
   let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {
@@ -163,14 +172,18 @@ function onConnectionEnd(client: TmuxConnection, end: () => void) {
 /** Wait for a retained exit in this pane. Canceling leaves the process alone.
  * A respawn replaces the evidence. Use a window you control for attribution. */
 export async function waitForPaneExit(
-  client: TmuxConnection,
+  client: ConnectionEvents & Pick<TmuxClient, "request">,
   pane: number | PaneLocation,
   { signal }: { signal?: AbortSignal } = {},
 ): Promise<PaneExit> {
   const paneId = typeof pane === "number" ? pane : pane.paneId;
   signal?.throwIfAborted();
   if (client.connectionState.status !== "ready")
-    throw new Error("Waiting for a pane exit requires a ready connection");
+    throw new TransportClosedError(
+      "Waiting for a pane exit requires a ready connection",
+    );
+
+  const inspection = processInspection(pane);
   // [LAW:no-ambient-temporal-coupling] A retained result survives between
   // inspections. Format subscriptions would lose panes outside this session.
   return new Promise<PaneExit>((resolve, reject) => {
@@ -190,30 +203,45 @@ export async function waitForPaneExit(
       fail(signal?.reason);
     }
     function disconnected() {
-      fail(new Error("Connection ended while waiting for pane exit"));
+      fail(
+        new TransportClosedError(
+          "Connection ended while waiting for pane exit",
+        ),
+      );
     }
     function inspect() {
-      void inspectProcess(client, pane).then(
-        ({ report: { status, exit }, awaitingExit }) => {
-          // [LAW:effects-at-boundaries] A canceled read still occupies its
-          // place in the connection's reply queue. Ignore its eventual result.
-          if (stopped) return;
-          if (status.state === "running" || (exit === null && awaitingExit)) {
-            timer = setTimeout(inspect, 250);
-          } else if (status.state === "dead" && exit !== null) {
-            stop();
-            resolve(exit);
-          } else
-            fail(
-              new Error(
-                `Pane ${paneId} is ${status.state} without an available exit`,
-              ),
-            );
-        },
-        (cause) => {
-          if (!stopped) fail(cause);
-        },
-      );
+      // A read may contain both this reply and %exit. Settle in wire order,
+      // before a later disconnect can overtake an accepted result.
+      client.request([{ commands: [inspection.command], settle }]);
+    }
+    function settle(outcome: RequestOutcome) {
+      // [LAW:effects-at-boundaries] A canceled read still occupies its
+      // place in the connection's reply queue. Ignore its eventual result.
+      if (stopped) return;
+      if (outcome.kind !== "answered")
+        return fail(
+          outcome.kind === "not-run" ? outcome.failure : outcome.error,
+        );
+      try {
+        const {
+          report: { status, exit },
+          awaitingExit,
+        } = inspection.read(outcome.replies[0]);
+        if (status.state === "running" || (exit === null && awaitingExit)) {
+          timer = setTimeout(inspect, 250);
+        } else if (status.state === "dead" && exit !== null) {
+          stop();
+          resolve(exit);
+        } else
+          fail(
+            new PaneActionError(
+              "exit-unavailable",
+              `Pane ${paneId} is ${status.state} without an available exit`,
+            ),
+          );
+      } catch (cause) {
+        fail(cause);
+      }
     }
     const unlisten = onConnectionEnd(client, disconnected);
     signal?.addEventListener("abort", abort, { once: true });
@@ -548,7 +576,8 @@ export async function sendToPaneOnly(
   if (!command) return;
   const { output } = successfulReply(await client.execute(command));
   if (output.length)
-    throw new Error(
+    throw new PaneActionError(
+      "input-refused",
       `Cannot send to pane ${selection.paneId}: missing link, unavailable input or synchronized panes`,
     );
 }
@@ -843,7 +872,8 @@ export async function unlinkWindow(
     throw new Error("Unlinking a window requires a ready connection");
   const { output } = successfulReply(await client.execute(command));
   if (output.length)
-    throw new Error(
+    throw new PaneActionError(
+      "unlink-refused",
       `Cannot unlink window ${windowId} in session ${sessionId}: missing, moved, final or duplicate link, or grouped sessions`,
     );
 }

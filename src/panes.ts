@@ -31,7 +31,7 @@ import {
   windowIdOf,
   paneIdOf,
 } from "./protocol/targets.js";
-import type { NewWindowResult } from "./protocol/types.js";
+import type { NewWindowResult, PaneProcessStatus } from "./protocol/types.js";
 import type { TmuxClient } from "./client.js";
 import type { PaneLocation } from "./protocol/encoder.js";
 
@@ -45,6 +45,8 @@ interface Address {
 export type Pane = PaneTarget & {
   readonly pane_current_path: string | null;
   readonly pane_current_command: string | null;
+  /** The process tmux reported at this location. Exit evidence can arrive later. */
+  readonly process: PaneProcessStatus;
   readonly exit: PaneExit | null;
 };
 
@@ -118,6 +120,7 @@ function snapshot<T extends object>(
       ...extra,
       pane_current_path: row.path || null,
       pane_current_command: row.command || null,
+      process: Object.freeze(report.status),
       exit: report.exit && Object.freeze(report.exit),
     },
   );

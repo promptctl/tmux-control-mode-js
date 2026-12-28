@@ -155,7 +155,10 @@ describe.skipIf(!version)("checked pane selections", () => {
     expect(links()).toBe("0=@1\n8=@2");
     await expect(fifth.readText()).rejects.toThrow();
     const source = (await panes(client)).find((p) => p.pane_id === "%0")!;
-    await expect(source.unlinkWindow()).rejects.toThrow();
+    await expect(source.unlinkWindow()).rejects.toMatchObject({
+      name: "PaneActionError",
+      reason: "unlink-refused",
+    });
     expect(run("list-windows", "-t", "work", "-F", "#{window_id}")).toBe("@0");
   });
 
@@ -295,7 +298,12 @@ describe.skipIf(!version)("checked pane selections", () => {
     const saved = (await panes(client)).find((p) => p.pane_id === "%1")!;
     await saved.sendOnly("yes 雪", { enter: true });
     run("set-option", "-wt", "@1", "synchronize-panes", "on");
-    await expect(saved.sendOnly("blocked", { enter: true })).rejects.toThrow();
+    await expect(
+      saved.sendOnly("blocked", { enter: true }),
+    ).rejects.toMatchObject({
+      name: "PaneActionError",
+      reason: "input-refused",
+    });
     await client.exec(["send-keys", "-t", saved.pane_id, "-l", "--", "native"]);
     run("set-option", "-wt", "@1", "synchronize-panes", "off");
     run("move-pane", "-d", "-s", "%1", "-t", "%0");
@@ -510,6 +518,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
       "task waiting for input",
     );
     expect(task.exit).toBeNull();
+    expect(task.process.state).toBe("running");
     run("new-session", "-ds", "review", "sleep", "60");
     run("link-window", "-d", "-s", task.window_id, "-t", "review:4");
     const review = (await panes(client)).find(

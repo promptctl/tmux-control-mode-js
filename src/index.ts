@@ -19,6 +19,7 @@ export {
   TmuxInvalidCommandError,
   TmuxProtocolError,
   TmuxReplyFormatError,
+  PaneActionError,
   TransportClosedError,
   TransportSendError,
   TransportThrewError,
@@ -34,3 +35,4 @@ export {
   type LaunchOptions,
 } from "./panes.js";
 export type { PaneExit } from "./protocol/pane-process.js";
+export type { PaneProcessStatus } from "./protocol/types.js";

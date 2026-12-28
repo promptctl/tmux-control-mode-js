@@ -416,3 +416,18 @@ export class TmuxStartupTimeoutError extends Error {
     this.name = "TmuxStartupTimeoutError";
   }
 }
+
+/** What the checked operation established. A refused guard reports no finer cause. */
+export class PaneActionError extends Error {
+  constructor(
+    readonly reason:
+      | "unresolved"
+      | "exit-unavailable"
+      | "input-refused"
+      | "unlink-refused",
+    message: string,
+  ) {
+    super(message);
+    this.name = "PaneActionError";
+  }
+}
