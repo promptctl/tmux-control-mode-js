@@ -811,12 +811,14 @@ export function closeResource(kind: "pane" | "window", id: number): string {
 
 // [LAW:no-ambient-temporal-coupling] Decide and act in one tmux queue.
 // if-shell tolerates a missing target. Check the resolved IDs as well.
+export const guardedActionRefusal = "refused";
+
 function guardedAction(
   target: string,
   condition: string,
   action: string,
 ): string {
-  return `if-shell -F -t ${tmuxEscape(target)} ${tmuxEscape(condition)} ${tmuxEscape(action)} 'display-message -p refused'`;
+  return `if-shell -F -t ${tmuxEscape(target)} ${tmuxEscape(condition)} ${tmuxEscape(action)} 'display-message -p ${guardedActionRefusal}'`;
 }
 
 // A qualified %pane can resolve outside the named window. Inspect
@@ -845,6 +847,24 @@ export function sendToPaneOnly(
 const groupSize = "#{?session_grouped,#{session_group_size},1}";
 function matchingLinks(window: string) {
   return `#{W:#{?#{==:#{window_id},${window}},x,}}`;
+}
+
+export function linkWindow(
+  { sessionId, windowId, paneId }: PaneLocation,
+  destinationId: number,
+): string {
+  const session = sessionIdOf(sessionId);
+  const window = windowIdOf(windowId);
+  const source = `${session}:${window}`;
+  const destination = sessionIdOf(destinationId);
+  // Only an existing destination with no link and no group peers gives 1/.
+  const links = `#{S:#{?#{==:#{session_id},${destination}},${groupSize}/${matchingLinks(window)},}}`;
+  const state = `#{session_id}/#{window_id}/${matchingLinks(window)}/${paneMember(paneId, "x")}/${links}`;
+  return guardedAction(
+    source,
+    `#{==:${state},${session}/${window}/x/x/1/}`,
+    `link-window -d -s ${tmuxEscape(source)} -t ${tmuxEscape(destination + ":")}`,
+  );
 }
 
 export function unlinkWindow(

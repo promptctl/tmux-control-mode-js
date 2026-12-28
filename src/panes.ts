@@ -16,9 +16,20 @@ import {
   paneSelection,
   selectedClient,
   selection,
+  type PaneSelection,
 } from "./pane-origin.js";
 
-import { inDirectory } from "./protocol/encoder.js";
+import {
+  guardedActionRefusal,
+  inDirectory,
+  linkWindow as encodeLinkWindow,
+} from "./protocol/encoder.js";
+import {
+  PaneActionError,
+  successfulReply,
+  TmuxReplyFormatError,
+  TransportClosedError,
+} from "./errors.js";
 import {
   PROCESS_FIELDS,
   readProcessReport,
@@ -73,11 +84,14 @@ interface Actions {
   ): Promise<PaneSnapshot>;
 }
 
-const fields = {
+const locationFields = {
   session: "#{session_id}",
   window: "#{window_id}",
   index: "#{window_index}",
   pane: "#{pane_id}",
+};
+const fields = {
+  ...locationFields,
   path: "#{pane_current_path}",
   command: "#{pane_current_command}",
   dead: PROCESS_FIELDS[0],
@@ -97,48 +111,126 @@ function address(
   };
 }
 
-// [LAW:parse-dont-validate] The location and its process evidence come
-// from the same record. A missing field must never select resource zero.
+type Slot = PaneLocation & { readonly windowIndex: number };
+
+// [LAW:parse-dont-validate] A missing field must never select resource zero.
+function readSlot(row: Row<typeof locationFields>): Slot | undefined {
+  const sessionId = parseSigilId("$", row.session);
+  const windowId = parseSigilId("@", row.window);
+  const paneId = parseSigilId("%", row.pane);
+  const windowIndex = parseUint(row.index);
+  if (
+    sessionId === undefined ||
+    windowId === undefined ||
+    paneId === undefined ||
+    windowIndex === undefined
+  )
+    return undefined;
+  return { sessionId, windowId, paneId, windowIndex };
+}
+
+// [LAW:one-source-of-truth] The location and process evidence come from the same record.
 function snapshot<T extends object>(
   connection: TmuxClient,
   row: Row<typeof fields>,
   extra: T,
 ): PaneSnapshot & T {
-  const sessionId = parseSigilId("$", row.session);
-  const windowId = parseSigilId("@", row.window);
-  const paneId = parseSigilId("%", row.pane);
-  const index = parseUint(row.index);
+  const at = readSlot(row);
   const report = readProcessReport([row.dead, row.pid, row.status, row.signal]);
-  if (
-    sessionId === undefined ||
-    windowId === undefined ||
-    paneId === undefined ||
-    index === undefined ||
-    !report
-  )
+  if (!at || !report)
     throw new Error(
       "Invalid pane location or process evidence from list-panes",
     );
-  const pane = issue(
-    connection,
-    { sessionId, windowId, paneId, windowIndex: index },
-    {
-      ...extra,
-      // tmux leaves the path empty when it cannot read the cwd.
-      pane_current_path: row.path === "" ? undefined : row.path,
-      pane_current_command: row.command,
-      process: Object.freeze(report.status),
-      exit: report.exit ? Object.freeze(report.exit) : undefined,
-    },
-  );
+  const pane = issue(connection, at, {
+    ...extra,
+    // tmux leaves the path empty when it cannot read the cwd.
+    pane_current_path: row.path === "" ? undefined : row.path,
+    pane_current_command: row.command,
+    process: Object.freeze(report.status),
+    exit: report.exit ? Object.freeze(report.exit) : undefined,
+  });
   if (!pane) throw new TypeError("Expected a connected tmux observer");
   return pane;
 }
 
-type Slot = PaneLocation & { readonly windowIndex: number };
-
 export function checkedPane(source: object, at: Slot): PaneTarget | undefined {
   return issue(source, at, {});
+}
+
+/** tmux confirmed the link but its checked location could not be returned. */
+export class WindowLinkError extends Error {
+  constructor(
+    readonly created: Address,
+    cause: unknown,
+  ) {
+    super(
+      `Linked ${created.window_id} in ${created.session_id}, but could not verify its pane location: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "WindowLinkError";
+  }
+}
+
+export async function linkPaneWindow(
+  connection: TmuxClient,
+  source: PaneSelection,
+  sessionId: number,
+): Promise<PaneTarget> {
+  const { windowId, paneId } = source;
+  const created = address(sessionId, source);
+  const command = encodeLinkWindow(source, sessionId);
+  const { output } = successfulReply(
+    await requireReady(connection)
+      .execute(command)
+      .catch((cause: unknown) => {
+        // [LAW:no-silent-failure] The second block is either the executed link
+        // or the refusal message. Preserve an acknowledged link before EOF.
+        if (
+          cause instanceof TransportClosedError &&
+          cause.completed[1]?.output.length === 0
+        )
+          throw new WindowLinkError(created, cause);
+        throw cause;
+      }),
+  );
+  if (output.length === 1 && output[0] === guardedActionRefusal)
+    throw new PaneActionError(
+      "link-refused",
+      `Cannot link ${created.window_id} in ${created.session_id}: missing or ambiguous source, missing destination, duplicate link, or grouped destination`,
+    );
+  if (output.length) throw new TmuxReplyFormatError(command, output);
+
+  // tmux's successful link-window reply has no slot. Scan the destination
+  // session for the original pane in this window, one row per live link.
+  try {
+    const matches = await rows(
+      requireReady(connection),
+      [
+        "list-panes",
+        "-s",
+        "-t",
+        `${created.session_id}:`,
+        "-f",
+        `#{&&:#{==:#{window_id},${created.window_id}},#{==:#{pane_id},${created.pane_id}}}`,
+      ],
+      locationFields,
+    );
+    const at = matches.length === 1 ? readSlot(matches[0]) : undefined;
+    if (
+      !at ||
+      at.sessionId !== sessionId ||
+      at.windowId !== windowId ||
+      at.paneId !== paneId
+    )
+      throw new Error(
+        "The destination link no longer identifies this pane uniquely",
+      );
+    const target = checkedPane(requireReady(connection), at);
+    if (!target) throw new TypeError("Expected a connected tmux observer");
+    return target;
+  } catch (cause) {
+    throw new WindowLinkError(created, cause);
+  }
 }
 
 // [LAW:single-enforcer] Focus and listings bind the original slot to the

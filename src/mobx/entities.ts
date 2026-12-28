@@ -38,6 +38,7 @@ export interface Model {
   fieldsFor(resource: Window | Pane): Fields | undefined;
   attachedName(id: number): string | undefined;
   launch(session: Session, program: Program): Promise<PaneSnapshot>;
+  linkWindow(session: Session, source: PaneTarget): Promise<PaneTarget>;
   observation(
     collection: "sessions" | "windows" | "panes" | "clients",
   ): Observation;
@@ -113,6 +114,11 @@ export class Session {
   /** Start a retained program on this session, independent of current focus. */
   launch(program: Program): Promise<PaneSnapshot> {
     return this.model.launch(this, program);
+  }
+
+  /** Link the selected pane's window here and return the pane at its new link. */
+  linkWindow(source: PaneTarget): Promise<PaneTarget> {
+    return this.model.linkWindow(this, source);
   }
 
   /** Its windows, in index order. */

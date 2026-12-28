@@ -424,6 +424,7 @@ export class PaneActionError extends Error {
       | "unresolved"
       | "exit-unavailable"
       | "input-refused"
+      | "link-refused"
       | "unlink-refused",
     message: string,
   ) {

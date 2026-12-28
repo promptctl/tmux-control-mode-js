@@ -14,6 +14,7 @@ import {
 export type { Focus, TmuxServer, WatchServerOptions } from "./server.js";
 export const watchServer: (options?: WatchServerOptions) => TmuxServer =
   openServer;
+export { WindowLinkError } from "../panes.js";
 export type { ClosedConnection, ServerConnection } from "./lifecycle.js";
 export type {
   ActivePane,

@@ -15,6 +15,7 @@ import type { TmuxClient } from "../client.js";
 import {
   checkedPane,
   launchInSession,
+  linkPaneWindow,
   type PaneSnapshot,
   type PaneTarget,
   type Program,
@@ -283,9 +284,22 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   }
 
   async launch(session: Session, program: Program): Promise<PaneSnapshot> {
+    this.requireSession(session);
+    return launchInSession(this.client, session.id, program);
+  }
+
+  async linkWindow(session: Session, source: PaneTarget): Promise<PaneTarget> {
+    this.requireSession(session);
+    return linkPaneWindow(
+      this.client,
+      paneSelection(source, this.client),
+      session.id,
+    );
+  }
+
+  private requireSession(session: Session): void {
     if (!this.available || !this.registry.holds(session))
       throw new Error("Session is no longer available");
-    return launchInSession(this.client, session.id, program);
   }
 
   private readonly listeners = new NotificationListeners();
