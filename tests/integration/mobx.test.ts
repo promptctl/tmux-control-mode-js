@@ -381,6 +381,11 @@ describe.skipIf(!RUN_INTEGRATION)(
       };
       const stop = autorun(() => void screen());
       try {
+        expect("client" in model).toBe(false);
+        expect("held" in model).toBe(false);
+        expect("failures" in model).toBe(false);
+        expect("sessionOf" in model).toBe(false);
+        expect("launch" in model).toBe(false);
         await until(
           screen,
           equalTo("REMOTE"),

@@ -12,8 +12,52 @@ import {
 } from "./server.js";
 
 export type { Focus, TmuxServer, WatchServerOptions } from "./server.js";
-export const watchServer: (options?: WatchServerOptions) => TmuxServer =
-  openServer;
+
+// [LAW:one-source-of-truth] Read the model's observables directly to preserve
+// MobX tracking and demand.
+export function watchServer(options?: WatchServerOptions): TmuxServer {
+  const model = openServer(options);
+  return {
+    get connection() {
+      return model.connection;
+    },
+    get pid() {
+      return model.pid;
+    },
+    get version() {
+      return model.version;
+    },
+    get ownSession() {
+      return model.ownSession;
+    },
+    get sessions() {
+      return model.sessions;
+    },
+    get windows() {
+      return model.windows;
+    },
+    get panes() {
+      return model.panes;
+    },
+    get clients() {
+      return model.clients;
+    },
+    session: model.session,
+    window: model.window,
+    pane: model.pane.bind(model),
+    on: model.on.bind(model),
+    get focus() {
+      return model.focus;
+    },
+    get panesOnScreen() {
+      return model.panesOnScreen;
+    },
+    observation: model.observation.bind(model),
+    onTrace: model.onTrace.bind(model),
+    dispose: model.dispose.bind(model),
+  };
+}
+
 export { WindowLinkError } from "../panes.js";
 export type { ClosedConnection, ServerConnection } from "./lifecycle.js";
 export type {
