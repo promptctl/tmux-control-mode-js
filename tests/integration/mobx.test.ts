@@ -587,8 +587,12 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(paneIdOf("work:7")).toBe(0);
 
       model.dispose();
-      await expect(picked.readText()).rejects.toThrow(/original watcher/);
-      await expect(moved.unlinkWindow()).rejects.toThrow(/original watcher/);
+      await expect(picked.readText()).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
+      await expect(moved.unlinkWindow()).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
       expect(paneIdOf("work:7")).toBe(0);
     });
 

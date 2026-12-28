@@ -66,6 +66,39 @@ describe("native attach", () => {
     }
   });
 
+  it("keeps tmux's disconnect reason on operations saved before the exit", async () => {
+    const server = new MockTmuxServer({
+      respond(command) {
+        if (command.startsWith("list-panes"))
+          return {
+            kind: "ok",
+            output: ["\t$0\t@0\t0\t%0\t/work\tnode\t0\t34\t\t\t"],
+          };
+      },
+    });
+    vi.spyOn(launcher, "spawnTmuxIn").mockReturnValue(server);
+    const pending = connect();
+    server.start();
+    const client = await pending;
+    try {
+      const [pane] = await client.panes();
+      server.emit({ type: "exit", reason: "session destroyed" });
+      const ended = {
+        name: "TransportClosedError",
+        reason: "session destroyed",
+      };
+      await expect(client.panes()).rejects.toMatchObject(ended);
+      await expect(pane.waitForPaneExit()).rejects.toMatchObject(ended);
+      await expect(pane.readText()).rejects.toMatchObject(ended);
+      await expect(pane.sendOnly("answer")).rejects.toMatchObject(ended);
+      await expect(
+        pane.launch({ directory: "/", command: ["true"] }),
+      ).rejects.toMatchObject(ended);
+    } finally {
+      client.close();
+    }
+  });
+
   it("distinguishes running, empty and dead panes even before an exit is available", async () => {
     const server = new MockTmuxServer({
       respond(command) {

@@ -10,6 +10,7 @@ import {
   type PreviewTarget,
 } from "./pane-origin.js";
 import { getServerPid } from "./commands/index.js";
+import { requireReady } from "./native-readiness.js";
 import { requireUnicode } from "./protocol/encoder.js";
 import { sessionIdOf } from "./protocol/targets.js";
 import { TmuxClient, type TmuxClientOptions } from "./client.js";
@@ -167,12 +168,7 @@ export function openNative(
 }
 
 function withPreviews(client: TmuxClient, launch: WatcherLaunch): Watcher {
-  function requireOrigin() {
-    // close() retires a selection even before the process has exited.
-    if (client.startupState.status !== "ready")
-      throw new Error("The original watcher is no longer connected");
-    return client;
-  }
+  const requireOrigin = () => requireReady(client);
   async function open(target: PreviewTarget) {
     requireOrigin();
     const preview = await ready(
