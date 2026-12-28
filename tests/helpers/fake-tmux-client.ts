@@ -78,6 +78,10 @@ export type FakeNotification =
   | WindowRenamedMessage
   | UnlinkedWindowRenamedMessage
   | SessionChangedMessage
+  | TmuxEventMap[
+      | "session-window-changed"
+      | "session-renamed"
+      | "sessions-changed"]
   | PauseMessage
   | ContinueMessage;
 

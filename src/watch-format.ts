@@ -62,6 +62,8 @@ export interface Watch {
 export interface ReportWatch extends Watch {
   /** Request a first sample from a fresh registration. */
   rearm(what: string): void;
+  /** Retire the current sample before the next read of the same scope. */
+  refresh(): void;
 }
 
 // [LAW:types-are-the-program] A selector is either explicit tmux syntax
@@ -389,16 +391,19 @@ export function watchReports(
   // [LAW:no-ambient-temporal-coupling] A change-only timer that last saw
   // A cannot correct a read of B after a quick return to A. Re-arm before
   // fast reads. A disconnect cancels the queued replacement.
-  function invalidate() {
-    if (disposal || active === undefined) return;
+  function refresh() {
+    if (disposal || active === undefined) return false;
     queued = true;
     retire();
-    publish({ status: "loading" });
     queueMicrotask(() => {
       if (disposal || !queued) return;
       queued = false;
       start();
     });
+    return true;
+  }
+  function invalidate() {
+    if (refresh()) publish({ status: "loading" });
   }
 
   client.on("subscription-changed", report);
@@ -406,6 +411,7 @@ export function watchReports(
   for (const event of changes) client.on(event, invalidate);
   transition({ type: "connection-state", state: client.connectionState });
   return {
+    refresh,
     rearm(target) {
       if (disposal) return;
       requested = { what: target };

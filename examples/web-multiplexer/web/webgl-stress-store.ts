@@ -247,6 +247,7 @@ export class WebGLStressStore {
   }
 
   private addLivePane(info: PaneInfo): void {
+    if (info.width === undefined || info.height === undefined) return;
     const sink = new WebGLGridSink({ cols: info.width, rows: info.height });
     const stream = watchPane(this.demo.paneStreamClient, info.id, {
       sink,

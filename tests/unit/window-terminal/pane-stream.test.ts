@@ -7,9 +7,11 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Terminal } from "@xterm/headless";
-import { layoutString } from "../../helpers/layout.js";
+import { layoutString, TWO_PANES, ZOOMED_0 } from "../../helpers/layout.js";
+import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
 import {
   followPane,
+  PanePreviewError,
   watchPaneText,
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
@@ -2568,7 +2570,7 @@ describe("public watchPane", () => {
     const client = readyClient();
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
-        ? "0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\tP\t7\t1\t0\t80\t24\ttitle\tend\t"
+        ? `0\tS\t0\twork\t1\tW\t0\t0\t1\tname\t0\t${layoutString("80x24,0,0,7")}\t\tP\t7\t1\t0\t80\t24\ttitle\tend\t`
         : cmd.startsWith("list-commands")
           ? "0\t"
           : cmd.startsWith("display-message")
@@ -2577,7 +2579,132 @@ describe("public watchPane", () => {
     );
     return client;
   }
-  it("recovers a renderer and a text reader attached during disabled output", async () => {
+  it("waits for the first ready connection before capturing text or streaming a pane", async () => {
+    const client = previewClient();
+    client.setConnectionState({ status: "connecting" });
+    const before = client.held();
+    const states: PaneTextState[] = [];
+    const sink = new RecordingSink();
+    const onError = vi.fn();
+    const stream = watchPane(client, PANE_ID, { sink, onError });
+    const text = watchPaneText(client, PANE_ID, (s) => states.push(s));
+    expect(states).toEqual([{ status: "acquiring" }]);
+    expect(client.commands()).toEqual([]);
+    expect(sink.events).toEqual([]);
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(states.map((s) => s.status)).toEqual(["acquiring", "live"]);
+    expect(states.at(-1)).toMatchObject({ rows: ["picture"] });
+    expect(sink.seedTexts[0]).toContain("picture");
+    expect(onError).not.toHaveBeenCalled();
+    text.dispose();
+    stream.dispose();
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual(before);
+    expect(client.connectionState.status).toBe("ready");
+  });
+  it("releases pending watches before a late handshake", async () => {
+    const client = new FakeTmuxClient();
+    const before = client.held();
+    const states: string[] = [];
+    const stream = watchPane(client, PANE_ID, {
+      sink: new RecordingSink(),
+      onError: vi.fn(),
+      onAvailability: (s) => states.push(s),
+    });
+    const text = watchPaneText(client, PANE_ID, (s) => states.push(s.status));
+    text.dispose();
+    stream.dispose();
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(states).toEqual(["acquiring", "acquiring"]);
+    expect(client.commands()).toEqual([]);
+    expect(client.held()).toEqual(before);
+  });
+  it("retains the bridge's refusal before the first picture and releases its listeners", async () => {
+    const client = new FakeTmuxClient();
+    const before = client.held();
+    const states: PaneTextState[] = [];
+    const errors: unknown[] = [];
+    const stream = watchPane(client, PANE_ID, {
+      sink: new RecordingSink(),
+      onError: (cause) => errors.push(cause),
+    });
+    const text = watchPaneText(client, PANE_ID, (s) => states.push(s));
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      { connection: client, onText: () => {} },
+    );
+    const error = new Error("target does not exist");
+    const refusal = { status: "closed", reason: "refused", error } as const;
+    client.setConnectionState(refusal);
+    const failure = { status: "disconnected", connection: refusal };
+    await expect(pending).rejects.toBeInstanceOf(PanePreviewError);
+    await expect(pending).rejects.toMatchObject({
+      state: failure,
+      cause: error,
+    });
+    expect(states).toEqual([{ status: "acquiring" }, failure]);
+    expect(errors).toEqual([error]);
+    expect(client.held()).toEqual(before);
+    text.dispose();
+    stream.dispose();
+  });
+  it("preserves a terminal connection diagnostic when the preview starts after close", async () => {
+    const client = new FakeTmuxClient();
+    const closed = {
+      status: "closed",
+      reason: "startup-error",
+      detail: "attach failed",
+    } as const;
+    client.setConnectionState(closed);
+    const before = client.held();
+    await expect(
+      followPane(
+        { sessionId: 0, windowId: 0, paneId: PANE_ID },
+        { connection: client, onText: () => {} },
+      ),
+    ).rejects.toMatchObject({
+      state: { status: "disconnected", connection: closed },
+      cause: new Error("attach failed"),
+    });
+    expect(client.held()).toEqual(before);
+  });
+  it("preserves the original cause if the selected session cannot be opened", async () => {
+    const cause = new Error("cannot attach");
+    await expect(
+      followPane(
+        { sessionId: 0, windowId: 0, paneId: PANE_ID },
+        {
+          open: async () => {
+            throw cause;
+          },
+          onText: () => {},
+        },
+      ),
+    ).rejects.toMatchObject({
+      name: "PanePreviewError",
+      state: { status: "error", phase: "connection", cause },
+      cause,
+    });
+  });
+  it("distinguishes a missing selection from connection loss at startup", async () => {
+    const client = previewClient();
+    const before = client.held();
+    const pending = followPane(
+      { sessionId: 0, windowId: 1, paneId: PANE_ID },
+      { connection: client, onText: () => {} },
+    );
+    const result = expect(pending).rejects.toMatchObject({
+      name: "PanePreviewError",
+      state: { status: "gone" },
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(client.held()).toEqual(before);
+    expect(client.connectionState.status).toBe("ready");
+  });
+  function disabledOutput() {
     const client = previewClient();
     const attach = client.attachBytesSink.bind(client);
     let blocked = true;
@@ -2587,6 +2714,49 @@ describe("public watchPane", () => {
         return attach(sink, opts);
       },
     );
+    return {
+      client,
+      resume() {
+        blocked = false;
+        client.injectOutput(PANE_ID, Buffer.from("new"));
+      },
+    };
+  }
+  it("reports acquiring immediately for new text readers on a current tree with disabled output", async () => {
+    const { client, resume } = disabledOutput();
+    const before = client.held();
+    const treeStates: string[] = [];
+    const tree = watchServer(client, (s) => treeStates.push(s.status));
+    await vi.runAllTimersAsync();
+    expect(treeStates.at(-1)).toBe("current");
+
+    const text: PaneTextState[] = [];
+    const selected: PaneTextState[] = [];
+    const view = watchPaneText(client, PANE_ID, (s) => text.push(s));
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      { connection: client, onText: (s) => selected.push(s) },
+    );
+    expect(text).toEqual([{ status: "acquiring" }]);
+    expect(selected).toEqual(text);
+    await vi.runAllTimersAsync();
+    const follow = await pending;
+    resume();
+    await vi.runAllTimersAsync();
+    expect(text).toEqual([
+      { status: "acquiring" },
+      { status: "live", rows: ["picture"] },
+    ]);
+    expect(selected).toEqual(text);
+    view.dispose();
+    follow.dispose();
+    const released = tree.dispose();
+    await vi.runAllTimersAsync();
+    await released;
+    expect(client.held()).toEqual(before);
+  });
+  it("recovers a renderer and a text reader attached during disabled output", async () => {
+    const { client, resume } = disabledOutput();
     const sink = new RecordingSink();
     const watch = watchPane(client, PANE_ID, {
       sink,
@@ -2599,8 +2769,7 @@ describe("public watchPane", () => {
     await vi.runAllTimersAsync();
     expect(states).toEqual(["acquiring"]);
     expect(sink.seeds).toHaveLength(0);
-    blocked = false;
-    client.injectOutput(PANE_ID, Buffer.from("new"));
+    resume();
     await vi.runAllTimersAsync();
     expect(sink.seeds).toHaveLength(1);
     expect(states).toEqual(["acquiring", "live"]);
@@ -2722,6 +2891,137 @@ describe("public watchPane", () => {
     watch.dispose();
     expect(rows).toEqual(["old main", "alternate", "fresh main"]);
   });
+  function linkedPreview() {
+    const client = readyTmuxClient();
+    // One window at two indices. Only its first two panes have tiled cells.
+    const link = (index: number, active: number) =>
+      `W\t5\t${index}\t${active}\twindow\t0\t${TWO_PANES}\t\t` +
+      "P\t0\t1\t0\t40\t24\tleft\tP\t1\t0\t1\t39\t24\tright\t" +
+      "P\t2\t0\t2\t12\t6\tfloating\t";
+    let listing = "0\tS\t0\twork\t1\t" + link(5, 1) + link(8, 0) + "end\t";
+    client.setExecuteResponse((cmd) =>
+      cmd.includes("#{S:")
+        ? listing
+        : cmd.startsWith("list-commands")
+          ? "0\t"
+          : cmd.startsWith("display-message")
+            ? "5\t0\t40\t24\t1\t39\t24\t2\t12\t6\tend\t"
+            : "picture",
+    );
+    const states: string[] = [];
+    const lines: string[] = [];
+    const follow = (paneId: number) =>
+      followPane(
+        { sessionId: 0, windowId: 5, windowIndex: 8, paneId },
+        {
+          connection: client,
+          onText: (s) => states.push(s.status),
+          onLine: ({ line }) => lines.push(line),
+          onGap: () => lines.push("gap"),
+        },
+      );
+    function unlink() {
+      listing = "0\tS\t0\twork\t1\t" + link(5, 1) + "end\t";
+      client.injectNotification({ type: "window-close", windowId: 5 });
+    }
+    return { client, follow, states, lines, unlink };
+  }
+  it("keeps a floating pane's lines through a zoom and resize of the tiled panes", async () => {
+    const { client, follow, states, lines } = linkedPreview();
+    const pending = follow(2);
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(2, Buffer.from("first\nsec"));
+    client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
+    client.injectOutput(2, Buffer.from("ond\n"));
+    const resized = layoutString("80x24,0,0{31x24,0,0,0,48x24,32,0,1}");
+    client.injectLayoutChange(5, resized, resized, "");
+    client.injectOutput(2, Buffer.from("third\n"));
+    await vi.runAllTimersAsync();
+    expect(lines).toEqual(["first", "second", "third"]);
+    expect(states).toEqual(["acquiring", "live"]);
+    view.dispose();
+    await vi.runAllTimersAsync();
+  });
+  it("reports a failed listing once and resumes selected output only on a verified link", async () => {
+    const { client, follow, states, lines } = linkedPreview();
+    const pending = follow(2);
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(2, Buffer.from("first\nprefix"));
+    client.setExecuteFailure((cmd) =>
+      cmd.includes("#{S:") && cmd.startsWith("display-message")
+        ? new Error("listing unavailable")
+        : null,
+    );
+    client.injectNotification({ type: "sessions-changed" });
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)).toBe("error");
+    client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
+    client.injectLayoutChange(5, TWO_PANES, TWO_PANES, "");
+    client.injectOutput(2, Buffer.from("suffix\n"));
+    await vi.runAllTimersAsync();
+    expect(lines).toEqual(["first", "gap"]);
+    expect(states.filter((state) => state === "error")).toHaveLength(1);
+    client.setExecuteFailure(() => null);
+    client.injectNotification({ type: "sessions-changed" });
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)).toBe("live");
+    client.injectOutput(2, Buffer.from("resumed\n"));
+    expect(lines).toEqual(["first", "gap", "resumed"]);
+    view.dispose();
+    await vi.runAllTimersAsync();
+    expect(client.connectionState.status).toBe("ready");
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+  });
+  it("stops a zoom-hidden tiled pane as soon as it leaves the source layout", async () => {
+    const { client, follow, states, lines } = linkedPreview();
+    const pending = follow(1);
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
+    client.injectOutput(1, Buffer.from("first\nprefix"));
+    client.injectLayoutChange(5, ZOOMED_0, ZOOMED_0, "");
+    client.injectOutput(1, Buffer.from("suffix\n"));
+    expect(lines).toEqual(["first", "gap"]);
+    expect(states.at(-1)).toBe("acquiring");
+    view.dispose();
+    await vi.runAllTimersAsync();
+  });
+  it("never readmits a floating pane from an unverified slot during a membership refresh", async () => {
+    const { client, follow, states, lines, unlink } = linkedPreview();
+    const pending = follow(2);
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(2, Buffer.from("first\nprefix"));
+    unlink();
+    client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
+    const rejected = expect(follow(2)).rejects.toMatchObject({
+      state: { status: "gone" },
+    });
+    client.injectNotification({
+      type: "window-renamed",
+      windowId: 5,
+      name: "other",
+    });
+    client.injectOutput(2, Buffer.from("suffix\n"));
+    await vi.runAllTimersAsync();
+    await rejected;
+    client.injectOutput(2, Buffer.from("later\n"));
+    expect(states.filter((s) => s === "live")).toHaveLength(1);
+    expect(states.at(-1)).toBe("gone");
+    expect(lines).toEqual(["first", "gap"]);
+    view.dispose();
+    expect(client.held()).toEqual({
+      listeners: [],
+      subscriptions: [],
+      sinks: 0,
+    });
+  });
   it("withdraws selected coverage on a destination layout before the source layout", async () => {
     const client = previewClient();
     const log: string[] = [];
@@ -2759,7 +3059,11 @@ describe("public watchPane", () => {
         { sessionId: 0, windowId: 0, paneId: PANE_ID },
         { connection: client, onText: () => {} },
       ),
-    ).rejects.toBe(error);
+    ).rejects.toMatchObject({
+      name: "PanePreviewError",
+      state: { status: "error", phase: "subscribe", cause: error },
+      cause: error,
+    });
     expect(client.held()).toEqual({
       listeners: [],
       subscriptions: [],

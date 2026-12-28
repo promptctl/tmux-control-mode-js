@@ -111,6 +111,19 @@ describe("templateVars", () => {
 // --- builtinBindings -------------------------------------------------------
 
 describe("builtinBindings", () => {
+  it("keeps a target usable while only its terminal dimensions are unknown", () => {
+    const pane = target(
+      7,
+      builtinBindings({ ...FACTS, width: undefined, height: undefined }),
+    );
+    expect(
+      resolveBroadcast("${pane}", [pane], { appendEnter: false })[0],
+    ).toMatchObject({ kind: "resolved", text: String(FACTS.paneId) });
+    expect(
+      resolveBroadcast("${width}", [pane], { appendEnter: false })[0],
+    ).toMatchObject({ kind: "unresolved", missing: ["width"] });
+  });
+
   it("projects every PaneFacts field, with pane as the bare numeric id", () => {
     expect(builtinBindings(FACTS)).toEqual({
       pane: "7",

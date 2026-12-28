@@ -764,7 +764,7 @@ function paneServer() {
   const server = new FakeTmuxClient();
   server.setExecuteResponse((cmd) =>
     cmd.includes("#{S:")
-      ? "0\tS\t0\twork\t1\tW\t1\t0\t1\tname\t0\tP\t0\t1\t0\t80\t24\ttitle\tend\t"
+      ? `0\tS\t0\twork\t1\tW\t1\t0\t1\tname\t0\t${layoutString("80x24,0,0,0")}\t\tP\t0\t1\t0\t80\t24\ttitle\tend\t`
       : cmd.startsWith("display-message")
         ? seedCaptureFooter()
         : "",
@@ -984,7 +984,6 @@ describe("public terminal mounts", () => {
 
   it("tracks a forwarding pane even without a host availability listener", async () => {
     const client = paneServer();
-    client.setConnectionState({ status: "ready" });
     const errors: unknown[] = [];
     const terminal = mountPaneTerminal(document.createElement("div"), {
       connection: client,
@@ -993,20 +992,23 @@ describe("public terminal mounts", () => {
       onError: (e) => errors.push(e),
     });
     const drawn = terminals[0];
+    drawn.type("before handshake");
+    expect(client.commands()).toEqual([]);
+    client.setConnectionState({ status: "ready" });
     drawn.type("before capture");
     await vi.runAllTimersAsync();
     drawn.type("a");
     client.injectSubscriptionChanged(
       client.subscriptionNamed(""),
       -1,
-      "2\tS\t2\taway\t1\tW\t3\t0\t1\tname\t0\tP\t3\t1\t0\t80\t24\ttitle\tS\t0\twork\t0\tW\t1\t0\t1\tname\t0\tP\t0\t1\t0\t80\t24\ttitle\tend\t",
+      `2\tS\t2\taway\t1\tW\t3\t0\t1\tname\t0\t${layoutString("80x24,0,0,3")}\t\tP\t3\t1\t0\t80\t24\ttitle\tS\t0\twork\t0\tW\t1\t0\t1\tname\t0\t${layoutString("80x24,0,0,0")}\t\tP\t0\t1\t0\t80\t24\ttitle\tend\t`,
     );
     await vi.runAllTimersAsync();
     drawn.type("snapshot only");
     expect(client.commands().filter((c) => c.startsWith("send-keys"))).toEqual([
       "send-keys -H -t '%0' 61",
     ]);
-    expect(errors).toHaveLength(2);
+    expect(errors).toHaveLength(3);
     terminal.dispose();
     await vi.runAllTimersAsync();
     expect(client.held()).toEqual({

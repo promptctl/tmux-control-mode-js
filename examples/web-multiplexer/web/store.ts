@@ -73,15 +73,18 @@ export class DemoStore {
     this.paneStreamClient.on("topology-error", ({ error }) =>
       runInAction(() => this.log.pushError(`topology: ${error.message}`)),
     );
+    let listingFailure: Error | undefined;
     watchServer(this.paneStreamClient, (state) =>
       runInAction(() => {
-        if (state.status === "current") {
+        const error = "error" in state ? state.error : undefined;
+        if (error && error !== listingFailure)
+          this.log.pushError(error.message);
+        listingFailure = error;
+        if (state.status === "current" || state.status === "refreshing") {
           this.model.sessions = state.sessions;
           this.model.setClientSession(state.sessionId);
         } else if (state.status === "waiting") {
           this.model.clearTopology();
-        } else if (state.status === "error") {
-          this.log.pushError(state.error.message);
         }
       }),
     );
