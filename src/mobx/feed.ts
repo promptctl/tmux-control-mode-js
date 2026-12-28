@@ -171,7 +171,7 @@ export class Feed<V, Id extends number = number> {
   private readWanted = false;
   // [LAW:no-ambient-temporal-coupling] A direct layout notice can overtake
   // a snapshot on another connection. Keep the other IDs in that snapshot.
-  private readSent: Set<Id> | undefined;
+  private readSent: Map<Id, "reported" | "missing"> | undefined;
   private readonly invalidated = observable.box(false);
 
   /** The cached report is still useful for display, but a notification
@@ -268,7 +268,7 @@ export class Feed<V, Id extends number = number> {
   publish(id: Id, value: V, source?: () => boolean): void {
     const wanted = this.observed.has(id) || !!this.held?.ids.includes(id);
     if (wanted) {
-      this.readSent?.add(id);
+      this.readSent?.set(id, "reported");
       if (source) this.sources.set(id, source);
       else this.sources.delete(id);
     }
@@ -277,6 +277,9 @@ export class Feed<V, Id extends number = number> {
 
   /** The selected source can no longer supply this value. */
   recover(id: Id): void {
+    // A read already superseded by an intervening notice cannot answer
+    // a new gap. Carry that demand into the next reconciliation.
+    if (this.readSent?.has(id)) this.readSent.set(id, "missing");
     this.sources.delete(id);
     this.want([id]);
   }
@@ -410,7 +413,7 @@ export class Feed<V, Id extends number = number> {
   // Refresh an existing subscription before reading to reset tmux's
   // last reported value. A new subscription already starts fresh.
   private reading(generation: Generation<Id>, refresh: boolean): Step {
-    const superseded = new Set<Id>();
+    const superseded = new Map<Id, "reported" | "missing">();
     this.readSent = superseded;
     const read = displayMessageFormat(this.spec.format(generation.ids));
     return {
@@ -434,7 +437,7 @@ export class Feed<V, Id extends number = number> {
         // preceding move, even if its reply terminator was unreadable.
         // A refused move leaves the previous generation's demand intact.
         if (this.held !== generation && outcome.kind !== "answered") return;
-        this.readWanted = false;
+        this.readWanted = [...superseded.values()].includes("missing");
         switch (outcome.kind) {
           case "answered":
             this.write(
@@ -504,7 +507,7 @@ export class Feed<V, Id extends number = number> {
     from: {
       readonly seam: Fault["seam"];
       readonly command: string;
-      readonly superseded?: ReadonlySet<Id>;
+      readonly superseded?: ReadonlyMap<Id, "reported" | "missing">;
     },
   ): void {
     const subscription = this.subscription.get();

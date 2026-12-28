@@ -1942,7 +1942,7 @@ describe("a pane's screen", () => {
       [LISTING_READ, LISTING],
       [readOf(fieldSpec(WINDOW_LAYOUT).format([0])), initial],
     ]);
-    const { server, tmux, report } = await model({
+    const { server, tmux, report, gate } = await model({
       respond(command) {
         const output = reads.get(command);
         return output === undefined
@@ -1970,7 +1970,13 @@ describe("a pane's screen", () => {
     expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
     sample();
     expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
+    gate.hold();
     remote.emit(layoutChange(0, "bad"));
+    await settle();
+    zoom();
+    remote.emit(layoutChange(0, "bad"));
+    gate.release();
+    expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
     await settle();
     expect(server.pane(0)?.visibleBounds?.cols).toBe(40);
     zoom();
