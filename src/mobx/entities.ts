@@ -25,6 +25,7 @@ import {
   type Cell,
   type ClientView,
 } from "./placement.js";
+import { gone, live, observation, type Observation } from "./observation.js";
 import type { Owner } from "./records.js";
 import type { Screen } from "./screen.js";
 import type { VariableName } from "./variable.js";
@@ -35,6 +36,13 @@ export interface Model {
   readonly awaitingListing: boolean;
   readonly listedClients: ListedClients | undefined;
   readonly fields: Fields;
+  fieldsFor(resource: Window | Pane): Fields | undefined;
+  attachedName(id: number): string | undefined;
+  observation(
+    collection: "sessions" | "windows" | "panes" | "clients",
+  ): Observation;
+  paneObservation(pane: Pane): Observation;
+  layoutFailure(id: number): Error | undefined;
   /** `#{name}` for one owner's id. */
   variable(owner: Owner, name: VariableName, id: number): string | undefined;
   /** The entity for an id the listing holds. */
@@ -88,7 +96,18 @@ export class Session {
   }
 
   get name(): string | undefined {
-    return this.listed?.name;
+    return this.listed?.name ?? this.model.attachedName(this.id);
+  }
+
+  observation(
+    field: "name" | "windows" | "currentWindow" = "name",
+  ): Observation {
+    const state = this.model.observation("sessions");
+    const value = this[field];
+    if (state.status === "interrupted") return state;
+    if (state.status === "live" && !this.listed) return gone;
+    if (field === "windows" && state.status === "waiting") return state;
+    return observation(value);
   }
 
   /** Its windows, in index order. */
@@ -101,8 +120,8 @@ export class Session {
   }
 
   get currentWindow(): Window | undefined {
-    const current = currentWindow(this.model.listing, this.id);
-    return current && this.model.windowOf(current.id);
+    const id = this.listed?.currentWindowId;
+    return id === undefined ? undefined : this.model.windowOf(id);
   }
 
   /** `#{name}` evaluated for this session. */
@@ -128,51 +147,95 @@ export class Window {
     });
   }
 
+  private get fields(): Fields | undefined {
+    return this.model.fieldsFor(this);
+  }
+
   private get listed() {
     return this.model.listing?.windows.get(this.id);
   }
 
   get name(): string | undefined {
-    return this.model.fields.windowName.get(this.id);
+    return this.fields?.windowName.get(this.id);
   }
 
   get panes(): readonly Pane[] | undefined {
-    return this.listed?.paneIds.map((id) => this.model.paneOf(id));
+    const listing = this.model.listing;
+    return this.listed?.paneIds
+      ?.filter((id) => listing?.panes.get(id) === this.id)
+      .map((id) => this.model.paneOf(id));
   }
 
   get activePane(): Pane | undefined {
     const listed = this.listed;
-    return listed && this.model.pane(listed.activePaneId);
+    return listed?.activePaneId !== undefined &&
+      this.model.listing?.panes.get(listed.activePaneId) === this.id
+      ? this.model.paneOf(listed.activePaneId)
+      : undefined;
+  }
+
+  observation(
+    field?:
+      | "name"
+      | "panes"
+      | "sessions"
+      | "activePane"
+      | "zoomed"
+      | "zoomedPane"
+      | "width"
+      | "height",
+  ): Observation {
+    const state = this.model.observation("windows");
+    if (state.status === "interrupted") return state;
+    if (!this.listed) return state.status === "live" ? gone : state;
+    switch (field) {
+      case undefined:
+        return live;
+      case "name":
+        return observation(this.name, this.fields?.windowName.failure(this.id));
+      case "panes":
+      case "sessions":
+        return state.status === "live" ? observation(this[field]) : state;
+      case "activePane":
+        return observation(this[field]);
+      case "zoomedPane":
+        return observation(
+          this.fields?.layout.get(this.id)?.zoomed,
+          this.model.layoutFailure(this.id),
+        );
+      default:
+        return observation(this[field], this.model.layoutFailure(this.id));
+    }
   }
 
   /** Whether a pane is zoomed, so the window shows only that pane. */
   get zoomed(): boolean | undefined {
-    const layout = this.model.fields.layout.get(this.id);
+    const layout = this.fields?.layout.get(this.id);
     return layout && layout.zoomed !== null;
   }
 
-  /** The pane filling the window, null for a split, undefined until known. */
-  get zoomedPane(): Pane | null | undefined {
-    const id = this.model.fields.layout.get(this.id)?.zoomed;
-    return id == null ? id : this.model.paneOf(id);
+  /** The pane filling the window while zoomed. */
+  get zoomedPane(): Pane | undefined {
+    const id = this.fields?.layout.get(this.id)?.zoomed;
+    return id == null ? undefined : this.model.paneOf(id);
   }
 
   get width(): number | undefined {
-    return this.model.fields.layout.get(this.id)?.width;
+    return this.fields?.layout.get(this.id)?.width;
   }
 
   get height(): number | undefined {
-    return this.model.fields.layout.get(this.id)?.height;
+    return this.fields?.layout.get(this.id)?.height;
   }
 
   /** The sessions the window is linked to. */
   get sessions(): readonly Session[] | undefined {
-    return this.listed?.sessionIds.map((id) => this.model.sessionOf(id));
+    return this.listed?.sessionIds?.map((id) => this.model.sessionOf(id));
   }
 
   /** `#{name}` evaluated for this window, as linked in its first session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("window", name, this.id);
+    return this.fields && this.model.variable("window", name, this.id);
   }
 }
 
@@ -222,26 +285,79 @@ export class Pane {
     });
   }
 
+  private get fields(): Fields | undefined {
+    return this.model.fieldsFor(this);
+  }
+
   get window(): Window | undefined {
     const windowId = this.model.listing?.panes.get(this.id);
     return windowId === undefined ? undefined : this.model.windowOf(windowId);
   }
 
-  /** Its cell in the window, null when hidden by zoom, undefined until known. */
-  get visibleBounds(): PaneRect | null | undefined {
-    const listing = this.model.listing;
-    const layouts = this.model.fields.layout;
-    // A zoom can identify a newly split pane before the next listing.
-    const id =
-      listing?.panes.get(this.id) ??
-      (this.model.awaitingListing
-        ? layouts.findKnown((layout) => layout.cells.has(this.id))
-        : undefined);
+  /** Its cell in the window while visible. */
+  get visibleBounds(): PaneRect | undefined {
+    return this.bounds ?? undefined;
+  }
+
+  private get layoutId(): number | undefined {
+    return this.model.listing?.panes.get(this.id);
+  }
+
+  private get bounds(): PaneRect | null | undefined {
+    const layouts = this.fields?.layout;
+    const id = this.layoutId;
     if (id === undefined) return undefined;
-    const layout = layouts.get(id);
+    const layout = layouts?.get(id);
     const cell = layout?.cells.get(this.id);
-    if (!layout || !cell) return undefined;
+    if (!layout) return undefined;
+    // A listed floating pane has no tiled cell, even after the layout arrives.
+    if (!cell) return this.model.awaitingListing ? undefined : null;
     return layout.zoomed === null || layout.zoomed === this.id ? cell : null;
+  }
+
+  /** Observe coverage independently, even if the property currently has no value. */
+  observation(
+    field?:
+      | "visibleBounds"
+      | "window"
+      | "geometry"
+      | "cursor"
+      | "title"
+      | "mode"
+      | "tty"
+      | "currentCommand"
+      | "currentPath"
+      | "process"
+      | "pid"
+      | "exit",
+  ): Observation {
+    const state = this.model.paneObservation(this);
+    if (state.status === "gone" || state.status === "interrupted") return state;
+    const fields = this.model.fields;
+    if (field === "visibleBounds") {
+      const windowId = this.layoutId;
+      return observation(
+        this.bounds,
+        windowId === undefined ? undefined : this.model.layoutFailure(windowId),
+      );
+    }
+    if (state.status !== "live" || !field || field === "window") return state;
+    if (field === "process" || field === "pid" || field === "exit") {
+      const report = fields.process.get(this.id);
+      return observation(
+        report && (this[field] ?? null),
+        fields.process.failure(this.id),
+      );
+    }
+    const feed =
+      fields[
+        field === "currentCommand"
+          ? "command"
+          : field === "currentPath"
+            ? "path"
+            : field
+      ];
+    return observation(feed.get(this.id), feed.failure(this.id));
   }
 
   /** Observe this pane's screen and coverage together, even after it disappears. */
@@ -251,55 +367,55 @@ export class Pane {
 
   /** Its usable terminal, which borders and scrollbars can shrink inside the cell. */
   get geometry(): PaneGeometry | undefined {
-    return this.model.fields.geometry.get(this.id);
+    return this.fields?.geometry.get(this.id);
   }
 
-  /** The mode it is in (`copy-mode`, `tree-mode`, …), or null for none. */
-  get mode(): string | null | undefined {
-    return this.model.fields.mode.get(this.id);
+  /** The mode it is in (`copy-mode`, `tree-mode`, …), or undefined for none. */
+  get mode(): string | undefined {
+    return this.fields?.mode.get(this.id) ?? undefined;
   }
 
   get title(): string | undefined {
-    return this.model.fields.title.get(this.id);
+    return this.fields?.title.get(this.id);
   }
 
   get currentCommand(): string | undefined {
-    return this.model.fields.command.get(this.id);
+    return this.fields?.command.get(this.id);
   }
 
-  /** Its process's working directory, or null when tmux cannot read it. */
-  get currentPath(): string | null | undefined {
-    return this.model.fields.path.get(this.id);
+  /** Its process's working directory, or undefined when tmux cannot read it. */
+  get currentPath(): string | undefined {
+    return this.fields?.path.get(this.id) ?? undefined;
   }
 
   /** The reported pane state. Terminal closure can precede process exit. */
   get process(): PaneProcessStatus | undefined {
-    return this.model.fields.process.get(this.id)?.status;
+    return this.fields?.process.get(this.id)?.status;
   }
 
-  /** Its process's pid, or null when no process of it runs. */
-  get pid(): number | null | undefined {
+  /** Its process's pid, or undefined when no process of it runs. */
+  get pid(): number | undefined {
     const process = this.process;
-    return process && (process.state === "running" ? process.pid : null);
+    return process?.state === "running" ? process.pid : undefined;
   }
 
-  /** How its process ended, or null while tmux has no status for it. */
-  get exit(): PaneExit | null | undefined {
-    return this.model.fields.process.get(this.id)?.exit;
+  /** How its process ended, or undefined while tmux has no status for it. */
+  get exit(): PaneExit | undefined {
+    return this.fields?.process.get(this.id)?.exit ?? undefined;
   }
 
-  /** Its terminal's path, or null when it has none. */
-  get tty(): string | null | undefined {
-    return this.model.fields.tty.get(this.id);
+  /** Its terminal's path, or undefined when it has none. */
+  get tty(): string | undefined {
+    return this.fields?.tty.get(this.id) ?? undefined;
   }
 
   get cursor(): Cursor | undefined {
-    return this.model.fields.cursor.get(this.id);
+    return this.fields?.cursor.get(this.id);
   }
 
   /** `#{name}` evaluated for this pane, as linked in its first session. */
   variable(name: VariableName): string | undefined {
-    return this.model.variable("pane", name, this.id);
+    return this.fields && this.model.variable("pane", name, this.id);
   }
 
   /** Its screen and output, or undefined. */
@@ -317,12 +433,12 @@ export interface VisiblePane {
 /**
  * The pane a client's window has active: by id at once, as an entity once
  * listed, and with the client's cell where its top left is once its place is
- * reported, null while the client shows nothing. The cell is outside the
+ * reported, undefined while the client shows nothing. The cell is outside the
  * terminal for a pane scrolled out of view.
  */
 export type ActivePane = { readonly paneId: number } & (
   | { readonly pane: undefined; readonly cell: undefined }
-  | { readonly pane: Pane; readonly cell: Cell | null | undefined }
+  | { readonly pane: Pane; readonly cell: Cell | undefined }
 );
 
 type Kind = ListedClient["kind"];
@@ -349,6 +465,7 @@ abstract class ClientBase<K extends Kind> {
     this.name = listed.name;
     this.pid = listed.pid;
     this.key = clientKey(listed);
+    makeObservable(this, { session: computed });
   }
 
   protected get listed(): Listed<K> | undefined {
@@ -359,14 +476,27 @@ abstract class ClientBase<K extends Kind> {
       : undefined;
   }
 
+  observation(field?: "session" | "tty" | "flags"): Observation {
+    const clients = this.model.observation("clients");
+    if (clients.status !== "live") return clients;
+    if (!this.listed) return gone;
+    if (field === "session") {
+      const sessions = this.model.observation("sessions");
+      return sessions.status === "interrupted"
+        ? sessions
+        : observation(this.session);
+    }
+    return field ? observation(this.listed[field]) : live;
+  }
+
   get session(): Session | undefined {
     const listed = this.listed;
     return listed && this.model.session(listed.sessionId);
   }
 
-  /** Its terminal's path, or null when it has none. */
-  get tty(): string | null | undefined {
-    return this.listed?.tty;
+  /** Its terminal's path, or undefined when it has none. */
+  get tty(): string | undefined {
+    return this.listed?.tty ?? undefined;
   }
 
   /** tmux's flags for it (`attached`, `focused`, `read-only`, …). */
@@ -393,16 +523,45 @@ export class TerminalClient extends ClientBase<"terminal"> {
     super(listed, "terminal", model);
   }
 
-  /** Its terminal's width, or null while it shows nothing. */
-  get width(): number | null | undefined {
-    const listed = this.listed;
-    return listed && (listed.view?.width ?? null);
+  override observation(
+    field?:
+      | "session"
+      | "tty"
+      | "flags"
+      | "width"
+      | "height"
+      | "focused"
+      | "activity",
+  ): Observation {
+    switch (field) {
+      case "width":
+      case "height":
+      case "focused":
+      case "activity": {
+        const state = super.observation();
+        if (state.status !== "live") return state;
+        if (field === "activity")
+          return observation(
+            this.activity,
+            this.model.fields.activity.failure(this.pid),
+          );
+        return observation(
+          field === "focused" ? this.focused : this.listed?.view,
+        );
+      }
+      default:
+        return super.observation(field);
+    }
   }
 
-  /** Its terminal's height, or null while it shows nothing. */
-  get height(): number | null | undefined {
-    const listed = this.listed;
-    return listed && (listed.view?.height ?? null);
+  /** Its terminal's width, or undefined while it shows nothing. */
+  get width(): number | undefined {
+    return this.listed?.view?.width;
+  }
+
+  /** Its terminal's height, or undefined while it shows nothing. */
+  get height(): number | undefined {
+    return this.listed?.view?.height;
   }
 
   /** Whether tmux flags it focused. */
@@ -431,8 +590,7 @@ export class TerminalClient extends ClientBase<"terminal"> {
     const pane = this.model.pane(paneId);
     if (pane === undefined) return { paneId, pane, cell: undefined };
     const { view } = shown;
-    const cell =
-      view === null ? null : view && geometry && placement(view, geometry);
+    const cell = view && geometry ? placement(view, geometry) : undefined;
     return { paneId, pane, cell };
   }
 
@@ -442,7 +600,7 @@ export class TerminalClient extends ClientBase<"terminal"> {
     const shown = this.shown;
     if (shown?.view === null) return [];
     const layout = shown && this.model.fields.layout.get(shown.window.id);
-    const panes = shown?.window.listed.paneIds.map((id) => ({
+    const panes = shown?.window.listed.paneIds?.map((id) => ({
       id,
       geometry: this.model.fields.geometry.get(id),
     }));

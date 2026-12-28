@@ -43,26 +43,35 @@ export interface ListedLink {
   readonly windowId: number;
 }
 
-export interface ListedSession {
-  readonly name: string;
-  readonly links: readonly ListedLink[];
-  /** The window tmux has current: one of `links`. */
-  readonly currentWindowId: number;
-}
+// [LAW:types-are-the-program] A session change can introduce a session
+// before tmux has reported any of its links or which one is current.
+export type ListedSession =
+  | {
+      readonly name: string;
+      readonly links: readonly ListedLink[];
+      /** A switch can name a window before its link is listed. */
+      readonly currentWindowId: number;
+    }
+  | {
+      readonly name: string | undefined;
+      readonly links: undefined;
+      readonly currentWindowId: number | undefined;
+    };
 
 export interface ListedWindow {
-  readonly paneIds: readonly number[];
-  /** The pane tmux has active: one of `paneIds`. */
-  readonly activePaneId: number;
-  readonly sessionIds: readonly number[];
+  /** A focus notice can precede the first list of links and pane positions. */
+  readonly paneIds?: readonly number[];
+  /** A switch can name a pane before its membership is listed. */
+  readonly activePaneId?: number;
+  readonly sessionIds?: readonly number[];
 }
 
 /** The server's sessions, windows and panes, in tmux's order. */
 export interface Listing {
   readonly sessions: ReadonlyMap<number, ListedSession>;
   readonly windows: ReadonlyMap<number, ListedWindow>;
-  /** Each pane's window. */
-  readonly panes: ReadonlyMap<number, number>;
+  /** A pane can leave its old layout before tmux reports its destination. */
+  readonly panes: ReadonlyMap<number, number | undefined>;
 }
 
 const LISTING_FORMAT = listingFormat();
@@ -123,6 +132,28 @@ export const LISTING: FeedSpec<Listing, 0> = {
   stem: "listing",
   format: () => LISTING_FORMAT,
   equals: compareStructural,
+  // [LAW:one-source-of-truth] The ordered lists describe membership. A
+  // notice can identify the active child without telling us its position.
+  complete: ({ sessions, windows, panes }) => {
+    for (const { links, currentWindowId } of sessions.values()) {
+      if (!links?.some(({ windowId }) => windowId === currentWindowId))
+        return false;
+    }
+    let placed = 0;
+    for (const [id, { activePaneId, paneIds }] of windows) {
+      if (
+        !paneIds ||
+        activePaneId === undefined ||
+        panes.get(activePaneId) !== id
+      )
+        return false;
+      for (const pane of paneIds) {
+        if (panes.get(pane) !== id) return false;
+        placed++;
+      }
+    }
+    return placed === panes.size;
+  },
   read: (value) => {
     const listing = readListing(value);
     return listing && new Map([[0, listing] as const]);
@@ -135,15 +166,18 @@ export interface CurrentWindow {
   readonly listed: ListedWindow;
 }
 
-// [LAW:one-source-of-truth] The one resolver of a session's current window,
-//   for the session and for each client in it.
+// A terminal needs the window's reported panes before it can show them.
 export function currentWindow(
   listing: Listing | undefined,
   sessionId: number,
 ): CurrentWindow | undefined {
-  const session = listing?.sessions.get(sessionId);
-  const listed = session && listing?.windows.get(session.currentWindowId);
-  return session && listed && { id: session.currentWindowId, listed };
+  const id = listing?.sessions.get(sessionId)?.currentWindowId;
+  if (id === undefined) return undefined;
+  const listed = listing?.windows.get(id);
+  return listed?.activePaneId !== undefined &&
+    listing?.panes.get(listed.activePaneId) === id
+    ? { id, listed }
+    : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -161,8 +195,8 @@ interface ListedClientBase {
 
 /** What a client on a terminal shows of its session's current window. */
 export interface ListedView {
-  /** The window the view is of. */
-  readonly windowId: number;
+  /** Undefined once the view moves, until tmux reports its new offset. */
+  readonly windowId: number | undefined;
   readonly width: number;
   readonly height: number;
   /** Where the view starts in the window, when the window is larger. */
@@ -510,7 +544,10 @@ export function variableGroup(
 /** A feed for every field group the model reads. */
 // [LAW:one-source-of-truth] Every field group the model reads is one entry
 //   here, and the type entities read each through is inferred from it.
-export function fieldFeeds(hub: FeedHub) {
+export function fieldFeeds(
+  hub: FeedHub,
+  onLayout: (feed: Feed<WindowLayout>) => void,
+) {
   const feed = <V>(group: FieldGroup<V>): Feed<V> =>
     new Feed(fieldSpec(group), hub);
   return {
@@ -523,7 +560,7 @@ export function fieldFeeds(hub: FeedHub) {
     tty: feed(TTY),
     mode: feed(MODE),
     windowName: feed(WINDOW_NAME),
-    layout: feed(WINDOW_LAYOUT),
+    layout: new Feed(fieldSpec(WINDOW_LAYOUT), hub, onLayout),
     status: feed(STATUS_LINES),
     activity: feed(ACTIVITY),
   } as const;

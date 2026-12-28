@@ -11,7 +11,6 @@ import {
   runInAction,
   type IComputedValue,
 } from "mobx";
-import { sameIds } from "../protocol/id-list.js";
 import type { TmuxClient } from "../client.js";
 import { ModelTrace } from "./trace.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
@@ -123,7 +122,12 @@ export class Reconciler implements FeedHub {
         }
       },
     );
-    this.fields = fieldFeeds(this);
+    this.fields = fieldFeeds(this, (layouts) => {
+      for (const id of this.unreadLayouts.keys()) {
+        if (layouts.held?.ids.includes(id) && layouts.get(id))
+          this.unreadLayouts.delete(id);
+      }
+    });
     this.heldValue = computed(() => this.readHeld(), {
       equals: compareStructural,
     });
@@ -139,6 +143,10 @@ export class Reconciler implements FeedHub {
   /** What the model holds open on the server. */
   get held(): Held {
     return this.heldValue.get();
+  }
+
+  layoutFailure(id: number): Error | undefined {
+    return this.unreadLayouts.get(id) ?? this.fields.layout.failure(id);
   }
 
   /** The failures of every feed and screen, by source. */
@@ -198,9 +206,10 @@ export class Reconciler implements FeedHub {
     // tmux moves the view of each client showing the window, offset and
     // all, as it lays the window out (3.8 `tty_update_window_offset`).
     this.clients.want([0]);
+    const previous = this.fields.layout.known(windowId);
     if (laid.kind === "malformed" || laid.panes.length === 0) {
       // A window with only floating panes has no tiled extent.
-      this.fields.layout.recover(windowId);
+      this.fields.layout.recover([windowId]);
     }
     if (laid.kind === "malformed") {
       this.unreadLayouts.set(
@@ -219,14 +228,37 @@ export class Reconciler implements FeedHub {
       layout.cells.size ? current : undefined,
     );
     const { cells } = layout;
-    this.fields.geometry.want([...cells.keys()]);
-    // A layout names every pane of its window, so a listing that places
-    // others there, as after a split that left the active pane alone, is
-    // read again whole.
-    const listed = this.listing.get(0)?.windows.get(windowId)?.paneIds ?? [];
-    if (!sameIds(ascending(listed), ascending(cells.keys()))) {
-      this.listing.invalidate(0);
-    }
+    // A layout names the tiled panes, including those hidden by zoom.
+    // Apply that evidence to a late listing too. Its other sessions and
+    // any matching positions are still useful.
+    const tiled = new Set(cells.keys());
+    const wasTiled = previous && new Set(previous.cells.keys());
+    const affected = new Set(tiled);
+    const prior =
+      wasTiled ?? this.listing.known(0)?.windows.get(windowId)?.paneIds;
+    for (const id of prior ?? []) affected.add(id);
+    this.listing.edit(0, (listing) => {
+      if (!listing) return undefined;
+      const listed = listing.windows.get(windowId)?.paneIds ?? [];
+      let panes: Map<number, number | undefined> | undefined;
+      for (const id of listed) {
+        if (
+          tiled.has(id) ||
+          (wasTiled && !wasTiled.has(id)) ||
+          listing.panes.get(id) !== windowId
+        )
+          continue;
+        (panes ??= new Map(listing.panes)).set(id, undefined);
+      }
+      for (const id of tiled) {
+        if (listing.panes.get(id) !== windowId)
+          (panes ??= new Map(listing.panes)).set(id, windowId);
+      }
+      return panes ? { ...listing, panes } : listing;
+    });
+    // A terminal measured inside the old cell cannot supply the new
+    // geometry, even if its reply is still in flight.
+    this.fields.geometry.recover([...affected]);
     for (const screen of this.registry.screens()) {
       const cell = cells.get(screen.paneId);
       if (cell !== undefined) screen.laidOut(cell);

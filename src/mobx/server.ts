@@ -48,6 +48,13 @@ import {
   type Settled,
 } from "./lifecycle.js";
 import { observedLookup } from "./memo.js";
+import {
+  gone,
+  live,
+  waiting,
+  type Membership,
+  type Observation,
+} from "./observation.js";
 import { listen } from "./notifications.js";
 import { Reconciler, type Held } from "./reconcile.js";
 import type { Owner } from "./records.js";
@@ -90,6 +97,10 @@ export interface TmuxServer {
   readonly focus: Focus | undefined;
   /** Every pane a client on a terminal shows. */
   readonly panesOnScreen: readonly Pane[] | undefined;
+  /** Coverage for the named collection, even before its first value. */
+  observation(
+    collection: "sessions" | "windows" | "panes" | "clients",
+  ): Observation;
   /** What the model holds open on the server. */
   readonly held: Held;
   /** The model's failures, by source, each until that source next succeeds. */
@@ -128,7 +139,9 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     { phase: "starting" },
     { deep: false },
   );
-  private readonly ownSessionId = observable.box<number | undefined>(undefined);
+  private readonly attached = observable.box<
+    { id: number; name: string | undefined } | undefined
+  >(undefined, { deep: false });
   private readonly registry: Registry;
   private readonly reconciler: Reconciler;
   private readonly focusValue: IComputedValue<Focus | undefined>;
@@ -150,6 +163,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       sessions: computed({ equals: compareShallow }),
       windows: computed({ equals: compareShallow }),
       panes: computed({ equals: compareShallow }),
+      clients: computed({ equals: compareShallow }),
     });
     this.unlisten = listen(client, {
       connection: (state) => {
@@ -157,15 +171,22 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
           this.enter({ phase: "closing", connection: state });
         if (state.status === "closed") this.close(state);
       },
-      ownSession: (sessionId) => {
-        this.ownSessionId.set(sessionId);
+      ownSession: (sessionId, name) => {
+        this.attached.set({ id: sessionId, name });
         this.registry.sessionChanged(this.sources.primary, sessionId);
         this.schedule();
+      },
+      sessionName: (id, name) => {
+        const attached = this.attached.get();
+        if (attached?.id === id && attached.name !== name)
+          this.attached.set({ id, name });
       },
       report: (name, value) => this.reconciler.report(name, value),
       listing: this.reconciler.listing,
       clients: this.reconciler.clients,
       windowNames: this.reconciler.fields.windowName,
+      modes: this.fields.mode,
+      movedPane: (id) => this.fields.geometry.recover([id]),
       layout: (windowId, laid) => this.reconciler.layout(windowId, laid),
     });
     void this.start();
@@ -190,8 +211,19 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   }
 
   get ownSession(): Session | undefined {
-    const id = this.ownSessionId.get();
-    return id === undefined ? undefined : this.session(id);
+    const attached = this.attached.get();
+    if (!this.live || !attached) return undefined;
+    // The attachment names the session before the first listing.
+    return this.listing
+      ? this.session(attached.id)
+      : this.sessionOf(attached.id);
+  }
+
+  attachedName(id: number): string | undefined {
+    const attached = this.attached.get();
+    return this.live && !this.listing && attached?.id === id
+      ? attached.name
+      : undefined;
   }
 
   get sessions(): readonly Session[] | undefined {
@@ -283,6 +315,33 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   // Model: what the entities read
   // -------------------------------------------------------------------------
 
+  observation(
+    collection: "sessions" | "windows" | "panes" | "clients",
+  ): Observation {
+    return this.membership(
+      collection === "clients"
+        ? this.reconciler.clients
+        : this.reconciler.listing,
+    );
+  }
+
+  private membership(
+    feed: Reconciler["clients" | "listing"],
+    known = false,
+  ): Membership {
+    const connection = this.connection;
+    if (connection.status === "closing" || connection.status === "closed")
+      return { status: "interrupted", error: connectionError(connection) };
+    const value = feed.get(0);
+    const error = feed.failure(0);
+    if (error) return { status: "interrupted", error };
+    return value && (known || !feed.awaitingReport) ? live : waiting;
+  }
+
+  layoutFailure(id: number): Error | undefined {
+    return this.reconciler.layoutFailure(id);
+  }
+
   get listing(): Listing | undefined {
     return this.reconciler.listing.get(0);
   }
@@ -293,6 +352,10 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
 
   get listedClients(): ListedClients | undefined {
     return this.reconciler.clients.get(0);
+  }
+
+  fieldsFor(resource: Window | Pane): Fields | undefined {
+    return this.registry.holds(resource) ? this.fields : undefined;
   }
 
   get fields(): Fields {
@@ -328,7 +391,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       return undefined;
     const slots = listing.sessions
       .get(sessionId)
-      ?.links.filter(({ index }) => index === link.index);
+      ?.links?.filter(({ index }) => index === link.index);
     if (slots?.length !== 1 || slots[0].windowId !== link.windowId)
       return undefined;
     return checkedPane(this.client, {
@@ -357,25 +420,25 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   // lowest session ID, independent of session names and listing order.
   sessionFor(windowId: number): number | undefined {
     const ids = this.listing?.windows.get(windowId)?.sessionIds;
-    const own = this.ownSessionId.get();
+    const own = this.attached.get()?.id;
     if (!ids?.length || own === undefined) return undefined;
     return ids.includes(own) ? own : Math.min(...ids);
   }
 
+  paneObservation(pane: Pane): Membership {
+    // The registry prunes the listing before reactions run. A retired pane
+    // can release its demand, even during a later unrelated invalidation.
+    if (!this.registry.holds(pane)) return gone;
+    // Another pane's pending position does not interrupt this screen.
+    const listed = this.listing?.panes.get(pane.id) !== undefined;
+    const state = this.membership(this.reconciler.listing, listed);
+    return state.status === "live" && !listed ? gone : state;
+  }
+
   preview(pane: Pane): PanePreview {
-    // [LAW:one-source-of-truth] The listing prunes the registry before
-    // observers run. A retired pane needs no further subscription.
-    if (!this.registry.hasPane(pane)) return { status: "gone" };
+    const state = this.paneObservation(pane);
+    if (state.status !== "live") return state;
     const paneId = pane.id;
-    const connection = this.connection;
-    if (connection.status === "closed" || connection.status === "closing")
-      return { status: "interrupted", error: connectionError(connection) };
-    const listing = this.listing;
-    const failure = this.reconciler.listing.failures[0];
-    if (failure) return { status: "interrupted", error: failure[1] };
-    if (!listing) return { status: "waiting" };
-    if (!listing.panes.has(paneId))
-      return this.awaitingListing ? { status: "waiting" } : { status: "gone" };
     const source = this.sourceFor(paneId);
     if (source?.failure)
       return { status: "interrupted", error: source.failure };
@@ -400,7 +463,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     if (windowId === undefined) return undefined;
     const id = this.sessionFor(windowId);
     if (id === undefined) return undefined;
-    return id === this.ownSessionId.get()
+    return id === this.attached.get()?.id
       ? { ready: this.sources.primary }
       : this.sources.remote(id);
   }
@@ -460,11 +523,11 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     // the window's. Only a single-pane window is unambiguous then.
     if (
       terminal.flags.includes("active-pane") &&
-      listing.windows.get(windowId)?.paneIds.length !== 1
+      listing.windows.get(windowId)?.paneIds?.length !== 1
     )
       return focus;
     const session = listing.sessions.get(sessionId);
-    if (session?.currentWindowId !== windowId) return focus;
+    if (session?.currentWindowId !== windowId || !session.links) return focus;
     const [link, ...others] = session.links.filter(
       (candidate) => candidate.windowId === windowId,
     );

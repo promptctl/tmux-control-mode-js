@@ -926,8 +926,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("send-keys", "-t", `%${id}`, "-X", "cancel");
       await fact(
         "no mode",
-        () => pane()?.mode,
-        () => null,
+        () => [pane()?.mode, pane()?.observation("mode").status],
+        () => [undefined, "absent"],
       );
 
       const mark = parseVariableName("@mark");
@@ -968,7 +968,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         run("respawn-pane", "-k", "-t", `%${id}`, "sh");
         await fact("a running process", ending, () => [
           { state: "running", pid: Number(display("#{pane_pid}")) },
-          null,
+          undefined,
         ]);
         await fact(
           "its new pid",
@@ -1138,7 +1138,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         const pane = model.pane(left);
         const zoom = pane?.window?.zoomedPane;
         return {
-          zoom: zoom && zoom.id,
+          zoom: zoom?.id,
           left: pane?.visibleBounds,
           right: model.pane(right)?.visibleBounds,
         };
@@ -1158,11 +1158,17 @@ describe.skipIf(!RUN_INTEGRATION)(
           equals: isDeepStrictEqual,
         }),
       );
-      await when(() => overlay().zoom === null && geometry() !== undefined, {
-        timeout: STARTUP,
-      });
+      await when(
+        () =>
+          model.pane(left)?.window?.zoomed === false &&
+          overlay().left !== undefined &&
+          geometry() !== undefined,
+        {
+          timeout: STARTUP,
+        },
+      );
       const split = {
-        zoom: null,
+        zoom: undefined,
         left: { x: 0, y: 0, cols: 60, rows: 30 },
         right: { x: 61, y: 0, cols: 39, rows: 30 },
       };
@@ -1186,14 +1192,18 @@ describe.skipIf(!RUN_INTEGRATION)(
       };
       await resize("-Z");
       expect(seen).toEqual([
-        { zoom: left, left: { x: 0, y: 0, cols: 100, rows: 30 }, right: null },
+        {
+          zoom: left,
+          left: { x: 0, y: 0, cols: 100, rows: 30 },
+          right: undefined,
+        },
       ]);
       await resize("-Z");
       expect(seen.slice(1)).toEqual([split]);
       await resize("-x", "40");
       expect(seen.slice(2)).toEqual([
         {
-          zoom: null,
+          zoom: undefined,
           left: { x: 0, y: 0, cols: 40, rows: 30 },
           right: { x: 41, y: 0, cols: 59, rows: 30 },
         },
@@ -1426,8 +1436,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       hold(() => pane()?.content);
       hold(() => pane()?.visibleBounds);
       await when(
-        () =>
-          pane()?.content !== undefined && pane()?.window?.zoomedPane === null,
+        () => pane()?.content !== undefined && pane()?.window?.zoomed === false,
         { timeout: STARTUP },
       );
       const split = pane()?.visibleBounds;
@@ -1446,7 +1455,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         rows: 30,
       });
       run("resize-pane", "-Z", "-t", `%${id}`);
-      await when(() => pane()?.window?.zoomedPane === null, {
+      await when(() => pane()?.window?.zoomed === false, {
         timeout: SECOND,
       });
       expect(pane()?.visibleBounds).toEqual(split);

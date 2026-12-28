@@ -16,6 +16,7 @@ import {
 } from "../../../src/mobx/feeds.js";
 import {
   parseVariableName,
+  watchValue,
   type ModelTraceEvent,
 } from "../../../src/mobx/index.js";
 import { ServerModel } from "../../../src/mobx/server.js";
@@ -486,6 +487,318 @@ describe("what tmux wrote, as the model takes it", () => {
     name: "new",
   };
 
+  const both = LISTING + fields("S", 1, "new", "W", 1, 0, 1, "P", 2, 1);
+  const control = [
+    300,
+    "client-300",
+    "",
+    "attached,control-mode",
+    ...[0, 0, 80, "", "", ""],
+  ];
+
+  it("delivers a new window's ID and name before the listing supplies its links", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ ? { kind: "ok", output: [both] } : undefined,
+    });
+    const names: string[] = [];
+    const stop = watchValue(
+      () => server.window(1)?.name,
+      (name) => names.push(name),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    names.length = 0;
+    gate.hold();
+    tmux.emit({ type: "unlinked-window-add", windowId: 1 });
+    tmux.emit({ type: "unlinked-window-renamed", windowId: 1, name: "build" });
+    gate.pass(together);
+    const added = server.window(1);
+    expect(added?.id).toBe(1);
+    expect(added?.activePane).toBeUndefined();
+    expect(added?.sessions).toBeUndefined();
+    expect(added?.observation("sessions").status).toBe("waiting");
+    expect(added?.observation("name").status).toBe("live");
+    expect(names).toEqual(["build"]);
+    tmux.emit({ type: "window-close", windowId: 1 });
+    gate.pass();
+    expect(server.window(1)).toBe(added);
+    await settle();
+    gate.release();
+    expect(server.window(1)).toBe(added);
+    expect(added?.sessions?.[0]?.id).toBe(1);
+    stop();
+  });
+
+  it("expires just the pane mode named in a notice and asks only for observed modes", async () => {
+    const { server, tmux, report } = await model();
+    const stop = autorun(
+      () => void [server.pane(0)?.mode, server.pane(1)?.mode],
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    report("mobx-mode.1", fields(0, "copy-mode", 1, "tree-mode"));
+    const requests: string[] = [];
+    const off = server.onTrace((event) => {
+      if (event.event === "line")
+        for (const request of event.requests) requests.push(request.feed);
+    });
+    tmux.emit({ type: "pane-mode-changed", paneId: 77 });
+    await settle();
+    expect(requests).toEqual([]);
+    tmux.emit({ type: "pane-mode-changed", paneId: 0 });
+    expect(server.pane(0)?.mode).toBeUndefined();
+    expect(server.pane(1)?.mode).toBe("tree-mode");
+    await settle();
+    expect(requests).toEqual(["mode"]);
+    off();
+    stop();
+  });
+
+  it("shares a read for unnamed membership changes without guessing which session changed", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ ? { kind: "ok", output: [both] } : undefined,
+    });
+    tmux.emit({ type: "sessions-changed" });
+    await settle();
+    expect(tmux.sentCommands).not.toContain(LISTING_READ);
+    const stop = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    gate.hold();
+    tmux.emit({ type: "sessions-changed" });
+    tmux.emit({ type: "sessions-changed" });
+    gate.pass(together);
+    await settle();
+    expect(server.sessions?.map((s) => s.name)).toEqual(["main"]);
+    expect(tmux.sentCommands.filter((c) => c === LISTING_READ)).toHaveLength(2);
+    gate.release();
+    expect(server.sessions?.map((s) => s.name)).toEqual(["main", "new"]);
+    stop();
+  });
+
+  for (const [label, cut] of [
+    ["one read", together],
+    ["separate reads", asWritten],
+    [
+      "fragmented messages",
+      (chunks: readonly string[]) => [...chunks.join("")],
+    ],
+  ] as const) {
+    it(`publishes every client session switch before any reply in ${label}`, async () => {
+      const { server, tmux, gate, report } = await model();
+      bindOrigin(server.client, {
+        open: async () => server.client,
+        requireOrigin: () => server.client,
+      });
+      const seen: (string | undefined)[] = [];
+      const stop = reaction(
+        () => {
+          const session = server.clients?.[0]?.session;
+          const focus = server.focus;
+          return (
+            session &&
+            `${session.name} ${focus?.kind === "client" ? focus.paneId : undefined}`
+          );
+        },
+        (value) => seen.push(value),
+      );
+      await settle();
+      report("mobx-listing.1", both);
+      report("mobx-clients.1", fields(...OWN, ...terminal(0), ...control));
+      await settle();
+      report("mobx-status.1", fields(0, "on", "bottom"));
+      report("mobx-geometry.1", fields(0, 0, 0, 39, 23));
+      expect(server.focus).toMatchObject({
+        cell: { row: 0 },
+        location: { session_id: "$0" },
+      });
+      const peer: (number | undefined)[] = [];
+      const other = autorun(() => peer.push(server.clients?.[1]?.session?.id));
+      const before = tmux.sentCommands.length;
+      gate.hold();
+      tmux.emit(moveClient);
+      tmux.emit({ ...moveClient, sessionId: 0, name: "main" });
+      gate.pass(cut);
+      expect(seen).toEqual(["main 0", "new 2", "main 0"]);
+      // A reversal does not restore the terminal's old offset.
+      expect(server.focus).toMatchObject({ kind: "client", cell: undefined });
+      expect(
+        server.focus?.kind === "client" && server.focus.location,
+      ).toBeUndefined();
+      expect(peer).toEqual([0]);
+      await settle();
+      expect(
+        tmux.sentCommands.slice(before).filter((c) => c === CLIENTS_READ),
+      ).toHaveLength(1);
+      expect(tmux.sentCommands.slice(before)).not.toContain(LISTING_READ);
+      other();
+      stop();
+      gate.release();
+    });
+  }
+
+  it("publishes control and watcher session changes without refreshing terminal views", async () => {
+    const { server, tmux, gate, report } = await model();
+    const own: (string | undefined)[] = [];
+    const seen: (string | undefined)[] = [];
+    const watcher = reaction(
+      () => server.ownSession?.name,
+      (name) => own.push(name),
+    );
+    const peer = reaction(
+      () => server.clients?.[0]?.session?.name,
+      (name) => seen.push(name),
+    );
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", both);
+    report("mobx-clients.1", fields(...OWN, ...control));
+    const before = tmux.sentCommands.length;
+    gate.hold();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    for (const [sessionId, name] of [
+      [1, "new"],
+      [0, "main"],
+    ] as const) {
+      tmux.emit({
+        ...moveClient,
+        clientName: "client-300",
+        sessionId,
+        name: "",
+      });
+      tmux.emit({ type: "session-changed", sessionId, name });
+    }
+    gate.pass(together);
+    expect(own).toEqual(["main", "new", "main"]);
+    expect(seen).toEqual(own);
+    await settle();
+    expect(tmux.sentCommands.slice(before)).not.toContain(CLIENTS_READ);
+    expect(tmux.sentCommands.slice(before)).not.toContain(LISTING_READ);
+    gate.release();
+    watcher();
+    peer();
+    listing();
+  });
+
+  it("keeps a new client session and a detach ahead of an older clients reply", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === CLIENTS_READ
+          ? { kind: "ok", output: [fields(...OWN, ...terminal(0), ...control)] }
+          : undefined,
+    });
+    const stop = autorun(() => void [server.sessions, server.clients]);
+    await settle();
+    report("mobx-listing.1", both);
+    const [selected, peer] = server.clients ?? [];
+    gate.hold();
+    tmux.emit({ ...moveClient, clientName: "client-301" });
+    gate.pass();
+    await settle();
+    expect(server.clients).toEqual([selected, peer]);
+    tmux.emit(moveClient);
+    gate.overtake();
+    tmux.emit({ type: "client-detached", clientName: "client-300" });
+    gate.overtake();
+    expect(selected?.session?.id).toBe(1);
+    expect(peer?.session).toBeUndefined();
+    expect(peer?.observation().status).toBe("gone");
+    gate.pass();
+    expect(selected?.session?.id).toBe(1);
+    expect(selected?.observation("session").status).toBe("live");
+    expect(server.clients).toEqual([selected]);
+    stop();
+    gate.release();
+  });
+
+  it("follows the watcher's named session before a listing supplies its windows", async () => {
+    const { server, tmux, gate } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [LISTING] }
+          : undefined,
+    });
+    const seen: (string | undefined)[] = [];
+    const stop = reaction(
+      () => server.ownSession?.name,
+      (name) => seen.push(name),
+    );
+    gate.hold();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    tmux.emit({ type: "session-changed", sessionId: 1, name: "new" });
+    tmux.emit({ type: "session-renamed", sessionId: 1, name: "renamed" });
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    gate.pass(together);
+    const attached = server.ownSession;
+    expect(seen).toEqual(["main", "new", "renamed", "main"]);
+    expect(attached?.windows).toBeUndefined();
+    expect(attached?.observation("name").status).toBe("live");
+    expect(attached?.observation("windows").status).toBe("waiting");
+    await settle();
+    gate.release();
+    expect(server.session(0)).toBe(attached);
+    expect(attached?.currentWindow?.id).toBe(0);
+    expect(attached?.observation("windows").status).toBe("live");
+    expect(seen).toEqual(["main", "new", "renamed", "main"]);
+    stop();
+  });
+
+  it("combines a client move during startup with its first identity and later window list", async () => {
+    let switched = false;
+    const { server, tmux, gate } = await model({
+      respond: (command) =>
+        command === CLIENTS_READ
+          ? { kind: "ok", output: [switched ? MOVED : CLIENTS] }
+          : command === LISTING_READ
+            ? { kind: "ok", output: [switched ? both : LISTING] }
+            : undefined,
+    });
+    gate.hold();
+    const seen: string[] = [];
+    const stop = autorun(() => {
+      void server.sessions;
+      const session = server.clients?.[0]?.session;
+      if (session) seen.push(`${session.name} ${session.currentWindow?.id}`);
+    });
+    await settle();
+    switched = true;
+    tmux.emit(moveClient);
+    gate.overtake();
+    gate.pass();
+    expect(seen).toEqual(["new undefined"]);
+    await settle();
+    gate.release();
+    expect(seen).toEqual(["new undefined", "new 1"]);
+    stop();
+  });
+
+  it("keeps a window rename that overtakes the initial name read", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command.includes("window_name") && command.startsWith("display-message")
+          ? { kind: "ok", output: [fields(0, "old")] }
+          : undefined,
+    });
+    const names: (string | undefined)[] = [];
+    const stop = reaction(
+      () => server.window(0)?.name,
+      (name) => names.push(name),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    gate.hold();
+    await settle();
+    tmux.emit({ type: "window-renamed", windowId: 0, name: "new" });
+    gate.overtake();
+    expect(names).toEqual(["new"]);
+    gate.release();
+    expect(names).toEqual(["new"]);
+    stop();
+  });
+
   it("explains a late clients read from the trace alone", async () => {
     let refuse = false;
     const { server, tmux, report } = await model({
@@ -781,10 +1094,7 @@ describe("what tmux wrote, as the model takes it", () => {
 
   it("answers a reconcile's reads in one action, though their replies span chunks", async () => {
     const made = new Map([
-      [
-        LISTING_READ,
-        fields(...LISTING_RECORDS, "S", 1, "new", "W", 1, 0, 1, "P", 2, 1),
-      ],
+      [LISTING_READ, both],
       [CLIENTS_READ, MOVED],
     ]);
     const { server, tmux, gate, report } = await model({
@@ -798,18 +1108,24 @@ describe("what tmux wrote, as the model takes it", () => {
     const seen: string[] = [];
     const stop = autorun(() => {
       const sessions = server.sessions?.map((session) => session.name);
-      seen.push(`${sessions?.join()} ${server.clients?.[0]?.session?.name}`);
+      const session = server.clients?.[0]?.session;
+      seen.push(
+        `${sessions?.join()} ${session?.name} ${session?.currentWindow?.id}`,
+      );
     });
     await settle();
     report("mobx-listing.1", LISTING);
     report("mobx-clients.1", CLIENTS);
 
     tmux.emit(moveClient);
+    expect(seen.at(-1)).toBe("main,new new undefined");
+    const named = server.clients?.[0]?.session;
     gate.hold();
     await settle();
     const before = seen.length;
     gate.release(blockByBlock);
-    expect(seen.slice(before)).toEqual(["main,new new"]);
+    expect(seen.slice(before)).toEqual(["main,new new 1"]);
+    expect(server.session(1)).toBe(named);
     stop();
   });
 
@@ -911,13 +1227,16 @@ describe("what tmux wrote, as the model takes it", () => {
   });
 
   it("sends again the reads tmux did not run for an earlier read's failure", async () => {
+    let moved = false;
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === LISTING_READ
-          ? { kind: "error", output: ["no listing"] }
-          : command === CLIENTS_READ
-            ? { kind: "ok", output: [MOVED] }
-            : undefined,
+        !moved
+          ? undefined
+          : command === LISTING_READ
+            ? { kind: "error", output: ["no listing"] }
+            : command === CLIENTS_READ
+              ? { kind: "ok", output: [MOVED] }
+              : undefined,
     });
     const stop = autorun(
       () => void [server.sessions, server.clients?.[0]?.session],
@@ -927,6 +1246,7 @@ describe("what tmux wrote, as the model takes it", () => {
     report("mobx-clients.1", CLIENTS);
 
     gate.lines.length = 0;
+    moved = true;
     tmux.emit(moveClient);
     await settle();
     await settle();
@@ -968,6 +1288,11 @@ describe("a subscription tmux refuses", () => {
       ids: [0],
     });
     expect(server.pane(0)?.title).toBe("vim");
+    expect(server.pane(0)?.observation("title")).toEqual({ status: "live" });
+    expect(server.pane(1)?.observation("title")).toMatchObject({
+      status: "interrupted",
+      error: { message: "too many subscriptions" },
+    });
 
     second();
     await settle();
@@ -1187,9 +1512,10 @@ describe("the model's values", () => {
   });
 
   it("withholds the old link while the same terminal changes sessions, then drops a detached terminal", async () => {
+    let switched = false;
     const { server, tmux, gate, report } = await model({
       respond: (command) =>
-        command === CLIENTS_READ
+        command === CLIENTS_READ && switched
           ? { kind: "ok", output: [fields(...OWN, ...terminal(0, 24, 1))] }
           : undefined,
     });
@@ -1204,8 +1530,13 @@ describe("the model's values", () => {
     const second = ["S", 1, "other", "W", 0, 4, 1, "P", 0, 1, "P", 1, 0];
     report("mobx-listing.1", fields(...LISTING_RECORDS, ...second));
     report("mobx-clients.1", CLIENTS);
+    await settle();
+    report("mobx-status.1", fields(0, "on", "bottom"));
+    report("mobx-geometry.1", fields(0, 0, 0, 39, 23));
+    expect(server.focus).toMatchObject({ cell: { row: 0, column: 0 } });
     const saved = location();
     const clientName = "/dev/ttys1";
+    switched = true;
     tmux.emit({
       type: "client-session-changed",
       clientName,
@@ -1214,7 +1545,8 @@ describe("the model's values", () => {
     });
     gate.hold();
     await settle();
-    expect(server.focus?.kind).toBe("client");
+    expect(server.focus).toMatchObject({ kind: "client", cell: undefined });
+    expect(server.clients?.[0]?.session).toBe(server.session(1));
     expect(location()).toBeUndefined();
     gate.release();
     await settle();
@@ -1335,11 +1667,11 @@ describe("the model's values", () => {
     expect(server.focus).toMatchObject({
       kind: "client",
       paneId: 0,
-      cell: null,
+      cell: undefined,
     });
     expect(server.clients?.[0]).toMatchObject({
       kind: "terminal",
-      height: null,
+      height: undefined,
     });
     stop();
   });
@@ -1380,7 +1712,7 @@ describe("the model's values", () => {
   });
 
   it("reads the listing too when tmux moves a client to a session it has not reported", async () => {
-    const { server, tmux, report } = await model();
+    const { server, tmux, gate, report } = await model();
     const stop = autorun(
       () => void [server.sessions, server.clients?.[0]?.session],
     );
@@ -1388,12 +1720,22 @@ describe("the model's values", () => {
     report("mobx-listing.1", LISTING);
     report("mobx-clients.1", CLIENTS);
 
+    gate.hold();
     tmux.emit({
       type: "client-session-changed",
       clientName: "/dev/ttys1",
       sessionId: 1,
       name: "new",
     });
+    gate.pass();
+    const session = server.clients?.[0]?.session;
+    expect(session).toBe(server.session(1));
+    expect(session?.name).toBe("new");
+    expect(session?.windows).toBeUndefined();
+    expect(session?.currentWindow).toBeUndefined();
+    expect(session?.observation("name").status).toBe("live");
+    expect(session?.observation("windows").status).toBe("waiting");
+    expect(server.focus).toBeUndefined();
     await settle();
     const reads = tmux.sentCommands.filter(
       (c) => c === LISTING_READ || c === CLIENTS_READ,
@@ -1401,6 +1743,142 @@ describe("the model's values", () => {
     expect(reads.sort()).toEqual(
       [CLIENTS_READ, LISTING_READ, CLIENTS_READ, LISTING_READ].sort(),
     );
+    stop();
+    gate.release();
+  });
+
+  it("follows previously unlisted panes and windows without inventing their positions", async () => {
+    const { server, tmux, gate, report } = await model();
+    bindOrigin(server.client, {
+      open: async () => server.client,
+      requireOrigin: () => server.client,
+    });
+    const seen: (string | undefined)[] = [];
+    const stop = reaction(
+      () => {
+        const window = server.session(0)?.currentWindow;
+        const focus = server.focus;
+        const target =
+          focus?.kind === "client" ? focus.location?.pane_id : undefined;
+        return window && `${window.id}/${window.activePane?.id} ${target}`;
+      },
+      (value) => seen.push(value),
+    );
+    await settle();
+    report("mobx-clients.1", CLIENTS);
+    report("mobx-listing.1", LISTING);
+    const positions: string[] = [];
+    const ordered = autorun(() => {
+      const panes = server.window(0)?.panes?.map((p) => p.id);
+      const links = server.session(0)?.windows?.map((link) => link.index);
+      positions.push(`${links?.join()} ${panes?.join()}`);
+    });
+    gate.hold();
+    for (const paneId of [2, 0])
+      tmux.emit({ type: "window-pane-changed", windowId: 0, paneId });
+    for (const windowId of [1, 0])
+      tmux.emit({ type: "session-window-changed", sessionId: 0, windowId });
+    gate.pass(together);
+    expect(seen).toEqual([
+      "0/0 %0",
+      "0/2 undefined",
+      "0/0 undefined",
+      "1/undefined undefined",
+      "0/0 undefined",
+    ]);
+    expect(positions).toEqual(["0 0,1"]);
+    await settle();
+    expect(tmux.sentCommands.filter((c) => c === LISTING_READ)).toHaveLength(2);
+    ordered();
+    stop();
+    gate.release();
+  });
+
+  it("reports the active pane of a new window before its links arrive", async () => {
+    const before = fields(
+      ...firstWindow(0),
+      "W",
+      1,
+      1,
+      1,
+      "P",
+      2,
+      1,
+      "P",
+      3,
+      0,
+    );
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ ? { kind: "ok", output: [before] } : undefined,
+    });
+    const seen: (number | undefined)[] = [];
+    const stop = reaction(
+      () => server.session(0)?.currentWindow?.activePane?.id,
+      (id) => seen.push(id),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    seen.length = 0;
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    gate.hold();
+    await settle();
+    tmux.emit({ type: "window-pane-changed", windowId: 1, paneId: 3 });
+    gate.overtake();
+    const selected = server.session(0)?.currentWindow?.activePane;
+    expect(selected?.id).toBe(3);
+    expect(server.window(1)?.panes).toBeUndefined();
+    gate.release();
+    expect(server.window(1)?.activePane).toBe(selected);
+    expect(server.window(1)?.panes?.map((p) => p.id)).toEqual([2, 3]);
+    expect(seen).toEqual([undefined, 3]);
+    stop();
+  });
+
+  it("keeps the newly active pane and current window through an older listing missing both", async () => {
+    const split = fields(
+      ...["S", 0, "main", "W", 0, 0, 0],
+      ...["P", 0, 0, "P", 1, 0, "P", 2, 1],
+      ...["W", 1, 1, 1, "P", 3, 1],
+    );
+    let changed = false;
+    const { server, tmux, gate } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [changed ? split : LISTING] }
+          : undefined,
+    });
+    const active: (number | undefined)[] = [];
+    const stop = reaction(
+      () => server.window(0)?.activePane?.id,
+      (id) => active.push(id),
+    );
+    await settle();
+    gate.hold();
+    tmux.emit({ type: "sessions-changed" });
+    gate.pass();
+    await settle();
+    changed = true;
+    tmux.emit({ type: "window-pane-changed", windowId: 0, paneId: 2 });
+    gate.overtake();
+    tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
+    gate.overtake();
+    const selected = server.window(0)?.activePane;
+    const current = server.session(0)?.currentWindow;
+    expect(selected?.id).toBe(2);
+    expect(current?.id).toBe(1);
+    expect(server.window(0)?.panes?.map((p) => p.id)).toEqual([0, 1]);
+    gate.pass();
+    expect(server.window(0)?.activePane).toBe(selected);
+    expect(server.session(0)?.currentWindow).toBe(current);
+    expect(server.observation("panes").status).toBe("waiting");
+    await settle();
+    gate.release();
+    expect(server.pane(2)).toBe(selected);
+    expect(server.window(1)).toBe(current);
+    expect(server.observation("panes").status).toBe("live");
+    expect(active).toEqual([0, 2]);
+    expect(tmux.sentCommands.filter((c) => c === LISTING_READ)).toHaveLength(3);
     stop();
   });
 
@@ -1437,20 +1915,19 @@ describe("the model's values", () => {
     tmux.emit({ type: "session-window-changed", sessionId: 0, windowId: 1 });
     gate.hold();
     await settle();
-    expect(
-      server.focus?.kind === "client" && server.focus.location,
-    ).toBeUndefined();
+    const selected = server.session(0)?.currentWindow;
+    expect(selected?.id).toBe(1);
+    expect(server.focus).toBeUndefined();
     gate.release();
     await settle();
+    expect(server.window(1)).toBe(selected);
     expect(
       server.focus?.kind === "client" && server.focus.location?.pane_id,
     ).toBe("%2");
     expect(
       tmux.sentCommands.filter((command) => command === read),
     ).toHaveLength(2);
-    // Straight from the old pane to the new: the listing never named a
-    // window it lacked.
-    expect(focused.slice(focused.lastIndexOf(0))).toEqual([0, 2]);
+    expect(focused.slice(focused.lastIndexOf(0))).toEqual([0, undefined, 2]);
     stop();
   });
 
@@ -1508,7 +1985,7 @@ describe("the model's values", () => {
   });
 
   it.each(["before", "after"])(
-    "applies a session rename %s a listing reply in stream order",
+    "preserves a session rename %s an older listing reply and fills in the missing window",
     async (order) => {
       const made = fields(...firstWindow(0), "W", 1, 1, 1, "P", 2, 1);
       const { server, tmux, gate, report } = await model({
@@ -1530,9 +2007,7 @@ describe("the model's values", () => {
       gate.release();
       await settle();
       expect(server.session(0)?.currentWindow?.id).toBe(1);
-      expect(server.session(0)?.name).toBe(
-        order === "before" ? "main" : "renamed",
-      );
+      expect(server.session(0)?.name).toBe("renamed");
       expect(
         tmux.sentCommands.filter((command) => command === LISTING_READ),
       ).toHaveLength(before + 1);
@@ -1541,7 +2016,11 @@ describe("the model's values", () => {
   );
 
   it("reads no more for a notification tmux wrote before the read's reply", async () => {
-    const { server, tmux, gate, report } = await model();
+    const made = fields(...firstWindow(0), "W", 3, 1, 1, "P", 2, 1);
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ ? { kind: "ok", output: [made] } : undefined,
+    });
     const reads = () =>
       tmux.sentCommands.filter((command) => command === LISTING_READ).length;
     const stop = autorun(() => void server.sessions);
@@ -1560,6 +2039,8 @@ describe("the model's values", () => {
     gate.release();
     await settle();
     expect(reads()).toBe(2);
+    expect(server.session(0)?.currentWindow?.id).toBe(3);
+    expect(server.observation("windows").status).toBe("live");
     stop();
   });
 
@@ -1679,6 +2160,8 @@ describe("the model's values", () => {
     report("mobx-geometry.1", fields(0, 0, 1, 80, 23));
 
     tmux.emit(layoutChange(0, TWO_PANES));
+    expect(server.pane(0)?.geometry).toBeUndefined();
+    expect(server.pane(0)?.observation("geometry").status).toBe("waiting");
     await settle();
     expect(tmux.sentCommands.filter((command) => command === read)).toEqual([
       read,
@@ -1708,6 +2191,92 @@ describe("the model's values", () => {
     ...windowLayoutFields(TWO_PANES, layoutString(`80x24,0,0,${id}`), "*Z"),
   });
   const split = fields(0, TWO_PANES, "", "", 80, 24);
+
+  it("lets an overlay consume rectangles and distinguish hiding, restoration and removal independently", async () => {
+    const { server, tmux, report } = await model();
+    const drawn: (number | "hide")[] = [];
+    const stop = watchValue(
+      () => server.pane(1)?.visibleBounds,
+      (bounds) => drawn.push(bounds.cols),
+      () => drawn.push("hide"),
+    );
+    expect(server.observation("panes").status).toBe("waiting");
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const pane = server.pane(1);
+    if (!pane) throw new Error("missing pane %1");
+    const states: string[] = [];
+    const off = watchValue(
+      () => pane.observation("visibleBounds").status,
+      (status) => states.push(status),
+    );
+    await settle();
+    report("mobx-layout.1", split);
+    expect(server.window(0)?.observation("zoomedPane").status).toBe("absent");
+    expect(server.window(0)?.observation("zoomed").status).toBe("live");
+    tmux.emit(zoom(0));
+    expect(pane.visibleBounds).toBeUndefined();
+    expect(server.window(0)?.zoomedPane?.id).toBe(0);
+    tmux.emit(layoutChange(0, TWO_PANES));
+    report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1));
+    expect(drawn).toEqual(["hide", 39, "hide", 39, "hide"]);
+    expect(states).toEqual(["waiting", "live", "absent", "live", "gone"]);
+    stop();
+    await settle();
+    expect(server.held.subscriptions).toEqual([]);
+    off();
+  });
+
+  it("observes health alone, releases it and reports only real values including a zero exit", async () => {
+    const { server, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const pane = server.pane(0);
+    if (!pane) throw new Error("missing pane %0");
+    const health: string[] = [];
+    const mode = watchValue(
+      () => pane.observation("mode").status,
+      (status) => health.push(status),
+    );
+    const exits: number[] = [];
+    const exit = watchValue(
+      () => pane.exit,
+      (result) => {
+        if (result.kind === "status") exits.push(result.status);
+      },
+    );
+    await settle();
+    report("mobx-mode.1", fields(0, ""));
+    expect(pane.mode).toBeUndefined();
+    report("mobx-mode.1", fields(0, "copy-mode"));
+    report("mobx-mode.1", "invalid");
+    report("mobx-mode.1", fields(0, ""));
+    expect(health.slice(-4)).toEqual([
+      "absent",
+      "live",
+      "interrupted",
+      "absent",
+    ]);
+    report("mobx-process.1", fields(0, 0, 123, "", ""));
+    expect(pane.exit).toBeUndefined();
+    expect(pane.observation("exit").status).toBe("absent");
+    expect(pane.pid).toBe(123);
+    report("mobx-process.1", fields(0, 1, 123, 0, ""));
+    expect(pane.pid).toBeUndefined();
+    expect(pane.observation("pid").status).toBe("absent");
+    expect(exits).toEqual([0]);
+    mode();
+    exit();
+    await settle();
+    expect(server.held.subscriptions.map((s) => s.name)).toEqual([
+      "mobx-listing.1",
+    ]);
+    server.dispose();
+    expect(pane.observation("mode").status).toBe("interrupted");
+    expect(server.observation("clients").status).toBe("interrupted");
+    listing();
+  });
 
   it("shares two overlays without waking the picker or reading pane output", async () => {
     const { server, tmux, gate, report } = await model();
@@ -1805,12 +2374,7 @@ describe("the model's values", () => {
         const window = server.window(0);
         const a = server.pane(0)?.visibleBounds;
         const b = server.pane(1)?.visibleBounds;
-        frames.push([
-          window?.zoomed,
-          window?.zoomedPane?.id,
-          a?.cols,
-          b === null ? null : b?.x,
-        ]);
+        frames.push([window?.zoomed, window?.zoomedPane?.id, a?.cols, b?.x]);
       });
       await settle();
       report("mobx-listing.1", LISTING);
@@ -1828,7 +2392,7 @@ describe("the model's values", () => {
       gate.pass(cut);
       await settle();
       expect(frames).toEqual([
-        [true, 0, 80, null],
+        [true, 0, 80, undefined],
         [false, undefined, 40, 41],
         [false, undefined, 31, 32],
       ]);
@@ -1870,7 +2434,7 @@ describe("the model's values", () => {
       [0, 80, undefined],
       [1, undefined, 80],
     ]);
-    expect(server.pane(0)?.visibleBounds).toBeNull();
+    expect(server.pane(0)?.visibleBounds).toBeUndefined();
     stop();
   });
 
@@ -1888,7 +2452,7 @@ describe("the model's values", () => {
     await settle();
     report("mobx-listing.1", LISTING);
     await settle();
-    expect(server.window(0)?.zoomedPane).toBeNull();
+    expect(server.window(0)?.zoomed).toBe(false);
     gate.hold();
     tmux.emit(layoutChange(0, "80x24"));
     gate.pass();
@@ -1899,6 +2463,95 @@ describe("the model's values", () => {
     expect(server.window(0)?.zoomedPane?.id).toBe(1);
     gate.release();
     expect(server.window(0)?.zoomedPane?.id).toBe(1);
+    stop();
+  });
+
+  it("keeps short-lived sessions reported alongside a compatible split", async () => {
+    const listing = fields(
+      ...LISTING_RECORDS,
+      "P",
+      2,
+      0,
+      "S",
+      1,
+      "short",
+      "W",
+      1,
+      0,
+      1,
+      "P",
+      3,
+      1,
+    );
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [listing] }
+          : undefined,
+    });
+    const seen: number[] = [];
+    const stop = watchValue(
+      () => server.sessions?.length,
+      (count) => seen.push(count),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    seen.length = 0;
+    tmux.emit({ type: "sessions-changed" });
+    gate.hold();
+    await settle();
+    tmux.emit(
+      layoutChange(
+        0,
+        layoutString("80x24,0,0{25x24,0,0,0,25x24,26,0,1,28x24,52,0,2}"),
+      ),
+    );
+    gate.overtake();
+    gate.release();
+    expect(server.session(1)?.name).toBe("short");
+    report("mobx-listing.1", fields(...LISTING_RECORDS, "P", 2, 0));
+    expect(seen).toEqual([2, 1]);
+    stop();
+  });
+
+  it("cannot retire a newly zoomed pane with a membership read issued before the split", async () => {
+    let listing = LISTING;
+    const { server, tmux, gate } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [listing] }
+          : undefined,
+    });
+    const seen: (number | undefined)[] = [];
+    const stop = reaction(
+      () => server.window(0)?.zoomedPane?.visibleBounds?.cols,
+      (cols) => seen.push(cols),
+    );
+    await settle();
+    gate.hold();
+    tmux.emit({ type: "sessions-changed" });
+    gate.pass();
+    await settle();
+    listing = fields(...LISTING_RECORDS, "P", 2, 0);
+    const three = layoutString(
+      "80x24,0,0{25x24,0,0,0,25x24,26,0,1,28x24,52,0,2}",
+    );
+    tmux.emit({
+      type: "layout-change",
+      windowId: 0,
+      ...windowLayoutFields(three, layoutString("80x24,0,0,2"), "*Z"),
+    });
+    gate.overtake();
+    const zoomed = server.window(0)?.zoomedPane;
+    expect(zoomed?.id).toBe(2);
+    gate.pass();
+    expect(zoomed?.observation("visibleBounds").status).toBe("live");
+    expect(server.observation("panes").status).toBe("waiting");
+    await settle();
+    gate.release();
+    expect(server.pane(2)).toBe(zoomed);
+    expect(server.observation("panes").status).toBe("live");
+    expect(seen).toEqual([80]);
     stop();
   });
 
@@ -1936,7 +2589,7 @@ describe("the model's values", () => {
     overlay();
     tmux.emit(layoutChange(0, "0000,"));
     gate.pass();
-    expect(server.window(0)?.zoomedPane).toBeNull();
+    expect(server.window(0)?.zoomed).toBe(false);
     expect(server.window(0)?.width).toBeUndefined();
     gate.release();
     stop();
@@ -1961,6 +2614,37 @@ describe("the model's values", () => {
     report("mobx-listing.1", LISTING);
     expect(server.failures.has("layout @3")).toBe(false);
     stop();
+  });
+
+  it("retires saved fields when membership ends, even before the field subscription catches up", async () => {
+    const { server, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const pane = server.pane(0);
+    const window = server.window(0);
+    if (!pane || !window) throw new Error("missing selected resources");
+    const titles: (string | undefined)[] = [];
+    const stop = autorun(() => {
+      titles.push(pane.title);
+      void window.width;
+    });
+    await settle();
+    report("mobx-title.1", fields(0, "editor"));
+    report("mobx-layout.1", split);
+    expect(window.width).toBe(80);
+    report("mobx-listing.1", fields("S", 1, "other", "W", 1, 0, 1, "P", 2, 1));
+    report("mobx-title.1", fields(0, "late"));
+    expect(titles.at(-1)).toBeUndefined();
+    expect(titles).toContain("editor");
+    expect(window.width).toBeUndefined();
+    expect(pane.observation("title").status).toBe("gone");
+    await settle();
+    expect(server.held.subscriptions.map((s) => s.name)).toEqual([
+      "mobx-listing.1",
+    ]);
+    stop();
+    listing();
   });
 
   it("clears a value whose id a report leaves out", async () => {
@@ -2130,9 +2814,14 @@ describe("a pane's screen", () => {
     zoom();
     remote.emit(layoutChange(0, "bad"));
     gate.release();
-    expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
+    expect(server.pane(0)?.visibleBounds).toBeUndefined();
+    expect(server.pane(0)?.observation("visibleBounds").status).toBe(
+      "interrupted",
+    );
     await settle();
     expect(server.pane(0)?.visibleBounds?.cols).toBe(40);
+    expect(server.pane(0)?.observation("visibleBounds").status).toBe("live");
+    expect(server.failures.has("layout @0")).toBe(false);
     zoom();
     content();
     await settle();
@@ -2152,6 +2841,89 @@ describe("a pane's screen", () => {
           ? { kind: "ok", output: [seedCaptureFooter()] }
           : undefined,
   };
+
+  it("stops showing a contradicted placement and adopts a reported move before the links arrive", async () => {
+    const { server, tmux, gate, report } = await model(quietPane);
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const stop = autorun(
+      () => void [server.pane(1)?.geometry, server.pane(1)?.preview],
+    );
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "W", 1, 1, 0, "P", 2, 1),
+    );
+    await ticks();
+    report("mobx-geometry.1", fields(1, 41, 0, 39, 24));
+    const pane = server.pane(1);
+    if (!pane) throw new Error("missing pane %1");
+    expect(pane.preview.status).toBe("live");
+    expect(pane.geometry?.width).toBe(39);
+    gate.hold();
+    tmux.emit(layoutChange(0, ONE_PANE));
+    gate.pass();
+    expect(pane.preview.status).toBe("waiting");
+    expect(pane.geometry).toBeUndefined();
+    expect(pane.observation("window").status).toBe("waiting");
+    tmux.emit({ type: "window-pane-changed", windowId: 1, paneId: 1 });
+    gate.pass();
+    expect(server.window(1)?.activePane).toBe(pane);
+    expect(pane.window).toBe(server.window(1));
+    expect(pane.observation("window").status).toBe("live");
+    expect(server.window(0)?.panes).not.toContain(pane);
+    stop();
+    gate.release();
+  });
+
+  it("keeps a live preview during an unrelated session's membership change", async () => {
+    const next = fields(
+      ...LISTING_RECORDS,
+      "S",
+      1,
+      "other",
+      "W",
+      1,
+      0,
+      1,
+      "P",
+      2,
+      0,
+      "P",
+      3,
+      1,
+    );
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [next] }
+          : quietPane.respond?.(command),
+    });
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const states: string[] = [];
+    const stop = watchValue(
+      () => server.pane(0)?.preview.status,
+      (state) => states.push(state),
+    );
+    await ticks();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "other", "W", 1, 0, 1, "P", 2, 1),
+    );
+    expect(states.at(-1)).toBe("live");
+    states.length = 0;
+    gate.hold();
+    tmux.emit({ type: "window-pane-changed", windowId: 1, paneId: 3 });
+    gate.pass();
+    await settle();
+    expect(server.held.panes).toEqual([0]);
+    gate.release();
+    await ticks();
+    expect(states).toEqual([]);
+    expect(
+      tmux.sentCommands.filter((command) => command.includes("capture-pane")),
+    ).toHaveLength(1);
+    stop();
+  });
 
   it("interrupts only the helper's preview before a stale capture arrives", async () => {
     const remote = new MockTmuxServer(replies(quietPane));

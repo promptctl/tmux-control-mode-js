@@ -93,10 +93,7 @@ export function readFocus(clients: readonly Client[]): Focus | undefined {
   return choose(candidates, (client) => client.activity);
 }
 
-function sameCell(
-  a: Cell | null | undefined,
-  b: Cell | null | undefined,
-): boolean {
+function sameCell(a: Cell | undefined, b: Cell | undefined): boolean {
   return a === b || (!!a && !!b && a.row === b.row && a.column === b.column);
 }
 
