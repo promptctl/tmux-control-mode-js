@@ -201,10 +201,10 @@ export class Reconciler implements FeedHub {
    * there. Each drawn screen of one is told its cell. Called in an action.
    */
   // [LAW:single-enforcer] Every read a layout notice implies is asked here.
-  // [LAW:one-source-of-truth] A pane's geometry, and the window's size and
-  //   zoom, are tmux's `pane_*` and `window_*`, read after the notice. A cell
-  //   is not a pane's geometry: border status and scrollbars shrink a pane
-  //   inside its cell.
+  // [LAW:one-source-of-truth] Border status and scrollbars can shrink the
+  // terminal inside its cell, so pane_* supplies its usable geometry.
+  // A valid layout already identifies the zoomed pane and visible bounds.
+  // The window-size refresh below can miss a zoom restored before it runs.
   layout(windowId: number, laid: LaidOut): void {
     this.fields.windowSize.want([windowId]);
     // tmux moves the view of each client showing the window, offset and

@@ -40,18 +40,19 @@ function editEntry<K, V>(
 
 /**
  * Write every event the model hears until the returned function is called.
- * What one chunk of tmux's output brings is written in one action.
+ * The current chunk wrapper can hide a change and its reversal from
+ * reactions when both notifications arrive in the same read.
  */
-// [LAW:one-source-of-truth] A notification writes its fact into the one
-//   value whose reports hold it, at the one entry it names. A value it
-//   cannot so edit, one that lacks what it names or holds more it moves, is
-//   read again whole: a half-edited value is one no report of tmux's could be.
+// [LAW:one-source-of-truth] Write each reported fact where observers read
+//   it. A query can fill in missing details, but its answer describes the
+//   time of the read. It cannot stand in for the notification.
 export function listen(
   client: Pick<TmuxClient, "on" | "off" | "wrapBatches">,
   writes: Writes,
 ): () => void {
-  // [LAW:single-enforcer] The one action of a chunk: a reaction runs once
-  //   for what tmux wrote together, and never sees part of it.
+  // [LAW:single-enforcer] This wrapper determines when reactions run.
+  // A read boundary says nothing about which facts changed together.
+  // See DIRECTION.md, “Prove delivery at the observer”.
   const offs = [client.wrapBatches((run) => runInAction(run))];
   const on = <K extends keyof TmuxEventMap>(
     event: K,
