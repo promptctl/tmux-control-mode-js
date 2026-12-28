@@ -6,19 +6,56 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
-### Changed
+## [0.8.0] - 2026-12-28
 
-- MobX `focus.location` now yields a checked `PaneTarget`. Use `pane_id`,
-  `window_id`, `session_id` and `window_index` for the saved address.
+### Changed — breaking
+
+- The [migration guide](README.md#migrating-from-07) maps 0.7 calls to the
+  new API. Use `connect`, `panes` and `launchPane` at the package root.
+  Import the protocol client from `/protocol` and Node transports from
+  `/transport`.
+- MobX `focus.location` yields a checked `PaneTarget`. Its address uses
+  `session_id`, `window_index`, `window_id` and `pane_id`. Optional MobX
+  values use `undefined` for absence.
+- Browser `watchServer` listeners can receive a `refreshing` snapshot for
+  display while membership is verified. Select from a `current` snapshot.
+  A pane's measured dimensions can be unavailable while its layout changes.
 - `WebSocketTmuxClient.connect()` waits for welcome across retries and
-  rejects on permanent failure or close.
-- Session switches interrupt byte and line readers. A checked preview ends
-  when its selected window slot disappears.
+  rejects on permanent failure or close. Session switches interrupt byte
+  and line readers. A checked preview ends when its window slot disappears.
+
+### Added
+
+- MobX `watchValue` receives the first available value and subsequent
+  changes. Observe health separately with `observation`. Both MobX and
+  browser observers receive reported layout changes in order, including
+  zoom followed immediately by restore. Sampled fields can still miss
+  changes between reads.
+- `panes` returns process and exit evidence alongside checked actions.
+  Save the chosen pane to send input, wait for exit, preview its text or
+  unlink its window. Use `PaneActionError.reason` and
+  `PanePreviewError.state` to diagnose failures.
+- `connect({ signal })` cancels a pending attach. `watchFormat` follows a
+  format on a native client. `launchPane` checks the requested directory
+  and retains the exit on tmux 3.6 and later.
 
 ### Fixed
 
+- An exit reply arriving immediately before disconnection settles the wait.
 - Pane and window terminals refuse keystrokes on stale pictures, including
   input during reconnect. Hosts receive the failure through `onError`.
+
+## [0.7.0] - 2026-12-18
+
+- Added saved pane previews, command runs, unlinking a window and saving
+  the focused location. See the [release notes](https://github.com/promptctl/tmux-control-mode-js/releases/tag/v0.7.0).
+
+## [0.6.0] - 2026-12-18
+
+- Added cross-session observation and retained exits. See the
+  [release notes](https://github.com/promptctl/tmux-control-mode-js/releases/tag/v0.6.0).
+
+### Fixed
 
 - `./window-terminal` and `./pane-stream`: an alternate-screen refresh draws
   only the program's viewport. A view opened during the program restores the
@@ -1365,7 +1402,10 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.3.0...v0.4.0

@@ -9,9 +9,14 @@ Node.js 20+, tmux 3.2+, ESM. The core has no runtime dependencies.
 [Launching a pane with a retained exit](#opening-a-window-in-a-session)
 requires tmux 3.6+.
 
-This checkout changes the API from [0.7](#migrating-from-07). To try it
-locally, run `pnpm install` and `pnpm run build` in the repository, then
-`npm install /path/to/tmux-control-mode-js` in your project.
+```sh
+npm install @promptctl/tmux-control-mode-js
+# For the MobX examples
+npm install mobx@7 @xterm/headless@6
+```
+
+Upgrading from 0.7? [The package root and observable values changed in
+0.8](#migrating-from-07).
 
 With a tmux session already running, try this in a `.mjs` file.
 
@@ -688,6 +693,17 @@ Arguments may contain either. Host restrictions on `env` apply, including
 macOS filtering of `DYLD_*` variables.
 
 ## Migrating from 0.7
+
+Optional MobX properties now use `undefined` for an unavailable value.
+Replace strict `null` checks on those properties. Use
+[`observation`](#why-is-a-value-unavailable) when you need the reason.
+A saved `focus.location` has `session_id`, `window_index`, `window_id`
+and `pane_id`. Keep the object itself to act on it.
+
+Browser consumers can draw from `refreshing` snapshots while membership
+is being checked. Make selections from `current` snapshots. Pane dimensions
+can be `undefined` until measured. Use `visibleBounds` to track the tiled
+layout immediately.
 
 The package root changed. For a Node client, replace `connectWatcher` or
 `connect({ targetSession: "work" })` with `await connect({ session: "=work" })`.
