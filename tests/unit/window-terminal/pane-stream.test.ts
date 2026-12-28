@@ -2934,7 +2934,7 @@ describe("public watchPane", () => {
         },
       );
     function unlink() {
-      const held = deferred<void>();
+      const held = deferred<undefined>();
       const execute = client.execute.bind(client);
       const gate = vi
         .spyOn(client, "execute")
@@ -2952,7 +2952,7 @@ describe("public watchPane", () => {
       client.injectNotification({ type: "window-close", windowId: 5 });
       return () => {
         gate.mockRestore();
-        held.resolve();
+        held.resolve(undefined);
       };
     }
     return { client, follow, states, lines, unlink };

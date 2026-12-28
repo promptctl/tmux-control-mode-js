@@ -278,11 +278,11 @@ it.each(["together", "separately", "fragmented"])(
     });
     type Snapshot = Extract<ServerState, { status: "current" }>;
     const snapshots: Snapshot[] = [];
-    const startup = deferred<void>();
+    const startup = deferred<undefined>();
     const watch = watchTree(client, (state) => {
       if (state.status !== "current") return;
       snapshots.push(state);
-      startup.resolve();
+      startup.resolve(undefined);
     });
     server.start();
     await startup.promise;

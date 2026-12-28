@@ -796,10 +796,13 @@ clients. tmux's detach policy determines what happens when its session ends.
 | `client.execute(line)` and decoding `response.output` | `await tmux.exec(line)` |
 | `selectPane(client, id)` | `await tmux.exec(["select-pane", "-t", pane.pane_id])` |
 | `sendKeys(client, id, text)` | `await tmux.exec(["send-keys", "-t", pane.pane_id, "-l", "--", text])` |
-| `sendToPaneOnly(hit, text)` | `await pane.sendOnly(text)` on the original `PaneTarget` |
 | `readServer` and `paneLocations` for a picker | `await tmux.panes()` |
-| `startCommand` with `requireCwd` and `job.wait()` | `tmux.launch` with `directory` and `pane.waitForPaneExit()` |
+| `startCommand` with optional `cwd` and `job.wait()` | `tmux.launch` with a required absolute `directory` and `pane.waitForPaneExit()` |
 | `followPane(hit, { onText: render })` | `await followPane(pane, render)` from `/pane-text` |
+
+The `send-keys` command above honors tmux's `synchronize-panes` setting.
+For input intended only for the selected pane, 0.8 adds
+`await pane.sendOnly(text)`. It refuses when synchronization is enabled.
 
 Use `tmux.watchFormat(query, listener)` for a subscription on this client.
 Keep the target prefixes that tmux returns. Event payloads use fields such
