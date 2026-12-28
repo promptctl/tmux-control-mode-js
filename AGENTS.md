@@ -36,7 +36,9 @@ independent of that round trip.
 for retention.** Design as though we will delete the entire API surface.
 Mark an interface for retention only when we would choose it again from
 scratch and cannot design a better one. A published, widely used and
-thoroughly tested interface can still be the wrong design.
+thoroughly tested interface can still be the wrong design. See the
+[explicit retention decisions](design-docs/public-api.md) for the consumer
+workflows that justify the current interfaces.
 
 ## Priorities for implementation and review
 

@@ -10,40 +10,42 @@ All notable changes to this project are documented here. Format follows
 
 ### Changed — breaking
 
-- The [migration guide](README.md#migrating-from-07) maps 0.7 calls to the
-  new API. Use `connect`, `panes` and `launchPane` at the package root.
-  Import the protocol client from `/protocol` and Node transports from
-  `/transport`.
-- MobX `focus.location` yields a checked `PaneTarget`. Its address uses
-  `session_id`, `window_index`, `window_id` and `pane_id`. Optional MobX
-  values use `undefined` for absence.
-- Browser `watchServer` listeners can receive a `refreshing` snapshot for
-  display while membership is verified. Select from a `current` snapshot.
-  A pane's measured dimensions can be unavailable while its layout changes.
+- See the [0.7 migration guide](README.md#migrating-from-07).
+  Observe a live workspace with `watchServer` from `/mobx`. Use
+  `connect()` for scripts. A client owns `panes()`, `launch()` and
+  `watchFormat()`. Use `/protocol` and `/transport` for custom clients.
+- MobX and native connections accept the same `session` target.
+  Optional MobX values and missing snapshot fields use `undefined`.
+  Save a checked `PaneTarget` from `focus.location` or a session link.
+  It keeps `session_id`, `window_index`, `window_id` and `pane_id`.
+- The borrowed browser connection supplies `watchTree` for display.
+  WebSocket imports are split by role. Removed the aggregate
+  `/websocket` entry, duplicate mock codecs and internal test helpers.
 - `WebSocketTmuxClient.connect()` waits for welcome across retries and
-  rejects on permanent failure or close. Session switches interrupt byte
-  and line readers. A checked preview ends when its window slot disappears.
+  rejects on permanent failure or close. Session switches interrupt
+  readers. A checked preview ends when its window slot disappears.
 
 ### Added
 
 - MobX `watchValue` receives the first available value and subsequent
-  changes. Observe health separately with `observation`. Both MobX and
-  browser observers receive reported layout changes in order, including
-  zoom followed immediately by restore. Sampled fields can still miss
-  changes between reads.
-- `panes` returns process and exit evidence alongside checked actions.
-  Save the chosen pane to send input, wait for exit, preview its text or
-  unlink its window. Use `PaneActionError.reason` and
-  `PanePreviewError.state` to diagnose failures.
-- `connect({ signal })` cancels a pending attach. `watchFormat` follows a
-  format on a native client. `launchPane` checks the requested directory
-  and retains the exit on tmux 3.6 and later.
+  changes. Observe health separately with `observation` or receive
+  individual notifications on `server.on`. Reported layout changes
+  reach observers in order, including a zoom and immediate restore.
+  Samples can still miss changes between reads.
+- Launch a program with a required working directory on tmux 3.6 or
+  later. Pass the result to `server.pane(job)` to observe the live pane,
+  share the window with `review.linkWindow(job)`, and unlink the returned
+  location independently. The original result retains its checked actions.
+- Pane snapshots include process and exit evidence. A client can request
+  extra tmux format fields when listing panes. `connect({ signal })`
+  allows canceling a pending attach.
 
 ### Fixed
 
-- An exit reply arriving immediately before disconnection settles the wait.
-- Pane and window terminals refuse keystrokes on stale pictures, including
-  input during reconnect. Hosts receive the failure through `onError`.
+- A completed exit reply wins over a subsequent disconnect in the same
+  read. A pane moved to a different window cannot satisfy an old wait.
+- An unrelated unlink no longer breaks a live preview. Pane and window
+  terminals refuse keystrokes on stale pictures through `onError`.
 
 ## [0.7.0] - 2026-12-18
 
@@ -63,14 +65,6 @@ All notable changes to this project are documented here. Format follows
   Views that already have a usable main buffer can restore it in place.
 
 ### Added
-
-- `connect({ signal })` lets a caller cancel a pending attach without
-  imposing a deadline on the connected client.
-- `panes(client, args, formats)` accepts native filters and returns typed
-  `fields` alongside the checked pane. Use the selection with
-  `followPane(pane, { onText, onLine, onGap })` or
-  `launchPane(pane, { directory, command })`.
-- `watchFormat(client, query, listener)` follows a format on a native client.
 
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
   reason needs to fit its close frame, for a host that closes its own sockets

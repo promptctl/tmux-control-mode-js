@@ -54,6 +54,32 @@ person wants to do, what their code needs to know and what it actually
 receives during startup, change, disappearance and failure. If a second
 consumer would have to rediscover the same rule, put it in the library.
 
+## The public model
+
+**Observe a resource. Save a location. Act through the object that owns
+the choice.** A developer can choose a work session, call
+`const job = await work.launch(program)`, observe
+`server.pane(job)?.visibleBounds` and wait for `job.waitForPaneExit()`.
+They can share the result with `const shared = await review.linkWindow(job)`
+and remove that one link with `shared.unlinkWindow()`. None of these
+operations asks the caller to create another connection or reconstruct a
+target from identifiers.
+
+A pane moving between windows shows why these are different questions.
+The overlay follows the **pane**. A command addressed to the saved
+**location** must fail if the pane is no longer there. A session can
+also link the same window twice. Only the choice of a particular link
+determines which slot the user intended to remove.
+
+A direct report can be the first evidence of an entity. Make that fact
+observable immediately, even when it establishes the relationship that
+causes a reaction to start observing the entity. An unfinished listing,
+a failed refresh and the retirement of a subscription are observations
+about the library's coverage. None proves the entity has gone away.
+
+The [explicit retention decisions](design-docs/public-api.md) describe
+which public interfaces serve these workflows and why.
+
 ## How we design the API
 
 Two rules govern our relationship to tmux.
@@ -78,7 +104,7 @@ even if it uses familiar field names.
 
 The [pane API](README.md#keep-a-selected-pane) returns a location for
 each link. If the developer picks a pane in the review session, the
-resulting `Pane` remembers that choice. Its `unlinkWindow()` method
+resulting `PaneTarget` remembers that choice. Its `unlinkWindow()` method
 checks the selected link before removing it, even if focus has moved.
 
 ### Build abstractions for the work people do
@@ -87,7 +113,7 @@ An editor needs to run a test in a particular checkout and read its exit
 status even if it finishes immediately. That requires arranging for tmux
 to retain the result *before* the test can exit.
 
-[`launchPane`](README.md#opening-a-window-in-a-session) handles that
+[`session.launch`](README.md#run-a-test-and-share-the-result) handles that
 sequence and returns the same kind of pane the developer could have found
 in an existing window. They can wait for its exit, read its diagnostics
 or [follow its output](README.md#follow-a-pane-in-another-session).
