@@ -1144,6 +1144,13 @@ describe.skipIf(!RUN_INTEGRATION)(
         };
       };
       const geometry = () => model.pane(left)?.geometry;
+      const picks: string[][] = [];
+      holds.push(
+        autorun(() => {
+          if (model.sessions)
+            picks.push(model.sessions.map((s) => s.id + " " + s.name));
+        }),
+      );
       hold(geometry);
       const seen: ReturnType<typeof overlay>[] = [];
       holds.push(
@@ -1161,6 +1168,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       };
       expect(overlay()).toEqual(split);
       expect(geometry()).toMatchObject({ x: 0, y: 1, width: 60, height: 29 });
+      expect(picks.at(-1)?.slice().sort()).toEqual(["0 work", "1 review"]);
+      picks.length = 0;
       seen.length = 0;
 
       // [LAW:no-ambient-temporal-coupling] Check the reaction at the
@@ -1189,6 +1198,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           right: { x: 41, y: 0, cols: 59, rows: 30 },
         },
       ]);
+      expect(picks).toEqual([]);
     });
 
     it("reads a pane's geometry and takes its screen again as tmux's layout notice arrives", async () => {

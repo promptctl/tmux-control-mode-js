@@ -2,6 +2,7 @@
 // Sessions, windows, panes and clients: each a view, by id, of what the
 // model's feeds report.
 
+import { compareShallow, computed, computedStruct, makeObservable } from "mobx";
 import type { PaneRect } from "../window-terminal/engine/window-model.js";
 import type { PaneTarget } from "../panes.js";
 import type { BytesSink } from "../pane-output.js";
@@ -68,10 +69,21 @@ export class Session {
   constructor(
     readonly id: number,
     private readonly model: Model,
-  ) {}
+  ) {
+    makeObservable<this, "links">(this, {
+      name: computed,
+      currentWindow: computed,
+      links: computedStruct,
+      windows: computed,
+    });
+  }
 
   private get listed() {
     return this.model.listing?.sessions.get(this.id);
+  }
+
+  private get links() {
+    return this.listed?.links;
   }
 
   get name(): string | undefined {
@@ -80,7 +92,7 @@ export class Session {
 
   /** Its windows, in index order. */
   get windows(): readonly SessionWindow[] | undefined {
-    return this.listed?.links.map((link) => ({
+    return this.links?.map((link) => ({
       index: link.index,
       window: this.model.windowOf(link.windowId),
       location: (pane: Pane) => this.model.location(this.id, link, pane),
@@ -103,7 +115,17 @@ export class Window {
   constructor(
     readonly id: number,
     private readonly model: Model,
-  ) {}
+  ) {
+    makeObservable(this, {
+      panes: computed({ equals: compareShallow }),
+      sessions: computed({ equals: compareShallow }),
+      activePane: computed,
+      zoomed: computed,
+      zoomedPane: computed,
+      width: computed,
+      height: computed,
+    });
+  }
 
   private get listed() {
     return this.model.listing?.windows.get(this.id);
@@ -168,7 +190,12 @@ export class Pane {
   constructor(
     readonly id: number,
     private readonly model: Model,
-  ) {}
+  ) {
+    makeObservable(this, {
+      window: computed,
+      visibleBounds: computedStruct,
+    });
+  }
 
   get window(): Window | undefined {
     const windowId = this.model.listing?.panes.get(this.id);

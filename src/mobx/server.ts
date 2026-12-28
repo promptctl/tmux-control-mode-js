@@ -2,7 +2,14 @@
 // The model of one tmux server: a watcher connection, the feeds it holds
 // open while something observes them, and the entities they report.
 
-import { computed, observable, runInAction, type IComputedValue } from "mobx";
+import {
+  compareShallow,
+  computed,
+  makeObservable,
+  observable,
+  runInAction,
+  type IComputedValue,
+} from "mobx";
 import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
 import { checkedPane } from "../panes.js";
@@ -38,6 +45,7 @@ import {
   type ServerConnection,
   type Settled,
 } from "./lifecycle.js";
+import { observedLookup } from "./memo.js";
 import { listen } from "./notifications.js";
 import { Reconciler, type Held } from "./reconcile.js";
 import type { Owner } from "./records.js";
@@ -134,6 +142,13 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     this.registry = new Registry(this, this);
     this.reconciler = new Reconciler(client, this.sources, this.registry, this);
     this.focusValue = computed(() => this.readFocus(), { equals: sameFocus });
+    // [LAW:one-source-of-truth] The listing includes active-pane and focus
+    // changes. Its membership changes only when entities enter, leave or move.
+    makeObservable(this, {
+      sessions: computed({ equals: compareShallow }),
+      windows: computed({ equals: compareShallow }),
+      panes: computed({ equals: compareShallow }),
+    });
     this.unlisten = listen(client, {
       connection: (state) => {
         if (state.status === "closed") this.close(state);
@@ -208,19 +223,19 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       .map(([, client]) => this.registry.client(client));
   }
 
-  session(id: number): Session | undefined {
+  readonly session = observedLookup((id) => {
     return this.listing?.sessions.has(id)
       ? this.registry.session(id)
       : undefined;
-  }
+  });
 
-  window(id: number): Window | undefined {
+  readonly window = observedLookup((id) => {
     return this.listing?.windows.has(id) ? this.registry.window(id) : undefined;
-  }
+  });
 
-  pane(id: number): Pane | undefined {
+  readonly pane = observedLookup((id) => {
     return this.listing?.panes.has(id) ? this.registry.pane(id) : undefined;
-  }
+  });
 
   get focus(): Focus | undefined {
     return this.focusValue.get();

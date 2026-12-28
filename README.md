@@ -96,6 +96,9 @@ export function watchSessionPicker(render) {
 }
 ```
 
+The picker reacts to a change in membership, order or names. A pane
+switch leaves it alone. A rename and reversal still deliver both names.
+
 ### Follow a pane through zoom and resize
 
 Attach a reaction to the pane's visible layout cell. In this example,
@@ -134,6 +137,21 @@ windows rely on format samples, which can miss short-lived changes.
 Each connection has its own order. The model cannot reconstruct changes
 tmux never reported. See [notification coverage](#notifications-and-output)
 and the [design rationale](DIRECTION.md#observe-tmux-with-mobx).
+
+### What does observation cost?
+
+The picker and overlay share the server listing. To discover links across
+sessions, tmux walks sessions, windows and panes. An overlay adds a layout
+subscription for the observed windows. tmux visits window links across
+sessions and expands the requested layouts for matching IDs. Only a zoomed
+window needs a second layout to identify its visible pane.
+
+In the two-pane example, a picker and two observers of the same bounds
+use two subscriptions and two initial reads in total. They request no
+screen capture or pane output. Removing the first observer changes
+nothing upstream. Removing the second releases the layout subscription.
+Closing the picker then releases the listing. Use `server.held` to inspect
+subscriptions and `server.onTrace` to follow requests and replies.
 
 ### Act on a background pane
 
