@@ -4,7 +4,7 @@
 
 import { compareShallow, computed, computedStruct, makeObservable } from "mobx";
 import type { PaneRect } from "../window-terminal/engine/window-model.js";
-import type { PaneTarget } from "../panes.js";
+import type { PaneSnapshot, PaneTarget, Program } from "../panes.js";
 import type { BytesSink } from "../pane-output.js";
 import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import {
@@ -28,7 +28,6 @@ import {
 import { gone, live, observation, type Observation } from "./observation.js";
 import type { Owner } from "./records.js";
 import type { Screen } from "./screen.js";
-import type { VariableName } from "./variable.js";
 
 /** What an entity reads from the model it belongs to. */
 export interface Model {
@@ -38,13 +37,14 @@ export interface Model {
   readonly fields: Fields;
   fieldsFor(resource: Window | Pane): Fields | undefined;
   attachedName(id: number): string | undefined;
+  launch(session: Session, program: Program): Promise<PaneSnapshot>;
   observation(
     collection: "sessions" | "windows" | "panes" | "clients",
   ): Observation;
   paneObservation(pane: Pane): Observation;
   layoutFailure(id: number): Error | undefined;
   /** `#{name}` for one owner's id. */
-  variable(owner: Owner, name: VariableName, id: number): string | undefined;
+  variable(owner: Owner, name: string, id: number): string | undefined;
   /** The entity for an id the listing holds. */
   sessionOf(id: number): Session;
   windowOf(id: number): Window;
@@ -110,6 +110,11 @@ export class Session {
     return observation(value);
   }
 
+  /** Start a retained program on this session, independent of current focus. */
+  launch(program: Program): Promise<PaneSnapshot> {
+    return this.model.launch(this, program);
+  }
+
   /** Its windows, in index order. */
   get windows(): readonly SessionWindow[] | undefined {
     return this.links?.map((link) => ({
@@ -125,7 +130,7 @@ export class Session {
   }
 
   /** `#{name}` evaluated for this session. */
-  variable(name: VariableName): string | undefined {
+  variable(name: string): string | undefined {
     return this.model.variable("session", name, this.id);
   }
 }
@@ -234,7 +239,7 @@ export class Window {
   }
 
   /** `#{name}` evaluated for this window, as linked in its first session. */
-  variable(name: VariableName): string | undefined {
+  variable(name: string): string | undefined {
     return this.fields && this.model.variable("window", name, this.id);
   }
 }
@@ -414,7 +419,7 @@ export class Pane {
   }
 
   /** `#{name}` evaluated for this pane, as linked in its first session. */
-  variable(name: VariableName): string | undefined {
+  variable(name: string): string | undefined {
     return this.fields && this.model.variable("pane", name, this.id);
   }
 
@@ -505,7 +510,7 @@ abstract class ClientBase<K extends Kind> {
   }
 
   /** `#{name}` evaluated for this client, in its own session. */
-  variable(name: VariableName): string | undefined {
+  variable(name: string): string | undefined {
     return this.listed && this.model.variable("client", name, this.pid);
   }
 }

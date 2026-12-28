@@ -14,6 +14,7 @@ import {
 import type { Feed } from "./feed.js";
 import {
   clientKey,
+  UNSAMPLED_LISTING,
   type ListedClient,
   type ListedClients,
   type Listing,
@@ -86,18 +87,16 @@ export function listen(
   ): void => {
     const { sessionId, name } = event;
     const text = latin1ToText(name);
-    const known = writes.listing.get(0)?.sessions.get(sessionId);
-    writes.listing.edit(0, (listing) => {
-      if (!listing) return undefined;
+    const known = writes.listing.known(0)?.sessions.get(sessionId);
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
       const session = listing.sessions.get(sessionId);
-      if (known && !session) return undefined;
       if (session && (!text || session.name === text)) return listing;
       const sessions = new Map(listing.sessions).set(
         sessionId,
         session
           ? { ...session, name: text }
           : {
-              name: text || undefined,
+              name: text || known?.name,
               links: undefined,
               currentWindowId: undefined,
             },
@@ -129,19 +128,22 @@ export function listen(
   on("session-changed", sessionNamed);
   // A membership notice carries neither an id nor the direction of change.
   on("sessions-changed", () => writes.listing.want([0]));
+  const windowNamed = (windowId: number) => {
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      if (listing.windows.has(windowId)) return listing;
+      return {
+        ...listing,
+        windows: new Map(listing.windows).set(windowId, {}),
+      };
+    });
+  };
   // The linked variant describes the receiving client. Neither variant
   // identifies the changed slot, nor does a close prove the last link is gone.
   const linked = ({
     windowId,
   }: TmuxEventMap["window-add" | "unlinked-window-add"]) => {
     const known = writes.listing.known(0)?.windows.has(windowId);
-    writes.listing.edit(0, (listing) => {
-      if (!listing || listing.windows.has(windowId)) return listing;
-      return {
-        ...listing,
-        windows: new Map(listing.windows).set(windowId, {}),
-      };
-    });
+    windowNamed(windowId);
     if (known) writes.listing.want([0]);
   };
   on("window-add", linked);
@@ -155,9 +157,8 @@ export function listen(
     const previous = writes.listing.known(0)?.panes.get(paneId);
     if (previous !== undefined && previous !== windowId)
       writes.movedPane(paneId);
-    writes.listing.edit(0, (listing) => {
-      const window = listing?.windows.get(windowId);
-      if (!listing) return undefined;
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      const window = listing.windows.get(windowId);
       const placed = listing.panes.get(paneId) === windowId;
       if (window?.activePaneId === paneId && placed) return listing;
       const windows = new Map(listing.windows).set(windowId, {
@@ -172,21 +173,29 @@ export function listen(
     viewsMoved((client) => client.view?.windowId === windowId);
   });
   on("session-window-changed", ({ sessionId, windowId }) => {
-    writes.listing.edit(0, (listing) => {
-      const session = listing?.sessions.get(sessionId);
-      if (!listing) return undefined;
-      if (session?.currentWindowId === windowId) return listing;
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      const session = listing.sessions.get(sessionId);
+      if (
+        session?.currentWindowId === windowId &&
+        listing.windows.has(windowId)
+      )
+        return listing;
       const sessions = new Map(listing.sessions).set(sessionId, {
         ...(session ?? { name: undefined, links: undefined }),
         currentWindowId: windowId,
       });
-      return { ...listing, sessions };
+      const windows = listing.windows.has(windowId)
+        ? listing.windows
+        : new Map(listing.windows).set(windowId, {});
+      return { ...listing, sessions, windows };
     });
     viewsMoved((client) => client.sessionId === sessionId);
   });
   on("session-renamed", sessionNamed);
-  const renamed = ({ windowId, name }: { windowId: number; name: string }) =>
+  const renamed = ({ windowId, name }: { windowId: number; name: string }) => {
+    windowNamed(windowId);
     writes.windowNames.publish(windowId, latin1ToText(name));
+  };
   on("window-renamed", renamed);
   on("unlinked-window-renamed", renamed);
   on("client-session-changed", (ev) => {

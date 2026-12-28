@@ -68,11 +68,20 @@ export interface ListedWindow {
 
 /** The server's sessions, windows and panes, in tmux's order. */
 export interface Listing {
+  /** A sample can prove an empty collection. A notice supplies named members. */
+  readonly sampled: boolean;
   readonly sessions: ReadonlyMap<number, ListedSession>;
   readonly windows: ReadonlyMap<number, ListedWindow>;
   /** A pane can leave its old layout before tmux reports its destination. */
   readonly panes: ReadonlyMap<number, number | undefined>;
 }
+
+export const UNSAMPLED_LISTING: Listing = {
+  sampled: false,
+  sessions: new Map(),
+  windows: new Map(),
+  panes: new Map(),
+};
 
 const LISTING_FORMAT = listingFormat();
 
@@ -125,7 +134,7 @@ export function readListing(value: string): Listing | undefined {
       }
     }
   }
-  return { sessions, windows, panes };
+  return { sampled: true, sessions, windows, panes };
 }
 
 export const LISTING: FeedSpec<Listing, 0> = {
@@ -134,7 +143,8 @@ export const LISTING: FeedSpec<Listing, 0> = {
   equals: compareStructural,
   // [LAW:one-source-of-truth] The ordered lists describe membership. A
   // notice can identify the active child without telling us its position.
-  complete: ({ sessions, windows, panes }) => {
+  complete: ({ sampled, sessions, windows, panes }) => {
+    if (!sampled) return false;
     for (const { links, currentWindowId } of sessions.values()) {
       if (!links?.some(({ windowId }) => windowId === currentWindowId))
         return false;

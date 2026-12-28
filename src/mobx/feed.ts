@@ -72,8 +72,8 @@ export interface Step<C extends CommandSequence = CommandSequence> {
 /** What a feed needs from the model that owns it. */
 export interface FeedHub {
   readonly trace: ModelTrace;
-  /** Whether the model is live: before, and once closed, nothing is read. */
-  readonly live: boolean;
+  /** Whether the model can still receive evidence, including during startup. */
+  readonly available: boolean;
   /** A registry changed: reconcile once the current task's edits are done. */
   schedule(): void;
 }
@@ -264,9 +264,7 @@ export class Feed<V, Id extends number = number> {
 
   /** `id`'s value, undefined until its first report. Observing it observes the feed. */
   get(id: Id): V | undefined {
-    // A read while the model is not live observes its lifecycle, so it reads
-    // again, and observes the box, once the model is.
-    if (!this.hub.live) return undefined;
+    if (!this.hub.available) return undefined;
     return memo(this.boxes, id, () => this.box(id)).get();
   }
 
@@ -274,7 +272,7 @@ export class Feed<V, Id extends number = number> {
   // same pure edit to an older answer still in flight, never to a later
   // subscription report. An edit that lacks its target needs a fresh read.
   edit(id: Id, apply: Edit<V>): void {
-    if (!this.observed.has(id) && !this.held?.ids.includes(id)) return;
+    if (!this.hub.available) return;
     const current = this.boxes.get(id)?.get();
     const value = apply(current);
     // A first read may supply the very identity needed to apply this edit.
@@ -287,7 +285,7 @@ export class Feed<V, Id extends number = number> {
       if (current !== undefined) this.invalidate(id);
     } else {
       if (value !== current) this.checkComplete(id, value);
-      this.notify(id, value, true);
+      this.notify(id, value);
     }
   }
 
@@ -299,15 +297,15 @@ export class Feed<V, Id extends number = number> {
     if (!this.readSent) this.want([id]);
   }
 
-  /** Publish a complete value even during the first subscription read. */
+  /** Publish direct evidence, including for demand created by this notice. */
   publish(id: Id, value: V, source?: () => boolean): void {
-    const wanted = this.observed.has(id) || !!this.held?.ids.includes(id);
-    if (wanted) {
-      this.readSent?.set(id, "reported");
-      if (source) this.sources.set(id, source);
-      else this.sources.delete(id);
-    }
-    this.notify(id, value, wanted);
+    if (!this.hub.available) return;
+    this.readSent?.set(id, "reported");
+    if (source) this.sources.set(id, source);
+    else this.sources.delete(id);
+    // A layout can move an observed pane here. The new window has no demand
+    // until reactions run. `step` drops this box if no demand follows.
+    this.notify(id, value);
   }
 
   /** The selected source can no longer supply this value. */
@@ -315,24 +313,24 @@ export class Feed<V, Id extends number = number> {
     // Outstanding reads still answer unaffected IDs. Only the values
     // contradicted by this notification need new measurements.
     for (const id of ids) {
-      if (!this.observed.has(id) && !this.held?.ids.includes(id)) continue;
+      const box = this.boxes.get(id);
+      if (!box) continue;
       this.readSent?.set(id, "missing");
-      this.boxes.get(id)?.set(undefined);
+      box.set(undefined);
       this.sources.delete(id);
     }
     this.want(ids);
   }
 
-  private notify(id: Id, value: V, held: boolean): void {
+  private notify(id: Id, value: V): void {
     if (this.hub.trace.enabled)
       this.hub.trace.emit({
         event: "notification",
         feed: this.label,
         id,
-        outcome: held ? "written" : "not-held",
+        outcome: "written",
       });
-    if (!held) return;
-    this.boxes.get(id)?.set(value);
+    memo(this.boxes, id, () => this.box(id)).set(value);
   }
 
   /**
@@ -513,8 +511,9 @@ export class Feed<V, Id extends number = number> {
    * Write a report of the generation tmux holds: each id it reads takes its
    * value, undefined for an id the report omits, which tmux no longer has,
    * and for every id of a report the feed cannot read, whose values are then
-   * unknown. A report of the generation a line is closing is as fresh as
-   * when tmux wrote it, so it is written too.
+   * unknown. An unreadable command reply interrupts coverage without
+   * retracting evidence. A report of a closing generation is written too,
+   * since it describes the time when tmux wrote it.
    *
    * A report of the generation a line opens is tmux's word that it holds
    * it, and that the line has run: tmux runs a line's commands before its
@@ -569,6 +568,7 @@ export class Feed<V, Id extends number = number> {
     for (const id of held.ids) {
       const pending = from.superseded?.get(id);
       if (typeof pending === "string" || this.sources.get(id)?.()) continue;
+      if (values === undefined && from.seam === "read") continue;
       this.sources.delete(id);
       if (values !== undefined) this.invalidated.set(false);
       let next = values?.get(id);

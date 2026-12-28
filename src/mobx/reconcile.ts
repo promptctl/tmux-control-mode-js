@@ -20,6 +20,7 @@ import {
   fieldFeeds,
   fieldSpec,
   LISTING,
+  UNSAMPLED_LISTING,
   variableGroup,
   windowLayout,
   type Fields,
@@ -93,7 +94,10 @@ export class Reconciler implements FeedHub {
     private readonly client: Pick<TmuxClient, "request">,
     private readonly sources: Sources,
     private readonly registry: Registry,
-    private readonly lifecycle: { readonly live: boolean },
+    private readonly lifecycle: {
+      readonly live: boolean;
+      readonly available: boolean;
+    },
   ) {
     this.trace = new ModelTrace(lifecycle);
     this.listing = new Feed(LISTING, this, (feed) => {
@@ -136,8 +140,8 @@ export class Reconciler implements FeedHub {
     });
   }
 
-  get live(): boolean {
-    return this.lifecycle.live;
+  get available(): boolean {
+    return this.lifecycle.available;
   }
 
   /** What the model holds open on the server. */
@@ -158,7 +162,7 @@ export class Reconciler implements FeedHub {
   variable(owner: Owner, name: VariableName, id: number): string | undefined {
     // Read while the model is not live, it observes the lifecycle, so it
     // makes its feed once the model is.
-    if (!this.live) return undefined;
+    if (!this.lifecycle.live) return undefined;
     // The feed goes with the reconcile that finds it idle.
     return memo(
       this.variables,
@@ -182,7 +186,7 @@ export class Reconciler implements FeedHub {
 
   private reconcile(): void {
     this.scheduled = false;
-    if (!this.live) return;
+    if (!this.lifecycle.live) return;
     // [LAW:one-source-of-truth] A line's answers reach the model together
     //   unless tmux writes something else between them.
     const [first, ...rest] = runInAction(() =>
@@ -237,24 +241,23 @@ export class Reconciler implements FeedHub {
     const prior =
       wasTiled ?? this.listing.known(0)?.windows.get(windowId)?.paneIds;
     for (const id of prior ?? []) affected.add(id);
-    this.listing.edit(0, (listing) => {
-      if (!listing) return undefined;
+    this.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
       const listed = listing.windows.get(windowId)?.paneIds ?? [];
+      const windows = listing.windows.has(windowId)
+        ? listing.windows
+        : new Map(listing.windows).set(windowId, {});
       let panes: Map<number, number | undefined> | undefined;
-      for (const id of listed) {
-        if (
-          tiled.has(id) ||
-          (wasTiled && !wasTiled.has(id)) ||
-          listing.panes.get(id) !== windowId
-        )
-          continue;
+      for (const id of wasTiled ?? listed) {
+        if (tiled.has(id) || listing.panes.get(id) !== windowId) continue;
         (panes ??= new Map(listing.panes)).set(id, undefined);
       }
       for (const id of tiled) {
         if (listing.panes.get(id) !== windowId)
           (panes ??= new Map(listing.panes)).set(id, windowId);
       }
-      return panes ? { ...listing, panes } : listing;
+      return panes || windows !== listing.windows
+        ? { ...listing, windows, panes: panes ?? listing.panes }
+        : listing;
     });
     // A terminal measured inside the old cell cannot supply the new
     // geometry, even if its reply is still in flight.
@@ -274,11 +277,10 @@ export class Reconciler implements FeedHub {
     ];
   }
 
-  // [LAW:single-enforcer] The ledger lists nothing while the model is not
-  //   live, as every value then reads undefined.
+  // Subscriptions and helper connections are only opened once the model is live.
   private readHeld(): Held {
     this.members.reportObserved();
-    if (!this.live) return NOTHING_HELD;
+    if (!this.lifecycle.live) return NOTHING_HELD;
     const feeds = this.feeds().flatMap(({ held }) =>
       held === undefined ? [] : [{ name: held.name, ids: held.ids }],
     );
@@ -291,7 +293,7 @@ export class Reconciler implements FeedHub {
 
   private readFailures(): ReadonlyMap<string, Error> {
     this.members.reportObserved();
-    if (!this.live) return new Map(this.trace.failures);
+    if (!this.available) return new Map(this.trace.failures);
     const failures = new Map(this.feeds().flatMap((feed) => feed.failures));
     for (const [key, error] of this.trace.failures) failures.set(key, error);
     for (const [key, error] of this.sources.failures) failures.set(key, error);

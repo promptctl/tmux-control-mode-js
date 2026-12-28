@@ -58,8 +58,13 @@ export class Registry {
   // Retire its fields without subscribing each field to all listing changes.
   private readonly lifetimes = new WeakMap<object, IAtom>();
 
-  holds(entity: Pane | Window): boolean {
-    const entries = entity instanceof Pane ? this.panes : this.windows;
+  holds(entity: Session | Pane | Window): boolean {
+    const entries =
+      entity instanceof Pane
+        ? this.panes
+        : entity instanceof Window
+          ? this.windows
+          : this.sessions;
     if (entries.get(entity.id) !== entity) return false;
     let lifetime = this.lifetimes.get(entity);
     if (!lifetime) {
@@ -73,10 +78,9 @@ export class Registry {
   private keepListed<K, T extends object>(
     entries: Map<K, T>,
     listed: { has(key: K): boolean },
-    named?: ReadonlySet<K>,
   ): void {
     for (const [key, entity] of entries) {
-      if (listed.has(key) || named?.has(key)) continue;
+      if (listed.has(key)) continue;
       entries.delete(key);
       this.lifetimes.get(entity)?.reportChanged();
     }
@@ -155,18 +159,8 @@ export class Registry {
    * reuses an id, so it is gone, and a gone pane's screen stops drawing.
    */
   prune(listing: Listing): void {
-    // [LAW:no-ambient-temporal-coupling] An older read can establish some
-    // membership and still lack the child named by a later switch. Keep
-    // that entity through the next read without adding it to an ordered list.
-    let currentWindows: Set<number> | undefined;
-    if (this.model.awaitingListing) {
-      for (const { currentWindowId: id } of listing.sessions.values()) {
-        if (id !== undefined && !listing.windows.has(id))
-          (currentWindows ??= new Set()).add(id);
-      }
-    }
     this.keepListed(this.sessions, listing.sessions);
-    this.keepListed(this.windows, listing.windows, currentWindows);
+    this.keepListed(this.windows, listing.windows);
     this.keepListed(this.panes, listing.panes);
     for (const [id, { screen }] of this.contents) {
       if (!listing.panes.has(id)) screen.stop();

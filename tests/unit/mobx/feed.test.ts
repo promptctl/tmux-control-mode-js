@@ -7,7 +7,7 @@ import { LISTING } from "../../../src/mobx/feeds.js";
 it("drops the entry of an unobserved computed at reconciliation", () => {
   const schedule = vi.fn();
   const feed = new Feed(LISTING, {
-    live: true,
+    available: true,
     schedule,
     trace: new ModelTrace({ live: true }),
   });
