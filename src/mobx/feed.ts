@@ -4,7 +4,6 @@
 
 import {
   observable,
-  untracked,
   onBecomeObserved,
   onBecomeUnobserved,
   type IEqualsComparer,
@@ -241,7 +240,9 @@ export class Feed<V, Id extends number = number> {
   /** Find an already observed value without opening more subscriptions. */
   findKnown(matches: (value: V) => boolean): Id | undefined {
     for (const id of this.observed) {
-      const value = untracked(() => this.boxes.get(id)?.get());
+      // Until the listing catches up, a pane can leave and re-enter a
+      // known layout. A missing match must still observe that layout.
+      const value = this.boxes.get(id)?.get();
       if (value !== undefined && matches(value)) return id;
     }
     return undefined;

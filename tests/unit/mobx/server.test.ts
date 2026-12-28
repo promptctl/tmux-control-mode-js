@@ -1912,11 +1912,13 @@ describe("the model's values", () => {
     await settle();
     gate.hold();
     const next = layoutString("80x24,0,0,2");
-    tmux.emit({
-      type: "layout-change",
-      windowId: 0,
-      ...windowLayoutFields(next, next, "*Z"),
-    });
+    const zoomNew = () =>
+      tmux.emit({
+        type: "layout-change",
+        windowId: 0,
+        ...windowLayoutFields(next, next, "*Z"),
+      });
+    zoomNew();
     gate.pass();
     expect(server.window(0)?.zoomedPane?.visibleBounds).toEqual({
       x: 0,
@@ -1924,6 +1926,14 @@ describe("the model's values", () => {
       cols: 80,
       rows: 24,
     });
+    const pane = server.window(0)?.zoomedPane;
+    const widths: (number | undefined)[] = [];
+    const overlay = autorun(() => widths.push(pane?.visibleBounds?.cols));
+    tmux.emit(layoutChange(0, TWO_PANES));
+    zoomNew();
+    gate.pass(together);
+    expect(widths).toEqual([80, undefined, 80]);
+    overlay();
     tmux.emit(layoutChange(0, "0000,"));
     gate.pass();
     expect(server.window(0)?.zoomedPane).toBeNull();
