@@ -98,8 +98,19 @@ export function watchSessionPicker(render) {
 
 You can also observe `pane.geometry` for a pane's position and size or
 `window.zoomed` to tell whether its active pane is zoomed. Values are
-`undefined` until first reported. A reaction can see the final state of
-several changes together, so don't rely on it to report every transition.
+`undefined` until first reported.
+
+**How soon does an observer hear a change?** The
+[design goal](DIRECTION.md#observe-tmux-with-mobx) is to deliver each
+reported change immediately and in order. For example, an overlay should
+get the visible bounds on zoom and again on restore, even if both reports
+arrive before the next paint. The application decides when to draw.
+
+The current implementation can group independent reports into one MobX
+action and reread zoom and geometry from tmux. A quick zoom and restore
+can therefore leave a reaction with only the original value. A layout
+cell and the usable terminal size can also differ when a border occupies
+a row. See [which notifications reach the client](#notifications-and-output).
 
 For a shortcut, read `server.focus` and save `focus.location` when
 `focus.kind === "client"`.

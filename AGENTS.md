@@ -19,10 +19,12 @@ command for it. See [Project direction](DIRECTION.md#how-we-design-the-api)
 for examples of applying both rules.
 
 **Make [MobX observation](DIRECTION.md#observe-tmux-with-mobx) central to
-the API.** A developer should be able to attach an efficient listener to
-the tmux interaction they care about. Check whether they need the latest
-value or every transition. A quick zoom and unzoom can leave the same
-final value even though the listener needs to hear both changes.
+the API.** Propagate what tmux reports immediately and in order. Apply related
+facts from one logical change atomically. Let reactions run before the
+next change, even if both arrived in one read and the second undoes the
+first. A consumer can combine paints. The library must preserve both
+changes. Query only for missing information and keep reported facts
+independent of that round trip.
 
 **Every existing API in this project is disposable unless explicitly marked
 for retention.** Design as though we will delete the entire API surface.
@@ -31,6 +33,13 @@ scratch and cannot design a better one. A published, widely used and
 thoroughly tested interface can still be the wrong design.
 
 ## Priorities for implementation and review
+
+**Review reactive changes at the observer.** Trace each fact from the
+incoming message to the reaction. For each query, name the missing fact
+it supplies. Use the [overlay check](DIRECTION.md#prove-delivery-at-the-observer)
+with follow-up replies held and the same input cut into different chunks.
+Check the whole sequence, including A → B → A. Keep shared reads and
+narrow subscriptions efficient without dropping intermediate values.
 
 **The library is the deliverable.** Prioritize protocol correctness and a
 straightforward public API. The runnable demos under `examples/` show what
@@ -88,7 +97,7 @@ These capabilities form a complete consumer workflow.
 |---|---|
 | **Discover** | Find sessions, windows, panes, and running processes using meaningful properties such as working directory, command, and state. |
 | **Select** | Carry a chosen resource forward with its original server and location context. |
-| **Observe** | Follow output, state changes, and process completion through a consistent API. |
+| **Observe** | React to each reported change as it arrives, follow output and process completion, and know when observation is interrupted. |
 | **Act** | Send input, launch commands, share windows, or change workspace state on the resource the user selected. |
 | **Manage ownership** | Understand which resources the consumer owns, which it borrows, and what cleanup will affect. |
 | **Recover from change** | Receive clear outcomes when a resource disappears, a connection ends, or tmux cannot fulfill the request. |
@@ -106,7 +115,7 @@ The library earns its abstraction by making these relationships reliable across 
 I would use four questions to evaluate feature proposals and architectural changes.
 
 1. **Can a consumer express a real workflow naturally?** Follow the path from the user's intent through the public API to the visible result.
-2. **Does the library preserve the meaning of that intent?** Check resource identity, server identity, ownership, and the effects of concurrent changes.
+2. **Does the library preserve the meaning of that intent?** Check resource identity, server identity, ownership and the order in which changes reach observers. Could a later read conceal a change tmux already reported?
 3. **What can the caller rely on the library to do?** Look for work callers can stop doing themselves while keeping their understanding of tmux intact.
 4. **Can the consumer understand the outcome?** Success, refusal, disappearance, and cleanup should have clear observable behavior.
 

@@ -4,8 +4,9 @@ Our [repo objective](AGENTS.md#repo-objective--make-tmux-a-dependable-foundation
 is to **make tmux a dependable foundation for programmable workspaces**.
 A developer who understands sessions, windows and panes should be able to
 use the TypeScript API to work with what’s already running, without learning
-the control protocol. The real test is whether the user’s choice still means
-the same thing a few operations later.
+the control protocol. The user’s choice should still mean the same thing a
+few operations later. While they work, [observers should see each change
+as tmux reports it](#observe-tmux-with-mobx), even if it immediately reverses.
 
 ## How we design the API
 
@@ -62,36 +63,64 @@ the result?
 
 ## Observe tmux with MobX
 
-**Make MobX observers a central way to interact with tmux.** A developer
-should be able to name the interaction they care about, attach an efficient
-listener and stop listening when they're done. They should be able to do
-this across the tmux model. For example, a developer might want to hear
+**MobX observation is central to the API. Publish what tmux reports
+immediately and in order.** A developer should be able to attach a reaction
+to the property they care about and act on each change. This applies across
+the model, from sessions opening to a particular pane resizing, entering
+zoom or coming back out. See the [public API](README.md#observe-tmux-with-mobx)
+for what is available today.
 
-- whenever a new session opens on a server,
-- every time a particular pane resizes, or
-- when a pane enters zoom and when it comes back out.
+### Follow an overlay through a zoom
 
-The [current MobX model](README.md#observe-tmux-with-mobx) is a starting
-point. With `watchServer()`, a developer can observe `server.sessions`,
-`pane.geometry` and `window.zoomed`. In tmux the window records whether
-it's zoomed, and its active pane is the one shown.
+Imagine drawing an overlay over a pane. When tmux reports that the pane
+fills the window, the overlay needs the new visible bounds immediately.
+If the next report restores the split, the overlay needs that change too.
+The application decides whether to paint twice or combine the paints.
+Only the application knows whether it can afford to skip a frame.
 
-**What is true now?** A layout view needs the current pane dimensions.
-If a drag produces several resizes before the next paint, the latest
-dimensions can be enough.
+**One logical change belongs in one MobX transaction.** Publish the
+zoomed pane's identity, the visible bounds and which panes are hidden
+together. Let reactions run before applying the next change. A transport
+read can contain half a message or twenty messages. How the bytes arrive
+must have no effect on what a reaction sees. If tmux reports A → B → A,
+an observer starting at A must see B and then A.
 
-**What happened?** A tool that reacts to every resize needs each change.
-If a user zooms a pane and immediately unzooms it, a listener for those
-transitions should hear both, in order, for the affected pane. A MobX
-reaction that sees the same final value it started with can miss both.
-Observing the current value alone doesn't provide that guarantee.
+**Use the notification while it is current.** A valid `%layout-change`
+already carries the layouts and zoom flags. Asking tmux again adds a
+round trip and can replace the change with a later answer. A query stuck
+behind another command can delay the overlay indefinitely.
 
-**Efficiency is part of the design.** A developer interested in one pane's
-size should be able to follow it without polling the server, reading pane
-contents or handling unrelated changes. Look at the work tmux and the
-library do as listeners attach, share an interest and detach. Two listeners
-for the same change should be able to share the underlying work. When the
-last one leaves, work needed only for them should stop.
+### Separate what we know from what we still need
+
+Publish every fact the report establishes. Read missing details separately
+when an observer needs them. For example, a layout cell can be 50 × 30
+while the usable terminal inside it is 50 × 29 because a border takes a
+row. Give the overlay the cell immediately. Give a terminal emulator the
+actual terminal size when known. A pending, failed or stale read must
+never hold back, erase or roll back a newer fact.
+
+Be precise about the limits of the source. `%sessions-changed` alone
+identifies neither the session nor whether it opened or closed. A later
+list can miss a short-lived session. Preserve the notice and distinguish
+what we observed from what we learned later. If observation breaks, make
+that interruption visible to the affected consumer.
+
+**Save work by narrowing and sharing observations.** Follow the selected
+pane without subscribing to its contents or making every session picker
+redraw. Share subscriptions and release them when the last observer leaves.
+An identical report can leave a value unchanged. A return to an earlier
+value after an intervening change is a real transition. Throttling,
+debouncing and sampling are choices for the application.
+
+### Prove delivery at the observer
+
+Start with a known split. Feed a zoom, a restore and a resize to the same
+public MobX observer. Deliver the reports together, separately and split
+inside messages. Hold back all replies to follow-up queries. In every case
+the overlay must see the same three coherent changes in order, with the
+right pane and bounds, before any reply is released. Then release an older
+answer and verify the overlay stays current. Checking only the final
+bounds would let an implementation that missed the zoom pass.
 
 ## What that feels like in an editor
 
@@ -118,7 +147,8 @@ diagnostics, even for a test that fails immediately. A quiet test and a
 disconnected preview can look identical. Tell the editor when updates
 stop. If it answers a prompt, deliver the answer to the selected pane
 alone or explain why that’s impossible. The editor can then observe how
-the program responded.
+the program responded. If the user switches panes and switches back,
+the editor's Back command should remember the intervening pane.
 
 **Share it and clean up.** A teammate can watch the same process through a
 window linked into a review session. Removing that link should leave the
@@ -149,7 +179,9 @@ Start outside this repository. What would someone reasonably expect to
 build, even if nobody has asked for it yet? Explore several uses before
 ranking them. Follow each promising one past the first successful call.
 What does the person do next? What might change while they decide?
-What should still be there when they leave?
+What should still be there when they leave? For reactive work, follow a
+change from tmux to the caller's reaction. What could delay it or let the
+next change hide it?
 
 Sketch the code you’d hope to write before looking at the current exports.
 Apply the [API retention rule](AGENTS.md#api-design-and-retention) even

@@ -31,9 +31,9 @@ export type Outcome<T> =
 export type ReportError = (error: unknown) => void;
 
 /**
- * Runs a batch of deliveries with what a consumer needs around them, a
- * MobX action say: it calls `run` exactly once, before it returns. `run`
- * never throws.
+ * Calls `run` exactly once before returning. `run` never throws.
+ * A transport batch may contain several independent state changes.
+ * A reactive consumer needs to preserve their order within the batch.
  */
 export type BatchWrapper = (run: () => void) => void;
 
