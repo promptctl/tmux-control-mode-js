@@ -1,8 +1,9 @@
 # tmux-control-mode-js
 
-Run tmux commands and follow pane output over one connection from TypeScript
-or JavaScript. The client matches each reply to its command while output
-streams. A selected pane stays tied to the server where you found it.
+Find the work running in tmux, launch programs and follow their output
+from TypeScript or JavaScript. The library uses tmux's sessions, windows
+and panes. A selected pane stays tied to the server where you found it,
+even if the user switches focus.
 
 Node.js 20+, tmux 3.2+, ESM. The core has no runtime dependencies.
 [Launching a pane with a retained exit](#opening-a-window-in-a-session)
@@ -15,29 +16,26 @@ locally, run `pnpm install` and `pnpm run build` in the repository, then
 With a tmux session already running, try this in a `.mjs` file.
 
 ```js
-import { connect } from "@promptctl/tmux-control-mode-js";
+import { connect, panes } from "@promptctl/tmux-control-mode-js";
 
 const tmux = await connect();
 try {
-  const ids = await tmux.exec("list-windows -a -F '#{window_id}'");
-  for (const id of new Set(ids)) {
-    const panes = await tmux.exec([
-      "list-panes", "-t", id, "-F", "#{pane_id} #{pane_current_command}",
-    ]);
-    console.log(id, panes);
-  }
+  console.table(await panes(tmux), [
+    "session_id", "window_index", "window_id", "pane_id", "pane_current_command",
+  ]);
 } finally {
   tmux.close();
 }
 ```
 
-The example prints each window's panes and commands. A shared window can
-appear several times in `list-windows -a`. Keep those rows separate
-when the user cares which session or window index they selected.
+The table shows one row per pane location. If two sessions share a window,
+you'll see the same pane ID in both. Keep the [pane the user selected](#keep-a-selected-pane)
+to read its text or act on that location later.
 
-[Commands](#run-a-command) · [Structured listings](#structured-listings) ·
-[Notifications](#notifications-and-output) · [Checked panes](#keep-a-selected-pane) ·
-[Previews](#follow-a-pane-in-another-session) · [Migrating from 0.7](#migrating-from-07)
+[Observe tmux with MobX](#observe-tmux-with-mobx) · [Launch a program](#opening-a-window-in-a-session) ·
+[Follow a pane](#follow-a-pane-in-another-session) ·
+[Structured listings](#structured-listings) · [Notifications](#notifications-and-output) ·
+[Run a command](#run-a-command) · [Migrating from 0.7](#migrating-from-07)
 
 ## Connecting
 
@@ -73,7 +71,46 @@ subscriptions and detach. It leaves sessions, windows and processes to tmux.
 After tmux announces `%exit`, the client refuses new commands. With
 `wait-exit`, an earlier command can still finish. Calling `close()` releases
 the control process and rejects any commands still awaiting their answers.
-The examples below use a connected `tmux` inside that lifetime.
+Examples that use `tmux` below assume a connected client inside that lifetime.
+
+## Observe tmux with MobX
+
+`watchServer()` owns a watcher and needs `mobx` 7 and `@xterm/headless` 6.
+For a session picker, read the current sessions inside a MobX reaction.
+This example returns a function to call when the picker closes.
+
+```js
+import { autorun } from "mobx";
+import { watchServer } from "@promptctl/tmux-control-mode-js/mobx";
+
+export function watchSessionPicker(render) {
+  const server = watchServer();
+  const stop = autorun(() => {
+    const sessions = server.sessions;
+    if (sessions) render(sessions.map(s => ({ id: s.id, name: s.name })));
+  });
+  return () => {
+    stop();
+    server.dispose();
+  };
+}
+```
+
+You can also observe `pane.geometry` for a pane's position and size or
+`window.zoomed` to tell whether its active pane is zoomed. Values are
+`undefined` until first reported. A reaction can see the final state of
+several changes together, so don't rely on it to report every transition.
+
+For a shortcut, read `server.focus` and save `focus.location` when
+`focus.kind === "client"`.
+This `PaneTarget` is available only when the model can identify the
+exact link. It supports the same actions, launch and preview as a
+listed pane, without the listing's process fields. Save it before
+opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
+still addresses the chosen pane after focus moves.
+
+Observing pane content in another session can open an extra client.
+Release reactions and call `server.dispose()` when finished.
 
 ## Run a command
 
@@ -559,16 +596,6 @@ or a gap, since the beginning may be missing. See the
   supplies `watchPane` with size, snapshot and subsequent byte updates.
   Its sink receives borrowed bytes. Copy them before queuing asynchronous
   work and apply a new snapshot after a gap.
-- **MobX.** `watchServer()` from `/mobx` owns a watcher and needs `mobx` 7
-  and `@xterm/headless` 6. Values are `undefined` until first reported.
-  For a shortcut, save `focus.location` when `focus.kind === "client"`.
-  This `PaneTarget` is available only when the model can identify the
-  exact link. It supports the same actions, launch and preview as a
-  listed pane, without the listing's process fields. Save it before
-  opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
-  still addresses the chosen pane after focus moves.
-  Observing pane content in another session can open an extra client.
-  Release reactions and call `server.dispose()` when finished.
 - [Key bindings](KEYMAP.md) live under `/keymap`. `/streams/node` and
   `/streams/web` adapt protocol clients to streams. Use `/mock`, `/chaos`
   and `/conformance` to exercise a transport.
