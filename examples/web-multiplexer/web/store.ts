@@ -1,6 +1,6 @@
 // One server watch per page. The UI owns selection, labels, and error display.
 import { makeAutoObservable, runInAction } from "mobx";
-import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+import { watchTree } from "@promptctl/tmux-control-mode-js/browser";
 import { type ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 import type { KeyEvent } from "@promptctl/tmux-control-mode-js/keymap";
@@ -74,7 +74,7 @@ export class DemoStore {
       runInAction(() => this.log.pushError(`topology: ${error.message}`)),
     );
     let listingFailure: Error | undefined;
-    watchServer(this.paneStreamClient, (state) =>
+    watchTree(this.paneStreamClient, (state) =>
       runInAction(() => {
         const error = "error" in state ? state.error : undefined;
         if (error && error !== listingFailure)

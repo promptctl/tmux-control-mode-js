@@ -1,4 +1,4 @@
-import { watchServer, paneLinks } from "../../server-tree.js";
+import { watchTree, paneLinks } from "../../server-tree.js";
 import { deliver } from "../../deliver.js";
 import type { TmuxEventMap } from "../../emitter.js";
 import type { ConnectionState } from "../../connection-state.js";
@@ -223,7 +223,7 @@ export function preparePaneWatch(
       if (changed) resized();
     };
     connection.on("layout-change", layout);
-    let observer: ReturnType<typeof watchServer> | undefined;
+    let observer: ReturnType<typeof watchTree> | undefined;
     function releaseObserver() {
       void observer?.dispose().catch((cause) => report(cause, "cleanup"));
     }
@@ -285,7 +285,7 @@ export function preparePaneWatch(
     }
     if (onAvailability) {
       let failure: Error | undefined;
-      observer = watchServer(connection, (state, change) => {
+      observer = watchTree(connection, (state, change) => {
         if (state.status === "waiting") return waiting(state.state);
         started = true;
         if (change?.type === "session-changed") switched(change);
@@ -372,7 +372,7 @@ export function preparePaneWatch(
           return;
         }
       });
-      // An acquiring listener can close the connection inside watchServer.
+      // An acquiring listener can close the connection inside watchTree.
       if (disposed) releaseObserver();
     } else {
       connection.on("connection-state", transition);

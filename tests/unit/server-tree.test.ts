@@ -1,19 +1,13 @@
 import { it, expect, vi, afterEach } from "vitest";
 import {
-  currentLocation,
-  uniquePanes,
-  paneLocations,
-  readServer,
+  watchTree,
   type ServerState,
-  type ServerSnapshot,
-} from "../../dist/server-tree.js";
-import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+} from "@promptctl/tmux-control-mode-js/browser";
 import {
   TmuxClient,
   type CommandResponse,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { MockTmuxServer } from "@promptctl/tmux-control-mode-js/mock";
-import { bindOrigin, selectedClient } from "../../dist/pane-origin.js";
 import { layoutString, TWO_PANES, ZOOMED_0 } from "../helpers/layout.js";
 import { deferred } from "../helpers/deferred.js";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
@@ -58,60 +52,35 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("reads the same linked tree without holding resources or accepting a partial reply", async () => {
-  const client = new Connection();
-  const read = readServer(client);
-  client.seeds.shift()!(ok(listing("A")));
-  const result = await read;
-  expect(result.sessions).toMatchObject([
-    { attached: false, clientCount: 0, otherClientCount: 0 },
-    { attached: true, clientCount: 2, otherClientCount: 1 },
-  ]);
-  const saved: ServerSnapshot = {
-    ...result,
-    sessions: result.sessions.map(({ id, name, attached, windows }) => ({
-      id,
-      name,
-      attached,
-      windows,
-    })),
-  };
-  expect(currentLocation(saved)).toEqual(currentLocation(result));
-  expect(uniquePanes(saved)).toEqual(uniquePanes(result));
-  expect(paneLocations(saved, 1)).toEqual(paneLocations(result, 1));
-  expect(
-    currentLocation({
-      ...result,
-      sessions: result.sessions.map((s) => ({ ...s, attached: true })),
-    }),
-  ).toEqual({ sessionId: 2, windowId: 9, paneId: 2 });
-  expect(uniquePanes(result).map((p) => p.id)).toEqual([1, 3, 2]);
-  expect(paneLocations(result, 1)).toEqual([
-    { sessionId: 1, windowId: 5, paneId: 1 },
-    { sessionId: 2, windowId: 5, paneId: 1 },
-  ]);
-  expect(paneLocations(result, 99)).toEqual([]);
-  expect(currentLocation({ ...result, sessionId: 99 })).toBeUndefined();
-  expect(client.held()).toMatchObject({ listeners: [], subscriptions: [] });
-  const bad = readServer(client);
-  client.seeds.shift()!(ok(listing("A").slice(0, -1)));
-  await expect(bad).rejects.toThrow();
-  const truncated = readServer(client);
-  client.seeds.shift()!(ok(listing("A", true).split("P\t3\t")[0]));
-  await expect(truncated).rejects.toThrow();
-  const refused = readServer(client);
-  client.seeds.shift()!({ ...ok(listing("A")), success: false });
-  await expect(refused).rejects.toThrow();
-  vi.spyOn(client, "execute").mockRejectedValueOnce(new Error("disconnected"));
-  await expect(readServer(client)).rejects.toThrow("disconnected");
+it("reports linked rows and counts the reporting client separately", async () => {
   vi.useFakeTimers();
+  const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const states: ServerState[] = [];
-  const watch = watchServer(client, (s) => states.push(s));
+  const watch = watchTree(client, (s) => states.push(s));
   await vi.runAllTimersAsync();
-  client.seeds.shift()!(ok(listing("A")));
+  client.seeds[0](ok(listing("A")));
   await vi.runAllTimersAsync();
-  expect(states.at(-1)).toEqual(result);
+  expect(states.at(-1)).toMatchObject({
+    status: "current",
+    sessionId: 2,
+    sessions: [
+      {
+        id: 1,
+        attached: false,
+        clientCount: 0,
+        otherClientCount: 0,
+        windows: [{ id: 5, index: 0, panes: [{ id: 1 }] }, { id: 7 }],
+      },
+      {
+        id: 2,
+        attached: true,
+        clientCount: 2,
+        otherClientCount: 1,
+        windows: [{ id: 5, index: 3, panes: [{ id: 1 }] }, { id: 9 }],
+      },
+    ],
+  });
   const report = (count: number) =>
     client.injectSubscriptionChanged(
       client.subscriptionNamed(""),
@@ -137,7 +106,7 @@ it("retires delayed reads across a move and a reconnect, then releases just the 
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const states: ServerState[] = [];
-  const watch = watchServer(client, (state) => states.push(state));
+  const watch = watchTree(client, (state) => states.push(state));
   await vi.runAllTimersAsync();
   const original = client.subscriptionNamed("");
   client.injectNotification({
@@ -203,27 +172,33 @@ it("retires delayed reads across a move and a reconnect, then releases just the 
   );
 });
 
-it("rejects a partial listing and accepts a complete later report", async () => {
-  vi.useFakeTimers();
-  const client = new Connection();
-  client.setConnectionState({ status: "ready" });
-  const states: ServerState[] = [];
-  const watch = watchServer(client, (s) => states.push(s));
-  await vi.runAllTimersAsync();
-  client.seeds[0](ok(listing("A").slice(0, -1)));
-  await vi.runAllTimersAsync();
-  expect(states.at(-1)?.status).toBe("error");
-  client.injectSubscriptionChanged(
-    client.subscriptionNamed(""),
-    -1,
-    listing("A"),
-  );
-  expect(states.at(-1)?.status).toBe("current");
-  const done = watch.dispose();
-  await vi.runAllTimersAsync();
-  await done;
-  expect(client.held().subscriptions).toEqual([]);
-});
+it.each([
+  ["inside a field", listing("A").slice(0, -1)],
+  ["between complete rows", listing("A").replace(row("end"), "")],
+])(
+  "rejects a listing cut %s and accepts a complete later report",
+  async (_, cut) => {
+    vi.useFakeTimers();
+    const client = new Connection();
+    client.setConnectionState({ status: "ready" });
+    const states: ServerState[] = [];
+    const watch = watchTree(client, (s) => states.push(s));
+    await vi.runAllTimersAsync();
+    client.seeds[0](ok(cut));
+    await vi.runAllTimersAsync();
+    expect(states.at(-1)?.status).toBe("error");
+    client.injectSubscriptionChanged(
+      client.subscriptionNamed(""),
+      -1,
+      listing("A"),
+    );
+    expect(states.at(-1)?.status).toBe("current");
+    const done = watch.dispose();
+    await vi.runAllTimersAsync();
+    await done;
+    expect(client.held().subscriptions).toEqual([]);
+  },
+);
 
 it("invalidates immediately and carries a retired cleanup failure only to disposal", async () => {
   vi.useFakeTimers();
@@ -232,7 +207,7 @@ it("invalidates immediately and carries a retired cleanup failure only to dispos
   const removed = deferred<CommandResponse>();
   vi.spyOn(client, "unsubscribe").mockReturnValueOnce(removed.promise);
   const states: ServerState[] = [];
-  const watch = watchServer(client, (s) => states.push(s));
+  const watch = watchTree(client, (s) => states.push(s));
   await vi.runAllTimersAsync();
   client.seeds[0](ok(listing("A")));
   await vi.runAllTimersAsync();
@@ -258,7 +233,7 @@ it("does not hide connection loss or register twice when reconnect overtakes a q
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const states: string[] = [];
-  const watch = watchServer(client, (s) => states.push(s.status));
+  const watch = watchTree(client, (s) => states.push(s.status));
   client.injectNotification({ type: "window-renamed", windowId: 5, name: "B" });
   client.setConnectionState({ status: "reconnecting", attempt: 1 });
   client.setConnectionState({ status: "ready" });
@@ -301,18 +276,13 @@ it.each(["together", "separately", "fragmented"])(
       onClose: (callback) => server.onClose(callback),
       close: () => server.close(),
     });
-    const watcher = bindOrigin(client, {
-      requireOrigin: () => client,
-      open: async () => client,
-    });
-    const snapshots: ServerSnapshot[] = [];
-    const selected: TmuxClient[] = [];
-    const startup = deferred<ServerSnapshot>();
-    const watch = watchServer(watcher, (state) => {
+    type Snapshot = Extract<ServerState, { status: "current" }>;
+    const snapshots: Snapshot[] = [];
+    const startup = deferred<void>();
+    const watch = watchTree(client, (state) => {
       if (state.status !== "current") return;
       snapshots.push(state);
-      selected.push(selectedClient(currentLocation(state)!));
-      startup.resolve(state);
+      startup.resolve();
     });
     server.start();
     await startup.promise;
@@ -365,8 +335,6 @@ it.each(["together", "separately", "fragmented"])(
         [index, "A", true, false, false, 31, 32, undefined],
       ]);
     }
-    expect(selected).toHaveLength(snapshots.length);
-    expect(selected.every((source) => source === client)).toBe(true);
     expect(server.sentCommands).toHaveLength(commands);
     await watch.dispose();
     client.close();
@@ -377,7 +345,7 @@ it("shares one sample and isolates each observer through switches and disposal",
   vi.useFakeTimers();
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
-  const first = watchServer(client, (state) => {
+  const first = watchTree(client, (state) => {
     if (state.status === "current") state.sessions.splice(0);
   });
   await vi.runAllTimersAsync();
@@ -389,12 +357,12 @@ it("shares one sample and isolates each observer through switches and disposal",
     name: "new",
   });
   const seen: unknown[] = [];
-  const second = watchServer(client, (state, change) => {
+  const second = watchTree(client, (state, change) => {
     if (state.status !== "current") return;
     const [a, b] = state.sessions;
     seen.push([
       change?.type,
-      currentLocation(state)?.paneId,
+      b.windows.find((w) => w.active)?.id,
       a.name,
       a.windows[1].name,
       a.attached,
@@ -424,13 +392,13 @@ it("shares one sample and isolates each observer through switches and disposal",
   });
   await vi.runAllTimersAsync();
   expect(seen).toEqual([
-    [undefined, 2, "one", "new", false, 0, 2, 1],
-    ["session-renamed", 2, "renamed", "new", false, 0, 2, 1],
-    ["session-renamed", 2, "one", "new", false, 0, 2, 1],
-    ["session-window-changed", 1, "one", "new", false, 0, 2, 1],
-    ["session-window-changed", 2, "one", "new", false, 0, 2, 1],
-    ["session-changed", 1, "one", "new", true, 1, 1, 1],
-    ["session-changed", 2, "one", "new", false, 0, 2, 1],
+    [undefined, 9, "one", "new", false, 0, 2, 1],
+    ["session-renamed", 9, "renamed", "new", false, 0, 2, 1],
+    ["session-renamed", 9, "one", "new", false, 0, 2, 1],
+    ["session-window-changed", 5, "one", "new", false, 0, 2, 1],
+    ["session-window-changed", 9, "one", "new", false, 0, 2, 1],
+    ["session-changed", 9, "one", "new", true, 1, 1, 1],
+    ["session-changed", 9, "one", "new", false, 0, 2, 1],
   ]);
   expect(client.seeds).toHaveLength(1);
   expect(client.commands()).toHaveLength(1);
@@ -452,7 +420,7 @@ it("fills in only the current layout's terminal size, preserving newer names thr
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const seen: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (state.status !== "current") return;
     const window = state.sessions[0].windows[0];
     const pane = window.panes[0];
@@ -500,7 +468,7 @@ it("publishes each membership notice and waits for missing rows without reviving
   vi.useFakeTimers();
   const client = new Connection();
   const seen: unknown[] = [];
-  const watch = watchServer(client, (state, change) =>
+  const watch = watchTree(client, (state, change) =>
     seen.push([state.status, change?.type]),
   );
   client.setConnectionState({ status: "ready" });
@@ -536,12 +504,12 @@ it("keeps peers in order when an observer disconnects during a direct change", a
   vi.useFakeTimers();
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
-  const first = watchServer(client, (_, change) => {
+  const first = watchTree(client, (_, change) => {
     if (change?.type === "window-renamed")
       client.setConnectionState({ status: "reconnecting", attempt: 1 });
   });
   const seen: string[] = [];
-  const second = watchServer(client, (state) =>
+  const second = watchTree(client, (state) =>
     seen.push(
       state.status === "current"
         ? state.sessions[0].windows[0].name
@@ -561,7 +529,7 @@ it("delivers attachment changes before the first listing and through a pending m
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const frames: unknown[] = [];
-  const watch = watchServer(client, (state, change) => {
+  const watch = watchTree(client, (state, change) => {
     if (!("sessions" in state)) return;
     frames.push([
       state.status,
@@ -632,7 +600,7 @@ it("keeps delivering known rows through a membership refresh and merges the olde
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const seen: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (!("sessions" in state)) return;
     const window = state.sessions[0].windows[0];
     const left = window.panes[0];
@@ -703,7 +671,7 @@ it("separates floating panes from tiled panes hidden by zoom across every link",
     .replace(row("S", 2), floating + row("S", 2))
     .replace(row("end"), floating + row("end"));
   const frames: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (state.status !== "current") return;
     frames.push(
       state.sessions.map((s) =>
@@ -747,7 +715,7 @@ it("keeps a direct fact that matches the cache when the outstanding sample disag
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const seen: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (state.status !== "current") return;
     const window = state.sessions[0].windows[0];
     seen.push([
@@ -782,7 +750,7 @@ it("keeps direct layouts and a failed membership read visible together until rec
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const frames: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (!("sessions" in state)) return;
     const pane = state.sessions[0].windows[0].panes[0];
     frames.push([
@@ -819,7 +787,7 @@ it.each(["before", "after"])(
     const client = new Connection();
     client.setConnectionState({ status: "ready" });
     const heights: unknown[] = [];
-    const watch = watchServer(client, (state) => {
+    const watch = watchTree(client, (state) => {
       if ("sessions" in state)
         heights.push([
           state.status,
@@ -859,7 +827,7 @@ it("delivers the changed split and successive zooms before a new pane has a list
   const client = new Connection();
   client.setConnectionState({ status: "ready" });
   const frames: unknown[] = [];
-  const watch = watchServer(client, (state) => {
+  const watch = watchTree(client, (state) => {
     if (!("sessions" in state)) return;
     const windows = state.sessions.map((s) => s.windows[0]);
     frames.push([

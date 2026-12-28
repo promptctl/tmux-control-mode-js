@@ -5,7 +5,7 @@ import { windowLayoutFields } from "./protocol/layout.js";
 import { paneNumber, windowIdOf } from "./protocol/targets.js";
 import { layoutPanes, type PaneRect, type LaidOut } from "./window-layout.js";
 import { asError, successfulReply, TmuxReplyFormatError } from "./errors.js";
-import { displayMessageFormat, type PaneLocation } from "./protocol/encoder.js";
+import { displayMessageFormat } from "./protocol/encoder.js";
 import { readFlag } from "./protocol/flag.js";
 import { escapeFreeTextField, readFreeText } from "./protocol/free-text.js";
 import { listingFormat, listingRows, numericId } from "./protocol/listing.js";
@@ -13,13 +13,6 @@ import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 import { deliver, type Listener } from "./deliver.js";
 import { DeliveryQueue } from "./delivery-queue.js";
-import {
-  bindOrigin,
-  originOf,
-  selection,
-  type FromWatcher,
-  type PaneSelection,
-} from "./pane-origin.js";
 import { dimension } from "./pane-screen.js";
 import {
   membershipChanges,
@@ -61,37 +54,30 @@ export interface SessionInfo {
 
 /** Counts include this connection's reported switches. Other clients'
  * attachments are sampled by the tree subscription. */
-export interface ObservedSession extends SessionInfo {
+interface ObservedSession extends SessionInfo {
   readonly clientCount: number;
   /** Excludes exactly the reporting tmux client, including on shared bridges. */
   readonly otherClientCount: number;
 }
 
-interface Listing<S> {
+interface Listing {
   readonly sessionId: number;
-  readonly sessions: S[];
+  readonly sessions: ObservedSession[];
 }
 
-export type ServerState<S extends SessionInfo = SessionInfo> =
+export type ServerState =
   | Extract<FormatState, { status: "waiting" | "error" }>
   | { readonly status: "loading" }
   /** Known rows still receive updates. The attached session may lack a row. */
-  | (Listing<S> & {
+  | (Listing & {
       readonly status: "refreshing";
       /** Last membership failure, retained until a complete listing arrives. */
       readonly error?: Error;
     })
-  | (Listing<S> & { readonly status: "current" });
+  | (Listing & { readonly status: "current" });
 
-export type ServerSnapshot<S extends SessionInfo = SessionInfo> = Extract<
-  ServerState<S>,
-  { status: "current" }
->;
-export interface WatcherSnapshot
-  extends ServerSnapshot<ObservedSession>, FromWatcher {}
-
-type Tree = ServerSnapshot<ObservedSession>;
-type View = Extract<ServerState<ObservedSession>, Listing<ObservedSession>>;
+type Tree = Extract<ServerState, { status: "current" }>;
+type View = Extract<ServerState, Listing>;
 
 // [LAW:one-source-of-truth] Both delivery paths require one complete record.
 function snapshot(output: readonly string[]): Tree {
@@ -101,106 +87,26 @@ function snapshot(output: readonly string[]): Tree {
 }
 
 // [LAW:single-enforcer] Each observer can reorder and splice its own rows.
-// Only the private tree is shared. Never rebind a caller's foreign row.
-function issued<T extends View>(client: object, result: T): T {
-  const origin = result.status === "current" ? originOf(client) : undefined;
-  const issue = <T extends object>(row: T) =>
-    origin ? bindOrigin(row, origin) : row;
-  const pane = (p: PaneInfo) =>
-    issue({ ...p, visibleBounds: p.visibleBounds && { ...p.visibleBounds } });
-  const link = (w: WindowInfo) => issue({ ...w, panes: w.panes.map(pane) });
-  const session = (s: ObservedSession) =>
-    issue({ ...s, windows: s.windows.map(link) });
-  return issue({ ...result, sessions: result.sessions.map(session) });
+// Only the private tree is shared.
+function copyView(view: View): View {
+  const pane = (p: PaneInfo) => ({
+    ...p,
+    visibleBounds: p.visibleBounds && { ...p.visibleBounds },
+  });
+  const link = (w: WindowInfo) => ({ ...w, panes: w.panes.map(pane) });
+  const session = (s: ObservedSession) => ({
+    ...s,
+    windows: s.windows.map(link),
+  });
+  return { ...view, sessions: view.sessions.map(session) };
 }
 
-type Reader = Pick<TmuxConnection, "execute">;
-export function readServer(
-  client: Reader & FromWatcher,
-): Promise<WatcherSnapshot>;
-export function readServer(
-  client: Reader,
-): Promise<ServerSnapshot<ObservedSession>>;
-export async function readServer(
-  client: Reader,
-): Promise<ServerSnapshot<ObservedSession>> {
-  return issued(client, await sample(client));
-}
-
-async function sample(client: Reader) {
+async function sample(client: Connection) {
   return snapshot(successfulReply(await client.execute(command)).output);
 }
 
-// [LAW:single-enforcer] Callers may reorder or merge the arrays. A row
-// copied from another tree cannot take on this watcher's identity.
-function locate(
-  tree: ServerSnapshot,
-  session: SessionInfo,
-  window: WindowInfo,
-  pane: PaneInfo,
-) {
-  const origin = originOf(tree);
-  if (origin && [session, window, pane].some((row) => originOf(row) !== origin))
-    throw new TypeError("Pane records belong to a different watcher");
-  const location = {
-    sessionId: session.id,
-    windowId: window.id,
-    paneId: pane.id,
-  };
-  return selection(tree, location) ?? location;
-}
-
-/** The active location on the connection that supplied this snapshot. */
-export function currentLocation(
-  tree: WatcherSnapshot,
-): PaneSelection | undefined;
-export function currentLocation(tree: ServerSnapshot): PaneLocation | undefined;
-export function currentLocation(
-  tree: ServerSnapshot,
-): PaneLocation | undefined {
-  const session = tree.sessions.find((s) => s.id === tree.sessionId);
-  const window = session?.windows.find((w) => w.active);
-  const pane = window?.panes.find((p) => p.active);
-  return session && window && pane
-    ? locate(tree, session, window, pane)
-    : undefined;
-}
-
-// [LAW:domain-language] A pane is one resource with one location per session link.
-export function uniquePanes({ sessions }: ServerSnapshot): PaneInfo[] {
-  const panes = new Map<number, PaneInfo>();
-  for (const session of sessions)
-    for (const window of session.windows)
-      for (const pane of window.panes) panes.set(pane.id, pane);
-  return [...panes.values()];
-}
-
-export function paneLocations(
-  tree: WatcherSnapshot,
-  paneId: number,
-  windowIndex?: number,
-): PaneSelection[];
-export function paneLocations(
-  tree: ServerSnapshot,
-  paneId: number,
-  windowIndex?: number,
-): PaneLocation[];
-export function paneLocations(
-  tree: ServerSnapshot,
-  paneId: number,
-  windowIndex?: number,
-): PaneLocation[] {
-  return paneLinks(tree, paneId, windowIndex).map(({ session, window, pane }) =>
-    locate(tree, session, window, pane),
-  );
-}
-
-// [LAW:single-enforcer] Selection and coverage verify the same link.
-export function paneLinks(
-  tree: ServerSnapshot,
-  paneId: number,
-  windowIndex?: number,
-) {
+// [LAW:single-enforcer] Text and byte coverage verify the same current link.
+export function paneLinks(tree: Tree, paneId: number, windowIndex?: number) {
   const links: { session: SessionInfo; window: WindowInfo; pane: PaneInfo }[] =
     [];
   for (const session of tree.sessions)
@@ -518,7 +424,7 @@ async function readSizes(client: Connection, windowId: number) {
 }
 
 interface Update {
-  state: ServerState<ObservedSession>;
+  state: ServerState;
   change?: Change;
 }
 
@@ -694,10 +600,6 @@ function observeTree(client: Connection, observe: Listener<Update>): Watch {
   };
 }
 
-type Report<C> =
-  | Exclude<ServerState<ObservedSession>, ServerSnapshot>
-  | (C extends FromWatcher ? WatcherSnapshot : Tree);
-
 // [LAW:no-shared-mutable-globals] One listing subscription per borrowed
 // connection. The last observer takes responsibility for remote cleanup.
 interface Shared extends Watch {
@@ -732,19 +634,17 @@ function subscribe(client: Connection, listener: Listener<Update>): Shared {
 }
 
 /**
- * Follow a server tree over the caller's connection, without owning it.
+ * Follow a display tree over the caller's connection, without owning it.
  * The optional second argument identifies the notification behind a direct
  * update, including a membership notice whose details tmux has yet to send.
- * Refreshing trees retain directly updated rows for display. Only current
- * snapshots establish membership for selections.
+ * Refreshing trees retain directly updated rows while membership is sampled.
  */
-export function watchServer<C extends Connection>(
-  client: C,
-  observe: (state: Report<C>, change?: Change) => void,
+export function watchTree(
+  client: Connection,
+  observe: (state: ServerState, change?: Change) => void,
 ): Watch {
   const listener = ({ state, change }: Update) => {
-    const view = "sessions" in state ? issued(client, state) : state;
-    observe(view as Report<C>, change);
+    observe("sessions" in state ? copyView(state) : state, change);
   };
   const shared = subscribe(client, listener);
   let disposal: Promise<void> | undefined;

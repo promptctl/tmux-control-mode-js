@@ -8,7 +8,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Terminal } from "@xterm/headless";
 import { layoutString, TWO_PANES, ZOOMED_0 } from "../../helpers/layout.js";
-import { watchServer } from "@promptctl/tmux-control-mode-js/browser";
+import { watchTree } from "@promptctl/tmux-control-mode-js/browser";
 import {
   followPane,
   PanePreviewError,
@@ -2726,7 +2726,7 @@ describe("public watchPane", () => {
     const { client, resume } = disabledOutput();
     const before = client.held();
     const treeStates: string[] = [];
-    const tree = watchServer(client, (s) => treeStates.push(s.status));
+    const tree = watchTree(client, (s) => treeStates.push(s.status));
     await vi.runAllTimersAsync();
     expect(treeStates.at(-1)).toBe("current");
 

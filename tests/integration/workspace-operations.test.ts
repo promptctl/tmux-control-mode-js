@@ -30,23 +30,13 @@ import {
   listPanes,
   pressKey,
   sendKeys,
-  sendToPaneOnly,
   newWindow,
   closeWindow,
   unlinkWindow,
   checkTmuxVersion,
   listWindows,
 } from "../../dist/commands/index.js";
-import {
-  currentLocation,
-  uniquePanes,
-  paneLocations,
-  readServer,
-  type ObservedSession,
-  type ServerState,
-} from "../../dist/server-tree.js";
 import { readPaneText } from "../../dist/pane-screen.js";
-import { type PaneSelection } from "../../dist/pane-origin.js";
 import { connect, connectWatcher } from "../../dist/watch-server.js";
 import { connect as connectNative } from "@promptctl/tmux-control-mode-js";
 import {
@@ -61,8 +51,9 @@ import {
 import {
   exec,
   readFormat,
-  watchServer,
+  watchTree,
   watchFormat,
+  type ServerState,
 } from "@promptctl/tmux-control-mode-js/browser";
 import { readFormats } from "../../dist/watch-format.js";
 import { paneScope } from "@promptctl/tmux-control-mode-js/protocol";
@@ -121,23 +112,23 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       }
       run("new-session", "-ds", "review", "sleep 60");
       run("link-window", "-d", "-s", "@1", "-t", "review:2");
-      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
-      onTestFinished(() => watcher.close());
-      const links = paneLocations(await readServer(watcher), 1);
-      const hit = links.find((p) => p.sessionId === 0)!;
-      const review = links.find((p) => p.sessionId === 1)!;
+      const observer = await connectNative({ socketPath, session: "work" });
+      onTestFinished(() => observer.close());
+      const links = (await observer.panes()).filter((p) => p.pane_id === "%1");
+      const hit = links.find((p) => p.session_id === "$0")!;
+      const review = links.find((p) => p.session_id === "$1")!;
       const text = "雪; #{pane_id} Enter\x03";
-      await sendToPaneOnly(hit, text);
-      await expect(
-        sendToPaneOnly(hit, "\ud83d", { enter: true }),
-      ).rejects.toThrow(/Unicode/);
-      await sendToPaneOnly(hit, "yes", { enter: true });
+      await hit.sendOnly(text);
+      await expect(hit.sendOnly("\ud83d", { enter: true })).rejects.toThrow(
+        /Unicode/,
+      );
+      await hit.sendOnly("yes", { enter: true });
       for (const pane of ["%1", "%2"])
         run("set-option", "-p", "-t", pane, "synchronize-panes", "on");
-      await expect(
-        sendToPaneOnly(hit, "blocked", { enter: true }),
-      ).rejects.toThrow(/synchronized/);
-      await sendToPaneOnly(hit, "");
+      await expect(hit.sendOnly("blocked", { enter: true })).rejects.toThrow(
+        /synchronized/,
+      );
+      await hit.sendOnly("");
       for (const pane of ["%1", "%2"]) {
         expect(
           run("display-message", "-p", "-t", pane, "#{pane_synchronized}"),
@@ -145,17 +136,17 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         run("set-option", "-p", "-t", pane, "synchronize-panes", "off");
       }
       run("copy-mode", "-t", "%1");
-      await expect(sendToPaneOnly(hit, "", { enter: true })).rejects.toThrow();
+      await expect(hit.sendOnly("", { enter: true })).rejects.toThrow();
       run("send-keys", "-X", "-t", "%1", "cancel");
-      await unlinkWindow(review);
-      await expect(sendToPaneOnly(review, "unlinked")).rejects.toThrow();
+      await review.unlinkWindow();
+      await expect(review.sendOnly("unlinked")).rejects.toThrow();
       run("move-pane", "-d", "-s", "%1", "-t", "%0");
-      await expect(sendToPaneOnly(hit, "moved")).rejects.toThrow();
-      const [live] = paneLocations(await readServer(watcher), 1);
-      watcher.close();
-      await expect(sendToPaneOnly(live, "closed")).rejects.toThrow(
-        /original watcher/,
-      );
+      await expect(hit.sendOnly("moved")).rejects.toThrow();
+      const live = (await observer.panes()).find((p) => p.pane_id === "%1")!;
+      observer.close();
+      await expect(live.sendOnly("closed")).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
       // Wait for a later byte on each pty before asserting absence.
       await sendKeys(client, 1, "!");
       await sendKeys(client, 2, "?");
@@ -225,16 +216,6 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       );
       expect(await current()).toBe("$0 @0 %0");
       await expect(readPaneText(client, 9999)).rejects.toThrow();
-    });
-    it("reads without borrowing the connection beyond the reply", async () => {
-      const state = await readServer(client);
-      expect(state).toMatchObject({
-        status: "current",
-        sessionId: 0,
-        sessions: [{ id: 0, windows: [{ id: 0, panes: [{ id: 0 }] }] }],
-      });
-      expect(await readServer(client)).toEqual(state);
-      expect(await current()).toBe("$0 @0 %0");
     });
     it("identifies concurrent splits and acts on them even after renaming and linking", async () => {
       const [left, lower] = await Promise.all([
@@ -541,9 +522,13 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       run("new-session", "-ds", "mirror", "sleep 60");
       run("link-window", "-d", "-s", "@" + windowId, "-t", "mirror:4");
       expect(await readPaneText(client, paneId)).toContain("cost $5; literal");
-      expect(paneLocations(await readServer(client), paneId)).toHaveLength(2);
+      expect(
+        (await listPanes(client)).filter((p) => p.paneId === paneId),
+      ).toHaveLength(2);
       await closeWindow(client, windowId);
-      expect(paneLocations(await readServer(client), paneId)).toHaveLength(0);
+      expect((await listPanes(client)).some((p) => p.paneId === paneId)).toBe(
+        false,
+      );
     });
 
     it("sets both cwd and PWD while preserving literal arguments and the session environment", async ({
@@ -861,8 +846,8 @@ else process.exitCode=Number(process.env.RESULT)
 
     it("excludes only the observing client as attachments change", async () => {
       run("new-session", "-ds", "other", "sleep 60");
-      let current: ServerState<ObservedSession> | undefined;
-      const tree = watchServer(client, (s) => {
+      let current: ServerState | undefined;
+      const tree = watchTree(client, (s) => {
         current = s;
       });
       async function check(self: number, names: string[]) {
@@ -880,9 +865,6 @@ else process.exitCode=Number(process.env.RESULT)
             otherClientCount: count - Number(id === self),
           };
         });
-        const snapshot = await readServer(client);
-        expect(snapshot.sessionId).toBe(self);
-        expect(snapshot.sessions).toMatchObject(expected);
         const report = await readUntil(
           () => current,
           (s) =>
@@ -918,36 +900,24 @@ else process.exitCode=Number(process.env.RESULT)
     const open = (options: WatcherOptions) =>
       connectWatcher({ socketPath, ...options });
 
-    it("follows a watcher result, including a renamed link, until just that link goes away", async () => {
+    it("follows a discovered pane through a session rename until its chosen link goes away", async () => {
       run("new-session", "-ds", "other", "printf REMOTE; exec sleep 60");
       run("link-window", "-d", "-s", "@1", "-t", "work:8");
       // Node's spawn inherits enumerable environment keys, including the
       // TMUX_TMPDIR that separates this worker's servers from the user's.
       const options = {
         socketPath,
-        targetSession: 0,
+        session: "work",
         env: Object.create({ ...process.env }) as NodeJS.ProcessEnv,
       };
-      const watcher = await connectWatcher(options);
+      const observer = await connectNative(options);
       options.socketPath = uniqueSocket("unreachable");
       options.env.PATH = "/missing";
       const states: PaneTextState[] = [];
       const onText = (state: PaneTextState) => states.push(state);
-      let hit: PaneSelection | undefined;
-      const tree = watchServer(watcher, (state) => {
-        if (
-          state.status === "current" &&
-          state.sessions.some((s) => s.name === "renamed")
-        )
-          hit ??= paneLocations(state, 1).find((p) => p.sessionId === 1);
-      });
       try {
-        const before = await readServer(watcher);
-        const [saved] = paneLocations(before, 1).filter(
-          (p) => p.sessionId === 1,
-        );
+        const [saved] = await observer.panes(["-t", "other:"]);
         await exec(client, ["rename-session", "-t", "$1", "renamed"]);
-        await readUntil(() => hit, Boolean, "renamed link");
         expect(attachments()).toEqual(["work", "work"]);
         const view = await followPane(saved, { onText });
         try {
@@ -957,9 +927,9 @@ else process.exitCode=Number(process.env.RESULT)
             "chosen pane",
           );
           expect(attachments()).toEqual(["renamed", "work", "work"]);
-          expect(currentLocation(await readServer(watcher))).toEqual(
-            currentLocation(before),
-          );
+          expect(
+            await observer.exec(["display-message", "-p", "#S:#I.#P"]),
+          ).toEqual(["work:0.0"]);
           run("new-window", "-d", "-t", "renamed:", "sleep 60");
           run("unlink-window", "-t", "renamed:@1");
           await readUntil(
@@ -970,18 +940,19 @@ else process.exitCode=Number(process.env.RESULT)
         } finally {
           view.dispose();
         }
-        await expect(followPane(hit!, { onText })).rejects.toThrow(/gone/);
+        await expect(followPane(saved, { onText })).rejects.toThrow(/gone/);
         await readUntil(
           attachments,
           (names) => names.length === 2,
           "both previews released",
         );
-        expect(paneLocations(await readServer(watcher), 1)).toEqual([
-          { sessionId: 0, windowId: 1, paneId: 1 },
+        expect(
+          (await observer.panes()).filter((p) => p.pane_id === "%1"),
+        ).toMatchObject([
+          { session_id: "$0", window_id: "@1", window_index: 8 },
         ]);
       } finally {
-        await tree.dispose();
-        watcher.close();
+        observer.close();
       }
     });
 
@@ -991,17 +962,19 @@ else process.exitCode=Number(process.env.RESULT)
       const path = join(dir, "server");
       const socket = ["display-message", "-p", "#{socket_path}"];
       symlinkSync(run(...socket), path);
-      const watcher = await connectWatcher({ socketPath: path });
+      const observer = await connectNative({
+        socketPath: path,
+        session: "work",
+      });
       const text: PaneTextState[] = [];
       const onText = (s: PaneTextState) => text.push(s);
       try {
-        const original = await readServer(watcher);
-        const hit = currentLocation(original)!;
-        expect(hit).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
-        // @ts-expect-error Copies of IDs have no implicit opener.
-        await expect(followPane({ ...hit }, { onText })).rejects.toThrow(
-          /plain pane location/,
-        );
+        const [hit] = await observer.panes();
+        expect(hit).toMatchObject({
+          session_id: "$0",
+          window_id: "@0",
+          pane_id: "%0",
+        });
         tmux(second, [
           "new-session",
           "-ds",
@@ -1019,25 +992,18 @@ else process.exitCode=Number(process.env.RESULT)
           (s) => s === "",
           "mismatched attachment released",
         );
-        watcher.close();
-        await expect(followPane(hit, { onText })).rejects.toThrow(
-          /original watcher/,
-        );
-        const fresh = await connectWatcher({ socketPath: path });
+        observer.close();
+        await expect(followPane(hit, { onText })).rejects.toMatchObject({
+          name: "PanePreviewError",
+          cause: { name: "TransportClosedError" },
+        });
+        const fresh = await connectNative({
+          socketPath: path,
+          session: "work",
+        });
         try {
-          const replacement = await readServer(fresh);
-          const decorated = Object.assign(
-            uniquePanes(original)[0],
-            currentLocation(replacement)!,
-          );
-          await expect(followPane(decorated, { onText })).rejects.toThrow(
-            /plain pane location/,
-          );
-          original.sessions[0] = replacement.sessions[0];
-          expect(() => currentLocation(original)).toThrow(/different watcher/);
-          const view = await followPane(currentLocation(replacement)!, {
-            onText,
-          });
+          const [replacement] = await fresh.panes();
+          const view = await followPane(replacement, { onText });
           try {
             await readUntil(
               () => text.at(-1),
@@ -1051,7 +1017,7 @@ else process.exitCode=Number(process.env.RESULT)
           fresh.close();
         }
       } finally {
-        watcher.close();
+        observer.close();
         killTmuxServer(second);
         rmSync(dir, { recursive: true, force: true });
       }
@@ -1066,8 +1032,7 @@ else process.exitCode=Number(process.env.RESULT)
         "other:",
         'stty -echo; printf "Proceed?"; while read word; do printf "\\r\\033[2Kreply:%s\\n" "$word"; done',
       );
-      const saved = currentLocation(await readServer(client));
-      const [hit] = paneLocations(await readServer(client), 2);
+      const hit = { sessionId: 1, windowId: 2, paneId: 2 };
       const original: PaneTextState[] = [];
       await setFlags(client, ["no-output"]);
       const local = watchPaneText(client, hit.paneId, (s) => original.push(s));
@@ -1108,10 +1073,6 @@ else process.exitCode=Number(process.env.RESULT)
         await clearFlags(client, ["no-output"]);
         await live("Proceed?");
         expect(attachments()).toEqual(["other", "work"]);
-        expect((await readServer(client)).sessions).toMatchObject([
-          { otherClientCount: 0 },
-          { otherClientCount: 1 },
-        ]);
         await reply("blue");
         await live("reply:blue");
         expect(original.at(-1)?.status).toBe("snapshot-only");
@@ -1166,7 +1127,6 @@ else process.exitCode=Number(process.env.RESULT)
             .map((line) => line.slice(line.indexOf("reply:"))),
         ).toEqual(["reply:blue", "reply:green", "reply:red"]);
         expect(lines.at(-1)).toBe(hit.paneId);
-        expect(currentLocation(await readServer(client))).toEqual(saved);
         expect(
           run("display-message", "-p", "-t", "other:", "#{window_id}"),
         ).toBe("@1");
@@ -1194,14 +1154,14 @@ else process.exitCode=Number(process.env.RESULT)
     }, 15000);
 
     it("leaves a borrowed client usable and ends a dedicated watch with its session", async () => {
-      const home = currentLocation(await readServer(client))!;
+      const home = { sessionId: 0, windowId: 0, paneId: 0 };
       const borrowed = await followPane(home, {
         connection: client,
         onText: () => {},
       });
       borrowed.dispose();
       run("new-session", "-ds", "other", "sleep 60");
-      const [hit] = paneLocations(await readServer(client), 1);
+      const hit = { sessionId: 1, windowId: 1, paneId: 1 };
       const states: PaneTextState[] = [];
       const session = await followPane(hit, {
         open,
@@ -1237,42 +1197,45 @@ else process.exitCode=Number(process.env.RESULT)
       }
     });
 
-    it("unlinks only on the watcher that issued the selection without attaching", async () => {
+    it("unlinks only on the client that issued the selection without attaching", async () => {
       const second = uniqueSocket("second");
-      const a = await connectWatcher({ socketPath });
+      const a = await connectNative({ socketPath, session: "work" });
       try {
         tmux(second, ["new-session", "-ds", "work", "sleep 60"]);
         for (const socket of [socketPath, second]) {
           tmux(socket, ["new-session", "-ds", "review", "sleep 60"]);
           tmux(socket, ["link-window", "-d", "-s", "@0", "-t", "review:2"]);
         }
-        const pick = async (watcher: typeof a) =>
-          paneLocations(await readServer(watcher), 0).find(
-            (p) => p.sessionId === 1,
-          )!;
-        const chosen = await pick(a);
-        const b = await connectWatcher({ socketPath: second });
+        const [chosen] = await a.panes(["-t", "review:2"]);
+        const b = await connectNative({ socketPath: second, session: "work" });
         try {
-          const other = await pick(b);
-          expect(chosen).toEqual(other);
+          const [other] = await b.panes(["-t", "review:2"]);
+          const address = {
+            session_id: "$1",
+            window_id: "@0",
+            pane_id: "%0",
+            window_index: 2,
+          };
+          expect(chosen).toMatchObject(address);
+          expect(other).toMatchObject(address);
           run(
             "set-hook",
             "-g",
             "client-attached",
             "set-option -g @attached yes",
           );
-          // @ts-expect-error A copy keeps coordinates only.
-          await expect(unlinkWindow({ ...chosen })).rejects.toThrow(
-            /selection/,
-          );
-          await Promise.all([chosen].map(unlinkWindow));
+          await chosen.unlinkWindow();
           expect(
-            paneLocations(await readServer(a), 0).map((p) => p.sessionId),
-          ).toEqual([0]);
+            (await a.panes())
+              .filter((p) => p.pane_id === "%0")
+              .map((p) => p.session_id),
+          ).toEqual(["$0"]);
           expect(run("show-options", "-gqv", "@attached")).toBe("");
-          expect(await pick(b)).toEqual(other);
+          expect(await b.panes(["-t", "review:2"])).toMatchObject([address]);
           b.close();
-          await expect(unlinkWindow(other)).rejects.toThrow(/original watcher/);
+          await expect(other.unlinkWindow()).rejects.toMatchObject({
+            name: "TransportClosedError",
+          });
           expect(
             tmux(second, [
               "list-windows",
@@ -1300,14 +1263,16 @@ else process.exitCode=Number(process.env.RESULT)
       run("new-window", "-d", "sleep 60");
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("link-window", "-d", "-s", "@0", "-t", "other:4");
-      const saved = currentLocation(await readServer(client))!;
-      expect(saved).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
+      const saved = { sessionId: 0, windowId: 0, paneId: 0 };
+      expect(await current()).toBe("$0 @0 %0");
       await exec(client, ["rename-session", "-t", "$0", "renamed"]);
       await exec(client, ["rename-window", "-t", "@0", "renamed"]);
       run("move-window", "-s", "renamed:0", "-t", "renamed:7");
       await unlinkWindow(client, saved);
       const surviving = { sessionId: 1, windowId: 0, paneId: 0 };
-      expect(paneLocations(await readServer(client), 0)).toEqual([surviving]);
+      expect(
+        (await listPanes(client)).filter((p) => p.paneId === 0),
+      ).toMatchObject([surviving]);
       run("new-window", "-d", "-t", "renamed:7", "sleep 60");
       // Both windows still have removable links. Last-link protection
       // alone cannot save either one if a stale target is misresolved.
@@ -1334,7 +1299,7 @@ else process.exitCode=Number(process.env.RESULT)
 
     it("rejects a final unlink even with a rename notification queued", async () => {
       run("new-window", "-d", "sleep 60");
-      const saved = currentLocation(await readServer(client))!;
+      const saved = { sessionId: 0, windowId: 0, paneId: 0 };
       // [LAW:verifiable-goals] One line holds the rename notification's
       // reference through the unlink. tmux 3.6 would count it as a link.
       const queued = {
@@ -1374,44 +1339,59 @@ else process.exitCode=Number(process.env.RESULT)
       await refused();
     });
 
-    it("follows a link after rename and renumber, without partially switching on a stale hit", async () => {
+    it("follows a link after rename and renumber, without partially switching on a stale hit", async ({
+      onTestFinished,
+    }) => {
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("new-window", "-d", "-t", "work", "sleep 60");
       run("split-window", "-d", "-t", "@2", "sleep 60");
       run("link-window", "-d", "-s", "@2", "-t", "other:4");
-      const tree = await readServer(client);
-      const saved = currentLocation(tree)!;
-      expect(saved).toEqual({ sessionId: 0, windowId: 0, paneId: 0 });
-      expect(uniquePanes(tree)).toHaveLength(4);
-      const hit = paneLocations(tree, 3).find((p) => p.sessionId === 1)!;
+      const observer = await connectNative({ socketPath, session: "work" });
+      onTestFinished(() => observer.close());
+      const focus = () =>
+        observer.exec([
+          "display-message",
+          "-p",
+          "#{session_id} #{window_id} #{pane_id}",
+        ]);
+      const [saved] = await observer.panes(["-t", "work:0"]);
+      const linked = (await observer.panes()).filter((p) => p.pane_id === "%3");
+      expect(linked.map((p) => p.session_id).sort()).toEqual(["$0", "$1"]);
+      const hit = linked.find((p) => p.session_id === "$1")!;
       run("rename-session", "-t", "other", "renamed");
       run("move-window", "-s", "renamed:4", "-t", "renamed:7");
-      const target = `$${hit.sessionId}:@${hit.windowId}.%${hit.paneId}`;
-      await exec(client, ["switch-client", "-E", "-t", target]);
-      expect(await current()).toBe("$1 @2 %3");
+      const target = `${hit.session_id}:${hit.window_id}.${hit.pane_id}`;
+      await observer.exec(["switch-client", "-E", "-t", target]);
+      expect(await focus()).toEqual(["$1 @2 %3"]);
       await expect(
-        exec(client, ["switch-client", "-E", "-t", "$0:@2.%0"]),
+        observer.exec(["switch-client", "-E", "-t", "$0:@2.%0"]),
       ).rejects.toThrow();
-      expect(await current()).toBe("$1 @2 %3");
-      await exec(client, ["select-pane", "-t", "%2"]);
-      expect(await current()).toBe("$1 @2 %2");
-      await exec(client, [
+      expect(await focus()).toEqual(["$1 @2 %3"]);
+      await observer.exec(["select-pane", "-t", "%2"]);
+      expect(await focus()).toEqual(["$1 @2 %2"]);
+      await observer.exec([
         "switch-client",
         "-E",
         "-t",
-        `$${saved.sessionId}:@${saved.windowId}.%${saved.paneId}`,
+        `${saved.session_id}:${saved.window_id}.${saved.pane_id}`,
       ]);
-      await unlinkWindow(client, hit);
-      expect(paneLocations(await readServer(client), 3)).toEqual([
-        { sessionId: 0, windowId: 2, paneId: 3 },
-      ]);
+      await expect(hit.unlinkWindow()).rejects.toThrow();
+      const moved = (await observer.panes(["-t", "renamed:7"])).find(
+        (p) => p.pane_id === "%3",
+      )!;
+      await moved.unlinkWindow();
+      expect(
+        (await observer.panes()).filter((p) => p.pane_id === "%3"),
+      ).toMatchObject([{ session_id: "$0", window_id: "@2", pane_id: "%3" }]);
       await expect(
-        exec(client, ["switch-client", "-E", "-t", target]),
+        observer.exec(["switch-client", "-E", "-t", target]),
       ).rejects.toThrow();
-      expect(await current()).toBe("$0 @0 %0");
-      await exec(client, ["select-window", "-t", "$0:@2"]);
-      expect(await current()).toBe("$0 @2 %2");
-      await expect(sendKeys(client, 9999, "ignored")).rejects.toThrow();
+      expect(await focus()).toEqual(["$0 @0 %0"]);
+      await observer.exec(["select-window", "-t", "$0:@2"]);
+      expect(await focus()).toEqual(["$0 @2 %2"]);
+      await expect(
+        observer.exec(["send-keys", "-t", "%9999", "-l", "--", "ignored"]),
+      ).rejects.toThrow();
     });
   },
 );
