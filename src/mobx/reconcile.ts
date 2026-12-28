@@ -14,7 +14,6 @@ import {
 import { sameIds } from "../protocol/id-list.js";
 import type { TmuxClient } from "../client.js";
 import { ModelTrace } from "./trace.js";
-import { paneNumber } from "../window-terminal/ids.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
 import { Feed, type FeedHub, type Generation, type Step } from "./feed.js";
 import {
@@ -23,6 +22,7 @@ import {
   fieldSpec,
   LISTING,
   variableGroup,
+  windowLayout,
   type Fields,
   type ListedClients,
   type Listing,
@@ -175,41 +175,33 @@ export class Reconciler implements FeedHub {
   private reconcile(): void {
     this.scheduled = false;
     if (!this.live) return;
-    runInAction(() => {
-      // [LAW:one-source-of-truth] Every step goes in one line: tmux writes
-      //   nothing between one line's replies, so their answers are one
-      //   moment of tmux's, and reach the model together.
-      const [first, ...rest] = this.feeds().flatMap((feed) => feed.step());
-      if (first !== undefined) {
-        this.trace.send(this.client, [first, ...rest]);
-      }
-      for (const [key, feed] of this.variables) {
-        if (feed.idle) this.variables.delete(key);
-      }
-      for (const screen of this.registry.screens()) {
-        screen.reconcile();
-      }
-      this.sources.reconcile();
-      this.members.reportChanged();
-    });
+    // [LAW:one-source-of-truth] A line's answers reach the model together
+    //   unless tmux writes something else between them.
+    const [first, ...rest] = runInAction(() =>
+      this.feeds().flatMap((feed) => feed.step()),
+    );
+    // [LAW:no-ambient-temporal-coupling] A transport can deliver multiple
+    //   notifications inside send, including a screen's subscription or
+    //   capture. Each must finish its own action.
+    if (first !== undefined) this.trace.send(this.client, [first, ...rest]);
+    for (const [key, feed] of this.variables) {
+      if (feed.idle) this.variables.delete(key);
+    }
+    for (const screen of this.registry.screens()) screen.reconcile();
+    this.sources.reconcile();
+    this.members.reportChanged();
   }
 
-  /**
-   * tmux laid a window's panes out again: the window's size and zoom, its
-   * panes' geometry and the views of the clients showing it are read again,
-   * and the listing too when the layout names other panes than it places
-   * there. Each drawn screen of one is told its cell. Called in an action.
-   */
-  // [LAW:single-enforcer] Every read a layout notice implies is asked here.
-  // [LAW:one-source-of-truth] Border status and scrollbars can shrink the
-  // terminal inside its cell, so pane_* supplies its usable geometry.
-  // A valid layout already identifies the zoomed pane and visible bounds.
-  // The window-size refresh below can miss a zoom restored before it runs.
-  layout(windowId: number, laid: LaidOut): void {
-    this.fields.windowSize.want([windowId]);
+  // [LAW:single-enforcer] Publish the layout now. Ask only for facts
+  // outside it, such as terminal dimensions inside borders and scrollbars.
+  layout(windowId: number, laid: LaidOut, current?: () => boolean): void {
     // tmux moves the view of each client showing the window, offset and
     // all, as it lays the window out (3.8 `tty_update_window_offset`).
     this.clients.want([0]);
+    if (laid.kind === "malformed" || laid.panes.length === 0) {
+      // A window with only floating panes has no tiled extent.
+      this.fields.layout.recover(windowId);
+    }
     if (laid.kind === "malformed") {
       this.unreadLayouts.set(
         windowId,
@@ -220,9 +212,13 @@ export class Reconciler implements FeedHub {
       return;
     }
     this.unreadLayouts.delete(windowId);
-    const cells = new Map(
-      laid.panes.map(({ id, rect }) => [paneNumber(id), rect]),
+    const layout = windowLayout(laid);
+    this.fields.layout.publish(
+      windowId,
+      layout,
+      layout.cells.size ? current : undefined,
     );
+    const { cells } = layout;
     this.fields.geometry.want([...cells.keys()]);
     // A layout names every pane of its window, so a listing that places
     // others there, as after a split that left the active pane alone, is

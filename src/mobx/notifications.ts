@@ -40,8 +40,6 @@ function editEntry<K, V>(
 
 /**
  * Write every event the model hears until the returned function is called.
- * The current chunk wrapper can hide a change and its reversal from
- * reactions when both notifications arrive in the same read.
  */
 // [LAW:one-source-of-truth] Write each reported fact where observers read
 //   it. A query can fill in missing details, but its answer describes the
@@ -50,9 +48,8 @@ export function listen(
   client: Pick<TmuxClient, "on" | "off" | "wrapBatches">,
   writes: Writes,
 ): () => void {
-  // [LAW:single-enforcer] This wrapper determines when reactions run.
-  // A read boundary says nothing about which facts changed together.
-  // See DIRECTION.md, “Prove delivery at the observer”.
+  // [LAW:single-enforcer] One action per delivery step lets reactions
+  //   see each notification and keeps all answers due together atomic.
   const offs = [client.wrapBatches((run) => runInAction(run))];
   const on = <K extends keyof TmuxEventMap>(
     event: K,

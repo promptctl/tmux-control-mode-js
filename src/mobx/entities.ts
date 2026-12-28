@@ -2,6 +2,7 @@
 // Sessions, windows, panes and clients: each a view, by id, of what the
 // model's feeds report.
 
+import type { PaneRect } from "../window-terminal/engine/window-model.js";
 import type { BytesSink } from "../pane-output.js";
 import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import {
@@ -28,6 +29,7 @@ import type { VariableName } from "./variable.js";
 /** What an entity reads from the model it belongs to. */
 export interface Model {
   readonly listing: Listing | undefined;
+  readonly awaitingListing: boolean;
   readonly listedClients: ListedClients | undefined;
   readonly fields: Fields;
   /** `#{name}` for one owner's id. */
@@ -112,15 +114,22 @@ export class Window {
 
   /** Whether a pane is zoomed, so the window shows only that pane. */
   get zoomed(): boolean | undefined {
-    return this.model.fields.windowSize.get(this.id)?.zoomed;
+    const layout = this.model.fields.layout.get(this.id);
+    return layout && layout.zoomed !== null;
+  }
+
+  /** The pane filling the window, null for a split, undefined until known. */
+  get zoomedPane(): Pane | null | undefined {
+    const id = this.model.fields.layout.get(this.id)?.zoomed;
+    return id == null ? id : this.model.paneOf(id);
   }
 
   get width(): number | undefined {
-    return this.model.fields.windowSize.get(this.id)?.width;
+    return this.model.fields.layout.get(this.id)?.width;
   }
 
   get height(): number | undefined {
-    return this.model.fields.windowSize.get(this.id)?.height;
+    return this.model.fields.layout.get(this.id)?.height;
   }
 
   /** The sessions the window is linked to. */
@@ -156,7 +165,24 @@ export class Pane {
     return windowId === undefined ? undefined : this.model.windowOf(windowId);
   }
 
-  /** Its place and size in its window. */
+  /** Its cell in the window, null when hidden by zoom, undefined until known. */
+  get visibleBounds(): PaneRect | null | undefined {
+    const listing = this.model.listing;
+    const layouts = this.model.fields.layout;
+    // A zoom can identify a newly split pane before the next listing.
+    const id =
+      listing?.panes.get(this.id) ??
+      (this.model.awaitingListing
+        ? layouts.findKnown((layout) => layout.cells.has(this.id))
+        : undefined);
+    if (id === undefined) return undefined;
+    const layout = layouts.get(id);
+    const cell = layout?.cells.get(this.id);
+    if (!layout || !cell) return undefined;
+    return layout.zoomed === null || layout.zoomed === this.id ? cell : null;
+  }
+
+  /** Its usable terminal, which borders and scrollbars can shrink inside the cell. */
   get geometry(): PaneGeometry | undefined {
     return this.model.fields.geometry.get(this.id);
   }
@@ -348,24 +374,23 @@ export class TerminalClient extends ClientBase<"terminal"> {
     // Every input is read before any is judged (see activePane).
     const shown = this.shown;
     if (shown?.view === null) return [];
-    const size = shown && this.model.fields.windowSize.get(shown.window.id);
+    const layout = shown && this.model.fields.layout.get(shown.window.id);
     const panes = shown?.window.listed.paneIds.map((id) => ({
       id,
       geometry: this.model.fields.geometry.get(id),
     }));
     if (
       shown?.view === undefined ||
-      size === undefined ||
+      layout === undefined ||
       panes === undefined
     ) {
       return undefined;
     }
-    const { window, view } = shown;
+    const { view } = shown;
     const visible: VisiblePane[] = [];
-    // [LAW:dataflow-not-control-flow] A zoomed window shows its active pane
-    //   only: one predicate, true of every pane of a window that is not.
+    // The corresponding active-pane notification can arrive separately.
     const shownPanes = panes.filter(
-      ({ id }) => !size.zoomed || id === window.listed.activePaneId,
+      ({ id }) => layout.zoomed === null || id === layout.zoomed,
     );
     for (const { id, geometry } of shownPanes) {
       if (geometry === undefined) return undefined;

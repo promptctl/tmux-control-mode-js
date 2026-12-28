@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { autorun } from "mobx";
+import { autorun, reaction, when } from "mobx";
 import { watchServer as observeServer } from "@promptctl/tmux-control-mode-js/mobx";
 import {
   followPane,
@@ -43,6 +43,7 @@ import {
   tmux,
   uniqueName,
   uniqueSocket,
+  waitForEvent,
 } from "../helpers/integration.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 
@@ -111,7 +112,10 @@ describe.skipIf(!RUN_INTEGRATION)(
      * The model, attached to `session`, with every command it sends and
      * everything tmux sends it recorded.
      */
-    const watch = (session: string): TmuxServer => {
+    const watch = (
+      session: string,
+      receive = (deliver: () => void) => deliver(),
+    ): TmuxServer => {
       const transport = recordingTransport(
         spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
         sent,
@@ -121,7 +125,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         onData: (cb: (chunk: string) => void) =>
           transport.onData((chunk) => {
             heard += chunk;
-            cb(chunk);
+            receive(() => cb(chunk));
           }),
       };
       server = new ServerModel(new TmuxClient(hearing, watchServerOptions), {
@@ -1077,6 +1081,72 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
     });
 
+    it("shows the linked window's zoom, restore and resize at each layout notice", async () => {
+      start("work", "exec sleep 60");
+      start("review", "exec sleep 60");
+      run("set-option", "-w", "-t", "work", "pane-border-status", "top");
+      run("split-window", "-dh", "-l", "39", "-t", "work", "exec sleep 60");
+      run("link-window", "-d", "-s", "work", "-t", "review:4");
+      const left = paneIdOf("review:4.0");
+      const right = paneIdOf("review:4.1");
+      const model = watchWhole("review");
+      const overlay = () => {
+        const pane = model.pane(left);
+        const zoom = pane?.window?.zoomedPane;
+        return {
+          zoom: zoom && zoom.id,
+          left: pane?.visibleBounds,
+          right: model.pane(right)?.visibleBounds,
+        };
+      };
+      const geometry = () => model.pane(left)?.geometry;
+      hold(geometry);
+      const seen: ReturnType<typeof overlay>[] = [];
+      holds.push(
+        reaction(overlay, (value) => seen.push(value), {
+          equals: isDeepStrictEqual,
+        }),
+      );
+      await when(() => overlay().zoom === null && geometry() !== undefined, {
+        timeout: STARTUP,
+      });
+      const split = {
+        zoom: null,
+        left: { x: 0, y: 0, cols: 60, rows: 30 },
+        right: { x: 61, y: 0, cols: 39, rows: 30 },
+      };
+      expect(overlay()).toEqual(split);
+      expect(geometry()).toMatchObject({ x: 0, y: 1, width: 60, height: 29 });
+      seen.length = 0;
+
+      // [LAW:no-ambient-temporal-coupling] Check the reaction at the
+      // notification, before the model can get a reply to a new query.
+      const windowId = model.pane(left)?.window?.id;
+      const resize = async (...args: string[]) => {
+        const notice = waitForEvent(
+          model.client,
+          "layout-change",
+          (event) => event.windowId === windowId,
+        );
+        run("resize-pane", "-t", `%${left}`, ...args);
+        await notice;
+      };
+      await resize("-Z");
+      expect(seen).toEqual([
+        { zoom: left, left: { x: 0, y: 0, cols: 100, rows: 30 }, right: null },
+      ]);
+      await resize("-Z");
+      expect(seen.slice(1)).toEqual([split]);
+      await resize("-x", "40");
+      expect(seen.slice(2)).toEqual([
+        {
+          zoom: null,
+          left: { x: 0, y: 0, cols: 40, rows: 30 },
+          right: { x: 41, y: 0, cols: 59, rows: 30 },
+        },
+      ]);
+    });
+
     it("reads a pane's geometry and takes its screen again as tmux's layout notice arrives", async () => {
       const a = uniqueName("a");
       start(a, "exec sleep 600");
@@ -1284,6 +1354,51 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     const attached = (session: string) =>
       Number(run("display-message", "-pt", session, "#{session_attached}"));
+
+    it("observes zoom through a helper while the primary receives no replies or samples", async () => {
+      start("work", "exec sleep 60");
+      start("other", "exec sleep 60");
+      run("split-window", "-dh", "-t", "other", "exec sleep 60");
+      const id = paneIdOf("other");
+      // [LAW:verifiable-goals] Isolate the helper's delivery from every
+      // other source, regardless of when tmux checks subscriptions.
+      let paused = false;
+      const pending: (() => void)[] = [];
+      const model = watch("work", (deliver) => {
+        if (paused) pending.push(deliver);
+        else deliver();
+      });
+      const pane = () => model.pane(id);
+      hold(() => pane()?.content);
+      hold(() => pane()?.visibleBounds);
+      await when(
+        () =>
+          pane()?.content !== undefined && pane()?.window?.zoomedPane === null,
+        { timeout: STARTUP },
+      );
+      const split = pane()?.visibleBounds;
+      expect(split?.cols).toBeLessThan(100);
+      expect(attached("other")).toBe(1);
+
+      paused = true;
+      run("resize-pane", "-Z", "-t", `%${id}`);
+      await when(() => pane()?.window?.zoomedPane?.id === id, {
+        timeout: SECOND,
+      });
+      expect(pane()?.visibleBounds).toEqual({
+        x: 0,
+        y: 0,
+        cols: 100,
+        rows: 30,
+      });
+      run("resize-pane", "-Z", "-t", `%${id}`);
+      await when(() => pane()?.window?.zoomedPane === null, {
+        timeout: SECOND,
+      });
+      expect(pane()?.visibleBounds).toEqual(split);
+      paused = false;
+      for (const deliver of pending) deliver();
+    });
 
     it("shares a watcher only while another session's screens or output need one", async () => {
       const [a, b] = [uniqueName("a"), uniqueName("b")];

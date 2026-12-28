@@ -4,6 +4,7 @@
 
 import {
   observable,
+  untracked,
   onBecomeObserved,
   onBecomeUnobserved,
   type IEqualsComparer,
@@ -148,6 +149,9 @@ export class Feed<V, Id extends number = number> {
   //   in.
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
+  // [LAW:no-ambient-temporal-coupling] An independent connection can
+  // deliver a direct value while this client's samples are still buffered.
+  private readonly sources = new Map<Id, () => boolean>();
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
@@ -165,7 +169,9 @@ export class Feed<V, Id extends number = number> {
   // A notification can ask for a read while a move is in flight.
   // Only a report or a read of the held generation can satisfy it.
   private readWanted = false;
-  private readSent = false;
+  // [LAW:no-ambient-temporal-coupling] A direct layout notice can overtake
+  // a snapshot on another connection. Keep the other IDs in that snapshot.
+  private readSent: Map<Id, "reported" | "missing"> | undefined;
   private readonly invalidated = observable.box(false);
 
   /** The cached report is still useful for display, but a notification
@@ -232,6 +238,15 @@ export class Feed<V, Id extends number = number> {
     );
   }
 
+  /** Find an already observed value without opening more subscriptions. */
+  findKnown(matches: (value: V) => boolean): Id | undefined {
+    for (const id of this.observed) {
+      const value = untracked(() => this.boxes.get(id)?.get());
+      if (value !== undefined && matches(value)) return id;
+    }
+    return undefined;
+  }
+
   /** `id`'s value, undefined until its first report. Observing it observes the feed. */
   get(id: Id): V | undefined {
     // A read while the model is not live observes its lifecycle, so it reads
@@ -246,7 +261,30 @@ export class Feed<V, Id extends number = number> {
    * notification for an id the feed does not read changes nothing.
    */
   set(id: Id, value: V): void {
-    const held = this.held?.ids.includes(id);
+    this.notify(id, value, this.held?.ids.includes(id) ?? false);
+  }
+
+  /** Publish a complete value even during the first subscription read. */
+  publish(id: Id, value: V, source?: () => boolean): void {
+    const wanted = this.observed.has(id) || !!this.held?.ids.includes(id);
+    if (wanted) {
+      this.readSent?.set(id, "reported");
+      if (source) this.sources.set(id, source);
+      else this.sources.delete(id);
+    }
+    this.notify(id, value, wanted);
+  }
+
+  /** The selected source can no longer supply this value. */
+  recover(id: Id): void {
+    // A read already superseded by an intervening notice cannot answer
+    // a new gap. Carry that demand into the next reconciliation.
+    if (this.readSent?.has(id)) this.readSent.set(id, "missing");
+    this.sources.delete(id);
+    this.want([id]);
+  }
+
+  private notify(id: Id, value: V, held: boolean): void {
     if (this.hub.trace.enabled)
       this.hub.trace.emit({
         event: "notification",
@@ -301,7 +339,10 @@ export class Feed<V, Id extends number = number> {
       ...(requested?.next?.ids ?? []),
     ]);
     for (const id of this.boxes.keys()) {
-      if (!this.observed.has(id) && !read.has(id)) this.boxes.delete(id);
+      if (!this.observed.has(id) && !read.has(id)) {
+        this.boxes.delete(id);
+        this.sources.delete(id);
+      }
     }
     if (requested !== undefined || this.readSent) return [];
     const ids = [...this.observed].sort((a, b) => a - b);
@@ -372,7 +413,8 @@ export class Feed<V, Id extends number = number> {
   // Refresh an existing subscription before reading to reset tmux's
   // last reported value. A new subscription already starts fresh.
   private reading(generation: Generation<Id>, refresh: boolean): Step {
-    this.readSent = true;
+    const superseded = new Map<Id, "reported" | "missing">();
+    this.readSent = superseded;
     const read = displayMessageFormat(this.spec.format(generation.ids));
     return {
       commands: refresh ? [generation.command, read] : [read],
@@ -389,13 +431,13 @@ export class Feed<V, Id extends number = number> {
             : "initial",
       }),
       settle: (outcome) => {
-        this.readSent = false;
+        this.readSent = undefined;
         this.hub.schedule();
         // [LAW:one-source-of-truth] An answered read proves tmux ran the
         // preceding move, even if its reply terminator was unreadable.
         // A refused move leaves the previous generation's demand intact.
         if (this.held !== generation && outcome.kind !== "answered") return;
-        this.readWanted = false;
+        this.readWanted = [...superseded.values()].includes("missing");
         switch (outcome.kind) {
           case "answered":
             this.write(
@@ -404,6 +446,7 @@ export class Feed<V, Id extends number = number> {
               {
                 seam: "read",
                 command: read,
+                superseded,
               },
             );
             return;
@@ -461,13 +504,21 @@ export class Feed<V, Id extends number = number> {
   private write(
     held: Generation<Id>,
     value: string,
-    from: { readonly seam: Fault["seam"]; readonly command: string },
+    from: {
+      readonly seam: Fault["seam"];
+      readonly command: string;
+      readonly superseded?: ReadonlyMap<Id, "reported" | "missing">;
+    },
   ): void {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
     this.invalidated.set(false);
-    for (const id of held.ids) this.boxes.get(id)?.set(values?.get(id));
+    for (const id of held.ids) {
+      if (from.superseded?.has(id) || this.sources.get(id)?.()) continue;
+      this.sources.delete(id);
+      this.boxes.get(id)?.set(values?.get(id));
+    }
     this.subscription.set({
       ...subscription,
       held,
@@ -515,7 +566,10 @@ export class Feed<V, Id extends number = number> {
     to: Generation<Id> | undefined,
   ): void {
     for (const id of from?.ids ?? []) {
-      if (!to?.ids.includes(id)) this.boxes.get(id)?.set(undefined);
+      if (!to?.ids.includes(id)) {
+        this.sources.delete(id);
+        this.boxes.get(id)?.set(undefined);
+      }
     }
   }
 
