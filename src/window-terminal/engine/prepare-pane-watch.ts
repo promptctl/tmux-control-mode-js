@@ -198,7 +198,10 @@ export function preparePaneWatch(
       onAvailability?.(state);
     }
     let previous: PaneRect | undefined;
-    let membership: { windowId: number; tiled: boolean } | undefined;
+    const exactLink = selection?.location.windowIndex !== undefined;
+    let membership:
+      | { windowId: number; tiled: boolean; mayHaveOtherLocalLinks: boolean }
+      | undefined;
     const layout = (event: TmuxEventMap["layout-change"]) => {
       const view = layoutPanes(event);
       if (view.kind === "malformed")
@@ -235,8 +238,8 @@ export function preparePaneWatch(
     function leftWindow(event: { windowId: number }) {
       if (event.windowId === membership?.windowId) switched();
     }
-    // A session switch, unlink or pane move can be reversed before the next report.
-    // Invalidate immediately even when both snapshots look identical.
+    // A session switch, lost local link or pane move can be reversed before
+    // the next listing. Keep the interruption even if both listings agree.
     function switched(event?: TmuxEventMap["session-changed"]) {
       suspend(event ? "switched" : "lost");
       publish({
@@ -287,10 +290,22 @@ export function preparePaneWatch(
         started = true;
         if (change?.type === "session-changed") switched(change);
         if (
-          change?.type === "window-close" ||
-          change?.type === "unlinked-window-close"
-        )
-          leftWindow(change);
+          membership &&
+          change &&
+          "windowId" in change &&
+          change.windowId === membership.windowId
+        ) {
+          // [LAW:domain-language] tmux sends window-close when at least one
+          // link remains local. Only a selected index can still be uncertain.
+          if (
+            change.type === "unlinked-window-close" ||
+            (change.type === "window-close" &&
+              membership.mayHaveOtherLocalLinks)
+          )
+            switched();
+          else if (change.type === "window-add" && exactLink)
+            membership.mayHaveOtherLocalLinks = true;
+        }
         if (disposed) return;
         // New layout facts can follow a failed listing. Suspend coverage
         // once and keep it suspended until the selected link is verified.
@@ -336,6 +351,11 @@ export function preparePaneWatch(
           membership = link && {
             windowId: link.window.id,
             tiled: !!link.pane.tiled,
+            mayHaveOtherLocalLinks:
+              exactLink &&
+              !!local?.session.windows.some(
+                (w) => w !== local.window && w.id === local.window.id,
+              ),
           };
           const next = local ? "live" : link ? "snapshot-only" : undefined;
           if (next ? next === coverage : last === "gone") return;

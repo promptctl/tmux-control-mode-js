@@ -556,6 +556,77 @@ it("keeps peers in order when an observer disconnects during a direct change", a
   expect(client.held()).toMatchObject({ listeners: [], subscriptions: [] });
 });
 
+it("delivers attachment changes before the first listing and through a pending membership refresh", async () => {
+  vi.useFakeTimers();
+  const client = new Connection();
+  client.setConnectionState({ status: "ready" });
+  const frames: unknown[] = [];
+  const watch = watchServer(client, (state, change) => {
+    if (!("sessions" in state)) return;
+    frames.push([
+      state.status,
+      change?.type,
+      state.sessionId,
+      state.sessions.map(({ id, clientCount, attached }) => [
+        id,
+        clientCount,
+        attached,
+      ]),
+    ]);
+  });
+  const attach = (sessionId: number, name: string) =>
+    client.injectNotification({ type: "session-changed", sessionId, name });
+  await vi.runAllTimersAsync();
+  expect(client.seeds).toHaveLength(1);
+  attach(1, "work");
+  expect(frames).toEqual([["refreshing", "session-changed", 1, []]]);
+  await vi.runAllTimersAsync();
+  expect(client.seeds).toHaveLength(2);
+  client.seeds[0](ok(listing("obsolete")));
+  await vi.runAllTimersAsync();
+  expect(frames).toHaveLength(1);
+  client.seeds[1](ok(linked));
+  await vi.runAllTimersAsync();
+
+  attach(3, "new");
+  await vi.runAllTimersAsync();
+  expect(client.seeds).toHaveLength(3);
+  attach(1, "work");
+  const attachedToWork = [
+    [1, 1, true],
+    [2, 1, true],
+  ];
+  const attachedElsewhere = [
+    [1, 0, false],
+    [2, 1, true],
+  ];
+  expect(frames.slice(1)).toEqual([
+    ["current", undefined, 1, attachedToWork],
+    ["refreshing", "session-changed", 3, attachedElsewhere],
+    ["refreshing", "session-changed", 1, attachedToWork],
+  ]);
+
+  const beforeReturn = linked
+    .replace(row(1, "S", 1, "work", 1), row(3, "S", 1, "work", 0))
+    .replace(
+      row("end"),
+      row("S", 3, "new", 1, "W", 7, 0, 1, "new", 0, single(2), "") +
+        pane(2) +
+        row("end"),
+    );
+  client.seeds[2](ok(beforeReturn));
+  await vi.runAllTimersAsync();
+  expect(frames.at(-1)).toEqual([
+    "current",
+    undefined,
+    1,
+    [...attachedToWork, [3, 0, false]],
+  ]);
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
+});
+
 it("keeps delivering known rows through a membership refresh and merges the older listing", async () => {
   vi.useFakeTimers();
   const client = new Connection();

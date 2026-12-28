@@ -75,7 +75,7 @@ interface Listing<S> {
 export type ServerState<S extends SessionInfo = SessionInfo> =
   | Extract<FormatState, { status: "waiting" | "error" }>
   | { readonly status: "loading" }
-  /** Known rows still receive updates. Membership awaits a new listing. */
+  /** Known rows still receive updates. The attached session may lack a row. */
   | (Listing<S> & {
       readonly status: "refreshing";
       /** Last membership failure, retained until a complete listing arrives. */
@@ -416,6 +416,27 @@ function applyLayout(
   });
 }
 
+// [LAW:one-source-of-truth] The client reports its own attachment. A listing
+// supplies session rows and the other clients' contributions independently.
+function applySession(
+  tree: View,
+  event: Extract<Change, { type: "session-changed" | "session-renamed" }>,
+): View {
+  const sessionId =
+    event.type === "session-changed" ? event.sessionId : tree.sessionId;
+  const reportedName = latin1ToText(event.name);
+  let changed = sessionId !== tree.sessionId;
+  const sessions = tree.sessions.map((s) => {
+    const name =
+      s.id === event.sessionId && reportedName ? reportedName : s.name;
+    const clientCount = s.otherClientCount + Number(sessionId === s.id);
+    if (name === s.name && clientCount === s.clientCount) return s;
+    changed = true;
+    return { ...s, name, clientCount, attached: clientCount > 0 };
+  });
+  return changed ? { ...tree, sessionId, sessions } : tree;
+}
+
 // [LAW:effects-at-boundaries] A report can change a complete tree, leave
 // it alone, or require a new listing. No query stands in for a known edit.
 function apply(tree: View, event: Change): View | undefined {
@@ -456,24 +477,10 @@ function apply(tree: View, event: Change): View | undefined {
       };
     }
     case "session-renamed":
-    case "session-changed": {
-      const session = tree.sessions.find((s) => s.id === event.sessionId);
-      if (!session) return undefined;
-      const name = latin1ToText(event.name) || session.name;
-      const sessionId =
-        event.type === "session-changed" ? session.id : tree.sessionId;
-      if (sessionId === tree.sessionId && session.name === name) return tree;
-      const sessions = tree.sessions.map((s) => {
-        const clientCount = s.otherClientCount + Number(sessionId === s.id);
-        return {
-          ...s,
-          name: s === session ? name : s.name,
-          clientCount,
-          attached: clientCount > 0,
-        };
-      });
-      return { ...tree, sessionId, sessions };
-    }
+    case "session-changed":
+      return tree.sessions.some((s) => s.id === event.sessionId)
+        ? applySession(tree, event)
+        : undefined;
     default:
       return undefined;
   }
@@ -571,6 +578,15 @@ function observeTree(client: Connection, observe: Listener<Update>): Watch {
   }
 
   function refresh(change?: Change, view = current) {
+    if (change?.type === "session-changed")
+      view = applySession(
+        view ?? {
+          status: "refreshing",
+          sessionId: change.sessionId,
+          sessions: [],
+        },
+        change,
+      );
     const start = ++revision;
     edits = undefined;
     if (change && "windowId" in change) pending.delete(change.windowId);

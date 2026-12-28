@@ -2891,14 +2891,27 @@ describe("public watchPane", () => {
     watch.dispose();
     expect(rows).toEqual(["old main", "alternate", "fresh main"]);
   });
-  function linkedPreview() {
+  function linkedPreview(
+    linksIn:
+      | "same-session"
+      | "other-session"
+      | "added-after-listing" = "same-session",
+  ) {
     const client = readyTmuxClient();
-    // One window at two indices. Only its first two panes have tiled cells.
+    // One window at two locations. Only its first two panes have tiled cells.
     const link = (index: number, active: number) =>
       `W\t5\t${index}\t${active}\twindow\t0\t${TWO_PANES}\t\t` +
       "P\t0\t1\t0\t40\t24\tleft\tP\t1\t0\t1\t39\t24\tright\t" +
       "P\t2\t0\t2\t12\t6\tfloating\t";
-    let listing = "0\tS\t0\twork\t1\t" + link(5, 1) + link(8, 0) + "end\t";
+    const work = "0\tS\t0\twork\t1\t";
+    const other = "S\t1\tother\t0\t";
+    const fallback =
+      `W\t9\t0\t1\tspare\t0\t${layoutString("80x24,0,0,7")}\t\t` +
+      "P\t7\t1\t0\t80\t24\tspare\t";
+    let listing = work + link(8, 1);
+    if (linksIn === "same-session") listing += link(5, 0);
+    if (linksIn === "other-session") listing += other + fallback + link(5, 0);
+    listing += "end\t";
     client.setExecuteResponse((cmd) =>
       cmd.includes("#{S:")
         ? listing
@@ -2921,8 +2934,26 @@ describe("public watchPane", () => {
         },
       );
     function unlink() {
-      listing = "0\tS\t0\twork\t1\t" + link(5, 1) + "end\t";
+      const held = deferred<void>();
+      const execute = client.execute.bind(client);
+      const gate = vi
+        .spyOn(client, "execute")
+        .mockImplementation((command) =>
+          command.startsWith("display-message") && command.includes("#{S:")
+            ? held.promise.then(() => execute(command))
+            : execute(command),
+        );
+      listing =
+        (linksIn === "other-session"
+          ? work + link(8, 1) + other + fallback
+          : work + link(5, 1)) + "end\t";
+      if (linksIn === "added-after-listing")
+        client.injectNotification({ type: "window-add", windowId: 5 });
       client.injectNotification({ type: "window-close", windowId: 5 });
+      return () => {
+        gate.mockRestore();
+        held.resolve();
+      };
     }
     return { client, follow, states, lines, unlink };
   }
@@ -2992,35 +3023,61 @@ describe("public watchPane", () => {
     view.dispose();
     await vi.runAllTimersAsync();
   });
-  it("never readmits a floating pane from an unverified slot during a membership refresh", async () => {
-    const { client, follow, states, lines, unlink } = linkedPreview();
+  it.each(["same-session", "added-after-listing"] as const)(
+    "never readmits a floating pane from an unverified slot (%s)",
+    async (linksIn) => {
+      const { client, follow, states, lines, unlink } = linkedPreview(linksIn);
+      const pending = follow(2);
+      await vi.runAllTimersAsync();
+      const view = await pending;
+      client.injectOutput(2, Buffer.from("first\nprefix"));
+      const reply = unlink();
+      client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
+      const rejected = expect(follow(2)).rejects.toMatchObject({
+        state: { status: "gone" },
+      });
+      client.injectNotification({
+        type: "window-renamed",
+        windowId: 5,
+        name: "other",
+      });
+      client.injectOutput(2, Buffer.from("suffix\n"));
+      await vi.runAllTimersAsync();
+      expect(lines).toEqual(["first", "gap"]);
+      reply();
+      await vi.runAllTimersAsync();
+      await rejected;
+      client.injectOutput(2, Buffer.from("later\n"));
+      expect(states.filter((s) => s === "live")).toHaveLength(1);
+      expect(states.at(-1)).toBe("gone");
+      expect(lines).toEqual(["first", "gap"]);
+      view.dispose();
+      expect(client.held()).toEqual({
+        listeners: [],
+        subscriptions: [],
+        sinks: 0,
+      });
+    },
+  );
+  it("keeps the selected pane's lines while another session removes its link", async () => {
+    const { client, follow, states, lines, unlink } =
+      linkedPreview("other-session");
     const pending = follow(2);
     await vi.runAllTimersAsync();
     const view = await pending;
-    client.injectOutput(2, Buffer.from("first\nprefix"));
-    unlink();
-    client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
-    const rejected = expect(follow(2)).rejects.toMatchObject({
-      state: { status: "gone" },
-    });
-    client.injectNotification({
-      type: "window-renamed",
-      windowId: 5,
-      name: "other",
-    });
-    client.injectOutput(2, Buffer.from("suffix\n"));
+    client.injectOutput(2, Buffer.from("first\npre"));
+    const reply = unlink();
     await vi.runAllTimersAsync();
-    await rejected;
-    client.injectOutput(2, Buffer.from("later\n"));
-    expect(states.filter((s) => s === "live")).toHaveLength(1);
-    expect(states.at(-1)).toBe("gone");
-    expect(lines).toEqual(["first", "gap"]);
+    client.injectOutput(2, Buffer.from("fix\nsecond\n"));
+    expect(lines).toEqual(["first", "prefix", "second"]);
+    expect(states).toEqual(["acquiring", "live"]);
+    reply();
+    await vi.runAllTimersAsync();
+    client.injectOutput(2, Buffer.from("third\n"));
+    expect(lines).toEqual(["first", "prefix", "second", "third"]);
+    expect(states).toEqual(["acquiring", "live"]);
     view.dispose();
-    expect(client.held()).toEqual({
-      listeners: [],
-      subscriptions: [],
-      sinks: 0,
-    });
+    await vi.runAllTimersAsync();
   });
   it("withdraws selected coverage on a destination layout before the source layout", async () => {
     const client = previewClient();
@@ -3196,7 +3253,7 @@ describe("public watchPane", () => {
     client.injectNotification({ type: "window-close", windowId: 99 });
     await vi.runAllTimersAsync();
     expect(sink.seeds).toHaveLength(1);
-    client.injectNotification({ type: "window-close", windowId: 0 });
+    client.injectNotification({ type: "unlinked-window-close", windowId: 0 });
     client.injectNotification({ type: "window-add", windowId: 0 });
     expect(states.at(-1)).toBe("acquiring");
     await vi.runAllTimersAsync();

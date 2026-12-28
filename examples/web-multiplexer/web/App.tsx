@@ -327,8 +327,14 @@ export const App = observer(function App({ root }: AppProps) {
     };
   }, [demoStore]);
 
-  const { currentSession, currentWindow, connectionState, sessions, errors } =
-    demoStore;
+  const {
+    activeSessionId,
+    currentSession,
+    currentWindow,
+    connectionState,
+    sessions,
+    errors,
+  } = demoStore;
 
   return (
     <AppShell
@@ -563,9 +569,9 @@ export const App = observer(function App({ root }: AppProps) {
         ) : currentSession === null ? (
           <Text c="dimmed">
             {demoStore.ready
-              ? sessions.length === 0
-                ? "No sessions visible — tmux returned an empty list."
-                : "Pick a session from the sidebar."
+              ? activeSessionId === null
+                ? "No sessions available."
+                : `Session $${activeSessionId} · Window list unavailable`
               : `Connecting to bridge (${connectionState.status})…`}
           </Text>
         ) : (

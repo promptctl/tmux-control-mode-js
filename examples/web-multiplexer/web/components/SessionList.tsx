@@ -12,7 +12,7 @@ export const SessionList = observer(function SessionList({ store }: Props) {
   if (sessions.length === 0) {
     return (
       <Text c="dimmed" size="sm">
-        No sessions
+        {activeSessionId === null ? "No sessions" : "Loading sessions"}
       </Text>
     );
   }
