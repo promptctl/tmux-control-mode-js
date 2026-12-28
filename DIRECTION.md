@@ -7,22 +7,91 @@ use the TypeScript API to work with what’s already running, without learning
 the control protocol. The real test is whether the user’s choice still means
 the same thing a few operations later.
 
-## Start with tmux
+## How we design the API
 
-Someone who already knows how to ask tmux for a result should be able to
-use that knowledge here. If they have a working `list-panes -a -F` query,
-let them use it. Making them learn our names for the same fields and
-reconstruct the query in TypeScript would make their job harder.
+Two rules govern our relationship to tmux.
 
-The library can still do valuable work. It can match a reply to the
-command that produced it while pane output is streaming, or preserve a
-fast process’s exit status before the caller has a chance to ask for it.
-Those are problems a consumer would otherwise have to solve.
+1. **When tmux already provides a good abstraction for the job, reuse it.**
+2. **Someone who knows tmux inside and out should be able to use the
+   library without learning a different data model.**
 
-Apply the [API retention rule](AGENTS.md#api-design-and-retention) when
-assessing even a familiar, widely used interface. **If it disappeared
-today, would we design it exactly this way?** Compare it with using tmux
-directly, replacing it and leaving it out altogether.
+The test is whether a tmux expert can predict what a library call will
+affect. How closely the call resembles a tmux command tells us little
+about that. New abstractions can express a whole workflow in TypeScript
+while preserving the concepts and relationships the developer knows.
+
+### Keep the relationships a tmux user knows
+
+tmux already has a good abstraction for sharing a window across sessions.
+Suppose a developer links a window from a work session into a review
+session. Both sessions now show the same panes. Removing the review link
+should leave the original window and its processes running. A library
+that gives each window a single owning session loses that distinction,
+even if it uses familiar field names.
+
+The [pane API](README.md#keep-a-selected-pane) returns a location for
+each link. If the developer picks a pane in the review session, the
+resulting `Pane` remembers that choice. Its `unlinkWindow()` method
+checks the selected link before removing it, even if focus has moved.
+
+### Build abstractions for the work people do
+
+An editor needs to run a test in a particular checkout and read its exit
+status even if it finishes immediately. That requires arranging for tmux
+to retain the result *before* the test can exit.
+
+[`launchPane`](README.md#opening-a-window-in-a-session) handles that
+sequence and returns the same kind of pane the developer could have found
+in an existing window. They can wait for its exit, read its diagnostics
+or [follow its output](README.md#follow-a-pane-in-another-session).
+The editor gets a reliable way to launch a test without having to learn
+a second model for working with the result.
+
+### Where native commands fit
+
+[`exec`](README.md#run-a-command) is available to someone who already has
+a command they want to run. We don't encourage developers to pass native
+commands through the library. A developer can discover a pane,
+launch a program and follow its output without constructing a single
+tmux command.
+
+When reviewing a proposed abstraction, go beyond “you can already do
+that with tmux.” What would each caller have to keep track of? What
+could change between steps? What should the caller be able to do with
+the result?
+
+## Observe tmux with MobX
+
+**Make MobX observers a central way to interact with tmux.** A developer
+should be able to name the interaction they care about, attach an efficient
+listener and stop listening when they're done. They should be able to do
+this across the tmux model. For example, a developer might want to hear
+
+- whenever a new session opens on a server,
+- every time a particular pane resizes, or
+- when a pane enters zoom and when it comes back out.
+
+The [current MobX model](README.md#observe-tmux-with-mobx) is a starting
+point. With `watchServer()`, a developer can observe `server.sessions`,
+`pane.geometry` and `window.zoomed`. In tmux the window records whether
+it's zoomed, and its active pane is the one shown.
+
+**What is true now?** A layout view needs the current pane dimensions.
+If a drag produces several resizes before the next paint, the latest
+dimensions can be enough.
+
+**What happened?** A tool that reacts to every resize needs each change.
+If a user zooms a pane and immediately unzooms it, a listener for those
+transitions should hear both, in order, for the affected pane. A MobX
+reaction that sees the same final value it started with can miss both.
+Observing the current value alone doesn't provide that guarantee.
+
+**Efficiency is part of the design.** A developer interested in one pane's
+size should be able to follow it without polling the server, reading pane
+contents or handling unrelated changes. Look at the work tmux and the
+library do as listeners attach, share an interest and detach. Two listeners
+for the same change should be able to share the underlying work. When the
+last one leaves, work needed only for them should stop.
 
 ## What that feels like in an editor
 
@@ -83,7 +152,11 @@ What does the person do next? What might change while they decide?
 What should still be there when they leave?
 
 Sketch the code you’d hope to write before looking at the current exports.
-Compare it with what a tmux expert would do and what the library requires
+Apply the [API retention rule](AGENTS.md#api-design-and-retention) even
+to familiar interfaces. **If this API disappeared today, would we design
+it exactly this way?**
+
+Compare the sketch with what a tmux expert would do and what the library requires
 today. **What can the caller safely stop knowing?** If each editor has
 to quote arguments for the shell or learn how to retain a fast test’s exit
 status, there’s a design opportunity even when the integration works.

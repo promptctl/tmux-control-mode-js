@@ -2,17 +2,33 @@
 
 ## API design and retention
 
+**Use tmux's model.** Two rules guide how we design the library.
+
+1. When tmux already provides a good abstraction for the job, reuse it.
+2. Someone who knows tmux inside and out should be able to use the library
+   without learning a different data model.
+
+These rules leave room for new abstractions at any level. For example,
+a caller can choose a pane and follow its output across a change of focus.
+The library can manage the attachment, check the location and release the
+resources it owns. The caller still thinks in terms of panes and sessions.
+
+We support passing native commands. We don't encourage developers to do
+so. An API can express a whole workflow even when tmux has no single
+command for it. See [Project direction](DIRECTION.md#how-we-design-the-api)
+for examples of applying both rules.
+
+**Make [MobX observation](DIRECTION.md#observe-tmux-with-mobx) central to
+the API.** A developer should be able to attach an efficient listener to
+the tmux interaction they care about. Check whether they need the latest
+value or every transition. A quick zoom and unzoom can leave the same
+final value even though the listener needs to hear both changes.
+
 **Every existing API in this project is disposable unless explicitly marked
 for retention.** Design as though we will delete the entire API surface.
 Mark an interface for retention only when we would choose it again from
 scratch and cannot design a better one. A published, widely used and
 thoroughly tested interface can still be the wrong design.
-
-**Get out of tmux’s way wherever its API already works well.** A tmux
-expert should be able to use familiar commands, targets and formats
-directly. Before introducing a library concept, show what the caller gains
-over using tmux directly. If it just makes them learn our spelling for
-something they already know, remove it.
 
 ## Priorities for implementation and review
 
@@ -91,7 +107,7 @@ I would use four questions to evaluate feature proposals and architectural chang
 
 1. **Can a consumer express a real workflow naturally?** Follow the path from the user's intent through the public API to the visible result.
 2. **Does the library preserve the meaning of that intent?** Check resource identity, server identity, ownership, and the effects of concurrent changes.
-3. **What does the library add over using tmux directly?** Prefer the native operation where it already fits. An abstraction earns its place by removing recurring work or providing a guarantee the caller would otherwise have to build.
+3. **What can the caller rely on the library to do?** Look for work callers can stop doing themselves while keeping their understanding of tmux intact.
 4. **Can the consumer understand the outcome?** Success, refusal, disappearance, and cleanup should have clear observable behavior.
 
 These questions help distinguish useful capabilities from additions that increase the API surface without improving a consumer's experience.
