@@ -26,13 +26,11 @@
 import { describe, expect, it } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
-import {
-  decodePaneOutput,
-  type WebSocketSinkTarget,
-} from "../../src/connectors/websocket/index.js";
+import { decodePaneOutput } from "../../src/connectors/websocket/protocol.js";
 import {
   WebSocketSink,
   attachWebSocketSink,
+  type WebSocketSinkTarget,
 } from "../../src/connectors/websocket/sink.js";
 import {
   WEBSOCKET_CLOSED,

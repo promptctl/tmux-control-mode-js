@@ -10,9 +10,3 @@ export type {
   CommandReply,
   MockServerOptions,
 } from "./server.js";
-
-// The serializer + octal encoder are the primitives a scenario author reaches
-// for when hand-building wire payloads; surfaced here so the mock entry is
-// self-sufficient without importing the protocol subpath separately.
-export { serializeMessage } from "../protocol/serializer.js";
-export { encodeOctalEscapes } from "../protocol/decode.js";

@@ -127,7 +127,7 @@ export interface ServerWebSocketLike {
     event: "close",
     // [LAW:types-are-the-program] `ws` passes a Buffer, which is a
     // Uint8Array; naming Buffer here would make a browser's type check of
-    // ./websocket need @types/node.
+    // ./websocket/server need @types/node.
     listener: (code: number, reason: Uint8Array | string) => void,
   ): void;
   on(event: "error", listener: (err: Error) => void): void;

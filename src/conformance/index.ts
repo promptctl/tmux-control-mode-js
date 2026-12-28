@@ -12,5 +12,4 @@
 export { buildConformanceChecks } from "./checks.js";
 export type { ConformanceCheck, CheckOutcome } from "./checks.js";
 
-export { MESSAGE_SAMPLES, CHANNEL_OF } from "./samples.js";
 export type { ObservationChannel } from "./samples.js";

@@ -49,7 +49,7 @@ export type {
   WindowRecord,
 } from "./types.js";
 
-export { PaneAction, emptyKeysResponse } from "./types.js";
+export { PaneAction } from "./types.js";
 
 export { TmuxParser, type ReplyBlock } from "./parser.js";
 

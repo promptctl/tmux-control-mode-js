@@ -59,10 +59,6 @@
       "types": "./dist/connectors/electron/renderer.d.ts",
       "default": "./dist/connectors/electron/renderer.js"
     },
-    "./websocket": {
-      "types": "./dist/connectors/websocket/index.d.ts",
-      "default": "./dist/connectors/websocket/index.js"
-    },
     "./websocket/server": {
       "types": "./dist/connectors/websocket/server.d.ts",
       "default": "./dist/connectors/websocket/server.js"
