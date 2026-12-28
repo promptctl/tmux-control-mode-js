@@ -155,9 +155,8 @@ export class Feed<V, Id extends number = number> {
   //   opening reads it, so a report always finds the box its value goes in.
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
-  // A direct notification can outlive a subscription move. Notifications
-  // from a current helper also take precedence over primary samples.
-  private readonly notices = new Map<Id, { isCurrent?: () => boolean }>();
+  // Notifications from a current helper take precedence over primary samples.
+  private readonly helperSources = new Map<Id, () => boolean>();
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
@@ -295,10 +294,11 @@ export class Feed<V, Id extends number = number> {
   }
 
   /** Publish direct evidence, including for demand created by this notice. */
-  publish(id: Id, value: V, source?: () => boolean): void {
+  publish(id: Id, value: V, helperIsCurrent?: () => boolean): void {
     if (!this.hub.available) return;
     this.readSent?.set(id, "reported");
-    this.notices.set(id, { isCurrent: source });
+    if (helperIsCurrent) this.helperSources.set(id, helperIsCurrent);
+    else this.helperSources.delete(id);
     // A layout can move an observed pane here. The new window has no demand
     // until reactions run. `step` drops this box if no demand follows.
     this.notify(id, value);
@@ -313,7 +313,7 @@ export class Feed<V, Id extends number = number> {
       if (!box) continue;
       this.readSent?.set(id, "missing");
       box.set(undefined);
-      this.notices.delete(id);
+      this.helperSources.delete(id);
     }
     this.want(ids);
   }
@@ -380,7 +380,7 @@ export class Feed<V, Id extends number = number> {
     for (const id of this.boxes.keys()) {
       if (!this.observed.has(id) && !read.has(id)) {
         this.boxes.delete(id);
-        this.notices.delete(id);
+        this.helperSources.delete(id);
       }
     }
     if (requested !== undefined || this.readSent) return [];
@@ -563,10 +563,10 @@ export class Feed<V, Id extends number = number> {
     let wrote = false;
     for (const id of held.ids) {
       const pending = from.superseded?.get(id);
-      if (typeof pending === "string" || this.notices.get(id)?.isCurrent?.())
+      if (typeof pending === "string" || this.helperSources.get(id)?.())
         continue;
       if (values === undefined && from.seam === "read") continue;
-      this.notices.delete(id);
+      this.helperSources.delete(id);
       if (values !== undefined) this.invalidated.set(false);
       let next = values?.get(id);
       if (pending) {
@@ -628,19 +628,15 @@ export class Feed<V, Id extends number = number> {
     this.hub.schedule();
   }
 
-  // The move ends coverage from the old format. Keep direct evidence for an
-  // id that became observed again while the move was in flight.
+  // A move ends coverage from the old format. An observed id keeps its last
+  // evidence while the subscription catches up with demand.
   private clearUnread(
     from: Generation<Id> | undefined,
     to: Generation<Id> | undefined,
   ): void {
     for (const id of from?.ids ?? []) {
-      if (
-        to?.ids.includes(id) ||
-        (this.observed.has(id) && this.notices.has(id))
-      )
-        continue;
-      this.notices.delete(id);
+      if (to?.ids.includes(id) || this.observed.has(id)) continue;
+      this.helperSources.delete(id);
       this.boxes.get(id)?.set(undefined);
     }
   }

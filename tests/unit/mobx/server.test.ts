@@ -2412,9 +2412,14 @@ describe("the model's values", () => {
     expect(layoutsHeld()).toEqual([]);
   });
 
-  it.each(["the reply", "a report of the next generation"])(
-    "keeps the restored layout when %s retires its subscription",
-    async (retirement) => {
+  it.each([
+    ["the reply", false],
+    ["the reply", true],
+    ["a report of the next generation", false],
+    ["a report of the next generation", true],
+  ])(
+    "keeps the restored layout when %s retires its subscription (equal report: %s)",
+    async (retirement, confirmed) => {
       const original =
         LISTING + fields("S", 1, "second", "W", 1, 0, 1, "P", 2, 1);
       const moved =
@@ -2463,6 +2468,10 @@ describe("the model's values", () => {
       const transitions = [39, undefined, 49, undefined, 39];
       expect(seen).toEqual(transitions);
 
+      if (confirmed) {
+        report("mobx-layout.1", layoutAt(0, TWO_PANES));
+        gate.overtake();
+      }
       if (retirement !== "the reply") {
         report("mobx-layout.2", layoutAt(1, destination));
         gate.overtake();
