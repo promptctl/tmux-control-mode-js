@@ -25,6 +25,7 @@ import {
   clientKey,
   type Fields,
   type ListedClients,
+  type ListedLink,
   type Listing,
 } from "./feeds.js";
 import { readFocus, sameFocus, type Focus } from "./focus.js";
@@ -295,6 +296,30 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return this.registry.pane(id);
   }
 
+  // [LAW:single-enforcer] Both focus and an explicit selection use the
+  // issuing watcher. Equal numeric IDs on a different watcher do not match.
+  location(sessionId: number, link: ListedLink, pane: Pane) {
+    const listing = this.listing;
+    if (
+      !listing ||
+      this.awaitingListing ||
+      this.pane(pane.id) !== pane ||
+      listing.panes.get(pane.id) !== link.windowId
+    )
+      return undefined;
+    const slots = listing.sessions
+      .get(sessionId)
+      ?.links.filter(({ index }) => index === link.index);
+    if (slots?.length !== 1 || slots[0].windowId !== link.windowId)
+      return undefined;
+    return checkedPane(this.client, {
+      sessionId,
+      windowId: link.windowId,
+      windowIndex: link.index,
+      paneId: pane.id,
+    });
+  }
+
   content(paneId: number): PaneContent | undefined {
     return this.connectionFor(paneId)
       ? this.registry.content(paneId)
@@ -391,13 +416,8 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     const [link, ...others] = session.links.filter(
       (candidate) => candidate.windowId === windowId,
     );
-    if (!link || others.length) return focus;
-    const location = checkedPane(this.client, {
-      sessionId,
-      windowId,
-      windowIndex: link.index,
-      paneId: focus.paneId,
-    });
+    if (!link || others.length || !focus.pane) return focus;
+    const location = this.location(sessionId, link, focus.pane);
     return location ? { ...focus, location } : focus;
   }
 
