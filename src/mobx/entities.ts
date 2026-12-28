@@ -131,7 +131,7 @@ export class Session {
 
   /** `#{name}` evaluated for this session. */
   variable(name: string): string | undefined {
-    return this.model.variable("session", name, this.id);
+    return this.listed && this.model.variable("session", name, this.id);
   }
 }
 

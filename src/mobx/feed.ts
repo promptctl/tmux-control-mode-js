@@ -150,17 +150,14 @@ function settledBy<Id extends number>(
 //   with its own spec; none has its own subscription code.
 export class Feed<V, Id extends number = number> {
   // [LAW:one-source-of-truth] A value is tmux's: reports, reads and
-  //   notifications of the generation tmux holds write it, each where tmux
-  //   wrote it, so of two writes the one tmux wrote later is newer. It is
-  //   cleared once tmux holds a generation that does not read its id. A box
-  //   only keeps it, while its id is observed or a generation tmux holds or
-  //   is opening reads it, so a report always finds the box its value goes
-  //   in.
+  //   direct notifications write it, each where tmux wrote it. A box keeps
+  //   evidence while its id is observed or a generation tmux holds or is
+  //   opening reads it, so a report always finds the box its value goes in.
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
-  // [LAW:no-ambient-temporal-coupling] An independent connection can
-  // deliver a direct value while this client's samples are still buffered.
-  private readonly sources = new Map<Id, () => boolean>();
+  // A direct notification can outlive a subscription move. Notifications
+  // from a current helper also take precedence over primary samples.
+  private readonly notices = new Map<Id, { isCurrent?: () => boolean }>();
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
@@ -301,8 +298,7 @@ export class Feed<V, Id extends number = number> {
   publish(id: Id, value: V, source?: () => boolean): void {
     if (!this.hub.available) return;
     this.readSent?.set(id, "reported");
-    if (source) this.sources.set(id, source);
-    else this.sources.delete(id);
+    this.notices.set(id, { isCurrent: source });
     // A layout can move an observed pane here. The new window has no demand
     // until reactions run. `step` drops this box if no demand follows.
     this.notify(id, value);
@@ -317,7 +313,7 @@ export class Feed<V, Id extends number = number> {
       if (!box) continue;
       this.readSent?.set(id, "missing");
       box.set(undefined);
-      this.sources.delete(id);
+      this.notices.delete(id);
     }
     this.want(ids);
   }
@@ -384,7 +380,7 @@ export class Feed<V, Id extends number = number> {
     for (const id of this.boxes.keys()) {
       if (!this.observed.has(id) && !read.has(id)) {
         this.boxes.delete(id);
-        this.sources.delete(id);
+        this.notices.delete(id);
       }
     }
     if (requested !== undefined || this.readSent) return [];
@@ -567,9 +563,10 @@ export class Feed<V, Id extends number = number> {
     let wrote = false;
     for (const id of held.ids) {
       const pending = from.superseded?.get(id);
-      if (typeof pending === "string" || this.sources.get(id)?.()) continue;
+      if (typeof pending === "string" || this.notices.get(id)?.isCurrent?.())
+        continue;
       if (values === undefined && from.seam === "read") continue;
-      this.sources.delete(id);
+      this.notices.delete(id);
       if (values !== undefined) this.invalidated.set(false);
       let next = values?.get(id);
       if (pending) {
@@ -631,17 +628,20 @@ export class Feed<V, Id extends number = number> {
     this.hub.schedule();
   }
 
-  // Clear the value of each id `from` reads and `to` does not: once tmux
-  // holds `to`, nothing reports it.
+  // The move ends coverage from the old format. Keep direct evidence for an
+  // id that became observed again while the move was in flight.
   private clearUnread(
     from: Generation<Id> | undefined,
     to: Generation<Id> | undefined,
   ): void {
     for (const id of from?.ids ?? []) {
-      if (!to?.ids.includes(id)) {
-        this.sources.delete(id);
-        this.boxes.get(id)?.set(undefined);
-      }
+      if (
+        to?.ids.includes(id) ||
+        (this.observed.has(id) && this.notices.has(id))
+      )
+        continue;
+      this.notices.delete(id);
+      this.boxes.get(id)?.set(undefined);
     }
   }
 

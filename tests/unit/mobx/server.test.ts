@@ -1112,6 +1112,29 @@ describe("what tmux wrote, as the model takes it", () => {
     expect(server.failures.size).toBe(0);
   });
 
+  it("retires a saved session's variables with the session", async () => {
+    const { server, report } = await model();
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const session = server.session(0)!;
+    const seen: (string | undefined)[] = [];
+    const stop = autorun(() => {
+      seen.push(session.variable("@project"));
+    });
+    await settle();
+    const name = "mobx-variable-session-@project.1";
+    report(name, fields(0, "editor"));
+    report("mobx-listing.1", fields("S", 1, "second", "W", 1, 0, 1, "P", 2, 1));
+    report(name, fields(0, "late"));
+    await settle();
+    expect(session.observation().status).toBe("gone");
+    expect(seen).toEqual([undefined, "editor", undefined]);
+    expect(server.held.subscriptions.map((s) => s.name)).not.toContain(name);
+    stop();
+    listing();
+  });
+
   it("keeps option names and values private and isolates a failing observer", async () => {
     const { server, report } = await model();
     const events: ModelTraceEvent[] = [];
@@ -2388,6 +2411,69 @@ describe("the model's values", () => {
     await settle();
     expect(layoutsHeld()).toEqual([]);
   });
+
+  it.each(["the reply", "a report of the next generation"])(
+    "keeps the restored layout when %s retires its subscription",
+    async (retirement) => {
+      const original =
+        LISTING + fields("S", 1, "second", "W", 1, 0, 1, "P", 2, 1);
+      const moved =
+        fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1) +
+        fields("S", 1, "second", "W", 1, 0, 1, "P", 2, 1, "P", 1, 0);
+      const destination = layoutString("80x24,0,0{30x24,0,0,2,49x24,31,0,1}");
+      const layoutRead = (id: number) =>
+        readOf(fieldSpec(WINDOW_LAYOUT).format([id]));
+      const layoutAt = (id: number, layout: string) =>
+        fields(id, layout, "", "", 80, 24);
+      const layouts = new Map([
+        [layoutRead(0), layoutAt(0, TWO_PANES)],
+        [layoutRead(1), layoutAt(1, destination)],
+      ]);
+      let listing = original;
+      const { server, tmux, gate, report } = await model({
+        respond: (command) => {
+          const output =
+            command === LISTING_READ ? listing : layouts.get(command);
+          return output === undefined
+            ? undefined
+            : { kind: "ok", output: [output] };
+        },
+      });
+      const seen: (number | undefined)[] = [];
+      const stop = reaction(
+        () => server.pane(1)?.visibleBounds?.cols,
+        (cols) => seen.push(cols),
+      );
+      await settle();
+      expect(seen).toEqual([39]);
+
+      gate.hold();
+      listing = moved;
+      tmux.emit(layoutChange(0, ONE_PANE));
+      tmux.emit(layoutChange(1, destination));
+      gate.pass(together);
+      await settle();
+      expect(tmux.sentCommands).toContain(layoutRead(1));
+
+      listing = original;
+      tmux.emit(layoutChange(1, layoutString("80x24,0,0,2")));
+      gate.overtake();
+      tmux.emit(layoutChange(0, TWO_PANES));
+      gate.overtake();
+      const transitions = [39, undefined, 49, undefined, 39];
+      expect(seen).toEqual(transitions);
+
+      if (retirement !== "the reply") {
+        report("mobx-layout.2", layoutAt(1, destination));
+        gate.overtake();
+      }
+      gate.release(together);
+      expect(seen).toEqual(transitions);
+      await settle();
+      expect(seen).toEqual(transitions);
+      stop();
+    },
+  );
 
   it("observes health alone, releases it and reports only real values including a zero exit", async () => {
     const { server, report } = await model();
