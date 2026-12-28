@@ -60,10 +60,10 @@ export interface Screen {
   find(text: string): readonly Cell[] | undefined;
 }
 
-// Whether the screen draws: not, into a drawing, or not because its drawing
-// could not start, which it tries again only once observed again.
+// A failed start is retried only when the screen is observed again.
 type Drawn =
   | { readonly kind: "idle" }
+  | { readonly kind: "starting"; readonly connection: TerminalConnection }
   | {
       readonly kind: "drawing";
       readonly connection: TerminalConnection;
@@ -184,8 +184,9 @@ export class PaneScreen implements Screen {
 
   /** Stop drawing. Called by the reconcile, and as the model closes. */
   stop(): void {
-    if (this.drawn.kind === "drawing") this.drawn.drawing.dispose();
+    const previous = this.drawn;
     this.drawn = { kind: "idle" };
+    if (previous.kind === "drawing") previous.drawing.dispose();
     runInAction(() => {
       this.failureBox.set(undefined);
       this.atom.reportChanged();
@@ -228,25 +229,32 @@ export class PaneScreen implements Screen {
   private start(connection: TerminalConnection): void {
     const report = (failure: Error | undefined): void =>
       runInAction(() => this.failureBox.set(failure));
+    // [LAW:no-ambient-temporal-coupling] Attaching a sink can deliver
+    //   a listing that removes this pane or a switch away and back.
+    //   Only this start can claim its drawing or its failure.
+    const starting: Drawn = { kind: "starting", connection };
+    this.drawn = starting;
+    let drawing: Drawing;
     // [LAW:no-silent-failure] A drawing that cannot start is this screen's
     //   failure, and the reconcile goes on to the rest.
     try {
-      this.drawn = {
-        kind: "drawing",
+      drawing = new Drawing(
+        this.paneId,
         connection,
-        drawing: new Drawing(
-          this.paneId,
-          connection,
-          () => this.atom.reportChanged(),
-          report,
-          this.interrupted === connection,
-        ),
-      };
-      if (this.interrupted === connection) this.interrupted = undefined;
+        () => this.atom.reportChanged(),
+        report,
+        this.interrupted === connection,
+      );
     } catch (error) {
+      if (this.drawn !== starting) return;
       this.drawn = { kind: "failed", connection };
       report(asError(error));
+      this.atom.reportChanged();
+      return;
     }
+    if (this.drawn !== starting) return drawing.dispose();
+    this.drawn = { kind: "drawing", connection, drawing };
+    if (this.interrupted === connection) this.interrupted = undefined;
     this.atom.reportChanged();
   }
 }

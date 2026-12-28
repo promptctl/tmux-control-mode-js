@@ -1707,7 +1707,88 @@ describe("the model's values", () => {
     windowId: 0,
     ...windowLayoutFields(TWO_PANES, layoutString(`80x24,0,0,${id}`), "*Z"),
   });
-  const split = fields(0, TWO_PANES, TWO_PANES, "*", 80, 24);
+  const split = fields(0, TWO_PANES, "", "", 80, 24);
+
+  it("shares two overlays without waking the picker or reading pane output", async () => {
+    const { server, tmux, gate, report } = await model();
+    const requests: string[] = [];
+    const off = server.onTrace((event) => {
+      if (event.event === "line") {
+        for (const request of event.requests)
+          requests.push(request.feed + " " + request.operation);
+      }
+    });
+    const picks: string[] = [];
+    const picker = autorun(() => {
+      const sessions = server.sessions;
+      if (sessions)
+        picks.push(sessions.map((s) => s.id + " " + s.name).join(","));
+    });
+    const overlay = (widths: number[]) =>
+      autorun(() => {
+        const bounds = server.pane(0)?.visibleBounds;
+        if (bounds) widths.push(bounds.cols);
+      });
+    const a: number[] = [];
+    const b: number[] = [];
+    const first = overlay(a);
+    const second = overlay(b);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    report("mobx-layout.1", split);
+    expect(requests).toEqual([
+      "listing move",
+      "listing read",
+      "layout move",
+      "layout read",
+    ]);
+    expect(server.held.panes).toEqual([]);
+    expect(tmux.sentCommands.some((c) => c.includes("capture-pane"))).toBe(
+      false,
+    );
+    requests.length = 0;
+    picks.length = 0;
+
+    gate.hold();
+    for (const paneId of [1, 0])
+      tmux.emit({ type: "window-pane-changed", windowId: 0, paneId });
+    for (const name of ["renamed", "main"])
+      tmux.emit({ type: "session-renamed", sessionId: 0, name });
+    // Only the right pane changes size.
+    tmux.emit(
+      layoutChange(0, layoutString("90x24,0,0{40x24,0,0,0,49x24,41,0,1}")),
+    );
+    tmux.emit(zoom(0));
+    tmux.emit(layoutChange(0, TWO_PANES));
+    gate.pass(together);
+    await settle();
+    expect(picks).toEqual(["0 renamed", "0 main"]);
+    expect(a).toEqual([40, 80, 40]);
+    expect(b).toEqual(a);
+    expect(requests).toEqual([]);
+    gate.release();
+
+    first();
+    await settle();
+    expect(requests).toEqual([]);
+    tmux.emit(zoom(0));
+    expect(a).toEqual([40, 80, 40]);
+    expect(b).toEqual([40, 80, 40, 80]);
+    second();
+    await settle();
+    expect(requests).toEqual(["layout move"]);
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "new", "W", 1, 0, 1, "P", 2, 1),
+    );
+    report("mobx-listing.1", LISTING);
+    expect(picks.slice(-2)).toEqual(["0 main,1 new", "0 main"]);
+    picker();
+    await settle();
+    expect(server.held).toEqual({ subscriptions: [], panes: [] });
+    off();
+  });
 
   for (const [name, cut] of [
     ["one read", together],
@@ -2233,6 +2314,36 @@ describe("a pane's screen", () => {
     expect(firstRow()).toBe("Xello");
     expect(server.pane(0)?.content?.screen.rows?.[0]).toHaveLength(40);
     stop();
+  });
+
+  it("releases the screen if its pane disappears during attachment", async () => {
+    const { server, tmux, gate, report } = await model();
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const listing = autorun(() => void server.panes);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    const before = server.held;
+
+    // [LAW:behavior-not-structure] Deliver the removal inside the command
+    //   that resumes output. Keep the subscription replies on the wire.
+    gate.hold();
+    report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 1, 1));
+    gate.passOnSend = together;
+    const next = gate.lines.length;
+    const screen = autorun(() => void server.pane(0)?.content?.screen.rows);
+    await settle();
+    expect(gate.lines[next]).toBe("refresh-client -A '%0:continue'");
+    expect(server.pane(0)).toBeUndefined();
+    expect(server.held.panes).toEqual([]);
+
+    gate.release();
+    await settle();
+    expect(server.held).toEqual(before);
+    screen();
+    listing();
+    await settle();
+    expect(server.held).toEqual({ subscriptions: [], panes: [] });
   });
 
   it("stops a pane's screen as the listing drops the pane", async () => {

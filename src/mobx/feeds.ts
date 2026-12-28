@@ -468,13 +468,16 @@ export const WINDOW_LAYOUT: FieldGroup<WindowLayout> = {
   owner: "window",
   fields: [
     "#{window_layout}",
-    "#{window_visible_layout}",
-    "#{window_raw_flags}",
+    // tmux would otherwise expand and transmit the same tree twice.
+    "#{?window_zoomed_flag,#{window_visible_layout},}",
+    "#{?window_zoomed_flag,Z,}",
     "#{window_width}",
     "#{window_height}",
   ],
   read: ([layout, visible, flags, width, height]) => {
-    const laid = layoutPanes(windowLayoutFields(layout, visible, flags));
+    const laid = layoutPanes(
+      windowLayoutFields(layout, visible || "0000,", flags),
+    );
     if (laid.kind === "malformed") return undefined;
     const size = uints(["width", "height"], [width, height]);
     return size && { ...windowLayout(laid), ...size };
