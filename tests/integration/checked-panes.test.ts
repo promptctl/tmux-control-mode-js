@@ -4,10 +4,7 @@ import { join } from "node:path";
 import { describe, expect, expectTypeOf, it, type TestContext } from "vitest";
 import {
   connect,
-  launchPane,
   PaneLaunchError,
-  panes,
-  watchFormat,
   type FormatState,
 } from "@promptctl/tmux-control-mode-js";
 import {
@@ -56,11 +53,9 @@ function checkout({ onTestFinished }: TestContext) {
 }
 
 describe.skipIf(!version)("checked pane selections", () => {
-  it("cannot issue checked operations from copies of a client or pane", async (context) => {
+  it("cannot issue checked operations from a copy of a pane", async (context) => {
     const { client } = await workspace(context);
-    const [original] = await panes(client);
-    // @ts-expect-error The connection is tied to the original client.
-    await expect(panes({ ...client })).rejects.toThrow();
+    const [original] = await client.panes();
     const copy = { ...original };
     // @ts-expect-error Data alone cannot open an attachment.
     await expect(followPane(copy, () => {})).rejects.toThrow();
@@ -88,8 +83,7 @@ describe.skipIf(!version)("checked pane selections", () => {
     const links = () =>
       run("list-windows", "-t", "review", "-F", "#{window_index}=#{window_id}");
     run("set-option", "-pt", "%0", "@project", "雪 and spaces");
-    const selected = await panes(
-      client,
+    const selected = await client.panes(
       ["-s", "-t", "review", "-f", "#{@project}"],
       {
         project: "#{@project}",
@@ -154,8 +148,11 @@ describe.skipIf(!version)("checked pane selections", () => {
     await fifth.unlinkWindow();
     expect(links()).toBe("0=@1\n8=@2");
     await expect(fifth.readText()).rejects.toThrow();
-    const source = (await panes(client)).find((p) => p.pane_id === "%0")!;
-    await expect(source.unlinkWindow()).rejects.toThrow();
+    const source = (await client.panes()).find((p) => p.pane_id === "%0")!;
+    await expect(source.unlinkWindow()).rejects.toMatchObject({
+      name: "PaneActionError",
+      reason: "unlink-refused",
+    });
     expect(run("list-windows", "-t", "work", "-F", "#{window_id}")).toBe("@0");
   });
 
@@ -166,13 +163,11 @@ describe.skipIf(!version)("checked pane selections", () => {
     run("set-option", "-pt", "%0", "@state", "before");
     const local: FormatState[] = [];
     const remote: FormatState[] = [];
-    const state = watchFormat(
-      client,
+    const state = client.watchFormat(
       { target: "%0", format: "#{@state}" },
       (s) => local.push(s),
     );
-    const other = watchFormat(
-      client,
+    const other = client.watchFormat(
       { target: "%1", format: "#{@state}" },
       (s) => remote.push(s),
     );
@@ -212,7 +207,7 @@ describe.skipIf(!version)("checked pane selections", () => {
       "-c",
       'stty -echo; echo READY; read answer; printf "sync\\nreply:%s\\n" "$answer"; exec sleep 60',
     );
-    const [selected] = await panes(client, ["-t", "remote:"]);
+    const [selected] = await client.panes(["-t", "remote:"]);
     const states: PaneTextState[] = [];
     const lines: string[] = [];
     const view = await followPane(selected, {
@@ -254,7 +249,7 @@ describe.skipIf(!version)("checked pane selections", () => {
       "printf 'évidence'; exec sleep 60",
     );
     run("split-window", "-dt", "%1", "sleep", "60");
-    const saved = (await panes(client)).find((p) => p.pane_id === "%1")!;
+    const saved = (await client.panes()).find((p) => p.pane_id === "%1")!;
     expect(saved).toMatchObject({
       session_id: "$0",
       window_id: "@1",
@@ -270,7 +265,7 @@ describe.skipIf(!version)("checked pane selections", () => {
     run("move-pane", "-d", "-s", "%1", "-t", "%0");
     await expect(saved.readText()).rejects.toThrow();
     expect(run("list-panes", "-t", "@1", "-F", "#{pane_id}")).toBe("%2");
-    const moved = (await panes(client)).find((p) => p.pane_id === "%1")!;
+    const moved = (await client.panes()).find((p) => p.pane_id === "%1")!;
     expect(moved.window_id).toBe("@0");
     expect(await moved.readText()).toContain("évidence");
     client.close();
@@ -292,15 +287,20 @@ describe.skipIf(!version)("checked pane selections", () => {
         "input reader " + target,
       );
     }
-    const saved = (await panes(client)).find((p) => p.pane_id === "%1")!;
+    const saved = (await client.panes()).find((p) => p.pane_id === "%1")!;
     await saved.sendOnly("yes 雪", { enter: true });
     run("set-option", "-wt", "@1", "synchronize-panes", "on");
-    await expect(saved.sendOnly("blocked", { enter: true })).rejects.toThrow();
+    await expect(
+      saved.sendOnly("blocked", { enter: true }),
+    ).rejects.toMatchObject({
+      name: "PaneActionError",
+      reason: "input-refused",
+    });
     await client.exec(["send-keys", "-t", saved.pane_id, "-l", "--", "native"]);
     run("set-option", "-wt", "@1", "synchronize-panes", "off");
     run("move-pane", "-d", "-s", "%1", "-t", "%0");
     await expect(saved.sendOnly("moved")).rejects.toThrow();
-    const moved = (await panes(client)).find((p) => p.pane_id === "%1")!;
+    const moved = (await client.panes()).find((p) => p.pane_id === "%1")!;
     client.close();
     await expect(moved.sendOnly("closed")).rejects.toThrow();
 
@@ -324,7 +324,7 @@ describe.skipIf(!version)("checked pane selections", () => {
       "-c",
       'stty -echo; echo READY; read answer; echo "reply:$answer"; exec sleep 60',
     );
-    const remote = (await panes(client)).find((p) => p.session_id === "$1")!;
+    const remote = (await client.panes()).find((p) => p.session_id === "$1")!;
     const clients = () =>
       run("list-clients", "-F", "#{session_name}").split("\n").sort();
     expect(clients()).toEqual(["work"]);
@@ -354,11 +354,32 @@ describe.skipIf(!version)("checked pane selections", () => {
 });
 
 describe.skipIf(!canRetain)("retained pane launches", () => {
+  it("refuses a retained exit after the pane moves and the old window survives", async (context) => {
+    const { client, run } = await workspace(context);
+    const task = await client.launch({
+      session: "$0",
+      directory: "/",
+      command: ["/bin/sh", "-c", "exit 23"],
+    });
+    const exit = { kind: "status", status: 23 };
+    await expect(task.waitForPaneExit()).resolves.toEqual(exit);
+    run("split-window", "-d", "-t", task.pane_id, "sleep", "60");
+    run("move-pane", "-d", "-s", task.pane_id, "-t", "%0");
+    const moved = (await client.panes()).find(
+      (p) => p.pane_id === task.pane_id,
+    )!;
+    expect(moved.window_id).not.toBe(task.window_id);
+    await expect(moved.waitForPaneExit()).resolves.toEqual(exit);
+    await expect(task.waitForPaneExit()).rejects.toMatchObject({
+      reason: "unresolved",
+    });
+  });
+
   it("launches on the original session and server when another project has identical IDs", async (context) => {
     const first = await workspace(context);
     const second = await workspace(context);
-    const [choice] = await panes(first.client, ["-a"], { session: "#S" });
-    const [other] = await panes(second.client);
+    const [choice] = await first.client.panes(["-a"], { session: "#S" });
+    const [other] = await second.client.panes();
     expect(choice.pane_id).toBe(other.pane_id);
     expect(choice.session_id).toBe(other.session_id);
     first.run("set-environment", "-t", "work", "SOURCE", "first");
@@ -376,19 +397,19 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
     };
     await expect(
       // @ts-expect-error A checked target cannot have a second session.
-      launchPane(choice, { ...program, session: "another" }),
+      choice.launch({ ...program, session: "another" }),
     ).rejects.toThrow();
     // @ts-expect-error A copy cannot issue a launch.
-    await expect(launchPane({ ...choice }, program)).rejects.toThrow();
-    const job = await launchPane(choice, program);
+    await expect({ ...choice }.launch(program)).rejects.toThrow();
+    const job = await choice.launch(program);
     expect(job.session_id).toBe(choice.session_id);
     expect(await job.waitForPaneExit()).toEqual({ kind: "status", status: 0 });
     expect(await job.readText({ history: "all" })).toContain(
       "first:literal $HOME",
     );
     first.client.close();
-    await expect(launchPane(choice, program)).rejects.toThrow();
-    expect(await panes(second.client)).toHaveLength(1);
+    await expect(choice.launch(program)).rejects.toThrow();
+    expect(await second.client.panes()).toHaveLength(1);
   });
 
   it("rediscovers an immediate failure through both links after the launching client closes", async (context) => {
@@ -405,12 +426,12 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
       "--",
       ...words,
     ] as const;
-    const success = await launchPane(client, {
+    const success = await client.launch({
       session: "$0",
       directory,
       command,
     });
-    const failure = await launchPane(client, {
+    const failure = await client.launch({
       session: "=review",
       directory,
       command,
@@ -427,7 +448,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
     client.close();
 
     const observer = await attach();
-    const found = await panes(observer);
+    const found = await observer.panes();
     const failures = found.filter(
       (p) => p.exit?.kind === "status" && p.exit.status !== 0,
     );
@@ -452,7 +473,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
 
   it("reports the signal from tmux without converting it to a status", async (context) => {
     const { client, run } = await workspace(context);
-    const pane = await launchPane(client, {
+    const pane = await client.launch({
       session: "work",
       directory: "/",
       command: ["/bin/sh", "-c", "kill -TERM $$"],
@@ -467,7 +488,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
     expect(signal).not.toBe("");
     expect(exit).toEqual({ kind: "signal", signal });
     expect(
-      (await panes(client)).find((p) => p.pane_id === pane.pane_id)?.exit,
+      (await client.panes()).find((p) => p.pane_id === pane.pane_id)?.exit,
     ).toEqual(exit);
   });
 
@@ -480,10 +501,10 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
       command: ["/usr/bin/touch", marker],
     } as const;
     await expect(
-      launchPane(client, { ...options, directory: "relative" }),
+      client.launch({ ...options, directory: "relative" }),
     ).rejects.toThrow();
-    expect(await panes(client)).toHaveLength(1);
-    const failed = await launchPane(client, {
+    expect(await client.panes()).toHaveLength(1);
+    const failed = await client.launch({
       ...options,
       directory: join(directory, "missing"),
     });
@@ -495,7 +516,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
 
   it("cancels one wait and refuses the lost review link while the original wait continues", async (context) => {
     const { client, run } = await workspace(context);
-    const task = await launchPane(client, {
+    const task = await client.launch({
       session: "work",
       directory: "/",
       command: [
@@ -509,10 +530,11 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
       (text) => text.includes("READY"),
       "task waiting for input",
     );
-    expect(task.exit).toBeNull();
+    expect(task.exit).toBeUndefined();
+    expect(task.process.state).toBe("running");
     run("new-session", "-ds", "review", "sleep", "60");
     run("link-window", "-d", "-s", task.window_id, "-t", "review:4");
-    const review = (await panes(client)).find(
+    const review = (await client.panes()).find(
       (p) => p.session_id === "$1" && p.pane_id === task.pane_id,
     )!;
     expect(review.pane_current_path).toBe("/");
@@ -533,7 +555,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
   it("reports the confirmed creation when a hook removes the new window before setup", async (context) => {
     const { client, run } = await workspace(context);
     run("set-hook", "-t", "work", "after-new-window", "kill-window -t @1");
-    const failed = launchPane(client, {
+    const failed = client.launch({
       session: "work",
       directory: "/",
       command: ["sleep", "60"],
@@ -550,7 +572,7 @@ describe.skipIf(!canRetain)("retained pane launches", () => {
     async (context) => {
       const { client, run } = await workspace(context);
       run("set-hook", "-t", "work", "after-split-window", "kill-pane -t %1");
-      const failed = launchPane(client, {
+      const failed = client.launch({
         session: "work",
         directory: "/",
         command: ["sleep", "60"],

@@ -27,7 +27,7 @@ export interface PaneTerminal {
   dispose(): void;
 }
 
-/** View a pane in a ready connection's attached session without selecting it. */
+/** View a pane in the borrowed connection's attached session as soon as it is ready. */
 export function mountPaneTerminal(
   element: HTMLElement,
   options: PaneTerminalOptions,

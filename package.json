@@ -1,6 +1,6 @@
 {
   "name": "@promptctl/tmux-control-mode-js",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Node.js client for tmux control mode protocol",
   "repository": {
     "type": "git",
@@ -58,10 +58,6 @@
     "./electron/renderer": {
       "types": "./dist/connectors/electron/renderer.d.ts",
       "default": "./dist/connectors/electron/renderer.js"
-    },
-    "./websocket": {
-      "types": "./dist/connectors/websocket/index.d.ts",
-      "default": "./dist/connectors/websocket/index.js"
     },
     "./websocket/server": {
       "types": "./dist/connectors/websocket/server.d.ts",

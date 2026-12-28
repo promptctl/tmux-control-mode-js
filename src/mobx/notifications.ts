@@ -12,30 +12,49 @@ import {
   type LaidOut,
 } from "../window-terminal/engine/window-model.js";
 import type { Feed } from "./feed.js";
-import type { ListedClients, Listing } from "./feeds.js";
+import {
+  clientKey,
+  UNSAMPLED_LISTING,
+  type ListedClient,
+  type ListedClients,
+  type Listing,
+} from "./feeds.js";
 
 /** What the model's events write into. */
 export interface Writes {
   connection(state: ConnectionState): void;
   /** The session the model's own client is attached to. */
-  ownSession(sessionId: number): void;
+  ownSession(sessionId: number, name: string | undefined): void;
+  /** A name can change before the first listing arrives. */
+  sessionName(sessionId: number, name: string): void;
   /** A subscription's report, for the feed that holds it. */
   report(name: string, value: string): void;
   readonly listing: Feed<Listing, 0>;
   readonly clients: Feed<ListedClients, 0>;
   readonly windowNames: Feed<string>;
+  readonly modes: Feed<string | null>;
+  movedPane(paneId: number): void;
   /** tmux laid a window's panes out again: each pane's cell, or why not. */
   layout(windowId: number, laid: LaidOut): void;
 }
 
-// One entry of a map, edited; undefined when the map has none for `key`.
-function editEntry<K, V>(
-  map: ReadonlyMap<K, V>,
-  key: K,
-  edit: (entry: V) => V,
-): ReadonlyMap<K, V> | undefined {
-  const entry = map.get(key);
-  return entry === undefined ? undefined : new Map(map).set(key, edit(entry));
+type Terminal = Extract<ListedClient, { kind: "terminal" }>;
+
+// [LAW:one-source-of-truth] A view's offset can change even on switching
+// between sessions sharing a window. Keep the terminal's dimensions, but
+// no longer attribute its old offset to any window.
+function moved(client: ListedClient): ListedClient {
+  if (client.kind !== "terminal" || client.view?.windowId === undefined)
+    return client;
+  return { ...client, view: { ...client.view, windowId: undefined } };
+}
+
+function namedClient(clients: ListedClients | undefined, name: string) {
+  if (!clients) return undefined;
+  for (const client of clients.values()) {
+    if (client.name === name) return client;
+  }
+  return undefined;
 }
 
 /**
@@ -58,88 +77,155 @@ export function listen(
     client.on(event, handler);
     offs.push(() => client.off(event, handler));
   };
-  // The listing as a notification leaves it, undefined when it lacks what
-  // the notification names.
-  const editListing = (
-    edit: (listing: Listing) => Listing | undefined,
+  // [LAW:single-enforcer] All three notices name a real session. Its
+  // windows can follow in a listing even when the client moves again first.
+  const sessionNamed = (
+    event: TmuxEventMap[
+      | "session-changed"
+      | "session-renamed"
+      | "client-session-changed"],
   ): void => {
-    const listing = writes.listing.get(0);
-    const edited = listing && edit(listing);
-    if (edited === undefined) writes.listing.invalidate(0);
-    else writes.listing.set(0, edited);
+    const { sessionId, name } = event;
+    const text = latin1ToText(name);
+    const known = writes.listing.known(0)?.sessions.get(sessionId);
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      const session = listing.sessions.get(sessionId);
+      if (session && (!text || session.name === text)) return listing;
+      const sessions = new Map(listing.sessions).set(
+        sessionId,
+        session
+          ? { ...session, name: text }
+          : {
+              name: text || known?.name,
+              links: undefined,
+              currentWindowId: undefined,
+            },
+      );
+      return { ...listing, sessions };
+    });
+    if (event.type === "session-changed")
+      writes.ownSession(sessionId, text || known?.name);
+    else if (text) writes.sessionName(sessionId, text);
   };
-  // What a client shows, its session and its view of that session's current
-  // window, moved by a notification that names no view: a client's session,
-  // a session's current window, or a window's active pane, after which tmux
-  // moves the view of each client showing that window, offset and all (3.8
-  // `window_set_active_pane`, `tty_update_window_offset`). The read answers
-  // whichever clients it moved.
-  const viewsMoved = (): void => writes.clients.want([0]);
+  // tmux moves the view of each client showing a changed window, offset
+  // and all (3.8 `window_set_active_pane`, `tty_update_window_offset`).
+  const viewsMoved = (affected: (client: Terminal) => boolean): void => {
+    writes.clients.edit(0, (clients) => {
+      if (!clients) return undefined;
+      let next: Map<string, ListedClient> | undefined;
+      for (const [key, client] of clients) {
+        if (client.kind === "terminal" && affected(client)) {
+          next ??= new Map(clients);
+          next.set(key, moved(client));
+        }
+      }
+      return next ?? clients;
+    });
+    writes.clients.want([0]);
+  };
 
   on("connection-state", (ev) => writes.connection(ev.state));
-  on("session-changed", (ev) => writes.ownSession(ev.sessionId));
+  on("session-changed", sessionNamed);
+  // A membership notice carries neither an id nor the direction of change.
+  on("sessions-changed", () => writes.listing.want([0]));
+  const windowNamed = (windowId: number) => {
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      if (listing.windows.has(windowId)) return listing;
+      return {
+        ...listing,
+        windows: new Map(listing.windows).set(windowId, {}),
+      };
+    });
+  };
+  // The linked variant describes the receiving client. Neither variant
+  // identifies the changed slot, nor does a close prove the last link is gone.
+  const linked = ({
+    windowId,
+  }: TmuxEventMap["window-add" | "unlinked-window-add"]) => {
+    const known = writes.listing.known(0)?.windows.has(windowId);
+    windowNamed(windowId);
+    if (known) writes.listing.want([0]);
+  };
+  on("window-add", linked);
+  on("unlinked-window-add", linked);
+  on("window-close", () => writes.listing.want([0]));
+  on("unlinked-window-close", () => writes.listing.want([0]));
+  // tmux identifies the pane, but only a format reports the new mode.
+  on("pane-mode-changed", ({ paneId }) => writes.modes.recover([paneId]));
   on("subscription-changed", (ev) => writes.report(ev.name, ev.value));
   on("window-pane-changed", ({ windowId, paneId }) => {
-    editListing((listing) => {
-      if (listing.panes.get(paneId) !== windowId) return undefined;
-      const windows = editEntry(listing.windows, windowId, (window) => ({
+    const previous = writes.listing.known(0)?.panes.get(paneId);
+    if (previous !== undefined && previous !== windowId)
+      writes.movedPane(paneId);
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      const window = listing.windows.get(windowId);
+      const placed = listing.panes.get(paneId) === windowId;
+      if (window?.activePaneId === paneId && placed) return listing;
+      const windows = new Map(listing.windows).set(windowId, {
         ...window,
         activePaneId: paneId,
-      }));
-      return windows && { ...listing, windows };
+      });
+      const panes = placed
+        ? listing.panes
+        : new Map(listing.panes).set(paneId, windowId);
+      return { ...listing, windows, panes };
     });
-    viewsMoved();
+    viewsMoved((client) => client.view?.windowId === windowId);
   });
   on("session-window-changed", ({ sessionId, windowId }) => {
-    editListing((listing) => {
-      const links = listing.sessions.get(sessionId)?.links;
-      if (!links?.some((link) => link.windowId === windowId)) return undefined;
-      const sessions = editEntry(listing.sessions, sessionId, (session) => ({
-        ...session,
+    writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
+      const session = listing.sessions.get(sessionId);
+      if (
+        session?.currentWindowId === windowId &&
+        listing.windows.has(windowId)
+      )
+        return listing;
+      const sessions = new Map(listing.sessions).set(sessionId, {
+        ...(session ?? { name: undefined, links: undefined }),
         currentWindowId: windowId,
-      }));
-      return sessions && { ...listing, sessions };
+      });
+      const windows = listing.windows.has(windowId)
+        ? listing.windows
+        : new Map(listing.windows).set(windowId, {});
+      return { ...listing, sessions, windows };
     });
-    viewsMoved();
+    viewsMoved((client) => client.sessionId === sessionId);
   });
-  on("session-renamed", ({ sessionId, name }) =>
-    editListing((listing) => {
-      const sessions = editEntry(listing.sessions, sessionId, (session) => ({
-        ...session,
-        name: latin1ToText(name),
-      }));
-      return sessions && { ...listing, sessions };
-    }),
-  );
-  const renamed = ({ windowId, name }: { windowId: number; name: string }) =>
-    writes.windowNames.set(windowId, latin1ToText(name));
+  on("session-renamed", sessionNamed);
+  const renamed = ({ windowId, name }: { windowId: number; name: string }) => {
+    windowNamed(windowId);
+    writes.windowNames.publish(windowId, latin1ToText(name));
+  };
   on("window-renamed", renamed);
   on("unlinked-window-renamed", renamed);
-  on("client-session-changed", ({ clientName, sessionId }) => {
-    if (!writes.listing.get(0)?.sessions.has(sessionId)) {
-      writes.listing.want([0]);
-    }
-    // A control helper joining a session does not move a terminal.
+  on("client-session-changed", (ev) => {
+    sessionNamed(ev);
+    const { clientName, sessionId } = ev;
     const name = latin1ToText(clientName);
-    const clients = writes.clients.get(0);
-    if (
-      clients &&
-      [...clients.values()].some(
-        (c) =>
-          c.kind === "terminal" && c.name === name && c.sessionId !== sessionId,
-      )
-    )
-      writes.clients.invalidate(0);
-    else viewsMoved();
+    const known = namedClient(writes.clients.get(0), name);
+    writes.clients.edit(0, (clients) => {
+      if (!clients) return undefined;
+      const client = known
+        ? clients.get(clientKey(known))
+        : namedClient(clients, name);
+      if (!client) return known ? undefined : clients;
+      if (client.sessionId === sessionId) return clients;
+      const next = { ...moved(client), sessionId };
+      return new Map(clients).set(clientKey(client), next);
+    });
+    // Only an unknown client needs identifying. A terminal that changed
+    // sessions needs a new view, but a control client has none.
+    if (!known || (known.kind === "terminal" && known.sessionId !== sessionId))
+      writes.clients.want([0]);
   });
   on("client-detached", ({ clientName }) => {
-    const clients = writes.clients.get(0);
-    if (!clients) return;
     const name = latin1ToText(clientName);
-    const remaining = new Map(
-      [...clients].filter(([, client]) => client.name !== name),
+    writes.clients.edit(
+      0,
+      (clients) =>
+        clients &&
+        new Map([...clients].filter(([, client]) => client.name !== name)),
     );
-    if (remaining.size !== clients.size) writes.clients.set(0, remaining);
   });
   on("layout-change", (ev) => writes.layout(ev.windowId, layoutPanes(ev)));
   return () => {

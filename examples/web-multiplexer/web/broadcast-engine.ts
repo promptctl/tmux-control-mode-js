@@ -150,8 +150,8 @@ export interface PaneFacts {
   readonly paneId: number;
   readonly paneIndex: number;
   readonly title: string;
-  readonly width: number;
-  readonly height: number;
+  readonly width: number | undefined;
+  readonly height: number | undefined;
   readonly windowName: string;
   readonly windowIndex: number;
   readonly sessionName: string;
@@ -179,13 +179,15 @@ export type BuiltinVar = (typeof BUILTIN_VARS)[number];
  * matching what a user would type into a command. Overrides are merged on top of
  * these by the store, so a user may intentionally shadow a built-in.
  */
-export function builtinBindings(facts: PaneFacts): Record<BuiltinVar, string> {
+export function builtinBindings(
+  facts: PaneFacts,
+): Partial<Record<BuiltinVar, string>> {
   return {
     pane: String(facts.paneId),
     index: String(facts.paneIndex),
     title: facts.title,
-    width: String(facts.width),
-    height: String(facts.height),
+    ...(facts.width === undefined ? {} : { width: String(facts.width) }),
+    ...(facts.height === undefined ? {} : { height: String(facts.height) }),
     window: facts.windowName,
     windowindex: String(facts.windowIndex),
     session: facts.sessionName,

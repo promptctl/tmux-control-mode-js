@@ -11,16 +11,14 @@
 //   you can fix.
 
 import { describe, it, expect } from "vitest";
+import { withChaos, ManualClock } from "../../src/chaos/index.js";
+import { planChunk } from "../../src/chaos/transport.js";
 import {
-  withChaos,
-  planChunk,
-  ManualClock,
   corruptChunk,
   ALL_CORRUPTIONS,
-  mulberry32,
-  randomInt,
   type CorruptionKind,
-} from "../../src/chaos/index.js";
+} from "../../src/chaos/corrupt.js";
+import { mulberry32, randomInt } from "../../src/chaos/rng.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import type { MockScenario } from "../../src/mock/index.js";
 import { TmuxClient } from "../../src/client.js";

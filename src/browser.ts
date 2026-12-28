@@ -14,7 +14,7 @@ export {
   type ScreenCaptureOptions,
 } from "./pane-screen.js";
 export {
-  watchServer,
+  watchTree,
   type ServerState,
   type WindowInfo,
   type SessionInfo,

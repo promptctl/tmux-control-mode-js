@@ -9,12 +9,12 @@
 // internal shape of any check.
 
 import { describe, it, expect } from "vitest";
+import { buildConformanceChecks } from "../../src/conformance/index.js";
 import {
-  buildConformanceChecks,
   MESSAGE_SAMPLES,
   CHANNEL_OF,
-} from "../../src/conformance/index.js";
-import type { ObservationChannel } from "../../src/conformance/index.js";
+  type ObservationChannel,
+} from "../../src/conformance/samples.js";
 import { TmuxClient } from "../../src/client.js";
 import { MockTmuxServer } from "../../src/mock/server.js";
 import { serializeMessage } from "../../src/protocol/serializer.js";

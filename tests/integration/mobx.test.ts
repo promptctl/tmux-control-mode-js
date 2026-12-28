@@ -20,7 +20,8 @@ import { isDeepStrictEqual } from "node:util";
 import { autorun, reaction, when } from "mobx";
 import {
   watchServer as observeServer,
-  type WatchedServer,
+  type TmuxServer,
+  watchValue,
 } from "@promptctl/tmux-control-mode-js/mobx";
 import {
   followPane,
@@ -32,11 +33,10 @@ import { runningTmuxVersion } from "../helpers/running-tmux.js";
 import {
   meetsTmuxVersion,
   RESPAWN_PANE_MIN_VERSION,
+  RETAIN_EXIT_MIN_VERSION,
 } from "../../src/tmux-compat.js";
 import { TmuxClient } from "../../src/client.js";
-import { watchServer } from "../../src/mobx/index.js";
-import { ServerModel, type TmuxServer } from "../../src/mobx/server.js";
-import { parseVariableName } from "../../src/mobx/variable.js";
+import { ServerModel, watchServer } from "../../src/mobx/server.js";
 import type { ChunkPayload } from "../../src/pane-output.js";
 import { spawnTmux } from "../../src/transport/spawn.js";
 import { watchServerArgs, watchServerOptions } from "../../src/watch-server.js";
@@ -70,7 +70,7 @@ describe.skipIf(!RUN_INTEGRATION)(
   () => {
     let inner: string;
     let outer: string | undefined;
-    let server: TmuxServer | undefined;
+    let server: ServerModel | undefined;
     let sent: string[];
     let heard: string;
     const holds: (() => void)[] = [];
@@ -118,7 +118,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     const watch = (
       session: string,
       receive = (deliver: () => void) => deliver(),
-    ): TmuxServer => {
+    ): ServerModel => {
       const transport = recordingTransport(
         spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
         sent,
@@ -247,7 +247,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     const focusOut = (pane: string) =>
       host("send-keys", "-t", pane, "-H", "1b", "5b", "4f");
 
-    const focused = (model: TmuxServer) => () => {
+    const focused = (model: ServerModel) => () => {
       const focus = model.focus;
       return focus?.kind === "client"
         ? { client: focus.client.name, pane: focus.paneId }
@@ -267,7 +267,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     // A session made while nothing else changes is in the listing's next
     // report; once it arrives, tmux's next check is a second away, so what
     // follows a change within AT_ONCE came from no report.
-    const reported = (model: TmuxServer) =>
+    const reported = (model: ServerModel) =>
       new Promise<void>((resolve) => {
         const heard = (ev: { name: string }) => {
           if (!ev.name.startsWith("mobx-listing.")) return;
@@ -281,7 +281,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     // How many of the model's reports tmux sends while `follow` runs: none
     // means what the model followed came from notifications and reads.
     const reportsDuring = async (
-      model: TmuxServer,
+      model: ServerModel,
       follow: () => Promise<void>,
     ): Promise<number> => {
       let reports = 0;
@@ -370,7 +370,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       await attachTerminal("work");
       const model = observeServer({
         socketPath: inner,
-        targetSession: 0,
+        session: "$0",
         env: ENV,
       });
       const screen = () => {
@@ -381,6 +381,11 @@ describe.skipIf(!RUN_INTEGRATION)(
       };
       const stop = autorun(() => void screen());
       try {
+        expect("client" in model).toBe(false);
+        expect("held" in model).toBe(false);
+        expect("failures" in model).toBe(false);
+        expect("sessionOf" in model).toBe(false);
+        expect("launch" in model).toBe(false);
         await until(
           screen,
           equalTo("REMOTE"),
@@ -396,6 +401,67 @@ describe.skipIf(!RUN_INTEGRATION)(
       }
     });
 
+    it("launches from an observed session and follows the receipt on its own watcher", async () => {
+      if (!meetsTmuxVersion(runningTmuxVersion(), RETAIN_EXIT_MIN_VERSION))
+        return;
+      start("work", "sleep 60");
+      start("other", "sleep 60");
+      const options = { socketPath: inner, session: "=other", env: ENV };
+      const workspace = observeServer(options);
+      const peer = observeServer(options);
+      try {
+        const names: string[] = [];
+        const stop = workspace.on("session-renamed", (event) =>
+          names.push(event.session_name),
+        );
+        const selected = await until(
+          () => workspace.sessions?.find((s) => s.name === "work"),
+          Boolean,
+          "chosen session",
+          STARTUP,
+        );
+        run("rename-session", "-t", "work", "renamed");
+        await until(
+          () => names,
+          equalTo(["renamed"]),
+          "the direct notification",
+        );
+        stop();
+        const job = await selected!.launch({
+          directory: "/",
+          command: ["/bin/sh", "-c", "echo retained; exit 23"],
+        });
+        expect(job.session_id).toBe("$0");
+        expect(() => peer.pane(job)).toThrow(/different server observer/);
+        const seen: number[] = [];
+        const off = watchValue(
+          () => workspace.pane(job)?.visibleBounds,
+          (cell) => seen.push(cell.cols),
+        );
+        try {
+          await until(
+            () => seen[0],
+            equalTo(100),
+            "the launched pane's layout",
+            STARTUP,
+          );
+          run("select-window", "-t", "renamed:0");
+          await expect(job.waitForPaneExit()).resolves.toEqual({
+            kind: "status",
+            status: 23,
+          });
+          // Closing a pane can move even its first line into history on tmux 3.6.
+          expect(await job.readText({ history: "all" })).toContain("retained");
+          expect(workspace.pane(job)?.window?.sessions?.[0]?.id).toBe(0);
+        } finally {
+          off();
+        }
+      } finally {
+        peer.dispose();
+        workspace.dispose();
+      }
+    });
+
     const linkedFocus = async (command: string) => {
       start("source", command);
       start("work", "printf CURRENT; exec sleep 60");
@@ -403,7 +469,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const terminal = await attachTerminal("work");
       const model = observeServer({
         socketPath: inner,
-        targetSession: 0,
+        session: "$0",
         env: ENV,
       });
       const location = () =>
@@ -468,7 +534,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(clientPane(terminal.name)).toBe(1);
     });
 
-    const pickWorkLink = (model: WatchedServer) => {
+    const pickWorkLink = (model: TmuxServer) => {
       const work = model.sessions?.find((session) => session.name === "work");
       const link = work?.windows?.find(({ index }) => index === 4);
       const pane = link?.window.panes?.[0];
@@ -526,8 +592,12 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(paneIdOf("work:7")).toBe(0);
 
       model.dispose();
-      await expect(picked.readText()).rejects.toThrow(/original watcher/);
-      await expect(moved.unlinkWindow()).rejects.toThrow(/original watcher/);
+      await expect(picked.readText()).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
+      await expect(moved.unlinkWindow()).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
       expect(paneIdOf("work:7")).toBe(0);
     });
 
@@ -619,7 +689,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       start(a);
       const model = watchServer({
         socketPath: inner,
-        targetSession: a,
+        session: "=" + a,
         env: ENV,
       });
       server = model;
@@ -926,11 +996,11 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("send-keys", "-t", `%${id}`, "-X", "cancel");
       await fact(
         "no mode",
-        () => pane()?.mode,
-        () => null,
+        () => [pane()?.mode, pane()?.observation("mode").status],
+        () => [undefined, "absent"],
       );
 
-      const mark = parseVariableName("@mark");
+      const mark = "@mark";
       run("set-option", "-p", "-t", `%${id}`, "@mark", "one");
       await fact(
         "an option",
@@ -968,7 +1038,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         run("respawn-pane", "-k", "-t", `%${id}`, "sh");
         await fact("a running process", ending, () => [
           { state: "running", pid: Number(display("#{pane_pid}")) },
-          null,
+          undefined,
         ]);
         await fact(
           "its new pid",
@@ -1138,7 +1208,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         const pane = model.pane(left);
         const zoom = pane?.window?.zoomedPane;
         return {
-          zoom: zoom && zoom.id,
+          zoom: zoom?.id,
           left: pane?.visibleBounds,
           right: model.pane(right)?.visibleBounds,
         };
@@ -1158,11 +1228,17 @@ describe.skipIf(!RUN_INTEGRATION)(
           equals: isDeepStrictEqual,
         }),
       );
-      await when(() => overlay().zoom === null && geometry() !== undefined, {
-        timeout: STARTUP,
-      });
+      await when(
+        () =>
+          model.pane(left)?.window?.zoomed === false &&
+          overlay().left !== undefined &&
+          geometry() !== undefined,
+        {
+          timeout: STARTUP,
+        },
+      );
       const split = {
-        zoom: null,
+        zoom: undefined,
         left: { x: 0, y: 0, cols: 60, rows: 30 },
         right: { x: 61, y: 0, cols: 39, rows: 30 },
       };
@@ -1186,14 +1262,18 @@ describe.skipIf(!RUN_INTEGRATION)(
       };
       await resize("-Z");
       expect(seen).toEqual([
-        { zoom: left, left: { x: 0, y: 0, cols: 100, rows: 30 }, right: null },
+        {
+          zoom: left,
+          left: { x: 0, y: 0, cols: 100, rows: 30 },
+          right: undefined,
+        },
       ]);
       await resize("-Z");
       expect(seen.slice(1)).toEqual([split]);
       await resize("-x", "40");
       expect(seen.slice(2)).toEqual([
         {
-          zoom: null,
+          zoom: undefined,
           left: { x: 0, y: 0, cols: 40, rows: 30 },
           right: { x: 41, y: 0, cols: 59, rows: 30 },
         },
@@ -1397,10 +1477,10 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(model.held.panes).toEqual([]);
     });
 
-    function watchWhole(session: string): TmuxServer {
+    function watchWhole(session: string): ServerModel {
       server = watchServer({
         socketPath: inner,
-        targetSession: session,
+        session: "=" + session,
         env: ENV,
       });
       return server;
@@ -1426,8 +1506,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       hold(() => pane()?.content);
       hold(() => pane()?.visibleBounds);
       await when(
-        () =>
-          pane()?.content !== undefined && pane()?.window?.zoomedPane === null,
+        () => pane()?.content !== undefined && pane()?.window?.zoomed === false,
         { timeout: STARTUP },
       );
       const split = pane()?.visibleBounds;
@@ -1446,7 +1525,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         rows: 30,
       });
       run("resize-pane", "-Z", "-t", `%${id}`);
-      await when(() => pane()?.window?.zoomedPane === null, {
+      await when(() => pane()?.window?.zoomed === false, {
         timeout: SECOND,
       });
       expect(pane()?.visibleBounds).toEqual(split);
@@ -1629,7 +1708,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const model = watchWhole(a);
       const peer = watchServer({
         socketPath: inner,
-        targetSession: a,
+        session: "=" + a,
         env: ENV,
       });
       try {
@@ -1742,7 +1821,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const option = `#(touch ${marker})`;
       run("set-option", "-t", a, "status-right", option);
       const model = watch(a);
-      const name = parseVariableName("status-right");
+      const name = "status-right";
       const read = () => model.ownSession?.variable(name);
       hold(read);
       await until(read, equalTo(option), "the option's text", STARTUP);

@@ -1,6 +1,6 @@
-import { type Client, connectionFor, ready } from "./native.js";
 import type { PaneId, SessionId, WindowId } from "./native-events.js";
 import type { Words } from "./native-command.js";
+import { requireReady } from "./native-readiness.js";
 import { rows, type Fields, type Row } from "./rows.js";
 import {
   newWindow,
@@ -16,9 +16,20 @@ import {
   paneSelection,
   selectedClient,
   selection,
+  type PaneSelection,
 } from "./pane-origin.js";
 
-import { inDirectory } from "./protocol/encoder.js";
+import {
+  guardedActionRefusal,
+  inDirectory,
+  linkWindow as encodeLinkWindow,
+} from "./protocol/encoder.js";
+import {
+  PaneActionError,
+  successfulReply,
+  TmuxReplyFormatError,
+  TransportClosedError,
+} from "./errors.js";
 import {
   PROCESS_FIELDS,
   readProcessReport,
@@ -31,7 +42,7 @@ import {
   windowIdOf,
   paneIdOf,
 } from "./protocol/targets.js";
-import type { NewWindowResult } from "./protocol/types.js";
+import type { NewWindowResult, PaneProcessStatus } from "./protocol/types.js";
 import type { TmuxClient } from "./client.js";
 import type { PaneLocation } from "./protocol/encoder.js";
 
@@ -42,10 +53,14 @@ interface Address {
 }
 
 /** One location at the time of the listing. The same pane may have several. */
-export type Pane = PaneTarget & {
-  readonly pane_current_path: string | null;
-  readonly pane_current_command: string | null;
-  readonly exit: PaneExit | null;
+export type PaneSnapshot = PaneTarget & {
+  /** The process's working directory, or undefined when tmux cannot read it. */
+  readonly pane_current_path: string | undefined;
+  /** The complete format result, including a blank command. */
+  readonly pane_current_command: string;
+  /** The process tmux reported at this location. Exit evidence can arrive later. */
+  readonly process: PaneProcessStatus;
+  readonly exit: PaneExit | undefined;
 };
 
 /** An observed location and its actions, even without a process report. */
@@ -63,13 +78,20 @@ interface Actions {
     options?: { signal?: AbortSignal },
   ): Promise<PaneExit>;
   unlinkWindow(this: PaneTarget): Promise<void>;
+  launch(
+    this: PaneTarget,
+    program: Program & { readonly session?: never },
+  ): Promise<PaneSnapshot>;
 }
 
-const fields = {
+const locationFields = {
   session: "#{session_id}",
   window: "#{window_id}",
   index: "#{window_index}",
   pane: "#{pane_id}",
+};
+const fields = {
+  ...locationFields,
   path: "#{pane_current_path}",
   command: "#{pane_current_command}",
   dead: PROCESS_FIELDS[0],
@@ -89,46 +111,134 @@ function address(
   };
 }
 
-// [LAW:parse-dont-validate] The location and its process evidence come
-// from the same record. A missing field must never select resource zero.
-function snapshot<T extends object>(
-  connection: TmuxClient,
-  row: Row<typeof fields>,
-  extra: T,
-): Pane & T {
+type Slot = PaneLocation & { readonly windowIndex: number };
+
+// [LAW:parse-dont-validate] A missing field must never select resource zero.
+function readSlot(row: Row<typeof locationFields>): Slot | undefined {
   const sessionId = parseSigilId("$", row.session);
   const windowId = parseSigilId("@", row.window);
   const paneId = parseSigilId("%", row.pane);
-  const index = parseUint(row.index);
-  const report = readProcessReport([row.dead, row.pid, row.status, row.signal]);
+  const windowIndex = parseUint(row.index);
   if (
     sessionId === undefined ||
     windowId === undefined ||
     paneId === undefined ||
-    index === undefined ||
-    !report
+    windowIndex === undefined
   )
+    return undefined;
+  return { sessionId, windowId, paneId, windowIndex };
+}
+
+// [LAW:one-source-of-truth] The location and process evidence come from the same record.
+function snapshot<T extends object>(
+  connection: TmuxClient,
+  row: Row<typeof fields>,
+  extra: T,
+): PaneSnapshot & T {
+  const at = readSlot(row);
+  const report = readProcessReport([row.dead, row.pid, row.status, row.signal]);
+  if (!at || !report)
     throw new Error(
       "Invalid pane location or process evidence from list-panes",
     );
-  const pane = issue(
-    connection,
-    { sessionId, windowId, paneId, windowIndex: index },
-    {
-      ...extra,
-      pane_current_path: row.path || null,
-      pane_current_command: row.command || null,
-      exit: report.exit && Object.freeze(report.exit),
-    },
-  );
+  const pane = issue(connection, at, {
+    ...extra,
+    // tmux leaves the path empty when it cannot read the cwd.
+    pane_current_path: row.path === "" ? undefined : row.path,
+    pane_current_command: row.command,
+    process: Object.freeze(report.status),
+    exit: report.exit ? Object.freeze(report.exit) : undefined,
+  });
   if (!pane) throw new TypeError("Expected a connected tmux observer");
   return pane;
 }
 
-type Slot = PaneLocation & { readonly windowIndex: number };
-
 export function checkedPane(source: object, at: Slot): PaneTarget | undefined {
   return issue(source, at, {});
+}
+
+/** tmux confirmed the link but its checked location could not be returned. */
+export class WindowLinkError extends Error {
+  constructor(
+    readonly created: Address & { readonly window_index: number },
+    cause: unknown,
+  ) {
+    super(
+      `Linked ${created.window_id} at ${created.session_id}:${created.window_index}, but could not return its pane selection: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "WindowLinkError";
+  }
+}
+
+async function freeWindowIndex(connection: TmuxClient, session: SessionId) {
+  const windows = await rows(connection, ["list-windows", "-t", session], {
+    base: "#{base-index}",
+    index: "#{window_index}",
+  });
+  const base = windows.length ? parseUint(windows[0].base) : undefined;
+  if (base === undefined)
+    throw new Error(`Cannot read base-index for ${session}`);
+  const occupied = new Set<number>();
+  for (const window of windows) {
+    const index = parseUint(window.index);
+    if (index === undefined || parseUint(window.base) !== base)
+      throw new Error(`Invalid window indices for ${session}`);
+    occupied.add(index);
+  }
+  let index = base;
+  while (occupied.has(index)) index++;
+  return index;
+}
+
+export async function linkPaneWindow(
+  connection: TmuxClient,
+  source: PaneSelection,
+  sessionId: number,
+): Promise<PaneTarget> {
+  const { windowId, paneId } = source;
+  const destination = address(sessionId, source);
+  const windowIndex = await freeWindowIndex(
+    requireReady(connection),
+    destination.session_id,
+  );
+  // [LAW:no-ambient-temporal-coupling] Bind the slot we ask tmux to create.
+  // A later listing could find somebody else's replacement link instead.
+  const created = { ...destination, window_index: windowIndex };
+  const command = encodeLinkWindow(source, sessionId, windowIndex);
+  const { output } = successfulReply(
+    await requireReady(connection)
+      .execute(command)
+      .catch((cause: unknown) => {
+        // [LAW:no-silent-failure] The second block is either the executed link
+        // or the refusal message. Preserve an acknowledged link before EOF.
+        if (
+          cause instanceof TransportClosedError &&
+          cause.completed[1]?.output.length === 0
+        )
+          throw new WindowLinkError(created, cause);
+        throw cause;
+      }),
+  );
+  if (output.length === 1 && output[0] === guardedActionRefusal)
+    throw new PaneActionError(
+      "link-refused",
+      `Cannot link ${created.window_id} in ${created.session_id}: missing or ambiguous source, missing destination, duplicate link, or grouped destination`,
+    );
+  if (output.length) throw new TmuxReplyFormatError(command, output);
+
+  try {
+    const target = checkedPane(requireReady(connection), {
+      sessionId,
+      windowId,
+      paneId,
+      windowIndex,
+    });
+    if (!target) throw new TypeError("Expected a connected tmux observer");
+    return target;
+  } catch (cause) {
+    throw new WindowLinkError(created, cause);
+  }
 }
 
 // [LAW:single-enforcer] Focus and listings bind the original slot to the
@@ -158,25 +268,23 @@ function issue<T extends object>(
     async unlinkWindow() {
       return unlinkWindow(paneSelection(this));
     },
+    async launch(program) {
+      if (program.session !== undefined)
+        throw new TypeError(
+          "A selected pane already specifies the launch session",
+        );
+      const at = paneSelection(this);
+      return launchInSession(selectedClient(at), at.sessionId, program);
+    },
   };
   return bindPane(pane, location);
 }
 
-export function panes(
-  client: Client,
-  args?: readonly string[],
-): Promise<readonly Pane[]>;
-export function panes<F extends Fields>(
-  client: Client,
-  args: readonly string[],
-  formats: F,
-): Promise<readonly (Pane & { readonly fields: Row<F> })[]>;
-export async function panes(
-  client: Client,
+export async function listPaneSnapshots(
+  connection: TmuxClient,
   args: readonly string[] = ["-a"],
   formats?: Fields,
-): Promise<readonly Pane[]> {
-  const connection = connectionFor(client);
+): Promise<readonly PaneSnapshot[]> {
   // Names never reach tmux. Keep the caller's entire namespace separate
   // so even a field called "session" cannot replace the issuing session.
   const columns = Object.entries(formats ?? {}).map(([name, expression]) => ({
@@ -190,7 +298,7 @@ export async function panes(
       columns.map(({ key, expression }) => [key, expression]),
     ),
   };
-  const result = await client.rows(["list-panes", ...args], projection);
+  const result = await rows(connection, ["list-panes", ...args], projection);
   return result.map((row) =>
     snapshot(
       connection,
@@ -208,7 +316,7 @@ export async function panes(
   );
 }
 
-interface Program {
+export interface Program {
   readonly directory: string;
   readonly command: Words;
 }
@@ -230,10 +338,11 @@ export class PaneLaunchError extends Error {
   }
 }
 
-async function resolveSession(client: Client, session: string) {
+async function resolveSession(connection: TmuxClient, session: string) {
   // Resolve native targets with a command that refuses a missing session.
   // display-message can silently describe the active pane instead.
-  const sessions = await client.rows(
+  const sessions = await rows(
+    connection,
     ["list-windows", "-t", session, "-f", "#{window_active}"],
     { id: "#{session_id}" },
   );
@@ -243,35 +352,36 @@ async function resolveSession(client: Client, session: string) {
   return sessionId;
 }
 
-export function launchPane(
-  client: Client,
+export async function launchInTarget(
+  connection: TmuxClient,
   options: LaunchOptions,
-): Promise<Pane>;
-export function launchPane(
-  pane: PaneTarget,
-  options: Program & { readonly session?: never },
-): Promise<Pane>;
-export async function launchPane(
-  source: Client | PaneTarget,
-  { session, directory, command }: Program & { readonly session?: string },
-): Promise<Pane> {
+): Promise<PaneSnapshot> {
+  const { session } = options;
+  if (typeof session !== "string")
+    throw new TypeError("A client requires a launch session target");
+  return launch(connection, session, options);
+}
+
+export function launchInSession(
+  connection: TmuxClient,
+  sessionId: number,
+  program: Program,
+): Promise<PaneSnapshot> {
+  return launch(connection, sessionId, program);
+}
+
+// [LAW:one-source-of-truth] A native target needs one resolution. Already
+// selected sessions use the same setup with their original ID.
+async function launch(
+  connection: TmuxClient,
+  session: string | number,
+  { directory, command }: Program,
+): Promise<PaneSnapshot> {
   const program = inDirectory(directory, command);
-  let connection: TmuxClient;
-  let sessionId: number;
-  if ("session_id" in source) {
-    if (session !== undefined)
-      throw new TypeError(
-        "A selected pane already specifies the launch session",
-      );
-    const at = paneSelection(source);
-    connection = selectedClient(at);
-    sessionId = at.sessionId;
-  } else {
-    if (session === undefined)
-      throw new TypeError("A client requires a launch session");
-    connection = connectionFor(source);
-    sessionId = await resolveSession(source, session);
-  }
+  const sessionId =
+    typeof session === "number"
+      ? session
+      : await resolveSession(connection, session);
   let created: Address | undefined;
   try {
     const result = await newWindow(connection, {
@@ -282,7 +392,7 @@ export async function launchPane(
     created = address(sessionId, result);
     const target = `${created.session_id}:${created.window_id}`;
     const matches = await rows(
-      ready(connection),
+      requireReady(connection),
       ["list-panes", "-t", target, "-f", `#{==:#{pane_id},${created.pane_id}}`],
       fields,
     );
@@ -295,7 +405,7 @@ export async function launchPane(
       throw new Error(
         "The launched pane is no longer at its original location",
       );
-    return snapshot(ready(connection), matches[0], {});
+    return snapshot(requireReady(connection), matches[0], {});
   } catch (cause) {
     if (cause instanceof WindowSetupError)
       throw new PaneLaunchError(address(sessionId, cause.created), cause.cause);

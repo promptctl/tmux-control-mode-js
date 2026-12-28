@@ -16,7 +16,7 @@ import {
   BridgeProtocolError,
   decodePaneOutput,
   encodePaneOutput,
-} from "../../src/connectors/websocket/index.js";
+} from "../../src/connectors/websocket/protocol.js";
 
 describe("pane-output frame codec", () => {
   it.each([

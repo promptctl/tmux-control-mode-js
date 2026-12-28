@@ -12,11 +12,20 @@ import {
 } from "mobx";
 import { displayMessageServerPid } from "../protocol/encoder.js";
 import type { TmuxClient } from "../client.js";
-import { checkedPane } from "../panes.js";
+import {
+  checkedPane,
+  launchInSession,
+  linkPaneWindow,
+  type PaneSnapshot,
+  type PaneTarget,
+  type Program,
+} from "../panes.js";
+import { paneSelection } from "../pane-origin.js";
+import { NotificationListeners, type Notifications } from "../native-events.js";
 import type { TmuxVersion } from "../tmux-compat.js";
 import {
-  spawnWatcher,
-  type ConnectOptions,
+  openNative,
+  type NativeConnectOptions,
   type WatcherLaunch,
   type Watcher,
 } from "../watch-server.js";
@@ -48,6 +57,13 @@ import {
   type Settled,
 } from "./lifecycle.js";
 import { observedLookup } from "./memo.js";
+import {
+  gone,
+  live,
+  waiting,
+  type Membership,
+  type Observation,
+} from "./observation.js";
 import { listen } from "./notifications.js";
 import { Reconciler, type Held } from "./reconcile.js";
 import type { Owner } from "./records.js";
@@ -57,12 +73,12 @@ import { Seam } from "./seam.js";
 import type { ModelTraceEvent } from "./trace.js";
 import { Sources } from "./sources.js";
 import type { LaidOut } from "../window-terminal/engine/window-model.js";
-import type { VariableName } from "./variable.js";
+import { parseVariableName } from "./variable.js";
 
 export type { Focus } from "./focus.js";
 export type { Held } from "./reconcile.js";
 
-export type WatchServerModelOptions = ConnectOptions;
+export type WatchServerOptions = Omit<NativeConnectOptions, "signal">;
 
 /**
  * A tmux server, as MobX observables. A value costs tmux something only
@@ -70,8 +86,6 @@ export type WatchServerModelOptions = ConnectOptions;
  * once the model closes.
  */
 export interface TmuxServer {
-  /** The model's connection, on which any command can be sent to tmux. */
-  readonly client: TmuxClient;
   readonly connection: ServerConnection;
   /** The tmux server's pid. */
   readonly pid: number | undefined;
@@ -85,29 +99,31 @@ export interface TmuxServer {
   readonly clients: readonly Client[] | undefined;
   session(id: number): Session | undefined;
   window(id: number): Window | undefined;
-  pane(id: number): Pane | undefined;
+  /** A selection from this server names a live pane even after it moves. */
+  pane(target: number | PaneTarget): Pane | undefined;
+  /** Each decoded notice on this attachment, including those without a value. */
+  on<K extends keyof Notifications>(
+    event: K,
+    receive: (notice: Notifications[K]) => void,
+  ): () => void;
   /** Who is looking at the server, and at which pane. */
   readonly focus: Focus | undefined;
   /** Every pane a client on a terminal shows. */
   readonly panesOnScreen: readonly Pane[] | undefined;
-  /** What the model holds open on the server. */
-  readonly held: Held;
-  /** The model's failures, by source, each until that source next succeeds. */
-  readonly failures: ReadonlyMap<string, Error>;
+  /** Coverage for the named collection, even before its first value. */
+  observation(
+    collection: "sessions" | "windows" | "panes" | "clients",
+  ): Observation;
   /** Observe ordered feed decisions and replies. Call the returned function to stop. */
   onTrace(listener: (event: ModelTraceEvent) => void): () => void;
   dispose(): void;
 }
 
-export interface WatchedServer extends TmuxServer {
-  readonly client: Watcher;
-}
-
 /** Watch the tmux server `options` names, as a model of it. */
 export function watchServer(
-  options: WatchServerModelOptions = {},
-): WatchedServer {
-  const { watcher, launch } = spawnWatcher(options);
+  options: WatchServerOptions = {},
+): ServerModel<Watcher> {
+  const { watcher, launch } = openNative(options, "observe");
   return new ServerModel(watcher, launch);
 }
 
@@ -128,7 +144,9 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     { phase: "starting" },
     { deep: false },
   );
-  private readonly ownSessionId = observable.box<number | undefined>(undefined);
+  private readonly attached = observable.box<
+    { id: number; name: string | undefined } | undefined
+  >(undefined, { deep: false });
   private readonly registry: Registry;
   private readonly reconciler: Reconciler;
   private readonly focusValue: IComputedValue<Focus | undefined>;
@@ -150,6 +168,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       sessions: computed({ equals: compareShallow }),
       windows: computed({ equals: compareShallow }),
       panes: computed({ equals: compareShallow }),
+      clients: computed({ equals: compareShallow }),
     });
     this.unlisten = listen(client, {
       connection: (state) => {
@@ -157,15 +176,22 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
           this.enter({ phase: "closing", connection: state });
         if (state.status === "closed") this.close(state);
       },
-      ownSession: (sessionId) => {
-        this.ownSessionId.set(sessionId);
+      ownSession: (sessionId, name) => {
+        this.attached.set({ id: sessionId, name });
         this.registry.sessionChanged(this.sources.primary, sessionId);
         this.schedule();
+      },
+      sessionName: (id, name) => {
+        const attached = this.attached.get();
+        if (attached?.id === id && attached.name !== name)
+          this.attached.set({ id, name });
       },
       report: (name, value) => this.reconciler.report(name, value),
       listing: this.reconciler.listing,
       clients: this.reconciler.clients,
       windowNames: this.reconciler.fields.windowName,
+      modes: this.fields.mode,
+      movedPane: (id) => this.fields.geometry.recover([id]),
       layout: (windowId, laid) => this.reconciler.layout(windowId, laid),
     });
     void this.start();
@@ -190,31 +216,41 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   }
 
   get ownSession(): Session | undefined {
-    const id = this.ownSessionId.get();
-    return id === undefined ? undefined : this.session(id);
+    const attached = this.attached.get();
+    if (!this.available || !attached) return undefined;
+    const listing = this.listing;
+    // An attachment names the session even before anything observes the listing.
+    return !listing?.sampled || listing.sessions.has(attached.id)
+      ? this.sessionOf(attached.id)
+      : undefined;
+  }
+
+  attachedName(id: number): string | undefined {
+    const attached = this.attached.get();
+    return this.available && !this.listing?.sampled && attached?.id === id
+      ? attached.name
+      : undefined;
   }
 
   get sessions(): readonly Session[] | undefined {
     const listing = this.listing;
-    return (
-      listing &&
-      [...listing.sessions.keys()].map((id) => this.registry.session(id))
-    );
+    return listing && (listing.sampled || listing.sessions.size)
+      ? [...listing.sessions.keys()].map((id) => this.registry.session(id))
+      : undefined;
   }
 
   get windows(): readonly Window[] | undefined {
     const listing = this.listing;
-    return (
-      listing &&
-      [...listing.windows.keys()].map((id) => this.registry.window(id))
-    );
+    return listing && (listing.sampled || listing.windows.size)
+      ? [...listing.windows.keys()].map((id) => this.registry.window(id))
+      : undefined;
   }
 
   get panes(): readonly Pane[] | undefined {
     const listing = this.listing;
-    return (
-      listing && [...listing.panes.keys()].map((id) => this.registry.pane(id))
-    );
+    return listing && (listing.sampled || listing.panes.size)
+      ? [...listing.panes.keys()].map((id) => this.registry.pane(id))
+      : undefined;
   }
 
   get clients(): readonly Client[] | undefined {
@@ -237,9 +273,44 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return this.listing?.windows.has(id) ? this.registry.window(id) : undefined;
   });
 
-  readonly pane = observedLookup((id) => {
+  private readonly byPaneId = observedLookup((id) => {
     return this.listing?.panes.has(id) ? this.registry.pane(id) : undefined;
   });
+
+  pane(target: number | PaneTarget): Pane | undefined {
+    if (typeof target === "number") return this.byPaneId(target);
+    const location = paneSelection(target, this.client);
+    return this.byPaneId(location.paneId);
+  }
+
+  async launch(session: Session, program: Program): Promise<PaneSnapshot> {
+    this.requireSession(session);
+    return launchInSession(this.client, session.id, program);
+  }
+
+  async linkWindow(session: Session, source: PaneTarget): Promise<PaneTarget> {
+    this.requireSession(session);
+    return linkPaneWindow(
+      this.client,
+      paneSelection(source, this.client),
+      session.id,
+    );
+  }
+
+  private requireSession(session: Session): void {
+    if (!this.available || !this.registry.holds(session))
+      throw new Error("Session is no longer available");
+  }
+
+  private readonly listeners = new NotificationListeners();
+
+  on<K extends keyof Notifications>(
+    event: K,
+    receive: (notice: Notifications[K]) => void,
+  ): () => void {
+    if (!this.available) throw new Error("Server observer has closed");
+    return this.listeners.on(this.client, event, receive);
+  }
 
   get focus(): Focus | undefined {
     return this.focusValue.get();
@@ -283,6 +354,33 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
   // Model: what the entities read
   // -------------------------------------------------------------------------
 
+  observation(
+    collection: "sessions" | "windows" | "panes" | "clients",
+  ): Observation {
+    return this.membership(
+      collection === "clients"
+        ? this.reconciler.clients
+        : this.reconciler.listing,
+    );
+  }
+
+  private membership(
+    feed: Reconciler["clients" | "listing"],
+    known = false,
+  ): Membership {
+    const connection = this.connection;
+    if (connection.status === "closing" || connection.status === "closed")
+      return { status: "interrupted", error: connectionError(connection) };
+    const value = feed.get(0);
+    const error = feed.failure(0);
+    if (error) return { status: "interrupted", error };
+    return value && (known || !feed.awaitingReport) ? live : waiting;
+  }
+
+  layoutFailure(id: number): Error | undefined {
+    return this.reconciler.layoutFailure(id);
+  }
+
   get listing(): Listing | undefined {
     return this.reconciler.listing.get(0);
   }
@@ -295,12 +393,16 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return this.reconciler.clients.get(0);
   }
 
+  fieldsFor(resource: Window | Pane): Fields | undefined {
+    return this.registry.holds(resource) ? this.fields : undefined;
+  }
+
   get fields(): Fields {
     return this.reconciler.fields;
   }
 
-  variable(owner: Owner, name: VariableName, id: number): string | undefined {
-    return this.reconciler.variable(owner, name, id);
+  variable(owner: Owner, name: string, id: number): string | undefined {
+    return this.reconciler.variable(owner, parseVariableName(name), id);
   }
 
   sessionOf(id: number): Session {
@@ -328,7 +430,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       return undefined;
     const slots = listing.sessions
       .get(sessionId)
-      ?.links.filter(({ index }) => index === link.index);
+      ?.links?.filter(({ index }) => index === link.index);
     if (slots?.length !== 1 || slots[0].windowId !== link.windowId)
       return undefined;
     return checkedPane(this.client, {
@@ -353,29 +455,34 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return this.lifecycle.get().phase === "live";
   }
 
+  get available(): boolean {
+    const { phase } = this.lifecycle.get();
+    return phase === "starting" || phase === "live";
+  }
+
   // A linked window has one source. Favor the primary, then the
   // lowest session ID, independent of session names and listing order.
   sessionFor(windowId: number): number | undefined {
     const ids = this.listing?.windows.get(windowId)?.sessionIds;
-    const own = this.ownSessionId.get();
+    const own = this.attached.get()?.id;
     if (!ids?.length || own === undefined) return undefined;
     return ids.includes(own) ? own : Math.min(...ids);
   }
 
+  paneObservation(pane: Pane): Membership {
+    // The registry prunes the listing before reactions run. A retired pane
+    // can release its demand, even during a later unrelated invalidation.
+    if (!this.registry.holds(pane)) return gone;
+    // Another pane's pending position does not interrupt this screen.
+    const listed = this.listing?.panes.get(pane.id) !== undefined;
+    const state = this.membership(this.reconciler.listing, listed);
+    return state.status === "live" && !listed ? gone : state;
+  }
+
   preview(pane: Pane): PanePreview {
-    // [LAW:one-source-of-truth] The listing prunes the registry before
-    // observers run. A retired pane needs no further subscription.
-    if (!this.registry.hasPane(pane)) return { status: "gone" };
+    const state = this.paneObservation(pane);
+    if (state.status !== "live") return state;
     const paneId = pane.id;
-    const connection = this.connection;
-    if (connection.status === "closed" || connection.status === "closing")
-      return { status: "interrupted", error: connectionError(connection) };
-    const listing = this.listing;
-    const failure = this.reconciler.listing.failures[0];
-    if (failure) return { status: "interrupted", error: failure[1] };
-    if (!listing) return { status: "waiting" };
-    if (!listing.panes.has(paneId))
-      return this.awaitingListing ? { status: "waiting" } : { status: "gone" };
     const source = this.sourceFor(paneId);
     if (source?.failure)
       return { status: "interrupted", error: source.failure };
@@ -400,7 +507,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     if (windowId === undefined) return undefined;
     const id = this.sessionFor(windowId);
     if (id === undefined) return undefined;
-    return id === this.ownSessionId.get()
+    return id === this.attached.get()?.id
       ? { ready: this.sources.primary }
       : this.sources.remote(id);
   }
@@ -460,11 +567,11 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     // the window's. Only a single-pane window is unambiguous then.
     if (
       terminal.flags.includes("active-pane") &&
-      listing.windows.get(windowId)?.paneIds.length !== 1
+      listing.windows.get(windowId)?.paneIds?.length !== 1
     )
       return focus;
     const session = listing.sessions.get(sessionId);
-    if (session?.currentWindowId !== windowId) return focus;
+    if (session?.currentWindowId !== windowId || !session.links) return focus;
     const [link, ...others] = session.links.filter(
       (candidate) => candidate.windowId === windowId,
     );
@@ -488,15 +595,15 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     this.enter({ phase: "closed", connection });
   }
 
-  // Every value read while starting observed the lifecycle, so each reads
-  // again once live, and what it observes is opened. A closed model draws
-  // nothing and reads every value as undefined.
+  // Open demand that accumulated while startup answers were pending. A
+  // closed model draws nothing and reads every value as undefined.
   private enter(to: Settled): void {
     const from = this.lifecycle.get();
     const next = advance(from, to);
     if (next === from) return;
     runInAction(() => {
       this.lifecycle.set(next);
+      if (next.phase === "live") this.schedule();
       // A draining primary cannot maintain coverage. Release the screens
       // and helpers now, even if the last reply takes a while.
       if (from.phase === "live") {
@@ -509,6 +616,9 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
           reason: next.connection.reason,
         });
     });
-    if (next.phase === "closed") this.unlisten();
+    if (next.phase === "closed") {
+      this.listeners.dispose();
+      this.unlisten();
+    }
   }
 }

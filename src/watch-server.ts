@@ -10,6 +10,7 @@ import {
   type PreviewTarget,
 } from "./pane-origin.js";
 import { getServerPid } from "./commands/index.js";
+import { requireReady } from "./native-readiness.js";
 import { requireUnicode } from "./protocol/encoder.js";
 import { sessionIdOf } from "./protocol/targets.js";
 import { TmuxClient, type TmuxClientOptions } from "./client.js";
@@ -142,26 +143,32 @@ export async function attachNative({
   // [LAW:no-ambient-temporal-coupling] An attach can run hooks. Skip it
   // entirely if canceled, and keep its deadline out of future previews.
   signal?.throwIfAborted();
+  return ready(openNative({ session, ...spawn }, "script").watcher, signal);
+}
+
+// A session target has the same tmux meaning for a script and for a graph.
+// The graph requests output on demand and follows the server across detach.
+export function openNative(
+  { session, ...spawn }: Omit<NativeConnectOptions, "signal">,
+  purpose: "script" | "observe",
+) {
   const launch = { ...spawn, cwd: process.cwd(), env: spawnEnvironment(spawn) };
-  const args = ["-N", "attach-session", "-E", "-f", SESSION_FLAGS];
+  const flags = purpose === "observe" ? WATCH_CLIENT_FLAGS : SESSION_FLAGS;
+  const args = ["-N", "attach-session", "-E", "-f", flags];
   if (session !== undefined) {
     // tmux interprets a final semicolon even in argv as a separator.
     requireUnicode("session", session);
     args.push("-t", session.replace(/;$/, "\\;"));
   }
-  const client = new TmuxClient(spawnTmuxIn(args, launch, launch.cwd), {
-    ignoreSize: true,
-  });
-  return ready(withPreviews(client, launch), signal);
+  const client = new TmuxClient(
+    spawnTmuxIn(args, launch, launch.cwd),
+    purpose === "observe" ? watchServerOptions : { ignoreSize: true },
+  );
+  return { watcher: withPreviews(client, launch), launch };
 }
 
 function withPreviews(client: TmuxClient, launch: WatcherLaunch): Watcher {
-  function requireOrigin() {
-    // close() retires a selection even before the process has exited.
-    if (client.startupState.status !== "ready")
-      throw new Error("The original watcher is no longer connected");
-    return client;
-  }
+  const requireOrigin = () => requireReady(client);
   async function open(target: PreviewTarget) {
     requireOrigin();
     const preview = await ready(

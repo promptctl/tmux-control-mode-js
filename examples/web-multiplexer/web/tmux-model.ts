@@ -72,17 +72,9 @@ export class TmuxModel {
   // Derived state
   // -------------------------------------------------------------------------
 
-  // Priority order:
-  //   1. `clientSessionId` — set when %client-session-changed fires for
-  //      our -CC control client. This is the only per-client state tmux
-  //      doesn't deliver via subscriptions.
-  //   2. First session with `attached === true`.
-  //   3. First session (visibility fallback immediately after connect).
   get activeSessionId(): number | null {
-    if (this.clientSession !== null) {
-      const exists = this.sessions.some((s) => s.id === this.clientSession);
-      if (exists) return this.clientSession;
-    }
+    // The attachment can arrive before the new session's window list.
+    if (this.clientSession !== null) return this.clientSession;
     const attached = this.sessions.find((s) => s.attached);
     if (attached !== undefined) return attached.id;
     return this.sessions[0]?.id ?? null;

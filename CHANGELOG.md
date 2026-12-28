@@ -6,19 +6,58 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
-### Changed
+## [0.8.0] - 2026-12-28
 
-- MobX `focus.location` now yields a checked `PaneTarget`. Use `pane_id`,
-  `window_id`, `session_id` and `window_index` for the saved address.
+### Changed — breaking
+
+- See the [0.7 migration guide](README.md#migrating-from-07).
+  Observe a live workspace with `watchServer` from `/mobx`. Use
+  `connect()` for scripts. A client owns `panes()`, `launch()` and
+  `watchFormat()`. Use `/protocol` and `/transport` for custom clients.
+- MobX and native connections accept the same `session` target.
+  Optional MobX values and missing snapshot fields use `undefined`.
+  Save a checked `PaneTarget` from `focus.location` or a session link.
+  It keeps `session_id`, `window_index`, `window_id` and `pane_id`.
+- The borrowed browser connection supplies `watchTree` for display.
+  WebSocket imports are split by role. Removed the aggregate
+  `/websocket` entry, duplicate mock codecs and internal test helpers.
 - `WebSocketTmuxClient.connect()` waits for welcome across retries and
-  rejects on permanent failure or close.
-- Session switches interrupt byte and line readers. A checked preview ends
-  when its selected window slot disappears.
+  rejects on permanent failure or close. Session switches interrupt
+  readers. A checked preview ends when its window slot disappears.
+
+### Added
+
+- MobX `watchValue` receives the first available value and subsequent
+  changes. Observe health separately with `observation` or receive
+  individual notifications on `server.on`. Reported layout changes
+  reach observers in order, including a zoom and immediate restore.
+  Samples can still miss changes between reads.
+- Launch a program with a required working directory on tmux 3.6 or
+  later. Pass the result to `server.pane(job)` to observe the live pane,
+  share the window with `review.linkWindow(job)`, and unlink the returned
+  location independently. The original result retains its checked actions.
+- Pane snapshots include process and exit evidence. A client can request
+  extra tmux format fields when listing panes. `connect({ signal })`
+  allows canceling a pending attach.
 
 ### Fixed
 
-- Pane and window terminals refuse keystrokes on stale pictures, including
-  input during reconnect. Hosts receive the failure through `onError`.
+- A completed exit reply wins over a subsequent disconnect in the same
+  read. A pane moved to a different window cannot satisfy an old wait.
+- An unrelated unlink no longer breaks a live preview. Pane and window
+  terminals refuse keystrokes on stale pictures through `onError`.
+
+## [0.7.0] - 2026-12-18
+
+- Added saved pane previews, command runs, unlinking a window and saving
+  the focused location. See the [release notes](https://github.com/promptctl/tmux-control-mode-js/releases/tag/v0.7.0).
+
+## [0.6.0] - 2026-12-18
+
+- Added cross-session observation and retained exits. See the
+  [release notes](https://github.com/promptctl/tmux-control-mode-js/releases/tag/v0.6.0).
+
+### Fixed
 
 - `./window-terminal` and `./pane-stream`: an alternate-screen refresh draws
   only the program's viewport. A view opened during the program restores the
@@ -26,14 +65,6 @@ All notable changes to this project are documented here. Format follows
   Views that already have a usable main buffer can restore it in place.
 
 ### Added
-
-- `connect({ signal })` lets a caller cancel a pending attach without
-  imposing a deadline on the connected client.
-- `panes(client, args, formats)` accepts native filters and returns typed
-  `fields` alongside the checked pane. Use the selection with
-  `followPane(pane, { onText, onLine, onGap })` or
-  `launchPane(pane, { directory, command })`.
-- `watchFormat(client, query, listener)` follows a format on a native client.
 
 - `./websocket`: `truncateCloseReason(reason)`, the cut a WebSocket close
   reason needs to fit its close frame, for a host that closes its own sockets
@@ -1365,7 +1396,10 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.3.0...v0.4.0

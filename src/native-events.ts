@@ -195,3 +195,25 @@ export function subscribe<K extends keyof Notifications>(
 ): () => void {
   return subscriptions[event](client, event, listener);
 }
+
+/** The connection owner also owns any listeners the caller left installed. */
+export class NotificationListeners {
+  private readonly listeners = new Set<() => void>();
+
+  on<K extends keyof Notifications>(
+    client: TmuxConnection,
+    event: K,
+    listener: (value: Notifications[K]) => void,
+  ): () => void {
+    const unsubscribe = subscribe(client, event, listener);
+    const stop = () => {
+      if (this.listeners.delete(stop)) unsubscribe();
+    };
+    this.listeners.add(stop);
+    return stop;
+  }
+
+  dispose(): void {
+    for (const stop of this.listeners) stop();
+  }
+}

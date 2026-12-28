@@ -132,6 +132,9 @@ class PendingConnect {
 // Public types
 // ---------------------------------------------------------------------------
 
+export { BridgeError, type BridgeErrorCode } from "../errors.js";
+export type { BrowserWebSocketLike, ReconnectPolicy } from "./types.js";
+
 export interface WebSocketTmuxClientOptions {
   /** Endpoint URL. */
   readonly url: string;

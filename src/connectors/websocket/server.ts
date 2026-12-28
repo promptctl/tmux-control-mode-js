@@ -123,6 +123,21 @@ const DEFAULTS = Object.freeze({
 // Public API
 // ---------------------------------------------------------------------------
 
+// [LAW:one-source-of-truth] Host hooks and socket adapters use the bridge's own types.
+export { BridgeError, type BridgeErrorCode } from "../errors.js";
+export type { ServerCloseCode } from "./close-code.js";
+export type {
+  Authenticate,
+  AuthResult,
+  AuthorizeRequest,
+  AuthorizeResult,
+  BridgeObservabilityEvent,
+  RateLimitConfig,
+  ServerWebSocketLike,
+  SocketEnd,
+  UpgradeRequest,
+} from "./types.js";
+
 export interface ConnectionContext<Identity = unknown> {
   readonly identity: Identity;
   readonly request?: UpgradeRequest;

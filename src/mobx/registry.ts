@@ -3,7 +3,7 @@
 // once tmux no longer lists the id.
 
 import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
-import { when } from "mobx";
+import { createAtom, when, type IAtom } from "mobx";
 import { memo } from "./memo.js";
 import { paneScope } from "../pane-output.js";
 import {
@@ -27,16 +27,6 @@ import { PaneScreen, type ScreenHost } from "./screen.js";
 interface Content extends PaneContent {
   readonly screen: PaneScreen;
   readonly releases: Map<() => void, TerminalConnection>;
-}
-
-// [LAW:single-enforcer] An entity goes once tmux no longer lists its id.
-function keepListed<K>(
-  entries: Map<K, unknown>,
-  listed: { has(key: K): boolean },
-): void {
-  for (const key of entries.keys()) {
-    if (!listed.has(key)) entries.delete(key);
-  }
 }
 
 /** One entity per id, so an entity read twice is the same object. */
@@ -64,9 +54,36 @@ export class Registry {
     return memo(this.panes, id, () => new Pane(id, this.model));
   }
 
-  /** Pruning a pane is final, even while some other pane awaits a listing. */
-  hasPane(pane: Pane): boolean {
-    return this.panes.get(pane.id) === pane;
+  // [LAW:single-enforcer] A saved reference can outlive its membership.
+  // Retire its fields without subscribing each field to all listing changes.
+  private readonly lifetimes = new WeakMap<object, IAtom>();
+
+  holds(entity: Session | Pane | Window): boolean {
+    const entries =
+      entity instanceof Pane
+        ? this.panes
+        : entity instanceof Window
+          ? this.windows
+          : this.sessions;
+    if (entries.get(entity.id) !== entity) return false;
+    let lifetime = this.lifetimes.get(entity);
+    if (!lifetime) {
+      lifetime = createAtom("tmux resource");
+      this.lifetimes.set(entity, lifetime);
+    }
+    lifetime.reportObserved();
+    return true;
+  }
+
+  private keepListed<K, T extends object>(
+    entries: Map<K, T>,
+    listed: { has(key: K): boolean },
+  ): void {
+    for (const [key, entity] of entries) {
+      if (listed.has(key)) continue;
+      entries.delete(key);
+      this.lifetimes.get(entity)?.reportChanged();
+    }
   }
 
   client(listed: ListedClient): Client {
@@ -123,7 +140,7 @@ export class Registry {
       const windowId = listing?.panes.get(pane);
       if (
         windowId === undefined ||
-        listing?.windows.get(windowId)?.sessionIds.includes(id)
+        listing?.windows.get(windowId)?.sessionIds?.includes(id)
       )
         continue;
       screen.lost(primary);
@@ -142,17 +159,17 @@ export class Registry {
    * reuses an id, so it is gone, and a gone pane's screen stops drawing.
    */
   prune(listing: Listing): void {
-    keepListed(this.sessions, listing.sessions);
-    keepListed(this.windows, listing.windows);
-    keepListed(this.panes, listing.panes);
+    this.keepListed(this.sessions, listing.sessions);
+    this.keepListed(this.windows, listing.windows);
+    this.keepListed(this.panes, listing.panes);
     for (const [id, { screen }] of this.contents) {
       if (!listing.panes.has(id)) screen.stop();
     }
-    keepListed(this.contents, listing.panes);
+    this.keepListed(this.contents, listing.panes);
   }
 
   /** Drop every client the clients report no longer lists. */
   pruneClients(listed: ListedClients): void {
-    keepListed(this.clients, listed);
+    this.keepListed(this.clients, listed);
   }
 }

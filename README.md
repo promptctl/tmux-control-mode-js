@@ -9,18 +9,43 @@ Node.js 20+, tmux 3.2+, ESM. The core has no runtime dependencies.
 [Launching a pane with a retained exit](#opening-a-window-in-a-session)
 requires tmux 3.6+.
 
-This checkout changes the API from [0.7](#migrating-from-07). To try it
-locally, run `pnpm install` and `pnpm run build` in the repository, then
-`npm install /path/to/tmux-control-mode-js` in your project.
+```sh
+npm install @promptctl/tmux-control-mode-js
+# For the MobX examples
+npm install mobx@7 @xterm/headless@6
+```
 
+Upgrading from 0.7? [The package root and observable values changed in
+0.8](#migrating-from-07).
+
+For a live application, observe the property that drives the UI. This
+example follows the visible cell of the active pane on the attached
+session. A zoom and an immediate restore both reach the observer.
+
+```js
+import { watchServer, watchValue } from "@promptctl/tmux-control-mode-js/mobx";
+
+const server = watchServer();
+const stop = watchValue(
+  () => server.ownSession?.currentWindow?.activePane?.visibleBounds,
+  bounds => console.log(bounds),
+  () => console.log("No visible cell"),
+);
+process.once("SIGINT", () => {
+  stop();
+  server.dispose();
+});
+```
+
+For a script that takes a single inventory and exits, use the package root.
 With a tmux session already running, try this in a `.mjs` file.
 
 ```js
-import { connect, panes } from "@promptctl/tmux-control-mode-js";
+import { connect } from "@promptctl/tmux-control-mode-js";
 
 const tmux = await connect();
 try {
-  console.table(await panes(tmux), [
+  console.table(await tmux.panes(), [
     "session_id", "window_index", "window_id", "pane_id", "pane_current_command",
   ]);
 } finally {
@@ -76,19 +101,23 @@ Examples that use `tmux` below assume a connected client inside that lifetime.
 ## Observe tmux with MobX
 
 `watchServer()` owns a watcher and needs `mobx` 7 and `@xterm/headless` 6.
+It accepts the same `socketPath` and tmux `session` target as `connect`.
+Use `watchServer({ session: "=work" })` for an exact name. The watcher
+requests pane output on demand and asks tmux to switch sessions when its
+attached session ends. Dispose it to release its attachments.
+
 For a session picker, read the current sessions inside a MobX reaction.
 This example returns a function to call when the picker closes.
 
 ```js
-import { autorun } from "mobx";
-import { watchServer } from "@promptctl/tmux-control-mode-js/mobx";
+import { watchServer, watchValue } from "@promptctl/tmux-control-mode-js/mobx";
 
 export function watchSessionPicker(render) {
   const server = watchServer();
-  const stop = autorun(() => {
-    const sessions = server.sessions;
-    if (sessions) render(sessions.map(s => ({ id: s.id, name: s.name })));
-  });
+  const stop = watchValue(
+    () => server.sessions?.map(s => ({ id: s.id, name: s.name })),
+    render,
+  );
   return () => {
     stop();
     server.dispose();
@@ -96,8 +125,28 @@ export function watchSessionPicker(render) {
 }
 ```
 
-The picker reacts to a change in membership, order or names. A pane
+The picker reacts to a change in membership, order or names. A named
+session can appear before the initial list completes. Observe
+`server.observation("sessions")` if you need to distinguish a partial
+list from a complete one. A pane
 switch leaves it alone. A rename and reversal still deliver both names.
+A session notification can identify a session before its window links
+arrive. Likewise, a window-add notice supplies an ID before the window's
+links and active pane are known. Closing a link can leave the same window
+open in other sessions. A bare `%sessions-changed` gives no identity.
+The model requests the missing listing and cannot identify sessions that
+vanish between samples.
+
+`watchValue` is a MobX reaction that calls your function with the first
+available value and each change. It passes through `false`, `0`, empty text
+and empty lists. An optional third callback runs when the value is
+unavailable, including at startup. You can also use MobX reactions or
+computed values directly on the same properties.
+
+When a client changes sessions, the observed session changes immediately.
+Its previous offset no longer applies, so placement on that terminal can
+follow in a separate update. A pane-mode notice identifies the pane
+without naming its new mode. The watcher reads the mode if observed.
 
 ### Follow a pane through zoom and resize
 
@@ -105,24 +154,20 @@ Attach a reaction to the pane's visible layout cell. In this example,
 `server` is the watcher above and `pane` is a pane selected from its model.
 
 ```js
-import { reaction } from "mobx";
+import { watchValue } from "@promptctl/tmux-control-mode-js/mobx";
 
-const stop = reaction(
+const stop = watchValue(
   () => pane.visibleBounds,
-  bounds => {
-    if (bounds == null) overlay.hide();
-    else overlay.move(bounds.x, bounds.y, bounds.cols, bounds.rows);
-  },
-  { fireImmediately: true },
+  bounds => overlay.move(bounds.x, bounds.y, bounds.cols, bounds.rows),
+  () => overlay.hide(),
 );
 // Call stop() when the overlay closes.
 ```
 
-`visibleBounds` is relative to the window. It is `null` when zoom hides
-the pane and `undefined` when its cell is unknown. Observe
-`window.zoomedPane` for the pane filling the window (`null` when unzoomed)
-or `window.zoomed` for the flag. For the usable terminal inside borders
-and scrollbars, use `pane.geometry`. That measurement can arrive later.
+`visibleBounds` is relative to the window. Observe `window.zoomedPane` for
+the pane filling it or `window.zoomed` for the flag. For the usable
+terminal inside borders and scrollbars, use `pane.geometry`. An old
+measurement expires on a new layout. The new measurement can arrive later.
 
 A valid layout notice updates zoom and visible cells together, before any
 follow-up read. Separate notifications reach reactions in delivery order
@@ -138,6 +183,50 @@ Each connection has its own order. The model cannot reconstruct changes
 tmux never reported. See [notification coverage](#notifications-and-output)
 and the [design rationale](DIRECTION.md#observe-tmux-with-mobx).
 
+### Why is a value unavailable?
+
+Optional MobX properties use `undefined` for a missing value. This includes
+a hidden pane's bounds, a split window's zoomed pane, and an exit while a
+process is running. Code that previously checked for `null` on these
+properties should use `undefined`. To distinguish a known absence from an
+unanswered read, observe coverage separately.
+
+```js
+const stopHealth = watchValue(
+  () => pane.observation("visibleBounds"),
+  state => {
+    if (state.status === "interrupted") showError(state.error);
+    else showStatus(state.status);
+  },
+);
+```
+
+| Status | What it means for this pane |
+| --- | --- |
+| `waiting` | The watcher still needs information. |
+| `live` | A visible cell is available. |
+| `absent` | Zoom hides the pane or the pane has no tiled cell. |
+| `gone` | The listing confirmed that the pane disappeared. |
+| `interrupted` | The connection or a required source failed. The error is on this state. |
+
+Observing health alone requests the relevant data. For example, use
+`server.observation("sessions")` for the picker, `pane.observation("exit")`
+for a retained result or `client.observation("tty")` for a terminal path.
+Keep the pane reference to see `gone` after removal. A new lookup by ID
+then returns `undefined`. For the screen, `pane.preview` already combines
+coverage with the current rows.
+
+The model retains previously reported facts through a failed membership
+read. An overlay can still use the last reported bounds. Observe health
+as well if the UI needs to mark that coverage as interrupted.
+
+For a custom tmux option, observe `pane.variable("@project")` directly.
+For every notice on the primary attachment, including a change with no
+new value, use `const stop = server.on("sessions-changed", refreshBadge)`.
+Call `stop()` to unsubscribe. Notifications have the same decoded payloads
+as [script notifications](#notifications-and-output). Observing a property
+deduplicates identical values.
+
 ### What does observation cost?
 
 The picker and overlay share the server listing. To discover links across
@@ -150,8 +239,8 @@ In the two-pane example, a picker and two observers of the same bounds
 use two subscriptions and two initial reads in total. They request no
 screen capture or pane output. Removing the first observer changes
 nothing upstream. Removing the second releases the layout subscription.
-Closing the picker then releases the listing. Use `server.held` to inspect
-subscriptions and `server.onTrace` to follow requests and replies.
+Closing the picker then releases the listing. Use `server.onTrace` to follow
+requests and replies.
 
 ### Act on a background pane
 
@@ -181,6 +270,47 @@ exact link. It supports the same actions, launch and preview as a
 listed pane, without the listing's process fields. Save it before
 opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
 still addresses the chosen pane after focus moves.
+
+### Run a test and share the result
+
+Here `work` and `review` are sessions chosen from `server.sessions`.
+The editor supplies the checkout, the overlay and the decision about
+when to remove the review link. The library uses the original watcher
+throughout. This example uses tmux 3.6 or later.
+
+```js
+const job = await work.launch({
+  directory: checkout,
+  command: ["node", "--test"],
+});
+const stop = watchValue(
+  () => server.pane(job)?.visibleBounds,
+  bounds => overlay.move(bounds),
+  () => overlay.hide(),
+);
+try {
+  const shared = await review.linkWindow(job);
+  try {
+    const result = await job.waitForPaneExit();
+    await showResult(result, await job.readText({ history: "all" }));
+  } finally {
+    await shared.unlinkWindow();
+  }
+} finally {
+  stop();
+}
+```
+
+`server.pane(job)` follows the live pane by identity as soon as it is
+listed. The saved `job` and `shared` remain bound to their respective
+locations. A different watcher cannot resolve either selection, even if
+its IDs match. Linking shares the whole window. The checked operation
+requires a destination with no existing link to the window and no other
+group members. The library picks the first free index from the destination’s
+`base-index`. tmux refuses the link if another window takes that slot first.
+The current window stays selected. If tmux confirms the link and the
+connection then closes before the call completes, `WindowLinkError.created`
+identifies the destination slot. Check it before retrying.
 
 ### Tell a quiet pane from an interrupted preview
 
@@ -366,9 +496,7 @@ try {
 ### Watch a format on this connection
 
 ```ts
-import { watchFormat } from "@promptctl/tmux-control-mode-js";
-
-const watch = watchFormat(tmux, { target: "%0", format: "#{@state}" }, state => {
+const watch = tmux.watchFormat({ target: "%0", format: "#{@state}" }, state => {
   if (state.status === "value") console.log(state.value);
   else if (state.status === "error") console.error(state.error);
   else console.log(state.status);
@@ -386,18 +514,18 @@ connection reports `waiting` with its connection state.
 
 ## Keep a selected pane
 
-Use `panes(tmux)` when someone picks a location and acts on it later. Here
+Use `tmux.panes()` when someone picks a location and acts on it later. Here
 the application supplies a `choose` dialog and the library reads the
 diagnostics of the retained failure the user selected.
 
 ```ts
-import { panes, type Client, type Pane } from "@promptctl/tmux-control-mode-js";
+import type { Client, PaneSnapshot } from "@promptctl/tmux-control-mode-js";
 
 async function reviewFailure(
   tmux: Client,
-  choose: (matches: readonly Pane[]) => Promise<Pane | undefined>,
+  choose: (matches: readonly PaneSnapshot[]) => Promise<PaneSnapshot | undefined>,
 ) {
-  const failures = (await panes(tmux)).filter(({ exit }) =>
+  const failures = (await tmux.panes()).filter(({ exit }) =>
     exit?.kind === "signal" || (exit?.kind === "status" && exit.status !== 0)
   );
   const selected = await choose(failures);
@@ -405,10 +533,12 @@ async function reviewFailure(
 }
 ```
 
-Each `Pane` is a snapshot of one location. It holds `session_id`,
+Each `PaneSnapshot` describes the state of one location. It holds `session_id`,
 `window_id`, `pane_id`, numeric `window_index`, `pane_current_path`,
-`pane_current_command` and `exit`. The path, command and exit can be `null`
-when tmux lacks that information. Linked windows give you one result per
+`pane_current_command`, `process` and `exit`. The process state is `running`
+(with a PID), `empty` or `dead`. A terminal can close before tmux reports
+the exit. A missing path or exit is `undefined`. The command
+keeps the text tmux reports, including an empty string. Linked windows give you one result per
 link, including multiple slots in one session.
 
 To label the choices yourself, pass the arguments to `list-panes` and
@@ -416,7 +546,7 @@ a map of extra formats. Your `choose` function can return the selected
 object directly, even after another project takes focus.
 
 ```ts
-const choices = await panes(tmux, ["-a", "-f", "#{@project}"], {
+const choices = await tmux.panes(["-a", "-f", "#{@project}"], {
   project: "#{@project}",
   label: "#S:#I.#P #{pane_current_command}",
 });
@@ -459,34 +589,37 @@ connection. A different server can reuse every ID.
   the same window at the same index, tmux gives both links the same
   identity. A saved selection cannot prove who owns that link.
 
-Use `link-window` to share a **whole window** with the destination and
-any sessions in its group. This example shares `pane`'s window with a
-review session whose ID is `$1` on the same server.
+Use `PaneActionError.reason` to handle `input-refused`, `link-refused` or `unlink-refused`.
+Each guard checks the target and acts in one tmux command. Its refusal
+does not identify which condition failed. A later query could describe
+a different situation. An exit wait can also report `unresolved` when
+the inspected location doesn't match, or `exit-unavailable` when tmux
+has no retained outcome. Command errors retain tmux's own diagnostic.
+
+For a checked review link, use [`review.linkWindow(job)`](#run-a-test-and-share-the-result)
+on the observed session. The native tmux command has broader semantics.
+It can link the **whole window** into the destination and any sessions
+in its group. For example, this script already knows its destination ID
+on this connection.
 
 ```ts
 await tmux.exec(["link-window", "-d", "-s", pane.window_id, "-t", "$1:"]);
 ```
 
-Pick the new link from `await panes(tmux)` to remove it later.
+Pick the new link from `await tmux.panes()` to remove it later.
 `kill-window` removes the window everywhere.
 
 ## Opening a window in a session
 
-For a normal background window, tmux can print its new pane ID directly.
-
-```ts
-const [id] = await tmux.exec(["new-window", "-dP", "-t", "work:", "-F", "#{pane_id}"]);
-```
-
 When a program must run in a particular checkout and you need its exit even
-if it finishes immediately, use `launchPane`. It opens a background window
-and returns the same kind of `Pane` as discovery.
+if it finishes immediately, use `tmux.launch`. It opens a background window
+and returns the same kind of `PaneSnapshot` as discovery.
 
 ```ts
-import { launchPane, PaneLaunchError } from "@promptctl/tmux-control-mode-js";
+import { PaneLaunchError } from "@promptctl/tmux-control-mode-js";
 
 try {
-  const pane = await launchPane(tmux, {
+  const pane = await tmux.launch({
     session: "=work",
     directory: "/home/me/project",
     command: ["node", "--test", "tests/cost $5.test.js"],
@@ -505,7 +638,7 @@ If the user already chose a pane, launch on its original server in
 its session, even after switching projects. Supply the checkout yourself.
 
 ```ts
-const job = await launchPane(selected, {
+const job = await selected.launch({
   directory: "/home/me/project",
   command: ["node", "--test"],
 });
@@ -540,13 +673,13 @@ A lost creation reply can leave a window behind without a receipt.
 
 Discovery and one-time reads use your existing connection. A live text
 preview opens its own client in the chosen session and verifies that it
-reached the original server. Use a pane from `panes` or `launchPane`.
+reached the original server. Use the result of `tmux.panes()`, a launch, or a saved MobX location.
 
 ```ts
 import { followPane } from "@promptctl/tmux-control-mode-js/pane-text";
-import type { Pane } from "@promptctl/tmux-control-mode-js";
+import type { PaneTarget } from "@promptctl/tmux-control-mode-js";
 
-async function preview(pane: Pane, dismissed: Promise<void>) {
+async function preview(pane: PaneTarget, dismissed: Promise<void>) {
   const view = await followPane(pane, state => {
     if (state.status === "live") console.log(state.rows.join("\n"));
     else if (state.status === "error") console.error(state.phase, state.cause);
@@ -565,6 +698,12 @@ PIDs, so the launcher must stay on the same host and in the same PID
 namespace. The extra client counts as an attach and stays out of sizing.
 The preview releases it on setup failure or disposal. Disposing leaves
 the original connection and the pane running.
+
+A setup failure rejects with `PanePreviewError` from `/pane-text`.
+Its `state.status` tells you whether the location is `gone`, the watcher
+is `disconnected` (with `state.connection`), or an `error` occurred (with
+`state.phase` and `state.cause`). Invalid arguments still throw ordinary
+type or range errors.
 
 Wait for `live` before using the sampled physical rows. Intermediate
 pictures can be skipped. While `acquiring`, earlier rows are stale.
@@ -593,7 +732,7 @@ A session switch breaks continuity even if the same pane is still visible.
 ## Compatibility
 
 The [tmux version requirements](src/tmux-compat.ts) apply to the running
-server. `launchPane` rejects with `UnsupportedTmuxVersionError` for an
+server. `tmux.launch` rejects with `UnsupportedTmuxVersionError` for an
 older server or `UnrecognizedTmuxVersionError` for an unfamiliar version
 string before creating a window. `exec` sends your native command without
 a version check.
@@ -604,7 +743,7 @@ a version check.
   `{ window: "tmux", font: 14, fit: "both" }` for the window terminal.
 - **3.4+** supports the MobX server model, paste buffer notifications,
   `%message` and `%config-error`. `refresh-client -r` needs **3.5+**.
-- **3.6+** supports `launchPane`. On **3.6 and 3.7**, tmux needs room for
+- **3.6+** supports `tmux.launch`. On **3.6 and 3.7**, tmux needs room for
   a temporary vertical split. Retention is set on the window before the
   program starts. The library then enables retention just for that pane
   and removes the temporary pane.
@@ -615,21 +754,40 @@ a version check.
   line resembling a control-mode `%end` or `%error` guard can interfere
   with reply parsing. Before 3.7 an early `pane_current_path` read can
   show the server's directory while the child is still starting.
-- **3.8+** lets `launchPane` create an empty window, enable retention and
+- **3.8+** lets `tmux.launch` create an empty window, enable retention and
   start the process there. Avoid raw `respawn-pane` on older servers.
   It can crash tmux while a control client is attached. An empty pane can
   also cause a new attach from inside tmux to fail with a nesting warning.
   To connect during that interval, pass an explicit `socketPath` and an
   `env` without `TMUX`.
 
-The tmux host needs `/usr/bin/env -C` for `launchPane`. The program name
+The tmux host needs `/usr/bin/env -C` for `tmux.launch`. The program name
 cannot be `-` or contain `=` because `env` interprets assignments.
 Arguments may contain either. Host restrictions on `env` apply, including
 macOS filtering of `DYLD_*` variables.
 
 ## Migrating from 0.7
 
-The package root changed. For a Node client, replace `connectWatcher` or
+Use `watchServer({ session: "$0" })` from `/mobx` for a live model.
+Use `server.on` for decoded notifications, `server.onTrace` for request
+diagnostics and `resource.variable(name)` for an option or format variable.
+For a borrowed browser connection, import `watchTree` from `/browser`.
+The WebSocket client, bridge, frame codecs and raw transport live in
+`/websocket/client`, `/websocket/server`, `/websocket/protocol` and
+`/websocket/transport` respectively.
+
+Optional MobX properties now use `undefined` for an unavailable value.
+Replace strict `null` checks on those properties. Use
+[`observation`](#why-is-a-value-unavailable) when you need the reason.
+A saved `focus.location` has `session_id`, `window_index`, `window_id`
+and `pane_id`. Keep the object itself to act on it.
+
+Browser consumers can draw from `refreshing` snapshots while membership
+is being checked. Use `current` for verified membership. Pane dimensions
+can be `undefined` until measured. Use `visibleBounds` to track the tiled
+layout immediately.
+
+For a Node script, replace `connectWatcher` or
 `connect({ targetSession: "work" })` with `await connect({ session: "=work" })`.
 This client receives available pane output and leaves sizing to other
 clients. tmux's detach policy determines what happens when its session ends.
@@ -640,11 +798,15 @@ clients. tmux's detach policy determines what happens when its session ends.
 | `client.execute(line)` and decoding `response.output` | `await tmux.exec(line)` |
 | `selectPane(client, id)` | `await tmux.exec(["select-pane", "-t", pane.pane_id])` |
 | `sendKeys(client, id, text)` | `await tmux.exec(["send-keys", "-t", pane.pane_id, "-l", "--", text])` |
-| `sendToPaneOnly(hit, text)` | `await pane.sendOnly(text)` on the original `Pane` |
-| `readServer` and `paneLocations` for a picker | `await panes(tmux)` |
-| `startCommand` with `requireCwd` and `job.wait()` | `launchPane` with `directory` and `pane.waitForPaneExit()` |
+| `readServer` and `paneLocations` for a picker | `await tmux.panes()` |
+| `startCommand` with optional `cwd` and `job.wait()` | `tmux.launch` with a required absolute `directory` and `pane.waitForPaneExit()` |
 | `followPane(hit, { onText: render })` | `await followPane(pane, render)` from `/pane-text` |
 
+The `send-keys` command above honors tmux's `synchronize-panes` setting.
+For input intended only for the selected pane, 0.8 adds
+`await pane.sendOnly(text)`. It refuses when synchronization is enabled.
+
+Use `tmux.watchFormat(query, listener)` for a subscription on this client.
 Keep the target prefixes that tmux returns. Event payloads use fields such
 as `pane_id` and `window_name`. Replace `client.off(event, listener)` with
 the function returned by `tmux.on(event, listener)`. If your code needs
@@ -685,9 +847,18 @@ or a gap, since the beginning may be missing. See the
   with `createWebSocketBridge` from `/websocket/server`, or use
   `/electron/main` and `/electron/renderer`. On a borrowed bridge connection,
   `exec(connection, words)` and `rows(connection, listing, fields)` from
-  `/browser` give you decoded results. `watchFormat` and `watchServer` from
-  `/browser` follow updates. Await the watch's `dispose()` to release its
-  subscriptions. The bridge owner closes the connection.
+  `/browser` give you decoded results. `watchFormat` follows one format.
+  `watchTree` supplies a display snapshot. Calls on one connection share
+  a subscription. Each listener receives its own tree and, on a direct
+  change, the tmux notification as a second argument. Both `current` and
+  `refreshing` carry rows for display. During `refreshing`, membership
+  awaits confirmation and `state.error` carries any refresh failure.
+  A `current` snapshot confirms membership. Display rows carry no actions. Use `pane.visibleBounds` for
+  the tiled cell, with `pane.tiled` distinguishing a hidden tile from
+  a floating pane. Measured `width` and `height` are `undefined` during a
+  resize or if measurement failed (`pane.sizeError`). Other clients'
+  attachment counts are sampled. Await the watch's `dispose()` to release
+  its subscriptions. The bridge owner closes the connection.
   With WebSockets, `await client.connect()` waits for the welcome,
   including through retries. Closing or failing permanently rejects
   a pending call. Automatic connection remains the default.
@@ -696,6 +867,8 @@ or a gap, since the beginning may be missing. See the
   `@xterm/xterm` 6 and import `@xterm/xterm/css/xterm.css`. The pane mount
   fits the existing grid and forwards input only with `input: "forward"`.
   The window mount sends input and declares a size by default.
+  Both `watchPane` and `watchPaneText` can start while the borrowed
+  connection is opening. They acquire a picture when it becomes ready.
   Both mounts refuse input through `onError` until the connection is
   ready and the live view has a current picture. Keystrokes during
   reconnect are discarded. Type again once the view is live. Select

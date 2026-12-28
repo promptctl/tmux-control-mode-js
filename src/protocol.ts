@@ -49,7 +49,6 @@ export {
   paneScope,
   sessionScope,
   windowScope,
-  SinkRegistry,
 } from "./pane-output.js";
 export {
   attachLineSink,

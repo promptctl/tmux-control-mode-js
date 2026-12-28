@@ -180,10 +180,9 @@ const PaneCell = observer(function PaneCell({
   const border = intensity > 0.02 ? "transparent" : "#1a1d22";
 
   const label = `${session.name}:${winIdx}.${pane.index}`;
-  const tooltip =
-    rate > 0
-      ? `${label} — ${winName}\n${formatRate(rate)}  (${pane.width}×${pane.height})`
-      : `${label} — ${winName}\nidle  (${pane.width}×${pane.height})`;
+  const size =
+    pane.width === undefined ? "" : `  (${pane.width}×${pane.height})`;
+  const tooltip = `${label} — ${winName}\n${rate > 0 ? formatRate(rate) : "idle"}${size}`;
 
   return (
     <Tooltip label={tooltip} withArrow multiline>

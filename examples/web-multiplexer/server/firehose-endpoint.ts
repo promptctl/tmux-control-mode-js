@@ -19,7 +19,7 @@
 import {
   encodePaneOutput,
   truncateCloseReason,
-} from "@promptctl/tmux-control-mode-js/websocket";
+} from "@promptctl/tmux-control-mode-js/websocket/protocol";
 import type { FirehoseExecute, FirehoseSink } from "./pane-firehose.js";
 import {
   DedicatedControlClient,

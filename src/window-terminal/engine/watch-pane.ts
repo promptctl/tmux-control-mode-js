@@ -14,7 +14,7 @@ export {
   type PaneSink,
 } from "./prepare-pane-watch.js";
 
-/** Follow a pane in the ready client's attached session.
+/** Follow a pane in the client's attached session as soon as it is ready.
  * Apply each resize, then the ANSI snapshot (including cursor), then its
  * trailing chunks, then subsequent writes. A new seed replaces the picture.
  */

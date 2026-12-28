@@ -2,6 +2,12 @@
 
 ## API design and retention
 
+**Apply the [fundamental requirements](DIRECTION.md#fundamental-requirements)
+to every public path.** Start with the code a consumer should need to write.
+Keep resource values easy to use, make observation health independently
+available and deliver changes at the point tmux reports them. Check the
+same interaction across all interfaces that expose it.
+
 **Use tmux's model.** Two rules guide how we design the library.
 
 1. When tmux already provides a good abstraction for the job, reuse it.
@@ -30,7 +36,9 @@ independent of that round trip.
 for retention.** Design as though we will delete the entire API surface.
 Mark an interface for retention only when we would choose it again from
 scratch and cannot design a better one. A published, widely used and
-thoroughly tested interface can still be the wrong design.
+thoroughly tested interface can still be the wrong design. See the
+[explicit retention decisions](design-docs/public-api.md) for the consumer
+workflows that justify the current interfaces.
 
 ## Priorities for implementation and review
 

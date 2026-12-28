@@ -14,20 +14,23 @@
 //   derived from the facts on every read — never stored beside them.
 
 import type { ConnectionState } from "../../connection-state.js";
-import type { PaneGeometry, WindowLayoutFields } from "../../protocol/types.js";
-import { paneIdOf, type PaneId, type WindowId } from "../ids.js";
+import type { WindowLayoutFields } from "../../protocol/types.js";
+import type { PaneId, WindowId } from "../ids.js";
+import {
+  layoutPanes,
+  type LayoutPane,
+  type PaneRect,
+} from "../../window-layout.js";
+export {
+  layoutPanes,
+  type LaidOut,
+  type LayoutPane,
+  type PaneRect,
+} from "../../window-layout.js";
 
 // ---------------------------------------------------------------------------
 // The public picture
 // ---------------------------------------------------------------------------
-
-/** A pane's cell in tmux's layout, in cells from the window's top left. */
-export interface PaneRect {
-  readonly x: number;
-  readonly y: number;
-  readonly cols: number;
-  readonly rows: number;
-}
 
 export interface PaneView {
   readonly id: PaneId;
@@ -108,11 +111,6 @@ export interface PaneMeta {
   readonly command: string;
 }
 
-export interface LayoutPane {
-  readonly id: PaneId;
-  readonly rect: PaneRect;
-}
-
 export interface WindowFacts {
   readonly id: WindowId;
   readonly name: string;
@@ -141,70 +139,6 @@ export type WindowEvent =
 export type Reduced =
   | { readonly kind: "facts"; readonly facts: WindowFacts }
   | { readonly kind: "malformed"; readonly reason: string };
-
-const rectOf = (g: PaneGeometry): PaneRect => ({
-  x: g.x,
-  y: g.y,
-  cols: g.width,
-  rows: g.height,
-});
-
-/** Each pane's cell in a window's layout, or why the layout cannot be read. */
-export type LaidOut =
-  | {
-      readonly kind: "laid-out";
-      /** Layout order; a zoomed pane's rect is the whole window. */
-      readonly panes: readonly LayoutPane[];
-      readonly size: { readonly cols: number; readonly rows: number };
-      readonly zoomed: PaneId | null;
-    }
-  | { readonly kind: "malformed"; readonly reason: string };
-
-/**
- * `#{window_layout}` holds every tiled pane at its pre-zoom cell; when the
- * window is zoomed (`Z` in its flags) `#{window_visible_layout}` holds only
- * the zoomed pane, at the whole window's size.
- */
-// [LAW:one-source-of-truth] A pane's cell in a zoomed window is decided here
-//   only: the window engine's facts and the reactive model's screens both
-//   take a pane's cell from here.
-export function layoutPanes(layout: WindowLayoutFields): LaidOut {
-  if (layout.layout.kind === "malformed") {
-    return { kind: "malformed", reason: layout.layout.reason };
-  }
-  const tiled = layout.layout.panes;
-  // A zoomed window shows one of its panes, alone.
-  const visible =
-    layout.visibleLayout.kind === "parsed" ? layout.visibleLayout.panes : [];
-  const zoomedGeometry =
-    layout.windowFlags.includes("Z") &&
-    visible.length === 1 &&
-    tiled.some((g) => g.paneId === visible[0].paneId)
-      ? visible[0]
-      : null;
-  if (layout.windowFlags.includes("Z") && zoomedGeometry === null) {
-    return {
-      kind: "malformed",
-      reason: `zoomed window whose visible layout is not one of its panes: "${layout.windowVisibleLayout}"`,
-    };
-  }
-  const zoomed =
-    zoomedGeometry === null ? null : paneIdOf(zoomedGeometry.paneId);
-  const panes = tiled.map((g) => {
-    const id = paneIdOf(g.paneId);
-    return {
-      id,
-      rect: rectOf(
-        id === zoomed && zoomedGeometry !== null ? zoomedGeometry : g,
-      ),
-    };
-  });
-  const size = {
-    cols: Math.max(0, ...tiled.map((g) => g.x + g.width)),
-    rows: Math.max(0, ...tiled.map((g) => g.y + g.height)),
-  };
-  return { kind: "laid-out", panes, size, zoomed };
-}
 
 /** The layout arm. */
 function applyLayout(

@@ -18,8 +18,9 @@ import {
 import type { PaneTarget } from "../../panes.js";
 import { deliver } from "../../deliver.js";
 import {
+  connectionFailure,
   preparePaneWatch,
-  type PaneAvailability,
+  type PaneUnavailable,
   type PaneConnection,
   type PaneWatch,
   type PaneWatchPhase,
@@ -33,14 +34,39 @@ type Coverage = "live" | "snapshot-only";
 // [LAW:types-are-the-program] A previous picture is never today's rows.
 export type PaneTextState =
   | { readonly status: Coverage; readonly rows: readonly string[] }
-  | { readonly status: Exclude<PaneAvailability, Coverage> }
+  | PaneUnavailable
   | {
       readonly status: "error";
       readonly phase: PaneWatchPhase;
       readonly cause: unknown;
     };
 
-/** Follow physical rows over a ready, borrowed connection. Dispose to stop. */
+// [LAW:one-source-of-truth] Startup can fail with the same evidence
+// an established preview would deliver to its listener.
+type Failure = Extract<
+  PaneTextState,
+  { status: "gone" | "disconnected" | "error" }
+>;
+export class PanePreviewError extends Error {
+  constructor(readonly state: Failure) {
+    const cause =
+      state.status === "error"
+        ? state.cause
+        : state.status === "disconnected"
+          ? connectionFailure(state.connection)
+          : undefined;
+    const message =
+      state.status === "error"
+        ? "Pane preview failed during " + state.phase
+        : "Selected pane location is " + state.status;
+    super(cause instanceof Error ? message + ": " + cause.message : message, {
+      cause,
+    });
+    this.name = "PanePreviewError";
+  }
+}
+
+/** Follow physical rows as soon as the borrowed connection is ready. Dispose to stop. */
 export function watchPaneText(
   connection: PaneConnection,
   paneId: number,
@@ -162,9 +188,7 @@ function observe(
       waiting = false;
     },
     resized: refresh,
-    onAvailability(status) {
-      publish({ status });
-    },
+    onAvailability: publish,
     report(cause, phase) {
       publish({ status: "error", phase, cause });
     },
@@ -281,12 +305,20 @@ export async function followPane(
     const open = options.open ?? opener;
     if (!open)
       throw new TypeError("A plain pane location requires open or connection");
-    const owned = await open.call(options, {
-      targetSession: sessionId,
-      onSessionEnd: "server-default",
-    });
-    connection = owned;
-    release = async () => owned.close();
+    try {
+      const owned = await open.call(options, {
+        targetSession: sessionId,
+        onSessionEnd: "server-default",
+      });
+      connection = owned;
+      release = async () => owned.close();
+    } catch (cause) {
+      throw new PanePreviewError({
+        status: "error",
+        phase: "connection",
+        cause,
+      });
+    }
   }
   let view: PaneWatch | undefined;
   let log: ReturnType<typeof transcript>;
@@ -322,11 +354,7 @@ export async function followPane(
         ) {
           dispose();
           if (!started) {
-            reject(
-              state.status === "error"
-                ? state.cause
-                : new Error("Selected pane location is " + state.status),
-            );
+            reject(new PanePreviewError(state));
             return;
           }
         }
@@ -364,6 +392,8 @@ export async function followPane(
   } catch (cause) {
     dispose();
     await closed;
-    throw cause;
+    throw cause instanceof PanePreviewError
+      ? cause
+      : new PanePreviewError({ status: "error", phase: "subscribe", cause });
   }
 }

@@ -36,6 +36,8 @@ export interface FeedSpec<V, Id extends number = number> {
    * report holds every id of its generation that tmux still has.
    */
   read(value: string): ReadonlyMap<Id, V> | undefined;
+  /** Can all references introduced by a partial notice be resolved? */
+  complete?(value: V): boolean;
   /** When a new value is the one held, so nothing observing it re-runs. */
   readonly equals?: IEqualsComparer<V | undefined>;
 }
@@ -70,8 +72,8 @@ export interface Step<C extends CommandSequence = CommandSequence> {
 /** What a feed needs from the model that owns it. */
 export interface FeedHub {
   readonly trace: ModelTrace;
-  /** Whether the model is live: before, and once closed, nothing is read. */
-  readonly live: boolean;
+  /** Whether the model can still receive evidence, including during startup. */
+  readonly available: boolean;
   /** A registry changed: reconcile once the current task's edits are done. */
   schedule(): void;
 }
@@ -88,6 +90,14 @@ interface Fault {
   readonly seam: "report" | "read";
   readonly error: Error;
 }
+
+// A complete report replaces one id. A partial notice only replaces the
+// facts it names, so an outstanding read can still fill in unrelated facts.
+type Edit<V> = (value: V | undefined) => V | undefined;
+type Change<V> =
+  | "reported"
+  | "missing"
+  | { edits: Edit<V>[]; refresh: boolean };
 
 // What tmux holds for one feed, as its replies and reports say.
 interface Subscription<Id extends number> {
@@ -140,17 +150,13 @@ function settledBy<Id extends number>(
 //   with its own spec; none has its own subscription code.
 export class Feed<V, Id extends number = number> {
   // [LAW:one-source-of-truth] A value is tmux's: reports, reads and
-  //   notifications of the generation tmux holds write it, each where tmux
-  //   wrote it, so of two writes the one tmux wrote later is newer. It is
-  //   cleared once tmux holds a generation that does not read its id. A box
-  //   only keeps it, while its id is observed or a generation tmux holds or
-  //   is opening reads it, so a report always finds the box its value goes
-  //   in.
+  //   direct notifications write it, each where tmux wrote it. A box keeps
+  //   evidence while its id is observed or a generation tmux holds or is
+  //   opening reads it, so a report always finds the box its value goes in.
   private readonly boxes = new Map<Id, IObservableValue<V | undefined>>();
   private readonly observed = new Set<Id>();
-  // [LAW:no-ambient-temporal-coupling] An independent connection can
-  // deliver a direct value while this client's samples are still buffered.
-  private readonly sources = new Map<Id, () => boolean>();
+  // Notifications from a current helper take precedence over primary samples.
+  private readonly helperSources = new Map<Id, () => boolean>();
   // [LAW:single-enforcer] What tmux holds is moved by its replies and
   //   reports only, and the generation it holds is the one thing that says
   //   which ids may be written, whose reports are routed here, and what
@@ -170,7 +176,7 @@ export class Feed<V, Id extends number = number> {
   private readWanted = false;
   // [LAW:no-ambient-temporal-coupling] A direct layout notice can overtake
   // a snapshot on another connection. Keep the other IDs in that snapshot.
-  private readSent: Map<Id, "reported" | "missing"> | undefined;
+  private readSent: Map<Id, Change<V>> | undefined;
   private readonly invalidated = observable.box(false);
 
   /** The cached report is still useful for display, but a notification
@@ -180,7 +186,10 @@ export class Feed<V, Id extends number = number> {
   }
 
   invalidate(id: Id): void {
-    if (!this.held?.ids.includes(id)) return;
+    if (!this.observed.has(id) && !this.held?.ids.includes(id)) return;
+    // An already sent listing can predate the notice that contradicted
+    // membership. It cannot retire a just-identified pane.
+    this.readSent?.set(id, "missing");
     this.invalidated.set(true);
     this.want([id]);
   }
@@ -216,6 +225,13 @@ export class Feed<V, Id extends number = number> {
     return this.subscription.get().held;
   }
 
+  /** A refused extension does not interrupt IDs the previous generation still covers. */
+  failure(id: Id): Error | undefined {
+    const { held, refusal, fault } = this.subscription.get();
+    if (held?.ids.includes(id)) return fault?.error;
+    return refusal?.ids.includes(id) ? refusal.error : undefined;
+  }
+
   /** The feed's failures, each by its key. */
   get failures(): readonly (readonly [string, Error])[] {
     const { refusal, fault } = this.subscription.get();
@@ -237,72 +253,88 @@ export class Feed<V, Id extends number = number> {
     );
   }
 
-  /** Find an already observed value without opening more subscriptions. */
-  findKnown(matches: (value: V) => boolean): Id | undefined {
-    for (const id of this.observed) {
-      // Until the listing catches up, a pane can leave and re-enter a
-      // known layout. A missing match must still observe that layout.
-      const value = this.boxes.get(id)?.get();
-      if (value !== undefined && matches(value)) return id;
-    }
-    return undefined;
+  /** Previous observation, without allocating a box or asking for new work. */
+  known(id: Id): V | undefined {
+    return this.boxes.get(id)?.get();
   }
 
   /** `id`'s value, undefined until its first report. Observing it observes the feed. */
   get(id: Id): V | undefined {
-    // A read while the model is not live observes its lifecycle, so it reads
-    // again, and observes the box, once the model is.
-    if (!this.hub.live) return undefined;
+    if (!this.hub.available) return undefined;
     return memo(this.boxes, id, () => this.box(id)).get();
   }
 
-  /**
-   * Write `id`'s value from a notification. It lasts only while `id` is in
-   * the held generation, because only then does a report of it follow: a
-   * notification for an id the feed does not read changes nothing.
-   */
-  set(id: Id, value: V): void {
-    this.notify(id, value, this.held?.ids.includes(id) ?? false);
+  // [LAW:no-ambient-temporal-coupling] Publish the change now. Apply the
+  // same pure edit to an older answer still in flight, never to a later
+  // subscription report. An edit that lacks its target needs a fresh read.
+  edit(id: Id, apply: Edit<V>): void {
+    if (!this.hub.available) return;
+    const current = this.boxes.get(id)?.get();
+    const value = apply(current);
+    // A first read may supply the very identity needed to apply this edit.
+    if (this.readSent && (current === undefined || value !== undefined)) {
+      const pending = this.readSent.get(id);
+      if (!pending) this.readSent.set(id, { edits: [apply], refresh: false });
+      else if (typeof pending === "object") pending.edits.push(apply);
+    }
+    if (value === undefined) {
+      if (current !== undefined) this.invalidate(id);
+    } else {
+      if (value !== current) this.checkComplete(id, value);
+      this.notify(id, value);
+    }
   }
 
-  /** Publish a complete value even during the first subscription read. */
-  publish(id: Id, value: V, source?: () => boolean): void {
-    const wanted = this.observed.has(id) || !!this.held?.ids.includes(id);
-    if (wanted) {
-      this.readSent?.set(id, "reported");
-      if (source) this.sources.set(id, source);
-      else this.sources.delete(id);
-    }
-    this.notify(id, value, wanted);
+  // [LAW:single-enforcer] An in-flight read can supply missing membership.
+  // Check once after replaying all newer edits before asking again.
+  private checkComplete(id: Id, value: V): void {
+    if (!this.spec.complete || this.spec.complete(value)) return;
+    this.invalidated.set(true);
+    if (!this.readSent) this.want([id]);
+  }
+
+  /** Publish direct evidence, including for demand created by this notice. */
+  publish(id: Id, value: V, helperIsCurrent?: () => boolean): void {
+    if (!this.hub.available) return;
+    this.readSent?.set(id, "reported");
+    if (helperIsCurrent) this.helperSources.set(id, helperIsCurrent);
+    else this.helperSources.delete(id);
+    // A layout can move an observed pane here. The new window has no demand
+    // until reactions run. `step` drops this box if no demand follows.
+    this.notify(id, value);
   }
 
   /** The selected source can no longer supply this value. */
-  recover(id: Id): void {
-    // A read already superseded by an intervening notice cannot answer
-    // a new gap. Carry that demand into the next reconciliation.
-    if (this.readSent?.has(id)) this.readSent.set(id, "missing");
-    this.sources.delete(id);
-    this.want([id]);
+  recover(ids: readonly Id[]): void {
+    // Outstanding reads still answer unaffected IDs. Only the values
+    // contradicted by this notification need new measurements.
+    for (const id of ids) {
+      const box = this.boxes.get(id);
+      if (!box) continue;
+      this.readSent?.set(id, "missing");
+      box.set(undefined);
+      this.helperSources.delete(id);
+    }
+    this.want(ids);
   }
 
-  private notify(id: Id, value: V, held: boolean): void {
+  private notify(id: Id, value: V): void {
     if (this.hub.trace.enabled)
       this.hub.trace.emit({
         event: "notification",
         feed: this.label,
         id,
-        outcome: held ? "written" : "not-held",
+        outcome: "written",
       });
-    if (!held) return;
-    this.boxes.get(id)?.set(value);
+    memo(this.boxes, id, () => this.box(id)).set(value);
   }
 
   /**
    * A notification said the values of `ids` changed without saying to what,
    * or named one the feed's value lacks: if the held generation reads any of
    * them, it is read once at the next reconcile. With none held, the first
-   * report of the next generation is fresh. A read already sent is enough:
-   * tmux wrote this notification before it ran the read.
+   * report of the next generation is fresh. A partial edit or an expired
+   * measurement can carry additional demand through an outstanding read.
    */
   want(ids: readonly Id[]): void {
     const held = ids.some((id) => this.held?.ids.includes(id));
@@ -319,6 +351,12 @@ export class Feed<V, Id extends number = number> {
               ? "already-wanted"
               : "queued",
       });
+    if (this.readSent) {
+      for (const id of ids) {
+        const pending = this.readSent.get(id);
+        if (typeof pending === "object") pending.refresh = true;
+      }
+    }
     if (!held || this.readWanted) return;
     this.readWanted = true;
     this.hub.schedule();
@@ -342,7 +380,7 @@ export class Feed<V, Id extends number = number> {
     for (const id of this.boxes.keys()) {
       if (!this.observed.has(id) && !read.has(id)) {
         this.boxes.delete(id);
-        this.sources.delete(id);
+        this.helperSources.delete(id);
       }
     }
     if (requested !== undefined || this.readSent) return [];
@@ -414,7 +452,7 @@ export class Feed<V, Id extends number = number> {
   // Refresh an existing subscription before reading to reset tmux's
   // last reported value. A new subscription already starts fresh.
   private reading(generation: Generation<Id>, refresh: boolean): Step {
-    const superseded = new Map<Id, "reported" | "missing">();
+    const superseded = new Map<Id, Change<V>>();
     this.readSent = superseded;
     const read = displayMessageFormat(this.spec.format(generation.ids));
     return {
@@ -438,7 +476,11 @@ export class Feed<V, Id extends number = number> {
         // preceding move, even if its reply terminator was unreadable.
         // A refused move leaves the previous generation's demand intact.
         if (this.held !== generation && outcome.kind !== "answered") return;
-        this.readWanted = [...superseded.values()].includes("missing");
+        this.readWanted = [...superseded.values()].some(
+          (change) =>
+            change === "missing" ||
+            (typeof change === "object" && change.refresh),
+        );
         switch (outcome.kind) {
           case "answered":
             this.write(
@@ -465,8 +507,9 @@ export class Feed<V, Id extends number = number> {
    * Write a report of the generation tmux holds: each id it reads takes its
    * value, undefined for an id the report omits, which tmux no longer has,
    * and for every id of a report the feed cannot read, whose values are then
-   * unknown. A report of the generation a line is closing is as fresh as
-   * when tmux wrote it, so it is written too.
+   * unknown. An unreadable command reply interrupts coverage without
+   * retracting evidence. A report of a closing generation is written too,
+   * since it describes the time when tmux wrote it.
    *
    * A report of the generation a line opens is tmux's word that it holds
    * it, and that the line has run: tmux runs a line's commands before its
@@ -482,8 +525,11 @@ export class Feed<V, Id extends number = number> {
     if (held?.name !== name) return false;
     const before = this.hub.trace.enabled && this.state();
     this.write(held, value, { seam: "report", command: held.command });
-    // tmux wrote the report after every notification before it, so it
-    // answers a read they wanted. A read sent is answered after it.
+    // A complete report incorporates the preceding partial notices. Do
+    // not replay those edits over a subsequent read of the same connection.
+    for (const id of held.ids) {
+      if (typeof this.readSent?.get(id) === "object") this.readSent.delete(id);
+    }
     this.readWanted = false;
     if (before) {
       const after = this.state();
@@ -508,17 +554,39 @@ export class Feed<V, Id extends number = number> {
     from: {
       readonly seam: Fault["seam"];
       readonly command: string;
-      readonly superseded?: ReadonlyMap<Id, "reported" | "missing">;
+      readonly superseded?: ReadonlyMap<Id, Change<V>>;
     },
   ): void {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
-    this.invalidated.set(false);
+    let wrote = false;
     for (const id of held.ids) {
-      if (from.superseded?.has(id) || this.sources.get(id)?.()) continue;
-      this.sources.delete(id);
-      this.boxes.get(id)?.set(values?.get(id));
+      const pending = from.superseded?.get(id);
+      if (typeof pending === "string" || this.helperSources.get(id)?.())
+        continue;
+      if (values === undefined && from.seam === "read") continue;
+      this.helperSources.delete(id);
+      if (values !== undefined) this.invalidated.set(false);
+      let next = values?.get(id);
+      if (pending) {
+        // A malformed answer cannot retract a fact just delivered.
+        if (next === undefined) continue;
+        for (const edit of pending.edits) {
+          const updated = edit(next);
+          if (updated !== undefined) next = updated;
+          else {
+            // The old list lacks the target. Keep newer data if available
+            // and resolve the missing membership with a fresh listing.
+            next = this.boxes.get(id)?.get() ?? next;
+            this.invalidate(id);
+            break;
+          }
+        }
+        this.checkComplete(id, next);
+      }
+      this.boxes.get(id)?.set(next);
+      wrote = true;
     }
     this.subscription.set({
       ...subscription,
@@ -532,7 +600,7 @@ export class Feed<V, Id extends number = number> {
             }
           : undefined,
     });
-    this.written(this);
+    if (wrote) this.written(this);
   }
 
   private fault(fault: Fault): void {
@@ -560,17 +628,16 @@ export class Feed<V, Id extends number = number> {
     this.hub.schedule();
   }
 
-  // Clear the value of each id `from` reads and `to` does not: once tmux
-  // holds `to`, nothing reports it.
+  // A move ends coverage from the old format. An observed id keeps its last
+  // evidence while the subscription catches up with demand.
   private clearUnread(
     from: Generation<Id> | undefined,
     to: Generation<Id> | undefined,
   ): void {
     for (const id of from?.ids ?? []) {
-      if (!to?.ids.includes(id)) {
-        this.sources.delete(id);
-        this.boxes.get(id)?.set(undefined);
-      }
+      if (to?.ids.includes(id) || this.observed.has(id)) continue;
+      this.helperSources.delete(id);
+      this.boxes.get(id)?.set(undefined);
     }
   }
 

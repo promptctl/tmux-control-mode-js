@@ -53,14 +53,18 @@ describe("TmuxModel.activeSessionId priority chain", () => {
     expect(m.activeSessionId).toBe(1);
   });
 
-  it("falls back to the attached session when clientSession is absent from the tree", () => {
+  it("keeps the reported attachment when its session row is still loading", () => {
     const m = new TmuxModel();
     m.sessions = [
       { id: 1, name: "a", attached: false, windows: [] },
       { id: 2, name: "b", attached: true, windows: [] },
     ];
-    m.setClientSession(99); // not in the tree
-    expect(m.activeSessionId).toBe(2); // $2 is attached
+    m.setClientSession(99);
+    expect(m.activeSessionId).toBe(99);
+    expect(m.currentSession).toBeNull();
+    expect(m.activeWindowId).toBeNull();
+    m.sessions.push({ id: 99, name: "new", attached: true, windows: [] });
+    expect(m.currentSession?.name).toBe("new");
   });
 
   it("falls back to the first session when none is attached and no client is set", () => {

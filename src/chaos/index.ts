@@ -6,7 +6,7 @@
 // is a type-only import erased at runtime, and the timing effect is an injected
 // ChaosClock — so the same build runs in Node tests and the browser tutorial.
 
-export { withChaos, planChunk, ManualClock } from "./transport.js";
+export { withChaos, ManualClock } from "./transport.js";
 export type {
   ChaosOptions,
   ChaosClock,
@@ -15,7 +15,5 @@ export type {
   LatencyWindow,
 } from "./transport.js";
 
-export { corruptChunk, ALL_CORRUPTIONS } from "./corrupt.js";
+export { corruptChunk } from "./corrupt.js";
 export type { CorruptionKind } from "./corrupt.js";
-
-export { mulberry32, randomInt } from "./rng.js";
