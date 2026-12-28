@@ -50,6 +50,7 @@ export interface Model {
     pane: Pane,
   ): PaneTarget | undefined;
   content(paneId: number): PaneContent | undefined;
+  preview(pane: Pane): PanePreview;
 }
 
 // [LAW:one-source-of-truth] An entity holds its id and nothing else of its
@@ -175,6 +176,29 @@ export class Window {
   }
 }
 
+// [LAW:types-are-the-program] Only a live preview can supply current rows.
+export type PanePreview =
+  | { readonly status: "waiting" }
+  | { readonly status: "live"; readonly rows: readonly string[] }
+  | { readonly status: "gone" }
+  | { readonly status: "interrupted"; readonly error: Error };
+
+function samePreview(a: PanePreview, b: PanePreview): boolean {
+  switch (a.status) {
+    case "live":
+      return b.status === "live" && a.rows === b.rows;
+    case "interrupted":
+      // Draining replies and then closing can report the same exit twice.
+      return (
+        b.status === "interrupted" &&
+        a.error.name === b.error.name &&
+        a.error.message === b.error.message
+      );
+    default:
+      return a.status === b.status;
+  }
+}
+
 /** A pane's screen and output. */
 export interface PaneContent {
   readonly screen: Screen;
@@ -185,7 +209,7 @@ export interface PaneContent {
   output(sink: BytesSink): () => void;
 }
 
-/** A tmux pane. Every value is undefined until tmux reports it. */
+/** A tmux pane. Keep this reference to follow its preview through removal. */
 export class Pane {
   constructor(
     readonly id: number,
@@ -194,6 +218,7 @@ export class Pane {
     makeObservable(this, {
       window: computed,
       visibleBounds: computedStruct,
+      preview: computed({ equals: samePreview }),
     });
   }
 
@@ -217,6 +242,11 @@ export class Pane {
     const cell = layout?.cells.get(this.id);
     if (!layout || !cell) return undefined;
     return layout.zoomed === null || layout.zoomed === this.id ? cell : null;
+  }
+
+  /** Observe this pane's screen and coverage together, even after it disappears. */
+  get preview(): PanePreview {
+    return this.model.preview(this);
   }
 
   /** Its usable terminal, which borders and scrollbars can shrink inside the cell. */

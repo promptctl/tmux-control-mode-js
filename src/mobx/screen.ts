@@ -14,6 +14,7 @@ import {
   type IAtom,
   type IComputedValue,
 } from "mobx";
+import type { TmuxEventMap } from "../emitter.js";
 import { asError } from "../errors.js";
 import { countCellsAsTmux } from "../window-terminal/cells/tmux-cells.js";
 import {
@@ -262,7 +263,7 @@ export class PaneScreen implements Screen {
 /**
  * One drawing of a pane: a stream of its picture and output into a headless
  * terminal. Its picture counts as drawn from a seed's parse until a capture
- * next fails: only a new seed is known to be whole.
+ * fails or output is interrupted. Only a new seed is known to be whole.
  */
 // [LAW:no-ambient-temporal-coupling] Whether the picture is drawn moves in
 //   the terminal's own write order: a seed's parse draws it, and a failed
@@ -271,6 +272,7 @@ export class PaneScreen implements Screen {
 class Drawing {
   private readonly terminal: HeadlessTerminal;
   private readonly stream: PaneStream;
+  private readonly stopListening: () => void;
   private drawn = false;
   private disposed = false;
 
@@ -282,6 +284,23 @@ class Drawing {
     resumed: boolean,
   ) {
     const terminal = new Terminal({ scrollback: 0, allowProposedApi: true });
+    // [LAW:no-ambient-temporal-coupling] A pause can overtake a seed
+    // already queued in xterm. Only a later seed may restore the screen.
+    let generation = 0;
+    let interruption: Error | undefined;
+    const interrupt = (error: Error) =>
+      runInAction(() => {
+        generation++;
+        this.drawn = false;
+        interruption = error;
+        report(error);
+        changed();
+      });
+    const refused = ({ error }: TmuxEventMap["topology-error"]) => {
+      if (error.paneId === paneId) interrupt(error);
+    };
+    connection.on("topology-error", refused);
+    this.stopListening = () => connection.off("topology-error", refused);
     let stream: PaneStream;
     try {
       countCellsAsTmux(terminal.unicode);
@@ -291,6 +310,7 @@ class Drawing {
         historyLines: 0,
       });
     } catch (error) {
+      this.stopListening();
       terminal.dispose();
       throw error;
     }
@@ -298,15 +318,24 @@ class Drawing {
     terminal.onResize(changed);
     this.terminal = terminal;
     this.stream = stream;
+    stream.on("interrupted", (until) =>
+      interrupt(
+        until === "continue"
+          ? new Error(`Output paused for pane %${paneId}`)
+          : new Error(`Output interrupted for pane %${paneId}`),
+      ),
+    );
     // [LAW:no-ambient-temporal-coupling] Publish a seed's picture and
     // failure together at its place in the terminal's write queue.
     const update = (drawn?: boolean) => {
       const failure = stream.lastError;
+      const issued = generation;
       return () =>
         runInAction(() => {
-          if (this.disposed) return;
+          if (this.disposed || issued !== generation) return;
           if (drawn !== undefined) this.drawn = drawn;
-          report(failure === null ? undefined : asError(failure.cause));
+          if (drawn) interruption = undefined;
+          report(failure === null ? interruption : asError(failure.cause));
           changed();
         });
     };
@@ -330,6 +359,7 @@ class Drawing {
       if (resumed) stream.suspendCoverage();
       stream.attach(sink);
     } catch (error) {
+      this.stopListening();
       stream.dispose();
       terminal.dispose();
       throw error;
@@ -348,6 +378,7 @@ class Drawing {
 
   dispose(): void {
     this.disposed = true;
+    this.stopListening();
     this.stream.dispose();
     this.terminal.dispose();
   }

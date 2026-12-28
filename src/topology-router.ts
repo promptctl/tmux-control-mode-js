@@ -111,7 +111,9 @@ const NO_CONNECTION: Connection = { phase: "none" };
 // [LAW:one-source-of-truth] A pause, pane Off and the client flag
 // overlap. Undoing one must never grant coverage through another.
 class OutputFlow {
-  readonly paused = new Set<number>();
+  // [LAW:no-ambient-temporal-coupling] Interest can change again before
+  // tmux reports an idle pause. Sending continue does not acknowledge it.
+  readonly pauses = new Map<number, "requested" | "paused">();
   private readonly off = new Set<number>();
   private noOutput = false;
 
@@ -122,7 +124,7 @@ class OutputFlow {
     else this.off.delete(paneId);
   }
   block(id: number): OutputBlock {
-    if (this.paused.has(id)) return "continue";
+    if (this.pauses.get(id) === "paused") return "continue";
     return this.noOutput || this.off.has(id) ? "write" : undefined;
   }
 
@@ -133,13 +135,13 @@ class OutputFlow {
   }
 
   retire(id: number) {
-    this.paused.delete(id);
+    this.pauses.delete(id);
     this.off.delete(id);
   }
 
   // Only IDs known before requesting a full listing can be retired by it.
   retireMissing() {
-    const ids = new Set([...this.paused, ...this.off]);
+    const ids = new Set([...this.pauses.keys(), ...this.off]);
     return (listing: PaneTopologyManager) => {
       for (const id of ids) {
         if (listing.get(id)) continue;
@@ -304,9 +306,17 @@ export class TopologyRouter {
   private sendPaneAction(paneId: number, action: PaneAction): void {
     if (this.connection.phase !== "live" || !this.canWrite()) return;
     const conn = this.connection;
+    if (action === "pause" && !conn.flow.pauses.has(paneId))
+      conn.flow.pauses.set(paneId, "requested");
     void this.delivery.settle(
       () => conn.run(refreshClientPaneAction(paneId, action)),
       (reply) => {
+        if (
+          action === "pause" &&
+          !reply.ok &&
+          conn.flow.pauses.get(paneId) === "requested"
+        )
+          conn.flow.pauses.delete(paneId);
         // [LAW:no-silent-failure] A viewer waiting for a real continue
         // cannot recover from a refusal on a still-live connection.
         if (
@@ -314,7 +324,7 @@ export class TopologyRouter {
           !this.canWrite() ||
           reply.ok ||
           action !== "continue" ||
-          !conn.flow.paused.has(paneId) ||
+          conn.flow.pauses.get(paneId) !== "paused" ||
           isTargetGone(reply.error, "pane")
         )
           return;
@@ -478,10 +488,13 @@ export class TopologyRouter {
     return this.delivery.step(() => {
       const scope = options?.scope ?? serverScope;
       if (scope.kind === "pane")
-        sink[observePaneFlow]?.(() =>
-          this.connection.phase === "live"
-            ? this.connection.flow.block(scope.paneId)
-            : undefined,
+        sink[observePaneFlow]?.(
+          () =>
+            this.connection.phase === "live"
+              ? this.connection.flow.block(scope.paneId)
+              : undefined,
+          this.connection.phase === "live" &&
+            this.connection.flow.pauses.get(scope.paneId) === "requested",
         );
       const posted = this.posting(sink);
       const dispose = this.sinks.attach(posted, scope);
@@ -781,7 +794,7 @@ export class TopologyRouter {
     switch (msg.type) {
       case "continue":
         if (this.connection.phase === "live")
-          this.connection.flow.paused.delete(msg.paneId);
+          this.connection.flow.pauses.delete(msg.paneId);
         break;
       case "output-enabled":
         if (this.connection.phase === "live") this.connection.flow.change(msg);
@@ -789,7 +802,8 @@ export class TopologyRouter {
       case "pause":
       case "output-disabled":
         if (this.connection.phase === "live") {
-          if (msg.type === "pause") this.connection.flow.paused.add(msg.paneId);
+          if (msg.type === "pause")
+            this.connection.flow.pauses.set(msg.paneId, "paused");
           else this.connection.flow.change(msg);
         }
         if (msg.paneId === undefined) {

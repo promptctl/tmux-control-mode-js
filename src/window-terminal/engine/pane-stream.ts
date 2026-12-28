@@ -182,6 +182,8 @@ interface PaneStreamEvents {
   "state-changed": [PaneStreamState];
   "activity-changed": [PaneActivity];
   reconnected: [];
+  /** Output was lost, even if the stream was already taking a picture. */
+  interrupted: [NonNullable<OutputBlock>];
   error: [PaneStreamError];
   /** A seam's outstanding failure is cleared: the seam worked since. */
   recovered: [PaneStreamErrorPhase];
@@ -332,6 +334,7 @@ export class PaneStream implements ReseedTarget {
   // Continue or an acknowledged enable can restore coverage. For an
   // unclassified gap, the first new byte is enough to request a picture.
   private blockedUntil: OutputBlock;
+  private startingIdle = false;
   private snapshotOnly = false;
   // The size the newest capture was taken at, which its state line states;
   // null before the first and after a failed capture, which took no size.
@@ -359,6 +362,7 @@ export class PaneStream implements ReseedTarget {
     "state-changed": new Set(),
     "activity-changed": new Set(),
     reconnected: new Set(),
+    interrupted: new Set(),
     error: new Set(),
     recovered: new Set(),
   };
@@ -411,6 +415,7 @@ export class PaneStream implements ReseedTarget {
     let block: () => OutputBlock = () => undefined;
     this.onReconnected = () => {
       // A pause belonged to the connection that carried it.
+      this.startingIdle = false;
       this.blockedUntil = block();
       // The pane moved while we were disconnected: the cache and any
       // capture-pane in flight are pre-reconnect pictures, so the
@@ -440,13 +445,14 @@ export class PaneStream implements ReseedTarget {
     //   `attachBytesSink` is the pane-byte subscription surface; `reconnected`
     //   and `subscription-changed` are non-byte events and stay on the emitter.
     const paneSink: PaneFlowSink = {
-      [observePaneFlow]: (read) => {
+      [observePaneFlow]: (read, idle = false) => {
+        this.startingIdle = idle;
         block = read;
         this.blockedUntil = read();
       },
       write: (msg) => this.handlePaneBytes(msg.data),
       gap: () => {
-        if (!this.blockedUntil) this.interrupt("write");
+        if (!this.blockedUntil) this.interrupt(block() ?? "write");
       },
       // [LAW:types-are-the-program] end() is required by BytesSink contract.
       // PaneStream.dispose() owns teardown; end() is a no-op here.
@@ -487,6 +493,7 @@ export class PaneStream implements ReseedTarget {
     this.onContinue = (ev) => {
       if (ev.paneId !== undefined && ev.paneId !== this.paneId) return;
       if (ev.paneId === undefined && !this.blockedUntil) return;
+      this.startingIdle = false;
       this.blockedUntil = block();
       this.resumed();
     };
@@ -597,7 +604,13 @@ export class PaneStream implements ReseedTarget {
 
   // [LAW:single-enforcer] A gap retires both the cached picture and any
   // capture in flight. Only the recovery signal differs.
-  private interrupt(until: "continue" | "write"): void {
+  private interrupt(until: NonNullable<OutputBlock>): void {
+    // An idle pause requested before attachment can arrive afterwards.
+    // A new block interrupts coverage only once,
+    // even when both the byte sink and notification report the pause.
+    const changed =
+      this.blockedUntil !== until &&
+      !(until === "continue" && this.startingIdle);
     this.blockedUntil = until;
     this.rendition.reset();
     // A live gap cannot interrupt delivery of a snapshot-only picture.
@@ -607,7 +620,9 @@ export class PaneStream implements ReseedTarget {
     }
     this.boundary ??= "refresh";
     this.markSeedStale();
-    if (this.sink) this.setState("seeding");
+    if (!this.sink) return;
+    this.setState("seeding");
+    if (changed) for (const h of this.listeners.interrupted) h(until);
   }
 
   // The newest picture is not the pane's now: see `resized`.
@@ -803,6 +818,7 @@ export class PaneStream implements ReseedTarget {
   //   every listener; the sink contract makes that mismatch unrepresentable
   //   at the call boundary.
   private handlePaneBytes(data: Uint8Array): void {
+    this.startingIdle = false;
     if (this.currentState === "disposed") return;
 
     // [LAW:no-ambient-temporal-coupling] A buffered or visually skipped byte
@@ -1086,6 +1102,7 @@ export class PaneStream implements ReseedTarget {
       });
       sink.resize(picture.size.cols, picture.size.rows);
       if (this.seedCycle !== delivery) return;
+      this.startingIdle = false;
       sink.seed(picture.captured, trailing);
       if (this.seedCycle !== delivery) return;
       this.renderedScreen = renditionScreen(rendition);

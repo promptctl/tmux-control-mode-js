@@ -20,6 +20,7 @@ export type {
   ControlClient,
   Pane,
   PaneContent,
+  PanePreview,
   Session,
   SessionWindow,
   TerminalClient,

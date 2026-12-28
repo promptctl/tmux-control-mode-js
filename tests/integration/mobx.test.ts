@@ -1518,15 +1518,14 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(model.held.panes).toEqual([]);
     });
 
-    it("follows a new session and its layout, ending the stream when its client is detached", async () => {
+    it("reports a detached helper on the saved pane and resumes with a fresh preview", async () => {
       const [a, b] = [uniqueName("a"), uniqueName("b")];
-      start(a, "exec sleep 600");
+      start(a, "printf PRIMARY; exec sleep 600");
       const model = watchWhole(a);
       const rows = () =>
         model.panes?.find((p) => p.id !== main)?.content?.screen.rows;
       const main = paneIdOf(a);
-      const observe = () => autorun(() => void rows());
-      const stop = observe();
+      const stop = autorun(() => void rows());
       await until(
         () => model.ownSession?.name,
         equalTo(a),
@@ -1542,6 +1541,17 @@ describe.skipIf(!RUN_INTEGRATION)(
         STARTUP,
       );
       const session = run("display-message", "-pt", b, "#{session_id}");
+      const pane = model.pane(id);
+      if (!pane) throw new Error("missing remote pane");
+      const preview = () => pane.preview;
+      const stopPreview = autorun(() => void preview());
+      const firstRow = () => {
+        const state = preview();
+        if (state.status === "interrupted") return state.error.message;
+        return state.status === "live" ? state.rows[0].trimEnd() : state.status;
+      };
+      await until(firstRow, equalTo("LATER"), "shared live preview");
+      expect(attached(b)).toBe(1);
       run("resize-window", "-t", b, "-y", "18");
       await until(() => rows()?.length, equalTo(18), "the new size", AT_ONCE);
       run("resize-window", "-t", b, "-y", "30");
@@ -1552,7 +1562,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         AT_ONCE,
       );
       let ends = 0;
-      const release = model.pane(id)?.content?.output({
+      const release = pane.content?.output({
         write: () => undefined,
         end: () => {
           ends++;
@@ -1560,26 +1570,53 @@ describe.skipIf(!RUN_INTEGRATION)(
       });
       const helper = run("list-clients", "-t", b, "-F", "#{client_name}");
       run("detach-client", "-t", helper);
-      await until(
-        () => model.failures.has("session " + session),
-        equalTo(true),
+      const lost = await until(
+        preview,
+        (state) => state.status === "interrupted",
+        "the pane's interruption",
+      );
+      const failure = await until(
+        () => model.failures.get("session " + session),
+        (error) => error instanceof Error,
         "the detach",
       );
+      expect(lost).toMatchObject({ error: failure });
       expect(rows()).toBeUndefined();
       expect(model.connection.status).toBe("ready");
       expect(ends).toBe(1);
       release?.();
       expect(ends).toBe(1);
       stop();
-      holds.push(observe());
+
+      // [LAW:behavior-not-structure] The primary still delivers a picture.
+      // Only dropping the last remote observer permits another attachment.
       await until(
-        () => rows()?.[0].trimEnd(),
-        equalTo("LATER"),
+        () => model.pane(main)?.content?.screen.rows?.[0].trimEnd(),
+        equalTo("PRIMARY"),
+        "the primary screen after detach",
+        STARTUP,
+      );
+      expect(preview().status).toBe("interrupted");
+      expect(attached(b)).toBe(0);
+      stopPreview();
+      await draw(id, "\r\x1b[2KFRESH", "FRESH");
+      const resumed: string[] = [];
+      const stopRetry = reaction(firstRow, (row) => resumed.push(row), {
+        fireImmediately: true,
+      });
+      await readUntil(
+        () => resumed.at(-1),
+        equalTo("FRESH"),
         "the new watch",
         STARTUP,
       );
+      expect(resumed).toEqual(["waiting", "FRESH"]);
+      expect(rows()?.[0].trimEnd()).toBe("FRESH");
+      expect(attached(b)).toBe(1);
+      stopRetry();
+      await readUntil(() => attached(b), equalTo(0), "the last preview closed");
       model.dispose();
-      await readUntil(() => attached(b), equalTo(0), "all watchers closed");
+      await readUntil(() => attached(a), equalTo(0), "the primary closed");
     });
 
     it("delivers a linked pane once and keeps unrelated control clients visible", async () => {

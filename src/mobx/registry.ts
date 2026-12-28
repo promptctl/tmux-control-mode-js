@@ -64,6 +64,11 @@ export class Registry {
     return memo(this.panes, id, () => new Pane(id, this.model));
   }
 
+  /** Pruning a pane is final, even while some other pane awaits a listing. */
+  hasPane(pane: Pane): boolean {
+    return this.panes.get(pane.id) === pane;
+  }
+
   client(listed: ListedClient): Client {
     return memo(this.clients, clientKey(listed), () =>
       listed.kind === "control"
@@ -72,7 +77,7 @@ export class Registry {
     );
   }
 
-  content(paneId: number): PaneContent {
+  content(paneId: number): Content {
     return memo(this.contents, paneId, () => {
       const releases = new Map<() => void, TerminalConnection>();
       return {

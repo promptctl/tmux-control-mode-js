@@ -93,7 +93,7 @@ export interface BytesSink {
 
 export interface PaneFlowSink extends BytesSink {
   /** Internal pane viewers need outstanding flow control at attachment. */
-  [observePaneFlow]?(read: () => OutputBlock): void;
+  [observePaneFlow]?(read: () => OutputBlock, idle?: boolean): void;
 }
 // A public viewer and its connection can load different package copies.
 export const observePaneFlow = Symbol.for(

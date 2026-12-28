@@ -20,7 +20,7 @@ export interface Startup {
   readonly own: OwnClient;
 }
 
-/** Why the model closed. Once closed, every value it reads is undefined. */
+/** Why the model closed. Saved previews expose the interruption. */
 export type ClosedConnection =
   /** The core's connection closed (see `ConnectionState`). */
   | Extract<ConnectionState, { readonly status: "closed" }>
@@ -38,17 +38,31 @@ export type ClosedConnection =
       readonly error: Error;
     };
 
+type Closing = Extract<ConnectionState, { readonly status: "closing" }>;
+
+// [LAW:one-source-of-truth] The exit diagnostic belongs to the connection.
+// Both the primary and an individual session watcher can lose coverage
+// before their last command has finished draining.
+export function connectionError(state: Closing | ClosedConnection): Error {
+  if ("error" in state) return state.error;
+  const detail = "detail" in state && state.detail;
+  return new Error(detail || "tmux watcher ended (" + state.reason + ")");
+}
+
 /** The model's connection. */
 export type ServerConnection =
   /** Until tmux answers the startup reads. */
   | { readonly status: "connecting" }
   | { readonly status: "ready" }
+  /** Live observation has ended. Pending replies can still arrive. */
+  | Closing
   | ClosedConnection;
 
 /** The model's life, of which its connection is the public face. */
 export type Lifecycle =
   | { readonly phase: "starting" }
   | { readonly phase: "live"; readonly startup: Startup }
+  | { readonly phase: "closing"; readonly connection: Closing }
   | { readonly phase: "closed"; readonly connection: ClosedConnection };
 
 /** Where a lifecycle can go: live once tmux answers, or closed. */
@@ -63,7 +77,8 @@ export type Settled = Exclude<Lifecycle, { readonly phase: "starting" }>;
 export function advance(from: Lifecycle, to: Settled): Lifecycle {
   const legal =
     from.phase === "starting" ||
-    (from.phase === "live" && to.phase === "closed");
+    (from.phase === "live" && to.phase === "closing") ||
+    (from.phase !== "closed" && to.phase === "closed");
   return legal ? to : from;
 }
 
@@ -73,6 +88,7 @@ export function connectionOf(lifecycle: Lifecycle): ServerConnection {
       return { status: "connecting" };
     case "live":
       return { status: "ready" };
+    case "closing":
     case "closed":
       return lifecycle.connection;
   }

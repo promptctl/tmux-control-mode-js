@@ -2144,6 +2144,87 @@ describe("a pane's screen", () => {
     bounds();
   });
 
+  const quietPane: Scenario = {
+    respond: (command) =>
+      command.includes("capture-pane")
+        ? { kind: "ok", output: ["idle"] }
+        : command.includes(SEED_STATE_FORMAT)
+          ? { kind: "ok", output: [seedCaptureFooter()] }
+          : undefined,
+  };
+
+  it("interrupts only the helper's preview before a stale capture arrives", async () => {
+    const remote = new MockTmuxServer(replies(quietPane));
+    const gate = new Gate(remote);
+    vi.spyOn(watchers, "spawnWatcherProcess").mockReturnValue({
+      client: new TmuxClient(gate, watchServerOptions),
+      transport: gate,
+    });
+    const { server, tmux, report } = await model(quietPane);
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const listing = autorun(() => void server.sessions);
+    await settle();
+    report(
+      "mobx-listing.1",
+      fields(...LISTING_RECORDS, "S", 1, "second", "W", 1, 0, 1, "P", 2, 1),
+    );
+    const follow = (id: number, seen: string[]) => {
+      const pane = server.pane(id);
+      if (!pane) throw new Error(`missing pane %${id}`);
+      return autorun(() => {
+        const state = pane.preview;
+        seen.push(
+          state.status === "live"
+            ? state.rows[0].trimEnd()
+            : state.status === "interrupted"
+              ? `interrupted: ${state.error.message}`
+              : state.status,
+        );
+      });
+    };
+    const local: string[] = [];
+    const seen: string[] = [];
+    const primary = follow(0, local);
+    const helper = follow(2, seen);
+    listing();
+    await settle();
+    remote.start();
+    await ticks();
+    expect(seen).toEqual(["waiting", "idle"]);
+
+    // [LAW:no-ambient-temporal-coupling] Render the last bytes while the
+    // resize's capture is held. tmux can send %exit before its reply.
+    gate.hold();
+    remote.emitOutput(2, new TextEncoder().encode("done"));
+    remote.emit(layoutChange(1, layoutString("40x24,0,0,2")));
+    gate.pass(together);
+    await ticks();
+    expect(seen).toEqual(["waiting", "idle", "done"]);
+    remote.emit({ type: "exit", reason: "helper detached" });
+    gate.overtake();
+    const interrupted = [
+      "waiting",
+      "idle",
+      "done",
+      "interrupted: helper detached",
+    ];
+    expect(seen).toEqual(interrupted);
+    gate.release((written) => {
+      expect(written.join("")).toContain("idle");
+      return written;
+    });
+    tmux.emitOutput(0, new TextEncoder().encode("next"));
+    await ticks();
+    expect(seen).toEqual(interrupted);
+    expect(local).toEqual(["waiting", "idle", "next"]);
+    expect(server.connection.status).toBe("ready");
+    helper();
+    primary();
+    await settle();
+    expect(server.held).toEqual({ subscriptions: [], panes: [] });
+    server.dispose();
+  });
+
   it("reports tmux's reason when a secondary session disappears during attach", async () => {
     const remote = new MockTmuxServer(replies({}));
     const client = new TmuxClient(remote, watchServerOptions);
@@ -2159,9 +2240,19 @@ describe("a pane's screen", () => {
       "mobx-listing.1",
       fields(...LISTING_RECORDS, "S", 1, "second", "W", 1, 0, 1, "P", 2, 1),
     );
-    const content = autorun(() => void server.pane(2)?.content);
+    const pane = server.pane(2);
+    if (!pane) throw new Error("missing pane %2");
+    const seen: string[] = [];
+    const content = autorun(() => {
+      const state = pane.preview;
+      seen.push(
+        state.status === "interrupted" ? state.error.message : state.status,
+      );
+    });
     await settle();
+    expect(pane.content).toBeUndefined();
     remote.emit({ type: "exit", reason: "can't find session: 1" });
+    expect(seen).toEqual(["waiting", "can't find session: 1"]);
     remote.close();
     await settle();
     expect(server.failures.get("session $1")?.message).toBe(
@@ -2262,16 +2353,134 @@ describe("a pane's screen", () => {
     stop();
   });
 
-  it("holds a drawing that cannot start as the screen's failure while it is observed", async () => {
-    vi.spyOn(PaneStream.prototype, "attach").mockImplementation(() => {
-      throw new Error("no terminal");
+  it.each(["before", "after"])(
+    "reports a pause during the first capture when output started %s observation",
+    async (when) => {
+      const { server, tmux, gate, report } = await model(quietPane);
+      tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+      const listing = autorun(() => void server.panes);
+      await settle();
+      report("mobx-listing.1", LISTING);
+      tmux.emit({ type: "pause", paneId: 0 });
+      const write = vi.fn();
+      const output =
+        when === "before"
+          ? server.pane(0)?.content?.output({ write, end: vi.fn() })
+          : undefined;
+      if (when === "before") {
+        tmux.emit({ type: "continue", paneId: 0 });
+        tmux.emitOutput(0, new TextEncoder().encode("running"));
+        expect(write).toHaveBeenCalledOnce();
+      }
+      gate.hold();
+      const seen: string[] = [];
+      const stop = autorun(() => {
+        const pane = server.pane(0);
+        if (pane) seen.push(pane.preview.status);
+      });
+      await settle();
+      expect(seen).toEqual(["waiting"]);
+      if (when === "after") {
+        tmux.emit({ type: "continue", paneId: 0 });
+        gate.overtake();
+        await settle();
+      }
+      expect(gate.lines.some((line) => line.includes("capture-pane"))).toBe(
+        true,
+      );
+      tmux.emit({ type: "pause", paneId: 0 });
+      gate.overtake();
+      expect(seen).toEqual(["waiting", "interrupted"]);
+      gate.release();
+      await ticks();
+      expect(seen).toEqual(["waiting", "interrupted"]);
+      stop();
+      output?.();
+      listing();
+      server.dispose();
+    },
+  );
+
+  it.each(["first", "shared"])(
+    "waits through a pending idle pause as the %s reader",
+    async (reader) => {
+      const { server, tmux, gate, report } = await model({
+        respond: (command) =>
+          command.startsWith("list-panes")
+            ? { kind: "ok", output: ["%0 @0 $0 0"] }
+            : quietPane.respond?.(command),
+      });
+      tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+      const listing = autorun(() => void server.panes);
+      await settle();
+      report("mobx-listing.1", LISTING);
+      expect(gate.lines).toContain("refresh-client -A '%0:pause'");
+      gate.hold();
+      const output =
+        reader === "shared"
+          ? server.pane(0)?.content?.output({ write: vi.fn(), end: vi.fn() })
+          : undefined;
+      const seen: string[] = [];
+      const stop = autorun(() => {
+        const pane = server.pane(0);
+        if (pane) seen.push(pane.preview.status);
+      });
+      await settle();
+      tmux.emit({ type: "pause", paneId: 0 });
+      gate.overtake();
+      expect(seen).toEqual(["waiting"]);
+      tmux.emit({ type: "continue", paneId: 0 });
+      gate.overtake();
+      gate.release();
+      await ticks();
+      expect(seen).toEqual(["waiting", "live"]);
+      stop();
+      output?.();
+      listing();
+      server.dispose();
+    },
+  );
+
+  it("distinguishes a refused initial continue from waiting for a quiet screen", async () => {
+    const { server, tmux, report } = await model({
+      respond: (command) =>
+        command.includes("%0:continue")
+          ? { kind: "error", output: ["resume denied"] }
+          : undefined,
     });
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const listing = autorun(() => void server.panes);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    tmux.emit({ type: "pause", paneId: 0 });
+    const stop = autorun(() => void server.pane(0)?.preview);
+    await settle();
+    const state = server.pane(0)?.preview;
+    expect(state?.status).toBe("interrupted");
+    if (state?.status === "interrupted")
+      expect(state.error.message).toContain("resume denied");
+    stop();
+    listing();
+    server.dispose();
+  });
+
+  it("holds a drawing that cannot start as the screen's failure while it is observed", async () => {
+    const attach = vi
+      .spyOn(PaneStream.prototype, "attach")
+      .mockImplementation(() => {
+        throw new Error("no terminal");
+      });
     const { server, tmux, report } = await model();
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
-    const stop = autorun(() => void server.pane(0)?.content?.screen.rows);
+    const stop = autorun(() => void server.pane(0)?.preview);
     await settle();
     report("mobx-listing.1", LISTING);
     await settle();
+    expect(server.pane(0)?.preview).toMatchObject({
+      status: "interrupted",
+      error: new Error("no terminal"),
+    });
+    expect(attach).toHaveBeenCalledOnce();
     expect(server.failures.get("screen %0")?.message).toBe("no terminal");
     expect(server.pane(0)?.content?.screen.rows).toBeUndefined();
 
@@ -2326,6 +2535,82 @@ describe("a pane's screen", () => {
     stop();
   });
 
+  it("interrupts a preview on pause during a resize until a fresh capture is drawn", async () => {
+    let picture = "before";
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command.includes("capture-pane")
+          ? { kind: "ok", output: [picture] }
+          : command.includes(SEED_STATE_FORMAT)
+            ? { kind: "ok", output: [seedCaptureFooter()] }
+            : undefined,
+    });
+    // [LAW:no-ambient-temporal-coupling] A stream hands its seed to xterm
+    //   before announcing live. Pause at that point to leave the seed
+    //   queued for parsing across a second gap.
+    const attach = PaneStream.prototype.attach;
+    vi.spyOn(PaneStream.prototype, "attach").mockImplementationOnce(function (
+      this: PaneStream,
+      ...args
+    ) {
+      this.on("state-changed", (state) => {
+        if (state === "live" && picture === "queued") {
+          tmux.emit({ type: "pause", paneId: 0 });
+        }
+      });
+      attach.call(this, ...args);
+    });
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const seen: (string | undefined)[] = [];
+    const stop = reaction(
+      () => {
+        const preview = server.pane(0)?.preview;
+        if (preview?.status === "live") return preview.rows[0].trimEnd();
+        if (preview?.status === "interrupted") return preview.error.message;
+        return preview?.status;
+      },
+      (value) => seen.push(value),
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await ticks();
+    expect(seen).toEqual(["waiting", "before"]);
+
+    // [LAW:no-ambient-temporal-coupling] The resize has issued a capture
+    //   when the pause arrives, so a second seeding transition cannot help.
+    gate.hold();
+    picture = "stale";
+    tmux.emit(layoutChange(0, TWO_PANES));
+    gate.pass();
+    expect(
+      gate.lines.filter((line) => line.includes("capture-pane")),
+    ).toHaveLength(2);
+    expect(seen).toEqual(["waiting", "before"]);
+    tmux.emit({ type: "pause", paneId: 0 });
+    gate.overtake();
+    const paused = ["waiting", "before", "Output paused for pane %0"];
+    expect(seen).toEqual(paused);
+    gate.pass();
+    await ticks();
+    expect(seen).toEqual(paused);
+
+    picture = "queued";
+    tmux.emit({ type: "continue", paneId: 0 });
+    gate.pass();
+    expect(seen).toEqual(paused);
+    gate.release();
+    await ticks();
+    expect(seen).toEqual(paused);
+
+    picture = "after";
+    tmux.emit({ type: "continue", paneId: 0 });
+    await ticks();
+    expect(seen).toEqual([...paused, "after"]);
+    stop();
+    await settle();
+    expect(server.held).toEqual({ subscriptions: [], panes: [] });
+  });
+
   it("releases the screen if its pane disappears during attachment", async () => {
     const { server, tmux, gate, report } = await model();
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -2356,6 +2641,31 @@ describe("a pane's screen", () => {
     expect(server.held).toEqual({ subscriptions: [], panes: [] });
   });
 
+  it("reports a primary exit once at the start of draining", async () => {
+    const { server, tmux, report } = await model(quietPane);
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const listing = autorun(() => void server.panes);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const saved = server.pane(0);
+    if (!saved) throw new Error("missing pane %0");
+    const errors: string[] = [];
+    const stop = autorun(() => {
+      const state = saved.preview;
+      if (state.status === "interrupted") errors.push(state.error.message);
+    });
+    await ticks();
+    expect(saved.preview.status).toBe("live");
+    tmux.emit({ type: "exit", reason: "disconnected" });
+    expect(server.connection.status).toBe("closing");
+    expect(errors).toEqual(["disconnected"]);
+    tmux.close();
+    await settle();
+    expect(errors).toEqual(["disconnected"]);
+    stop();
+    listing();
+  });
+
   it("stops a pane's screen as the listing drops the pane", async () => {
     const { server, tmux, report } = await model();
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
@@ -2364,9 +2674,16 @@ describe("a pane's screen", () => {
     report("mobx-listing.1", LISTING);
     await settle();
     expect(server.held.panes).toEqual([1]);
+    const saved = server.pane(1);
+    if (!saved) throw new Error("missing pane %1");
+    const preview = autorun(() => void saved.preview);
 
     report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1));
+    expect(saved.preview).toEqual({ status: "gone" });
+    tmux.emit({ type: "window-pane-changed", windowId: 0, paneId: 2 });
+    expect(saved.preview).toEqual({ status: "gone" });
     expect(server.held.panes).toEqual([]);
+    preview();
     stop();
   });
 });

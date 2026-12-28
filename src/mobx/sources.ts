@@ -9,6 +9,7 @@ import {
   type LaidOut,
 } from "../window-terminal/engine/window-model.js";
 import { clientKey, type ListedClients } from "./feeds.js";
+import { connectionError } from "./lifecycle.js";
 import { memo } from "./memo.js";
 import { Seam } from "./seam.js";
 
@@ -41,7 +42,7 @@ export class Sources {
     private readonly options: WatcherLaunch,
   ) {}
 
-  remote(id: number): Seam | undefined {
+  remote(id: number): Pick<SessionSource, "ready" | "failure"> {
     const entry: SessionSource = memo(this.sessions, id, () => {
       const observe = (active: boolean) => {
         entry.observed = active;
@@ -59,7 +60,7 @@ export class Sources {
       };
     });
     entry.demand.reportObserved();
-    return entry.ready;
+    return entry;
   }
 
   // [LAW:no-ambient-temporal-coupling] Filter at the report's place
@@ -137,15 +138,8 @@ export class Sources {
         }),
       );
       client.on("connection-state", ({ state }) => {
-        if (state.status === "closed")
-          fail(
-            new Error(
-              (state.reason === "refused"
-                ? state.error.message
-                : state.detail) ??
-                "Watch of session $" + id + " ended (" + state.reason + ")",
-            ),
-          );
+        if (state.status === "closing" || state.status === "closed")
+          fail(connectionError(state));
       });
       client.on("session-changed", ({ sessionId }) => {
         if (sessionId !== id) fail(new Error("Watcher left session $" + id));
