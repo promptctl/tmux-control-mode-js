@@ -69,22 +69,25 @@ function connected() {
   transport.feed(STARTUP_GREETING);
   const log: string[] = [];
   const outcomes = new Map<string, RequestOutcome[]>();
-  let batches = 0;
+  // [LAW:behavior-not-structure] Observe which callbacks ran together.
+  //   Reply guards may have batches of their own with no listener here.
+  const batches: string[][] = [];
   client.wrapBatches((run) => {
-    batches += 1;
+    const start = log.length;
     run();
+    if (log.length > start) batches.push(log.slice(start));
   });
   client.on("window-renamed", (ev) => log.push(`renamed ${ev.name}`));
   client.on("exit", () => log.push("exit"));
   const request = (name: string, ...texts: string[]): TmuxRequest => ({
     commands: texts.map(command) as unknown as CommandSequence,
     settle: (outcome) => {
-      log.push(`${name} ${outcome.kind} in batch ${batches}`);
+      log.push(`${name} ${outcome.kind}`);
       outcomes.set(name, [...(outcomes.get(name) ?? []), outcome]);
     },
   });
   const line = () => lineNumberOf(transport.sent.at(-1) ?? "");
-  return { transport, client, log, outcomes, request, line };
+  return { transport, client, log, batches, outcomes, request, line };
 }
 
 const renamed = (name: string): string =>
@@ -123,13 +126,13 @@ describe("TmuxClient.request", () => {
   });
 
   it("answers a line's requests together at its last block, however its blocks were chunked", () => {
-    const { transport, client, log, outcomes, request, line } = connected();
+    const { transport, client, batches, outcomes, request, line } = connected();
     client.request([request("a", "cmd-a"), request("b", "cmd-b", "cmd-c")]);
 
     transport.feed(block(1, "end", ["A"]), block(2, "end", ["B"]));
-    expect(log).toEqual([]);
+    expect(batches).toEqual([]);
     transport.feed(block(3, "end", ["C"]));
-    expect(log).toEqual(["a answered in batch 3", "b answered in batch 3"]);
+    expect(batches).toEqual([["a answered", "b answered"]]);
     transport.feed(sentinelBlock(4, line()));
 
     expect(outcomes.get("b")).toEqual([
@@ -145,16 +148,16 @@ describe("TmuxClient.request", () => {
   });
 
   it("delivers what tmux writes between two requests' blocks after the answers due before it and before the rest", () => {
-    const { transport, client, log, request, line } = connected();
+    const { transport, client, batches, request, line } = connected();
     client.request([request("a", "cmd-a"), request("b", "cmd-b")]);
     transport.feed(
       block(1, "end") + renamed("between") + block(2, "end"),
       sentinelBlock(3, line()),
     );
-    expect(log).toEqual([
-      "a answered in batch 1",
-      "renamed between",
-      "b answered in batch 1",
+    expect(batches).toEqual([
+      ["a answered"],
+      ["renamed between"],
+      ["b answered"],
     ]);
   });
 
@@ -171,15 +174,11 @@ describe("TmuxClient.request", () => {
       return { ok: true };
     };
     client.request([request("a", "a"), request("b", "b")]);
-    expect(log).toEqual([
-      "a answered in batch 1",
-      "diagnostic",
-      "b answered in batch 1",
-    ]);
+    expect(log).toEqual(["a answered", "diagnostic", "b answered"]);
   });
 
   it("uses the requests it sent if the caller reuses the array", () => {
-    const { transport, client, request, line, log } = connected();
+    const { transport, client, request, line, batches } = connected();
     const requests: [TmuxRequest, TmuxRequest] = [
       request("a", "a"),
       request("b", "b"),
@@ -189,7 +188,7 @@ describe("TmuxClient.request", () => {
     transport.feed(
       block(1, "end") + block(2, "end") + sentinelBlock(3, line()),
     );
-    expect(log).toEqual(["a answered in batch 1", "b answered in batch 1"]);
+    expect(batches).toEqual([["a answered", "b answered"]]);
   });
 
   it("finishes a listener before parsing its synchronous reply and subsequent output", () => {
@@ -241,7 +240,7 @@ describe("TmuxClient.request", () => {
         block(2, "end") +
         sentinelBlock(3, line()),
     );
-    expect(log).toEqual(["hello", "b answered in batch 1"]);
+    expect(log).toEqual(["hello", "b answered"]);
   });
 
   it("a damaged terminator does not say the following command never ran", () => {
@@ -267,7 +266,7 @@ describe("TmuxClient.request", () => {
   });
 
   it("places flow changes after earlier answers in a mixed command line", () => {
-    const { transport, client, log, request, line } = connected();
+    const { transport, client, log, batches, request, line } = connected();
     client.on("output-disabled", (event) => log.push("off " + event.paneId));
     client.request([
       request("read", "display-message -p hello"),
@@ -280,11 +279,9 @@ describe("TmuxClient.request", () => {
         block(3, "end", ["bye"]) +
         sentinelBlock(4, line()),
     );
-    expect(log).toEqual([
-      "read answered in batch 1",
-      "off answered in batch 1",
-      "off 2",
-      "last answered in batch 1",
+    expect(batches).toEqual([
+      ["read answered", "off answered", "off 2"],
+      ["last answered"],
     ]);
   });
 
@@ -363,16 +360,12 @@ describe("TmuxClient.request", () => {
   });
 
   it("delivers the answers due at the close with it, ahead of the requests it cuts off", () => {
-    const { transport, client, log, request } = connected();
+    const { transport, client, batches, request } = connected();
     client.request([request("a", "cmd-a"), request("b", "cmd-b")]);
     transport.feed(block(1, "end"));
-    expect(log).toEqual([]);
+    expect(batches).toEqual([]);
     transport.triggerClose();
-    expect(log).toEqual([
-      "a answered in batch 2",
-      "exit",
-      "b cut-off in batch 2",
-    ]);
+    expect(batches).toEqual([["a answered", "exit", "b cut-off"]]);
   });
 
   it("answers every request of a line the transport refused as unsent", () => {
@@ -426,16 +419,18 @@ describe("TmuxClient.request", () => {
 });
 
 describe("TmuxClient.wrapBatches", () => {
-  it("runs everything one chunk brings in one batch", () => {
-    const { transport, client, log } = connected();
-    const wrapped: string[][] = [];
-    client.wrapBatches((run) => {
-      wrapped.push([...log]);
-      run();
-    });
-    transport.feed(renamed("one") + renamed("two") + renamed("three"));
-    expect(wrapped).toEqual([[]]);
-    expect(log).toEqual(["renamed one", "renamed two", "renamed three"]);
+  it("batches each notification's listeners together across and within reads", () => {
+    const { transport, client, log, batches } = connected();
+    client.on("window-renamed", (ev) => log.push(`also ${ev.name}`));
+    const first = renamed("one");
+    transport.feed(first.slice(0, -1));
+    expect(batches).toEqual([]);
+    transport.feed(first.slice(-1) + renamed("two") + renamed("one"));
+    expect(batches).toEqual([
+      ["renamed one", "also one"],
+      ["renamed two", "also two"],
+      ["renamed one", "also one"],
+    ]);
   });
 
   it("stops wrapping once its registration is removed", () => {

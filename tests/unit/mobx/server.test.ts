@@ -2,7 +2,7 @@
 // What the model sends tmux as observation starts and stops, and what it
 // makes of tmux's reports and notifications — tmux-reactive-51u.s60.
 
-import { autorun, computed, runInAction } from "mobx";
+import { autorun, computed, reaction, runInAction } from "mobx";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxClient } from "../../../src/client.js";
 import { bindOrigin } from "../../../src/pane-origin.js";
@@ -12,7 +12,7 @@ import {
   fieldSpec,
   LISTING as LISTING_FEED,
   PANE_GEOMETRY,
-  WINDOW_SIZE,
+  WINDOW_LAYOUT,
 } from "../../../src/mobx/feeds.js";
 import {
   parseVariableName,
@@ -84,6 +84,8 @@ const blockByBlock: Cut = (written) =>
 class Gate implements TmuxTransport {
   /** Whether the wire refuses a command, as a transport not closing can. */
   refuses: (command: string) => boolean = () => false;
+  /** Pass held input inside the next send, before tmux answers it. */
+  passOnSend: Cut | undefined;
   /** Each command line the client wrote, without the sentinel after it. */
   readonly lines: string[] = [];
   private held: string[] | undefined;
@@ -105,6 +107,11 @@ class Gate implements TmuxTransport {
       return { ok: false, reason: "write failed", closing: false };
     }
     this.lines.push(command.slice(0, command.indexOf("\n")));
+    if (this.passOnSend) {
+      const cut = this.passOnSend;
+      this.passOnSend = undefined;
+      this.pass(cut);
+    }
     return this.tmux.send(command);
   }
   onData(receiver: (chunk: string) => void): void {
@@ -806,7 +813,7 @@ describe("what tmux wrote, as the model takes it", () => {
     stop();
   });
 
-  it("runs a reaction once for reports tmux wrote together", async () => {
+  it("publishes independent subscription reports in order within one read", async () => {
     const { server, gate, report } = await model();
     const seen: string[] = [];
     const stop = autorun(() => {
@@ -819,9 +826,45 @@ describe("what tmux wrote, as the model takes it", () => {
     report("mobx-clients.1", CLIENTS);
     const before = seen.length;
     gate.release(together);
-    expect(seen.slice(before)).toEqual(["1 1"]);
+    expect(seen.slice(before)).toEqual(["1 0", "1 1"]);
     stop();
   });
+
+  it.each(["between requests", "during a feed read", "during screen capture"])(
+    "observes a pane switch and reversal in one read %s",
+    async (when) => {
+      const { server, tmux, gate, report } = await model();
+      tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+      const seen: (number | undefined)[] = [];
+      const stop = reaction(
+        () => server.window(0)?.activePane?.id,
+        (id) => seen.push(id),
+      );
+      await settle();
+      report("mobx-listing.1", LISTING);
+      expect(seen).toEqual([0]);
+
+      gate.hold();
+      for (const paneId of [1, 1, 0]) {
+        tmux.emit({ type: "window-pane-changed", windowId: 0, paneId });
+      }
+      if (when === "between requests") {
+        gate.pass(together);
+      } else {
+        gate.passOnSend = together;
+        const release = autorun(() =>
+          when === "during a feed read"
+            ? void server.window(0)?.name
+            : void server.pane(0)?.content?.screen.rows,
+        );
+        await settle();
+        release();
+      }
+      expect(seen).toEqual([0, 1, 0]);
+      gate.release();
+      stop();
+    },
+  );
 
   it("takes a report of the generation a move opens, heard between the move's replies, as tmux holding it", async () => {
     const { server, gate, report } = await model({
@@ -1182,7 +1225,9 @@ describe("the model's values", () => {
     report("mobx-clients.1", fields(...OWN, ...terminal(0)));
     await settle();
     report("mobx-status.1", fields(0, "on", "bottom"));
-    report("mobx-window-size.1", fields(0, 80, 23, 0, 1, 80, 23, 0));
+    const a = layoutString("80x23,0,0,0");
+    const b = layoutString("80x23,0,0,1");
+    report("mobx-layout.1", fields(0, a, a, "*", 80, 23, 1, b, b, "-", 80, 23));
     report("mobx-geometry.1", fields(0, 0, 0, 80, 23, 1, 0, 0, 80, 23));
     expect(onScreen()).toEqual([0]);
     expect(location()?.window_id).toBe("@0");
@@ -1594,22 +1639,152 @@ describe("the model's values", () => {
     stop();
   });
 
-  it("reads its window's size and zoom again as tmux's layout notice arrives, readable or not", async () => {
-    const read = readOf(fieldSpec(WINDOW_SIZE).format([0]));
-    const { server, tmux, report } = await model();
-    const reads = () => tmux.sentCommands.filter((c) => c === read).length;
+  const zoom = (id: number): TmuxMessage => ({
+    type: "layout-change",
+    windowId: 0,
+    ...windowLayoutFields(TWO_PANES, layoutString(`80x24,0,0,${id}`), "*Z"),
+  });
+  const split = fields(0, TWO_PANES, TWO_PANES, "*", 80, 24);
+
+  for (const [name, cut] of [
+    ["one read", together],
+    ["separate reads", asWritten],
+    [
+      "fragmented messages",
+      (chunks: readonly string[]) => [...chunks.join("")],
+    ],
+  ] as const) {
+    it(`moves the overlay before any follow-up reply in ${name}`, async () => {
+      const { server, tmux, gate, report } = await model();
+      const frames: unknown[] = [];
+      const stop = autorun(() => {
+        const window = server.window(0);
+        const a = server.pane(0)?.visibleBounds;
+        const b = server.pane(1)?.visibleBounds;
+        frames.push([
+          window?.zoomed,
+          window?.zoomedPane?.id,
+          a?.cols,
+          b === null ? null : b?.x,
+        ]);
+      });
+      await settle();
+      report("mobx-listing.1", LISTING);
+      await settle();
+      report("mobx-layout.1", split);
+      expect(frames.at(-1)).toEqual([false, undefined, 40, 41]);
+      frames.length = 0;
+      gate.hold();
+      tmux.emit(zoom(0));
+      tmux.emit(zoom(0));
+      tmux.emit(layoutChange(0, TWO_PANES));
+      tmux.emit(
+        layoutChange(0, layoutString("80x24,0,0{31x24,0,0,0,48x24,32,0,1}")),
+      );
+      gate.pass(cut);
+      await settle();
+      expect(frames).toEqual([
+        [true, 0, 80, null],
+        [false, undefined, 40, 41],
+        [false, undefined, 31, 32],
+      ]);
+      gate.release();
+      expect(frames).toHaveLength(3);
+      const read = readOf(fieldSpec(WINDOW_LAYOUT).format([0]));
+      expect(tmux.sentCommands.filter((c) => c === read)).toHaveLength(1);
+      stop();
+    });
+  }
+
+  it("keeps the reported zoom through a late initial read and a change of zoomed pane", async () => {
+    const read = readOf(fieldSpec(WINDOW_LAYOUT).format([0]));
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === read ? { kind: "ok", output: [split] } : undefined,
+    });
+    const seen: unknown[] = [];
+    const stop = autorun(() => {
+      const window = server.window(0);
+      if (window?.zoomed !== undefined) {
+        seen.push([
+          window.zoomedPane?.id,
+          server.pane(0)?.visibleBounds?.cols,
+          server.pane(1)?.visibleBounds?.cols,
+        ]);
+      }
+    });
+    await settle();
+    report("mobx-listing.1", LISTING);
+    gate.hold();
+    await settle();
+    tmux.emit(zoom(0));
+    gate.overtake();
+    expect(seen).toEqual([[0, 80, undefined]]);
+    gate.release();
+    tmux.emit(zoom(1));
+    expect(seen).toEqual([
+      [0, 80, undefined],
+      [1, undefined, 80],
+    ]);
+    expect(server.pane(0)?.visibleBounds).toBeNull();
+    stop();
+  });
+
+  it("recovers an unreadable layout without rolling back the next valid report", async () => {
+    const read = readOf(fieldSpec(WINDOW_LAYOUT).format([0]));
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command === LISTING_READ
+          ? { kind: "ok", output: [LISTING] }
+          : command === read
+            ? { kind: "ok", output: [split] }
+            : undefined,
+    });
     const stop = autorun(() => void server.window(0)?.zoomed);
     await settle();
     report("mobx-listing.1", LISTING);
     await settle();
-    report("mobx-window-size.1", fields(0, 80, 24, 0));
-
-    tmux.emit(layoutChange(0, TWO_PANES));
-    await settle();
-    expect(reads()).toBe(2);
+    expect(server.window(0)?.zoomedPane).toBeNull();
+    gate.hold();
     tmux.emit(layoutChange(0, "80x24"));
+    gate.pass();
     await settle();
-    expect(reads()).toBe(3);
+    expect(tmux.sentCommands.filter((c) => c === read)).toHaveLength(2);
+    tmux.emit(zoom(1));
+    gate.overtake();
+    expect(server.window(0)?.zoomedPane?.id).toBe(1);
+    gate.release();
+    expect(server.window(0)?.zoomedPane?.id).toBe(1);
+    stop();
+  });
+
+  it("exposes a newly zoomed pane before the listing catches up and clears an empty tiled layout", async () => {
+    const { server, tmux, report, gate } = await model();
+    const stop = autorun(
+      () => void server.window(0)?.zoomedPane?.visibleBounds,
+    );
+    await settle();
+    report("mobx-listing.1", LISTING);
+    await settle();
+    gate.hold();
+    const next = layoutString("80x24,0,0,2");
+    tmux.emit({
+      type: "layout-change",
+      windowId: 0,
+      ...windowLayoutFields(next, next, "*Z"),
+    });
+    gate.pass();
+    expect(server.window(0)?.zoomedPane?.visibleBounds).toEqual({
+      x: 0,
+      y: 0,
+      cols: 80,
+      rows: 24,
+    });
+    tmux.emit(layoutChange(0, "0000,"));
+    gate.pass();
+    expect(server.window(0)?.zoomedPane).toBeNull();
+    expect(server.window(0)?.width).toBeUndefined();
+    gate.release();
     stop();
   });
 
@@ -1754,6 +1929,60 @@ describe("the model's connection", () => {
 
 describe("a pane's screen", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("keeps a helper layout ahead of delayed primary samples until the helper detaches", async () => {
+    const remote = new MockTmuxServer(replies({}));
+    const client = new TmuxClient(remote, watchServerOptions);
+    vi.spyOn(watchers, "spawnWatcherProcess").mockReturnValue({
+      client,
+      transport: remote,
+    });
+    const initial = fields(0, TWO_PANES, TWO_PANES, "*", 80, 24);
+    const reads = new Map([
+      [LISTING_READ, LISTING],
+      [readOf(fieldSpec(WINDOW_LAYOUT).format([0])), initial],
+    ]);
+    const { server, tmux, report } = await model({
+      respond(command) {
+        const output = reads.get(command);
+        return output === undefined
+          ? undefined
+          : { kind: "ok", output: [output] };
+      },
+    });
+    tmux.emit({ type: "session-changed", sessionId: 1, name: "second" });
+    const bounds = autorun(() => void server.pane(0)?.visibleBounds);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    const content = autorun(() => void server.pane(0)?.content);
+    await settle();
+    remote.start();
+    await settle();
+    expect(server.pane(0)?.content).toBeDefined();
+    const sample = () => report("mobx-layout.1", initial);
+    const zoom = () =>
+      remote.emit({
+        type: "layout-change",
+        windowId: 0,
+        ...windowLayoutFields(TWO_PANES, ONE_PANE, "*Z"),
+      });
+    zoom();
+    expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
+    sample();
+    expect(server.pane(0)?.visibleBounds?.cols).toBe(80);
+    remote.emit(layoutChange(0, "bad"));
+    await settle();
+    expect(server.pane(0)?.visibleBounds?.cols).toBe(40);
+    zoom();
+    content();
+    await settle();
+    sample();
+    expect(server.pane(0)?.visibleBounds?.cols).toBe(40);
+    const saved = server.pane(0);
+    report("mobx-listing.1", fields("S", 1, "second", "W", 1, 0, 1, "P", 2, 1));
+    expect(saved?.visibleBounds).toBeUndefined();
+    bounds();
+  });
 
   it("reports tmux's reason when a secondary session disappears during attach", async () => {
     const remote = new MockTmuxServer(replies({}));

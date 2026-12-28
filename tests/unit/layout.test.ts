@@ -1,6 +1,6 @@
 // tests/unit/layout.test.ts
-// parseWindowLayout against layout strings captured from tmux 3.8's
-// %layout-change, with geometry as `list-panes` reported it.
+// parseWindowLayout against tmux's %layout-change and format values,
+// with geometry as `list-panes` reported it.
 
 import { describe, expect, it } from "vitest";
 import { parseWindowLayout } from "../../src/protocol/layout.js";
@@ -43,6 +43,57 @@ describe("parseWindowLayout", () => {
     });
   });
 
+  it("reads the tiled panes in tmux 3.8a's JSON layout by ID in layout order", () => {
+    // The same split as NESTED. Pane %3 has index 1.
+    const layout = `{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[
+      {"t":"v","w":40,"h":24,"x":0,"y":0,"c":[
+        {"t":"p","w":40,"h":12,"x":0,"y":0,"l":2,"i":0,"I":"%0"},
+        {"t":"p","w":40,"h":11,"x":0,"y":13,"a":true,"i":1,"I":"%3"}]},
+      {"t":"v","w":39,"h":24,"x":41,"y":0,"c":[
+        {"t":"p","w":39,"h":12,"x":41,"y":0,"l":1,"i":2,"I":"%1"},
+        {"t":"p","w":39,"h":11,"x":41,"y":13,"l":0,"i":3,"I":"%2"}]}]}}`;
+    expect(parseWindowLayout(layout)).toEqual({
+      kind: "parsed",
+      panes: NESTED_PANES,
+    });
+  });
+
+  it("reads just the zoomed pane from its JSON visible layout", () => {
+    const visible =
+      '{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"a":true,"i":1,"I":"%3"}}';
+    expect(parseWindowLayout(visible)).toEqual({
+      kind: "parsed",
+      panes: [{ paneId: 3, width: 80, height: 24, x: 0, y: 0 }],
+    });
+  });
+
+  it("excludes floating panes from JSON even at z-order zero", () => {
+    const layout = `{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[
+      {"t":"p","w":80,"h":24,"x":0,"y":0,"l":0,"i":0,"I":"%0"},
+      {"t":"p","w":40,"h":6,"x":4,"y":2,"a":true,"i":1,"z":0,"I":"%1"}]}}`;
+    expect(parseWindowLayout(layout)).toEqual({
+      kind: "parsed",
+      panes: [{ paneId: 0, width: 80, height: 24, x: 0, y: 0 }],
+    });
+  });
+
+  const pane = { t: "p", w: 40, h: 24, x: 0, y: 0, i: 0, I: "%3" };
+  it.each([
+    ["non-cell", null],
+    ["missing pane ID", { ...pane, I: undefined }],
+    ["wrong ID sigil", { ...pane, I: "@3" }],
+    ["partial ID", { ...pane, I: "%3bad" }],
+    ["fractional width", { ...pane, w: 2.5 }],
+    ["negative offset", { ...pane, x: -1 }],
+    ["unknown cell type", { ...pane, t: "q" }],
+    ["empty split", { ...pane, t: "h", c: [] }],
+    ["invalid second child", { ...pane, t: "v", c: [pane, {}] }],
+  ])("rejects the whole JSON layout for a %s", (_label, cell) => {
+    expect(parseWindowLayout(JSON.stringify({ V: 2, L: cell }))).toMatchObject({
+      kind: "malformed",
+    });
+  });
+
   it("accepts an uppercase checksum, as tmux's layout_parse does", () => {
     expect(parseWindowLayout("B260,80x24,0,0,3")).toMatchObject({
       kind: "parsed",
@@ -68,7 +119,9 @@ describe("parseWindowLayout", () => {
     ["no checksum", "80x24,0,0,3"],
     ["unpadded checksum", "3d,13x100,0,0,0"],
     ["empty string", ""],
-    ["JSON layout", '{"V":2,"L":{"t":"p","w":80,"h":24}}'],
+    ["truncated JSON", '{"V":2,"L":'],
+    ["unsupported JSON version", JSON.stringify({ V: 3, L: pane })],
+    ["incomplete JSON layout", '{"V":2,"L":{"t":"p","w":80,"h":24}}'],
   ])("reports %s as malformed", (_label, raw) => {
     expect(parseWindowLayout(raw)).toMatchObject({ kind: "malformed" });
   });

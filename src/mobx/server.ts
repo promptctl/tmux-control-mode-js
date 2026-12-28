@@ -267,6 +267,10 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return this.reconciler.listing.get(0);
   }
 
+  get awaitingListing(): boolean {
+    return this.reconciler.listing.awaitingReport;
+  }
+
   get listedClients(): ListedClients | undefined {
     return this.reconciler.clients.get(0);
   }
@@ -324,8 +328,8 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       : this.sources.remote(id);
   }
 
-  layout(windowId: number, laid: LaidOut): void {
-    this.reconciler.layout(windowId, laid);
+  layout(windowId: number, laid: LaidOut, current: () => boolean): void {
+    this.reconciler.layout(windowId, laid, current);
   }
 
   refreshClients(): void {

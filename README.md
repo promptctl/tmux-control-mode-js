@@ -96,21 +96,44 @@ export function watchSessionPicker(render) {
 }
 ```
 
-You can also observe `pane.geometry` for a pane's position and size or
-`window.zoomed` to tell whether its active pane is zoomed. Values are
-`undefined` until first reported.
+### Follow a pane through zoom and resize
 
-**How soon does an observer hear a change?** The
-[design goal](DIRECTION.md#observe-tmux-with-mobx) is to deliver each
-reported change immediately and in order. For example, an overlay should
-get the visible bounds on zoom and again on restore, even if both reports
-arrive before the next paint. The application decides when to draw.
+Attach a reaction to the pane's visible layout cell. In this example,
+`server` is the watcher above and `pane` is a pane selected from its model.
 
-The current implementation can group independent reports into one MobX
-action and reread zoom and geometry from tmux. A quick zoom and restore
-can therefore leave a reaction with only the original value. A layout
-cell and the usable terminal size can also differ when a border occupies
-a row. See [which notifications reach the client](#notifications-and-output).
+```js
+import { reaction } from "mobx";
+
+const stop = reaction(
+  () => pane.visibleBounds,
+  bounds => {
+    if (bounds == null) overlay.hide();
+    else overlay.move(bounds.x, bounds.y, bounds.cols, bounds.rows);
+  },
+  { fireImmediately: true },
+);
+// Call stop() when the overlay closes.
+```
+
+`visibleBounds` is relative to the window. It is `null` when zoom hides
+the pane and `undefined` when its cell is unknown. Observe
+`window.zoomedPane` for the pane filling the window (`null` when unzoomed)
+or `window.zoomed` for the flag. For the usable terminal inside borders
+and scrollbars, use `pane.geometry`. That measurement can arrive later.
+
+A valid layout notice updates zoom and visible cells together, before any
+follow-up read. Separate notifications reach reactions in delivery order
+even when they share a transport read. A zoom followed by a restore can
+produce two changes before the next paint. The application decides when
+to draw. Low-level `wrapBatches` wrappers also run per delivery step.
+
+The primary watcher receives layout notices for windows linked to its
+session. A helper already watching another session's content can deliver
+its layouts too. Observing bounds alone opens no extra attachment. Other
+windows rely on format samples, which can miss short-lived changes.
+Each connection has its own order. The model cannot reconstruct changes
+tmux never reported. See [notification coverage](#notifications-and-output)
+and the [design rationale](DIRECTION.md#observe-tmux-with-mobx).
 
 For a shortcut, read `server.focus` and save `focus.location` when
 `focus.kind === "client"`.

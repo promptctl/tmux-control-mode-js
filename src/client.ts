@@ -193,9 +193,9 @@ export class TmuxClient
   private readonly emitter: TypedEmitter;
   // [LAW:single-enforcer] When listeners and sinks run: each message tmux
   //   sends, each transport close and each close() is one step, and what it
-  //   announced is delivered once the step has committed. Each chunk the
-  //   transport delivers is one batch.
+  //   announced is delivered once the step has committed.
   private readonly delivery = new DeliveryQueue();
+  private readonly betweenInputs: <T>(run: () => T) => T;
   private readonly emit = (msg: EmitterMessage): void => this.emitter.emit(msg);
 
   // [LAW:single-enforcer] Only tmux's first control block takes a line
@@ -368,14 +368,6 @@ export class TmuxClient
       }
     });
 
-    // [LAW:no-ambient-temporal-coupling] A chunk is all of tmux's output one
-    //   read brings, so its messages are one batch: what its listeners
-    //   change, a wrapper sees changed together.
-    const feed = (chunk: string): void => {
-      if (this.phase.status !== "closed") this.parser.feed(chunk);
-    };
-    // A listener may send a request whose transport answers inside send.
-    // Finish this chunk's deliveries before parsing that next chunk.
     const closed = (reason?: string) => {
       this.delivery.step(() =>
         this.endConnection(
@@ -384,19 +376,39 @@ export class TmuxClient
         ),
       );
     };
-    // [LAW:no-ambient-temporal-coupling] A transport close follows the
-    // chunks it delivered, even if they arrived inside a listener's send.
+    // [LAW:no-ambient-temporal-coupling] Finish parsing this input before
+    //   taking more bytes or a close from a listener's synchronous send.
+    //   Each parsed message retains its own delivery step.
     type Input = string | { readonly reason: string | undefined };
     const pending: Input[] = [];
-    const accept = (input: Input): void => {
-      if (pending.push(input) > 1) return;
+    let busy = false;
+    const flush = (): void => {
+      busy = true;
       try {
         for (const next of pending) {
-          if (typeof next === "string") this.delivery.batch(feed, next);
-          else closed(next.reason);
+          if (typeof next !== "string") closed(next.reason);
+          else if (this.phase.status !== "closed") this.parser.feed(next);
         }
       } finally {
         pending.length = 0;
+        busy = false;
+      }
+    };
+    const accept = (input: Input): void => {
+      pending.push(input);
+      if (!busy) flush();
+    };
+    // [LAW:no-ambient-temporal-coupling] Attaching or removing a sink
+    //   can send a pane action. A synchronous reply must reach the
+    //   parser after the attachment step commits, like any other read.
+    this.betweenInputs = <T>(run: () => T): T => {
+      if (busy) return run();
+      busy = true;
+      try {
+        return run();
+      } finally {
+        busy = false;
+        if (pending.length) flush();
       }
     };
     // [LAW:no-ambient-temporal-coupling] Register before a transport
@@ -457,11 +469,11 @@ export class TmuxClient
 
   /**
    * Run each batch of this client's deliveries inside `wrapper` until the
-   * returned function is called, which removes this registration alone. A
-   * batch is all that one chunk from the transport brings: each message it
-   * carries, heard by every listener and sink before the next is handled,
-   * and each request answer it places. Wrappers registered earlier run
-   * outside later ones.
+   * returned function is called, which removes this registration alone.
+   * Each step delivers its effects together. Separate notifications get
+   * separate batches even in one read. Request answers due together share
+   * a batch even when their replies span reads. Wrappers registered earlier
+   * run outside later ones.
    */
   wrapBatches(wrapper: BatchWrapper): () => void {
     return this.delivery.wrapBatches(wrapper);
@@ -486,7 +498,10 @@ export class TmuxClient
   }
 
   attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
-    return this.router.attachBytesSink(sink, options);
+    const detach = this.betweenInputs(() =>
+      this.router.attachBytesSink(sink, options),
+    );
+    return () => this.betweenInputs(detach);
   }
 
   // async: a name the encoder refuses rejects, as execute() does.

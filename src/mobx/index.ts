@@ -27,6 +27,7 @@ export type {
   Window,
 } from "./entities.js";
 export type { Cursor, PaneExit } from "./feeds.js";
+export type { PaneRect } from "../window-terminal/engine/window-model.js";
 export type { Cell } from "./placement.js";
 export type { Screen } from "./screen.js";
 export { parseVariableName, type VariableName } from "./variable.js";

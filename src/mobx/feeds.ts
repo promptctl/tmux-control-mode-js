@@ -3,6 +3,13 @@
 // group per family of facts, each a format and a reader.
 
 import { compareStructural } from "mobx";
+import { windowLayoutFields } from "../protocol/layout.js";
+import { paneNumber } from "../window-terminal/ids.js";
+import {
+  layoutPanes,
+  type LaidOut,
+  type PaneRect,
+} from "../window-terminal/engine/window-model.js";
 import { readFlag } from "../protocol/flag.js";
 import { readFreeText } from "../protocol/free-text.js";
 import {
@@ -327,11 +334,27 @@ export interface Cursor {
 
 export type { PaneExit, ProcessReport } from "../protocol/pane-process.js";
 
-/** A window's size in cells, and whether a pane is zoomed. */
-export interface WindowSize {
-  readonly width: number;
-  readonly height: number;
-  readonly zoomed: boolean;
+/** Tiled cells, including the panes hidden by a zoom. */
+export interface WindowLayout {
+  readonly width: number | undefined;
+  readonly height: number | undefined;
+  readonly zoomed: number | null;
+  readonly cells: ReadonlyMap<number, PaneRect>;
+}
+
+// [LAW:one-source-of-truth] Notifications and format snapshots describe
+// the same layout. A zoom can move between panes without changing flags.
+export function windowLayout(
+  laid: Extract<LaidOut, { kind: "laid-out" }>,
+): WindowLayout {
+  const cells = new Map(
+    laid.panes.map(({ id, rect }) => [paneNumber(id), rect]),
+  );
+  const zoomed = laid.zoomed === null ? null : paneNumber(laid.zoomed);
+  // Floating-only windows have no tiled extent. Formats supply their size.
+  const visible =
+    zoomed === null ? (cells.size ? laid.size : undefined) : cells.get(zoomed);
+  return { width: visible?.cols, height: visible?.rows, zoomed, cells };
 }
 
 /** The status lines a session's clients show, and where. */
@@ -440,14 +463,21 @@ export const WINDOW_NAME = textGroup(
   name("window_name"),
 );
 
-export const WINDOW_SIZE: FieldGroup<WindowSize> = {
-  stem: "window-size",
+export const WINDOW_LAYOUT: FieldGroup<WindowLayout> = {
+  stem: "layout",
   owner: "window",
-  fields: ["#{window_width}", "#{window_height}", "#{window_zoomed_flag}"],
-  read: (f) => {
-    const size = uints(["width", "height"], f);
-    const zoomed = readFlag(f[2]);
-    return size && zoomed !== undefined ? { ...size, zoomed } : undefined;
+  fields: [
+    "#{window_layout}",
+    "#{window_visible_layout}",
+    "#{window_raw_flags}",
+    "#{window_width}",
+    "#{window_height}",
+  ],
+  read: ([layout, visible, flags, width, height]) => {
+    const laid = layoutPanes(windowLayoutFields(layout, visible, flags));
+    if (laid.kind === "malformed") return undefined;
+    const size = uints(["width", "height"], [width, height]);
+    return size && { ...windowLayout(laid), ...size };
   },
 };
 
@@ -490,7 +520,7 @@ export function fieldFeeds(hub: FeedHub) {
     tty: feed(TTY),
     mode: feed(MODE),
     windowName: feed(WINDOW_NAME),
-    windowSize: feed(WINDOW_SIZE),
+    layout: feed(WINDOW_LAYOUT),
     status: feed(STATUS_LINES),
     activity: feed(ACTIVITY),
   } as const;

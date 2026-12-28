@@ -26,7 +26,7 @@ interface Host {
   afterDetach(forget: () => void): void;
   schedule(): void;
   sessionFor(windowId: number): number | undefined;
-  layout(windowId: number, layout: LaidOut): void;
+  layout(windowId: number, layout: LaidOut, current: () => boolean): void;
 }
 
 export class Sources {
@@ -153,9 +153,13 @@ export class Sources {
       // Layouts, unlike server-wide notices, reach only attached sessions.
       client.on("layout-change", (event) =>
         runInAction(() => {
-          if (entry.ready && this.host.sessionFor(event.windowId) === id) {
-            this.host.layout(event.windowId, layoutPanes(event));
-          }
+          const { windowId } = event;
+          const current = () =>
+            this.sessions.get(id) === entry &&
+            entry.ready !== undefined &&
+            this.host.sessionFor(windowId) === id;
+          if (current())
+            this.host.layout(windowId, layoutPanes(event), current);
         }),
       );
       await client.waitForStartup();

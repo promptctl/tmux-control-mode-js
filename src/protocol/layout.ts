@@ -1,8 +1,8 @@
 // src/protocol/layout.ts
-// Parser for tmux's classic window layout string (layout-custom.c), the form
-// %layout-change carries. Pure — no Node.js dependencies.
+// tmux's classic %layout-change string and the JSON v2 layout returned by
+// format subscriptions since tmux 3.8. Pure — no Node.js dependencies.
 //
-// Grammar:
+// Classic grammar:
 //   layout := checksum "," [ cell ]
 //   cell   := W "x" H "," X "," Y ( "," paneId | "{" cells "}" | "[" cells "]" )
 //   cells  := cell ( "," cell )*
@@ -85,11 +85,15 @@ const SPLIT_CLOSE: Readonly<Record<string, string>> = { "{": "}", "[": "]" };
 // this; the cap turns hostile nesting into a syntax error, not a RangeError.
 const MAX_SPLIT_DEPTH = 1000;
 
-/** Parse one cell, appending every leaf pane it contains to `out` in layout order. */
-function readCell(r: LayoutReader, out: PaneGeometry[], depth = 0): void {
+function checkDepth(depth: number): void {
   if (depth > MAX_SPLIT_DEPTH) {
     throw new LayoutSyntaxError(`splits nested deeper than ${MAX_SPLIT_DEPTH}`);
   }
+}
+
+/** Parse one cell, appending every leaf pane it contains to `out` in layout order. */
+function readCell(r: LayoutReader, out: PaneGeometry[], depth = 0): void {
+  checkDepth(depth);
   const width = r.uint();
   r.expect("x");
   const height = r.uint();
@@ -114,37 +118,80 @@ function readCell(r: LayoutReader, out: PaneGeometry[], depth = 0): void {
   r.expect(close);
 }
 
-/**
- * Parse a classic tmux layout string into the geometry of every pane it
- * holds, in layout order (depth first).
- *
- * [LAW:parse-dont-validate] The result is either the complete pane list or
- * the `malformed` arm with a reason. A bad checksum, trailing bytes, or any
- * grammar deviation never yields a partial or guessed list.
- */
-export function parseWindowLayout(raw: string): WindowLayout {
+function jsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function jsonUint(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw new LayoutSyntaxError("expected an unsigned integer in layout");
+  return value;
+}
+
+function readJsonCell(cell: unknown, out: PaneGeometry[], depth = 0): void {
+  checkDepth(depth);
+  if (!jsonObject(cell)) throw new LayoutSyntaxError("expected a layout cell");
+  const width = jsonUint(cell.w);
+  const height = jsonUint(cell.h);
+  const x = jsonUint(cell.x);
+  const y = jsonUint(cell.y);
+  if (cell.t === "h" || cell.t === "v") {
+    if (!Array.isArray(cell.c) || !cell.c.length)
+      throw new LayoutSyntaxError("expected children in layout split");
+    for (const child of cell.c) readJsonCell(child, out, depth + 1);
+    return;
+  }
+  if (cell.t !== "p" || "c" in cell)
+    throw new LayoutSyntaxError("expected a pane or a split");
+  // [LAW:domain-language] I is the pane ID. The index i can change when
+  // another pane moves. A z-order marks a floating pane, omitted from the
+  // tiled layout that %layout-change reports.
+  const paneId =
+    typeof cell.I === "string" && cell.I.startsWith("%")
+      ? parseUint(cell.I.slice(1))
+      : undefined;
+  if (paneId === undefined) throw new LayoutSyntaxError("expected a pane ID");
+  if ("z" in cell) jsonUint(cell.z);
+  else out.push({ paneId, width, height, x, y });
+}
+
+function classicLayout(raw: string, panes: PaneGeometry[]): void {
   const comma = raw.indexOf(",");
   const checksum = raw.slice(0, comma);
   const body = raw.slice(comma + 1);
   if (comma === -1 || !/^[0-9a-f]{4}$/i.test(checksum)) {
-    return { kind: "malformed", reason: `no layout checksum in "${raw}"` };
+    throw new LayoutSyntaxError("no layout checksum");
   }
   const expected = layoutChecksum(body);
   if (parseInt(checksum, 16) !== expected) {
-    return {
-      kind: "malformed",
-      reason: `checksum ${checksum} does not match body (expected ${expected.toString(16).padStart(4, "0")}) in "${raw}"`,
-    };
+    throw new LayoutSyntaxError(
+      `checksum ${checksum} does not match body (expected ${expected.toString(16).padStart(4, "0")})`,
+    );
   }
-  const panes: PaneGeometry[] = [];
   const reader = new LayoutReader(body);
+  if (!reader.atEnd()) readCell(reader, panes);
+  if (!reader.atEnd()) {
+    throw new LayoutSyntaxError(`trailing input after the root cell`);
+  }
+}
+
+/**
+ * Parse a tmux layout into every tiled pane's geometry in layout order.
+ * [LAW:parse-dont-validate] A malformed subtree invalidates the whole
+ * layout. Callers never get a partial pane list.
+ */
+export function parseWindowLayout(raw: string): WindowLayout {
+  const panes: PaneGeometry[] = [];
   try {
-    if (!reader.atEnd()) readCell(reader, panes);
-    if (!reader.atEnd()) {
-      throw new LayoutSyntaxError(`trailing input after the root cell`);
-    }
+    if (raw.startsWith("{")) {
+      const layout: unknown = JSON.parse(raw);
+      if (!jsonObject(layout) || layout.V !== 2)
+        throw new LayoutSyntaxError("expected layout version 2");
+      readJsonCell(layout.L, panes);
+    } else classicLayout(raw, panes);
   } catch (err) {
-    if (!(err instanceof LayoutSyntaxError)) throw err;
+    if (!(err instanceof LayoutSyntaxError || err instanceof SyntaxError))
+      throw err;
     return { kind: "malformed", reason: `${err.message} in "${raw}"` };
   }
   return { kind: "parsed", panes };

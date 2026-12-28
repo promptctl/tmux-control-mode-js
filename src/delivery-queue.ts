@@ -1,7 +1,7 @@
 // src/delivery-queue.ts
 // When a connector's consumer code runs: between run-to-completion steps.
 //
-// A connector's entry points — a transport callback, a timer, a public
+// A connector's entry points — a parsed message, a timer, a public
 // method, a promise's continuation — each run as one step: the step commits
 // its whole transition, and only then do the listeners, error handlers and
 // sinks it notified hear of it. A callback that calls back into the
@@ -15,10 +15,8 @@
 //   its notifications behind the ones still waiting, so every listener hears
 //   transitions in the order they were committed.
 //
-// Deliveries also run in batches, each inside whatever wrappers a consumer
-// registered: a connector makes one batch of each entry point that can bring
-// many steps (a transport's chunk), and every drain entered outside one is
-// its own.
+// A step's deliveries run in one batch, inside the registered wrappers.
+// An explicit batch can also group several steps.
 
 /** How an awaited promise ended. */
 export type Outcome<T> =
@@ -32,8 +30,7 @@ export type ReportError = (error: unknown) => void;
 
 /**
  * Calls `run` exactly once before returning. `run` never throws.
- * A transport batch may contain several independent state changes.
- * A reactive consumer needs to preserve their order within the batch.
+ * The batch includes every delivery due at this step.
  */
 export type BatchWrapper = (run: () => void) => void;
 
@@ -187,6 +184,9 @@ export class DeliveryQueue {
     let faults: unknown[] | undefined;
     let outcome: Outcome<void>;
     try {
+      // [LAW:single-enforcer] An unwrapped batch still includes nested
+      //   deliveries. Skip wrapper allocation on each ordinary pane message.
+      if (this.wrappers.length === 0) return run(arg);
       const report = (error: unknown): void => {
         faults = reported(this.reportError, error, faults);
       };

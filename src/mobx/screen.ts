@@ -186,8 +186,10 @@ export class PaneScreen implements Screen {
   stop(): void {
     if (this.drawn.kind === "drawing") this.drawn.drawing.dispose();
     this.drawn = { kind: "idle" };
-    this.failureBox.set(undefined);
-    this.atom.reportChanged();
+    runInAction(() => {
+      this.failureBox.set(undefined);
+      this.atom.reportChanged();
+    });
   }
 
   // [LAW:single-enforcer] Only a tracked search contributes to the
@@ -243,7 +245,7 @@ export class PaneScreen implements Screen {
       if (this.interrupted === connection) this.interrupted = undefined;
     } catch (error) {
       this.drawn = { kind: "failed", connection };
-      this.failureBox.set(asError(error));
+      report(asError(error));
     }
     this.atom.reportChanged();
   }
