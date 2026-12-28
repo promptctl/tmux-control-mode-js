@@ -8,6 +8,52 @@ the control protocol. The user’s choice should still mean the same thing a
 few operations later. While they work, [observers should see each change
 as tmux reports it](#observe-tmux-with-mobx), even if it immediately reverses.
 
+## Fundamental requirements
+
+**A developer should be able to work with tmux resources without having
+to understand the machinery that discovers, observes or maintains them.**
+Give the caller the simplest truthful answer to the question they asked.
+This is the standard for every public interface, including commands,
+selection, browser clients and MobX.
+
+1. **Make the ordinary operation direct.** Let a caller observe a pane’s
+   bounds, run a program in a checkout or read its result. The library owns
+   quoting, initial reads, subscriptions, retries needed by the protocol
+   and cleanup of the work it starts. The application owns decisions such
+   as where to draw and whether to retry a failed operation.
+2. **Make initialization the library’s job.** A caller can start observing
+   before the first answer. Waiting for a connection, installing a
+   subscription and processing the first report must not require a setup
+   sequence in every application.
+3. **Give absence a natural meaning.** A value that may be absent has one
+   ordinary representation for absence. No caller should have to decode
+   both `null` and `undefined` on the same property. A known empty list, a
+   zero exit status and a false flag are real answers. Never invent one
+   to stand in for missing evidence.
+4. **Make observation health available separately.** A caller drawing an
+   overlay needs a rectangle when it can draw. A caller diagnosing why it
+   cannot draw also needs to distinguish a hidden pane, an unanswered read,
+   a removed pane and an interruption. Expose those facts where the caller
+   observes the resource. Keep diagnostic keys and subscription bookkeeping
+   out of application code. A stale picture must never claim to be live.
+5. **Deliver reported facts immediately and in order.** A change and its
+   reversal are two changes. Update related facts atomically. Query only
+   for what is missing, and protect a newer observation from an older reply.
+   State the limits of sampled sources. See [the observer checks](#prove-delivery-at-the-observer).
+6. **Carry the user’s choice through the workflow.** A selected pane
+   keeps its server and location through reads, actions and waits. A
+   focus change must never silently switch the target. A borrowed connection
+   belongs to its caller.
+7. **Resolve shared work once.** If the library already knows a fact or
+   relationship, callers should not have to reconstruct it from several
+   properties, parse diagnostics or repeat a query. Share observation work
+   and release it with the last observer.
+
+Review these requirements with a small consumer. Write down what the
+person wants to do, what their code needs to know and what it actually
+receives during startup, change, disappearance and failure. If a second
+consumer would have to rediscover the same rule, put it in the library.
+
 ## How we design the API
 
 Two rules govern our relationship to tmux.

@@ -2,6 +2,12 @@
 
 ## API design and retention
 
+**Apply the [fundamental requirements](DIRECTION.md#fundamental-requirements)
+to every public path.** Start with the code a consumer should need to write.
+Keep resource values easy to use, make observation health independently
+available and deliver changes at the point tmux reports them. Check the
+same interaction across all interfaces that expose it.
+
 **Use tmux's model.** Two rules guide how we design the library.
 
 1. When tmux already provides a good abstraction for the job, reuse it.
