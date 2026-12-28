@@ -160,15 +160,35 @@ export function checkedPane(source: object, at: Slot): PaneTarget | undefined {
 /** tmux confirmed the link but its checked location could not be returned. */
 export class WindowLinkError extends Error {
   constructor(
-    readonly created: Address,
+    readonly created: Address & { readonly window_index: number },
     cause: unknown,
   ) {
     super(
-      `Linked ${created.window_id} in ${created.session_id}, but could not verify its pane location: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Linked ${created.window_id} at ${created.session_id}:${created.window_index}, but could not return its pane selection: ${cause instanceof Error ? cause.message : String(cause)}`,
       { cause },
     );
     this.name = "WindowLinkError";
   }
+}
+
+async function freeWindowIndex(connection: TmuxClient, session: SessionId) {
+  const windows = await rows(connection, ["list-windows", "-t", session], {
+    base: "#{base-index}",
+    index: "#{window_index}",
+  });
+  const base = windows.length ? parseUint(windows[0].base) : undefined;
+  if (base === undefined)
+    throw new Error(`Cannot read base-index for ${session}`);
+  const occupied = new Set<number>();
+  for (const window of windows) {
+    const index = parseUint(window.index);
+    if (index === undefined || parseUint(window.base) !== base)
+      throw new Error(`Invalid window indices for ${session}`);
+    occupied.add(index);
+  }
+  let index = base;
+  while (occupied.has(index)) index++;
+  return index;
 }
 
 export async function linkPaneWindow(
@@ -177,8 +197,15 @@ export async function linkPaneWindow(
   sessionId: number,
 ): Promise<PaneTarget> {
   const { windowId, paneId } = source;
-  const created = address(sessionId, source);
-  const command = encodeLinkWindow(source, sessionId);
+  const destination = address(sessionId, source);
+  const windowIndex = await freeWindowIndex(
+    requireReady(connection),
+    destination.session_id,
+  );
+  // [LAW:no-ambient-temporal-coupling] Bind the slot we ask tmux to create.
+  // A later listing could find somebody else's replacement link instead.
+  const created = { ...destination, window_index: windowIndex };
+  const command = encodeLinkWindow(source, sessionId, windowIndex);
   const { output } = successfulReply(
     await requireReady(connection)
       .execute(command)
@@ -200,32 +227,13 @@ export async function linkPaneWindow(
     );
   if (output.length) throw new TmuxReplyFormatError(command, output);
 
-  // tmux's successful link-window reply has no slot. Scan the destination
-  // session for the original pane in this window, one row per live link.
   try {
-    const matches = await rows(
-      requireReady(connection),
-      [
-        "list-panes",
-        "-s",
-        "-t",
-        `${created.session_id}:`,
-        "-f",
-        `#{&&:#{==:#{window_id},${created.window_id}},#{==:#{pane_id},${created.pane_id}}}`,
-      ],
-      locationFields,
-    );
-    const at = matches.length === 1 ? readSlot(matches[0]) : undefined;
-    if (
-      !at ||
-      at.sessionId !== sessionId ||
-      at.windowId !== windowId ||
-      at.paneId !== paneId
-    )
-      throw new Error(
-        "The destination link no longer identifies this pane uniquely",
-      );
-    const target = checkedPane(requireReady(connection), at);
+    const target = checkedPane(requireReady(connection), {
+      sessionId,
+      windowId,
+      paneId,
+      windowIndex,
+    });
     if (!target) throw new TypeError("Expected a connected tmux observer");
     return target;
   } catch (cause) {

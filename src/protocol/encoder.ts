@@ -852,6 +852,7 @@ function matchingLinks(window: string) {
 export function linkWindow(
   { sessionId, windowId, paneId }: PaneLocation,
   destinationId: number,
+  windowIndex: number,
 ): string {
   const session = sessionIdOf(sessionId);
   const window = windowIdOf(windowId);
@@ -863,7 +864,7 @@ export function linkWindow(
   return guardedAction(
     source,
     `#{==:${state},${session}/${window}/x/x/1/}`,
-    `link-window -d -s ${tmuxEscape(source)} -t ${tmuxEscape(destination + ":")}`,
+    `link-window -d -s ${tmuxEscape(source)} -t ${tmuxEscape(`${destination}:${windowIndex}`)}`,
   );
 }
 

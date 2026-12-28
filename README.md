@@ -306,9 +306,11 @@ listed. The saved `job` and `shared` remain bound to their respective
 locations. A different watcher cannot resolve either selection, even if
 its IDs match. Linking shares the whole window. The checked operation
 requires a destination with no existing link to the window and no other
-group members. It leaves the current window selected. If tmux confirms
-creation but verification fails, `WindowLinkError.created` identifies
-what was linked. Check the destination before retrying.
+group members. The library picks the first free index from the destination’s
+`base-index`. tmux refuses the link if another window takes that slot first.
+The current window stays selected. If tmux confirms the link and the
+connection then closes before the call completes, `WindowLinkError.created`
+identifies the destination slot. Check it before retrying.
 
 ### Tell a quiet pane from an interrupted preview
 

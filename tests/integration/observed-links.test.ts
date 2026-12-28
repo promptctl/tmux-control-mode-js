@@ -37,6 +37,9 @@ function workspace({ onTestFinished }: TestContext) {
 describe.skipIf(!canRetain)("observed window links", () => {
   it("shares a retained failure without changing focus and removes only its review link", async (context) => {
     const { observe, run } = workspace(context);
+    run("set-option", "-t", "review", "base-index", "4");
+    run("new-window", "-dt", "review:4", "sleep", "60");
+    run("new-window", "-dt", "review:6", "sleep", "60");
     const { work, review } = await observe();
     const focus = () =>
       run("list-sessions", "-F", "#{session_id}:#{window_id}.#{pane_id}");
@@ -63,6 +66,7 @@ describe.skipIf(!canRetain)("observed window links", () => {
       session_id: "$1",
       window_id: job.window_id,
       pane_id: job.pane_id,
+      window_index: 5,
     });
     expect(links().split("\n")).toContain(
       `${shared.window_index}:${job.window_id}`,
