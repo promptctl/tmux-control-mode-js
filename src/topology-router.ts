@@ -478,10 +478,12 @@ export class TopologyRouter {
     return this.delivery.step(() => {
       const scope = options?.scope ?? serverScope;
       if (scope.kind === "pane")
-        sink[observePaneFlow]?.(() =>
-          this.connection.phase === "live"
-            ? this.connection.flow.block(scope.paneId)
-            : undefined,
+        sink[observePaneFlow]?.(
+          () =>
+            this.connection.phase === "live"
+              ? this.connection.flow.block(scope.paneId)
+              : undefined,
+          this.suppressor?.suppressed(scope.paneId),
         );
       const posted = this.posting(sink);
       const dispose = this.sinks.attach(posted, scope);

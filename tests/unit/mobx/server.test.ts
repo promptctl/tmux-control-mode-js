@@ -2353,31 +2353,81 @@ describe("a pane's screen", () => {
     stop();
   });
 
-  it("reports a new pause while the first enabled capture is pending", async () => {
-    const { server, tmux, gate, report } = await model(quietPane);
+  it.each(["before", "after"])(
+    "reports a pause during the first capture when output started %s observation",
+    async (when) => {
+      const { server, tmux, gate, report } = await model(quietPane);
+      tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+      const listing = autorun(() => void server.panes);
+      await settle();
+      report("mobx-listing.1", LISTING);
+      tmux.emit({ type: "pause", paneId: 0 });
+      const write = vi.fn();
+      const output =
+        when === "before"
+          ? server.pane(0)?.content?.output({ write, end: vi.fn() })
+          : undefined;
+      if (when === "before") {
+        tmux.emit({ type: "continue", paneId: 0 });
+        tmux.emitOutput(0, new TextEncoder().encode("running"));
+        expect(write).toHaveBeenCalledOnce();
+      }
+      gate.hold();
+      const seen: string[] = [];
+      const stop = autorun(() => {
+        const pane = server.pane(0);
+        if (pane) seen.push(pane.preview.status);
+      });
+      await settle();
+      expect(seen).toEqual(["waiting"]);
+      if (when === "after") {
+        tmux.emit({ type: "continue", paneId: 0 });
+        gate.overtake();
+        await settle();
+      }
+      expect(gate.lines.some((line) => line.includes("capture-pane"))).toBe(
+        true,
+      );
+      tmux.emit({ type: "pause", paneId: 0 });
+      gate.overtake();
+      expect(seen).toEqual(["waiting", "interrupted"]);
+      gate.release();
+      await ticks();
+      expect(seen).toEqual(["waiting", "interrupted"]);
+      stop();
+      output?.();
+      listing();
+      server.dispose();
+    },
+  );
+
+  it("waits through the idle pause already requested when the preview attaches", async () => {
+    const { server, tmux, gate, report } = await model({
+      respond: (command) =>
+        command.startsWith("list-panes")
+          ? { kind: "ok", output: ["%0 @0 $0 0"] }
+          : quietPane.respond?.(command),
+    });
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
     const listing = autorun(() => void server.panes);
     await settle();
     report("mobx-listing.1", LISTING);
-    tmux.emit({ type: "pause", paneId: 0 });
+    expect(gate.lines).toContain("refresh-client -A '%0:pause'");
+    gate.hold();
     const seen: string[] = [];
     const stop = autorun(() => {
       const pane = server.pane(0);
       if (pane) seen.push(pane.preview.status);
     });
     await settle();
-    expect(seen).toEqual(["waiting"]);
-    gate.hold();
-    tmux.emit({ type: "continue", paneId: 0 });
-    gate.pass();
-    await settle();
-    expect(gate.lines.some((line) => line.includes("capture-pane"))).toBe(true);
     tmux.emit({ type: "pause", paneId: 0 });
     gate.overtake();
-    expect(seen).toEqual(["waiting", "interrupted"]);
+    expect(seen).toEqual(["waiting"]);
+    tmux.emit({ type: "continue", paneId: 0 });
+    gate.overtake();
     gate.release();
     await ticks();
-    expect(seen).toEqual(["waiting", "interrupted"]);
+    expect(seen).toEqual(["waiting", "live"]);
     stop();
     listing();
     server.dispose();
