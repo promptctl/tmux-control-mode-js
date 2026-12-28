@@ -362,7 +362,11 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return ids.includes(own) ? own : Math.min(...ids);
   }
 
-  preview(paneId: number): PanePreview {
+  preview(pane: Pane): PanePreview {
+    // [LAW:one-source-of-truth] The listing prunes the registry before
+    // observers run. A retired pane needs no further subscription.
+    if (!this.registry.hasPane(pane)) return { status: "gone" };
+    const paneId = pane.id;
     const connection = this.connection;
     if (connection.status === "closed" || connection.status === "closing")
       return { status: "interrupted", error: connectionError(connection) };

@@ -2353,6 +2353,36 @@ describe("a pane's screen", () => {
     stop();
   });
 
+  it("reports a new pause while the first enabled capture is pending", async () => {
+    const { server, tmux, gate, report } = await model(quietPane);
+    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+    const listing = autorun(() => void server.panes);
+    await settle();
+    report("mobx-listing.1", LISTING);
+    tmux.emit({ type: "pause", paneId: 0 });
+    const seen: string[] = [];
+    const stop = autorun(() => {
+      const pane = server.pane(0);
+      if (pane) seen.push(pane.preview.status);
+    });
+    await settle();
+    expect(seen).toEqual(["waiting"]);
+    gate.hold();
+    tmux.emit({ type: "continue", paneId: 0 });
+    gate.pass();
+    await settle();
+    expect(gate.lines.some((line) => line.includes("capture-pane"))).toBe(true);
+    tmux.emit({ type: "pause", paneId: 0 });
+    gate.overtake();
+    expect(seen).toEqual(["waiting", "interrupted"]);
+    gate.release();
+    await ticks();
+    expect(seen).toEqual(["waiting", "interrupted"]);
+    stop();
+    listing();
+    server.dispose();
+  });
+
   it("distinguishes a refused initial continue from waiting for a quiet screen", async () => {
     const { server, tmux, report } = await model({
       respond: (command) =>
@@ -2591,6 +2621,8 @@ describe("a pane's screen", () => {
     const preview = autorun(() => void saved.preview);
 
     report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 0, 1));
+    expect(saved.preview).toEqual({ status: "gone" });
+    tmux.emit({ type: "window-pane-changed", windowId: 0, paneId: 2 });
     expect(saved.preview).toEqual({ status: "gone" });
     expect(server.held.panes).toEqual([]);
     preview();

@@ -288,12 +288,16 @@ class Drawing {
     // already queued in xterm. Only a later seed may restore the screen.
     let generation = 0;
     let interruption: Error | undefined;
+    let enabled = false;
+    const continued = (event: TmuxEventMap["continue"]) => {
+      if (event.paneId === paneId) enabled = true;
+    };
     const interrupt = (error?: Error) =>
       runInAction(() => {
         generation++;
         // A helper pauses idle panes before enabling the one we chose.
-        // The initial picture is still pending unless that enable failed.
-        if (!this.drawn && !interruption && !error) return;
+        // Once enabled, even a pause during the first capture is a gap.
+        if (!enabled && !error) return;
         this.drawn = false;
         interruption = error ?? new Error(`Output paused for pane %${paneId}`);
         report(interruption);
@@ -303,7 +307,11 @@ class Drawing {
       if (error.paneId === paneId) interrupt(error);
     };
     connection.on("topology-error", refused);
-    this.stopListening = () => connection.off("topology-error", refused);
+    connection.on("continue", continued);
+    this.stopListening = () => {
+      connection.off("continue", continued);
+      connection.off("topology-error", refused);
+    };
     let stream: PaneStream;
     try {
       countCellsAsTmux(terminal.unicode);
@@ -344,6 +352,7 @@ class Drawing {
     };
     const sink: TerminalSink = {
       seed: (captured, trailing) => {
+        enabled = true;
         terminal.write(captured, update(true));
         for (const chunk of trailing) terminal.write(chunk);
       },

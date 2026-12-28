@@ -50,7 +50,7 @@ export interface Model {
     pane: Pane,
   ): PaneTarget | undefined;
   content(paneId: number): PaneContent | undefined;
-  preview(paneId: number): PanePreview;
+  preview(pane: Pane): PanePreview;
 }
 
 // [LAW:one-source-of-truth] An entity holds its id and nothing else of its
@@ -246,7 +246,7 @@ export class Pane {
 
   /** Observe this pane's screen and coverage together, even after it disappears. */
   get preview(): PanePreview {
-    return this.model.preview(this.id);
+    return this.model.preview(this);
   }
 
   /** Its usable terminal, which borders and scrollbars can shrink inside the cell. */
