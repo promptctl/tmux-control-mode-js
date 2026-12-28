@@ -2401,37 +2401,45 @@ describe("a pane's screen", () => {
     },
   );
 
-  it("waits through the idle pause already requested when the preview attaches", async () => {
-    const { server, tmux, gate, report } = await model({
-      respond: (command) =>
-        command.startsWith("list-panes")
-          ? { kind: "ok", output: ["%0 @0 $0 0"] }
-          : quietPane.respond?.(command),
-    });
-    tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
-    const listing = autorun(() => void server.panes);
-    await settle();
-    report("mobx-listing.1", LISTING);
-    expect(gate.lines).toContain("refresh-client -A '%0:pause'");
-    gate.hold();
-    const seen: string[] = [];
-    const stop = autorun(() => {
-      const pane = server.pane(0);
-      if (pane) seen.push(pane.preview.status);
-    });
-    await settle();
-    tmux.emit({ type: "pause", paneId: 0 });
-    gate.overtake();
-    expect(seen).toEqual(["waiting"]);
-    tmux.emit({ type: "continue", paneId: 0 });
-    gate.overtake();
-    gate.release();
-    await ticks();
-    expect(seen).toEqual(["waiting", "live"]);
-    stop();
-    listing();
-    server.dispose();
-  });
+  it.each(["first", "shared"])(
+    "waits through a pending idle pause as the %s reader",
+    async (reader) => {
+      const { server, tmux, gate, report } = await model({
+        respond: (command) =>
+          command.startsWith("list-panes")
+            ? { kind: "ok", output: ["%0 @0 $0 0"] }
+            : quietPane.respond?.(command),
+      });
+      tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
+      const listing = autorun(() => void server.panes);
+      await settle();
+      report("mobx-listing.1", LISTING);
+      expect(gate.lines).toContain("refresh-client -A '%0:pause'");
+      gate.hold();
+      const output =
+        reader === "shared"
+          ? server.pane(0)?.content?.output({ write: vi.fn(), end: vi.fn() })
+          : undefined;
+      const seen: string[] = [];
+      const stop = autorun(() => {
+        const pane = server.pane(0);
+        if (pane) seen.push(pane.preview.status);
+      });
+      await settle();
+      tmux.emit({ type: "pause", paneId: 0 });
+      gate.overtake();
+      expect(seen).toEqual(["waiting"]);
+      tmux.emit({ type: "continue", paneId: 0 });
+      gate.overtake();
+      gate.release();
+      await ticks();
+      expect(seen).toEqual(["waiting", "live"]);
+      stop();
+      output?.();
+      listing();
+      server.dispose();
+    },
+  );
 
   it("distinguishes a refused initial continue from waiting for a quiet screen", async () => {
     const { server, tmux, report } = await model({

@@ -35,18 +35,14 @@ export type PaneActionSender = (paneId: number, action: PaneAction) => void;
  * [LAW:dataflow-not-control-flow] Each transition deterministically issues its
  *   one action; the suppressor does not branch on "is suppression enabled" (its
  *   mere existence is the enablement) nor re-derive interest. `paused` records
- *   which panes we asked tmux to pause. The notification can still be on
- *   its way when the first viewer attaches.
+ *   which panes were paused purely so {@link dispose} can leave tmux clean.
  */
 export class IdlePaneSuppressor implements PaneInterestListener {
-  // [LAW:one-source-of-truth] Interest itself lives in the tracker.
+  // [LAW:one-source-of-truth] The set of panes this suppressor has paused. Used
+  //   only by dispose() to continue them; interest truth lives in the tracker.
   private readonly paused = new Set<number>();
 
   constructor(private readonly send: PaneActionSender) {}
-
-  suppressed(paneId: number): boolean {
-    return this.paused.has(paneId);
-  }
 
   onPaneBecameInteresting(paneId: number): void {
     this.send(paneId, PaneAction.Continue);
