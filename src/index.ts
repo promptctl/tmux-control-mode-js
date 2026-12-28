@@ -1,10 +1,5 @@
 export type { FormatQuery, FormatState, Watch } from "./watch-format.js";
-export {
-  connect,
-  watchFormat,
-  type Client,
-  type ConnectOptions,
-} from "./native.js";
+export { connect, type Client, type ConnectOptions } from "./native.js";
 export type { Words } from "./native-command.js";
 export type { Fields, Row } from "./rows.js";
 export type {
@@ -27,12 +22,11 @@ export {
   UnrecognizedTmuxVersionError,
 } from "./errors.js";
 export {
-  panes,
-  launchPane,
   PaneLaunchError,
-  type Pane,
+  type PaneSnapshot,
   type PaneTarget,
   type LaunchOptions,
+  type Program,
 } from "./panes.js";
 export type { PaneExit } from "./protocol/pane-process.js";
 export type { PaneProcessStatus } from "./protocol/types.js";

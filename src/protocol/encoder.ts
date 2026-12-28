@@ -726,6 +726,19 @@ export function paneAddress(
   return `${sessionIdOf(sessionId)}:${windowIdOf(windowId)}.${paneIdOf(paneId)}`;
 }
 
+// display-message may combine a requested window with a pane that has
+// since moved. Read the evidence only from a member of this window.
+export function listSelectedPane(
+  { sessionId, windowId, paneId }: PaneLocation,
+  format: string,
+): TmuxCommand {
+  const window = `${sessionIdOf(sessionId)}:${windowIdOf(windowId)}`;
+  const filter = `#{==:#{pane_id},${paneIdOf(paneId)}}`;
+  return command(
+    `list-panes -t ${tmuxEscape(window)} -f ${tmuxEscape(filter)} -F ${tmuxEscape(format)}`,
+  );
+}
+
 export function switchClient(sessionId: number): string {
   return `switch-client -E -t ${tmuxEscape(sessionIdOf(sessionId))}`;
 }

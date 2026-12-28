@@ -76,8 +76,12 @@ export function bindPane<T extends object>(
   return Object.freeze(pane) as T & IssuedPane;
 }
 
-export function paneSelection(pane: object): PaneSelection {
+export function paneSelection(pane: object, source?: object): PaneSelection {
   const at = issued.get(pane);
-  if (!at) throw new TypeError("Expected the original pane snapshot");
+  if (!at) throw new TypeError("Expected the original pane selection");
+  if (source && selections.get(at) !== originOf(source))
+    throw new TypeError(
+      "Pane selection belongs to a different server observer",
+    );
   return at;
 }

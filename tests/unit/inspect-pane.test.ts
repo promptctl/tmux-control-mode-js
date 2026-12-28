@@ -87,7 +87,11 @@ it.each([
         name: "TmuxCommandError",
         output: ["can't find pane: %7"],
       });
-    else await expect(pending).rejects.toThrow("Connection");
+    else
+      await expect(pending).rejects.toMatchObject({
+        name: "TransportClosedError",
+        reason: "client detached",
+      });
     client.close();
   },
 );
@@ -112,7 +116,10 @@ it("never polls a replacement server after receiving a running report", async ()
   answer("0\t42\t\t");
   client.setConnectionState({ status: "reconnecting", attempt: 1 });
   client.setConnectionState({ status: "ready" });
-  await expect(pending).rejects.toThrow("Connection");
+  await expect(pending).rejects.toMatchObject({
+    name: "TransportClosedError",
+    reason: undefined,
+  });
   expect(requests).toHaveLength(1);
   expect(client.held().listeners).toEqual([]);
   expect(vi.getTimerCount()).toBe(0);
@@ -152,9 +159,11 @@ it.each(["abort", "disconnect"])(
     const done = waitForPaneExit(client, 0, { signal: controller.signal });
     if (reason === "abort") controller.abort(new Error("aborted"));
     else client.setConnectionState({ status: "reconnecting", attempt: 1 });
-    await expect(done).rejects.toThrow(
-      reason === "abort" ? "aborted" : "Connection",
-    );
+    if (reason === "abort") await expect(done).rejects.toThrow("aborted");
+    else
+      await expect(done).rejects.toMatchObject({
+        name: "TransportClosedError",
+      });
     expect(client.held().listeners).toEqual([]);
     answer("0\t42\t\t");
     await vi.advanceTimersByTimeAsync(1000);

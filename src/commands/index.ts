@@ -16,6 +16,7 @@ import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
   CommandResponse,
   NewWindowResult,
+  ExitMessage,
   PaneCapture,
   PaneRecord,
   SessionRecord,
@@ -50,6 +51,7 @@ import {
   displayMessagePaneCwd,
   listWindowsCommand,
   listPanesCommand,
+  listSelectedPane,
   listSessionsCommand,
   pressKey as encodePressKey,
   type NamedKey,
@@ -121,7 +123,7 @@ function processInspection(pane: number | PaneLocation) {
   const target = scoped
     ? paneAddress(pane.sessionId, pane.windowId, pane.paneId)
     : paneIdOf(pane);
-  // Check what display-message actually resolved on every inspection.
+  // Validate the location and the process evidence from the same row.
   const identity = scoped
     ? "#{session_id}:#{window_id}.#{pane_id}"
     : "#{pane_id}";
@@ -129,10 +131,10 @@ function processInspection(pane: number | PaneLocation) {
   // waitpid. During that gap tmux 3.6 reports dead and 3.8 reports
   // empty. Both remember the tty until they record the retained exit.
   const pending = "#{?pane_tty,#{?pane_dead_time,0,1},0}";
-  const command = displayMessageFormat(
-    recordFormat([identity, pending, ...PROCESS_FIELDS]),
-    target,
-  );
+  const format = recordFormat([identity, pending, ...PROCESS_FIELDS]);
+  const command = scoped
+    ? listSelectedPane(pane, format)
+    : displayMessageFormat(format, target);
   function read(response: CommandResponse) {
     const { output } = successfulReply(response);
     const row = output.length === 1 ? recordFields(output[0]) : undefined;
@@ -154,18 +156,24 @@ type ConnectionEvents = Pick<TmuxConnection, "on" | "off" | "connectionState">;
 
 // [LAW:one-source-of-truth] A tmux ID can outlive the link that assigned it.
 // End its use on the first loss, even if ready returns before the next await.
-function onConnectionEnd(client: ConnectionEvents, end: () => void) {
+function onConnectionEnd(
+  client: ConnectionEvents,
+  end: (detail?: string) => void,
+) {
   // A probe queued before the first ready belongs to that first link.
   let ready = client.connectionState.status === "ready";
   function transition({ state }: ConnectionStateMessage) {
     if (state.status === "ready") ready = true;
-    else if (ready) end();
+    else if (ready) end("detail" in state ? state.detail : undefined);
+  }
+  function exit({ reason }: ExitMessage) {
+    end(reason);
   }
   client.on("connection-state", transition);
-  client.on("exit", end);
+  client.on("exit", exit);
   return () => {
     client.off("connection-state", transition);
-    client.off("exit", end);
+    client.off("exit", exit);
   };
 }
 
@@ -202,12 +210,8 @@ export async function waitForPaneExit(
     function abort() {
       fail(signal?.reason);
     }
-    function disconnected() {
-      fail(
-        new TransportClosedError(
-          "Connection ended while waiting for pane exit",
-        ),
-      );
+    function disconnected(reason?: string) {
+      fail(new TransportClosedError(reason));
     }
     function inspect() {
       // A read may contain both this reply and %exit. Settle in wire order,

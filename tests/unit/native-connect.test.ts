@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { connect, panes, TmuxStartupTimeoutError } from "../../src/index.js";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { connect, TmuxStartupTimeoutError } from "../../src/index.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import * as launcher from "../../src/transport/spawn.js";
 
@@ -73,11 +73,11 @@ describe("native attach", () => {
           return {
             kind: "ok",
             output: [
-              "\t$0\t@0\t0\t%0\t/work\tnode\t0\t34\t\t\t",
+              "\t$0\t@0\t0\t%0\t/work\t\t0\t34\t\t\t",
               "\t$0\t@0\t0\t%1\t\t\t0\t0\t\t\t",
               "\t$0\t@0\t0\t%2\t\t\t1\t65\t\t\t",
               "\t$0\t@0\t0\t%3\t\t\t1\t66\t0\t\t",
-            ],
+            ].map((row) => row + "\t0\t"),
           };
       },
     });
@@ -86,13 +86,47 @@ describe("native attach", () => {
     server.start();
     const client = await pending;
     try {
-      const results = await panes(client);
+      const results = await client.panes(undefined, { empty: "", zero: "0" });
       expect(results.map(({ process, exit }) => [process, exit])).toEqual([
-        [{ state: "running", pid: 34 }, null],
-        [{ state: "empty" }, null],
-        [{ state: "dead" }, null],
+        [{ state: "running", pid: 34 }, undefined],
+        [{ state: "empty" }, undefined],
+        [{ state: "dead" }, undefined],
         [{ state: "dead" }, { kind: "status", status: 0 }],
       ]);
+      expect(results[0].pane_current_path).toBe("/work");
+      expect(results[0].pane_current_command).toBe("");
+      expect(results[1].pane_current_path).toBeUndefined();
+      expect(results[1].pane_current_command).toBe("");
+      expectTypeOf(results[0].fields).toEqualTypeOf<{
+        readonly empty: string;
+        readonly zero: string;
+      }>();
+      expect(results[0].fields).toEqual({ empty: "", zero: "0" });
+      expect(server.sentCommands).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^list-panes -a /)]),
+      );
+    } finally {
+      client.close();
+    }
+  });
+
+  it("refuses to issue checked operations on a copy of the connected client", async () => {
+    const server = new MockTmuxServer();
+    vi.spyOn(launcher, "spawnTmuxIn").mockReturnValue(server);
+    const pending = connect();
+    server.start();
+    const client = await pending;
+    try {
+      const copy = { ...client, panes: client.panes, launch: client.launch };
+      const sent = [...server.sentCommands];
+      // @ts-expect-error Checked methods require the issued client as receiver.
+      await expect(copy.panes()).rejects.toThrow(TypeError);
+      await expect(
+        // @ts-expect-error Copying an operation cannot issue a pane launch.
+        copy.launch({ session: "$0", directory: "/", command: ["true"] }),
+      ).rejects.toThrow(TypeError);
+      expect(server.sentCommands).toEqual(sent);
+      await expect(client.panes()).resolves.toEqual([]);
     } finally {
       client.close();
     }

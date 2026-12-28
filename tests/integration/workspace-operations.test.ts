@@ -48,11 +48,7 @@ import {
 import { readPaneText } from "../../dist/pane-screen.js";
 import { type PaneSelection } from "../../dist/pane-origin.js";
 import { connect, connectWatcher } from "../../dist/watch-server.js";
-import {
-  connect as connectNative,
-  launchPane,
-  panes,
-} from "@promptctl/tmux-control-mode-js";
+import { connect as connectNative } from "@promptctl/tmux-control-mode-js";
 import {
   RETAIN_EXIT_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
@@ -318,7 +314,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         run("list-sessions", "-F", "#{session_id}:#{window_id}.#{pane_id}");
       const before = focus();
       const baseline = attachments();
-      const launched = await launchPane(observer, {
+      const launched = await observer.launch({
         session: "work",
         directory: "/",
         command: [
@@ -369,7 +365,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       await launched.unlinkWindow();
       await expect(followPane(launched, onText)).rejects.toThrow(/gone/);
       expect(await released()).toEqual(baseline);
-      const remaining = (await panes(observer)).filter(
+      const remaining = (await observer.panes()).filter(
         (p) => p.pane_id === launched.pane_id,
       );
       expect(remaining).toMatchObject([
@@ -570,7 +566,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         "from-editor",
       ]);
       const args = ["", "a=b", "-n", "$HOME", "a ' ; #{pane_id}"];
-      const launched = await launchPane(observer, {
+      const launched = await observer.launch({
         session: "work",
         directory,
         command: [
