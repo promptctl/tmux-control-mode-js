@@ -25,6 +25,7 @@ import type {
   Model,
   Pane,
   PaneContent,
+  PanePreview,
   Session,
   Window,
 } from "./entities.js";
@@ -39,6 +40,7 @@ import { readFocus, sameFocus, type Focus } from "./focus.js";
 import {
   advance,
   connectionOf,
+  connectionError,
   readStartup,
   type ClosedConnection,
   type Lifecycle,
@@ -151,6 +153,8 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     });
     this.unlisten = listen(client, {
       connection: (state) => {
+        if (state.status === "closing")
+          this.enter({ phase: "closing", connection: state });
         if (state.status === "closed") this.close(state);
       },
       ownSession: (sessionId) => {
@@ -358,13 +362,42 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     return ids.includes(own) ? own : Math.min(...ids);
   }
 
+  preview(paneId: number): PanePreview {
+    const connection = this.connection;
+    if (connection.status === "closed" || connection.status === "closing")
+      return { status: "interrupted", error: connectionError(connection) };
+    const listing = this.listing;
+    const failure = this.reconciler.listing.failures[0];
+    if (failure) return { status: "interrupted", error: failure[1] };
+    if (!listing) return { status: "waiting" };
+    if (!listing.panes.has(paneId))
+      return this.awaitingListing ? { status: "waiting" } : { status: "gone" };
+    const source = this.sourceFor(paneId);
+    if (source?.failure)
+      return { status: "interrupted", error: source.failure };
+    if (!source?.ready) return { status: "waiting" };
+
+    // [LAW:single-enforcer] Keep the screen observed even on failure.
+    // Releasing its last observer would clear the error and restart capture.
+    const { screen } = this.registry.content(paneId);
+    const rows = screen.rows;
+    if (screen.failure) return { status: "interrupted", error: screen.failure };
+    return rows ? { status: "live", rows } : { status: "waiting" };
+  }
+
   connectionFor(paneId: number): Seam | undefined {
+    return this.sourceFor(paneId)?.ready;
+  }
+
+  private sourceFor(
+    paneId: number,
+  ): { readonly ready?: Seam; readonly failure?: Error } | undefined {
     const windowId = this.listing?.panes.get(paneId);
     if (windowId === undefined) return undefined;
     const id = this.sessionFor(windowId);
     if (id === undefined) return undefined;
     return id === this.ownSessionId.get()
-      ? this.sources.primary
+      ? { ready: this.sources.primary }
       : this.sources.remote(id);
   }
 
@@ -458,19 +491,20 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     const from = this.lifecycle.get();
     const next = advance(from, to);
     if (next === from) return;
-    const closing = next.phase === "closed";
     runInAction(() => {
       this.lifecycle.set(next);
-      if (closing) {
-        if (this.reconciler.trace.enabled)
-          this.reconciler.trace.emit({
-            event: "closed",
-            reason: next.connection.reason,
-          });
+      // A draining primary cannot maintain coverage. Release the screens
+      // and helpers now, even if the last reply takes a while.
+      if (from.phase === "live") {
         for (const screen of this.registry.screens()) screen.stop();
         this.sources.dispose();
       }
+      if (next.phase === "closed" && this.reconciler.trace.enabled)
+        this.reconciler.trace.emit({
+          event: "closed",
+          reason: next.connection.reason,
+        });
     });
-    if (closing) this.unlisten();
+    if (next.phase === "closed") this.unlisten();
   }
 }

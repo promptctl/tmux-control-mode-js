@@ -182,8 +182,44 @@ listed pane, without the listing's process fields. Save it before
 opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
 still addresses the chosen pane after focus moves.
 
-Observing pane content in another session can open an extra client.
-Release reactions and call `server.dispose()` when finished.
+### Tell a quiet pane from an interrupted preview
+
+Keep the MobX `pane` you selected. If it disappears, a new lookup by ID
+returns `undefined`. The saved pane can still tell you what happened.
+
+```js
+import { reaction } from "mobx";
+
+function showPreview(pane, view) {
+  return reaction(
+    () => pane.preview,
+    preview => {
+      switch (preview.status) {
+        case "waiting": return view.showMessage("Waiting for a picture");
+        case "live": return view.draw(preview.rows);
+        case "gone": return view.showMessage("Pane closed");
+        case "interrupted": return view.showMessage(preview.error.message);
+      }
+    },
+    { fireImmediately: true },
+  );
+}
+
+const stop = showPreview(pane, view);
+// When the preview closes
+stop();
+```
+
+A quiet screen stays live. Only `live` supplies rows. A pause withdraws
+the picture immediately. After output resumes, a fresh capture restores
+it. Screen rows are a sample, so changes during the gap can be lost.
+
+Observers share a screen with `pane.content.screen`. Watching another
+session can open a shared helper client. If attachment fails or the
+helper disconnects, the preview reports the reason even while
+`server.connection` stays ready. To retry, release the last observer of
+that helper and observe again. If the primary connection ends, open a
+new watcher. Call `server.dispose()` when finished with the watcher.
 
 ## Run a command
 

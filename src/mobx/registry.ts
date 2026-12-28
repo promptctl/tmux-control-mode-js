@@ -72,7 +72,7 @@ export class Registry {
     );
   }
 
-  content(paneId: number): PaneContent {
+  content(paneId: number): Content {
     return memo(this.contents, paneId, () => {
       const releases = new Map<() => void, TerminalConnection>();
       return {

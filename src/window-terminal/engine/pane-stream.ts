@@ -182,6 +182,8 @@ interface PaneStreamEvents {
   "state-changed": [PaneStreamState];
   "activity-changed": [PaneActivity];
   reconnected: [];
+  /** Output was lost, even if the stream was already taking a picture. */
+  interrupted: [NonNullable<OutputBlock>];
   error: [PaneStreamError];
   /** A seam's outstanding failure is cleared: the seam worked since. */
   recovered: [PaneStreamErrorPhase];
@@ -359,6 +361,7 @@ export class PaneStream implements ReseedTarget {
     "state-changed": new Set(),
     "activity-changed": new Set(),
     reconnected: new Set(),
+    interrupted: new Set(),
     error: new Set(),
     recovered: new Set(),
   };
@@ -446,7 +449,7 @@ export class PaneStream implements ReseedTarget {
       },
       write: (msg) => this.handlePaneBytes(msg.data),
       gap: () => {
-        if (!this.blockedUntil) this.interrupt("write");
+        if (!this.blockedUntil) this.interrupt(block() ?? "write");
       },
       // [LAW:types-are-the-program] end() is required by BytesSink contract.
       // PaneStream.dispose() owns teardown; end() is a no-op here.
@@ -597,7 +600,11 @@ export class PaneStream implements ReseedTarget {
 
   // [LAW:single-enforcer] A gap retires both the cached picture and any
   // capture in flight. Only the recovery signal differs.
-  private interrupt(until: "continue" | "write"): void {
+  private interrupt(until: NonNullable<OutputBlock>): void {
+    // A watcher starts with output disabled. Waiting for the initial
+    // continue is normal. A new block interrupts coverage only once,
+    // even when both the byte sink and notification report the pause.
+    const changed = this.blockedUntil !== until;
     this.blockedUntil = until;
     this.rendition.reset();
     // A live gap cannot interrupt delivery of a snapshot-only picture.
@@ -607,7 +614,9 @@ export class PaneStream implements ReseedTarget {
     }
     this.boundary ??= "refresh";
     this.markSeedStale();
-    if (this.sink) this.setState("seeding");
+    if (!this.sink) return;
+    this.setState("seeding");
+    if (changed) for (const h of this.listeners.interrupted) h(until);
   }
 
   // The newest picture is not the pane's now: see `resized`.
