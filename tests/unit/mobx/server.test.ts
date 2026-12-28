@@ -1091,6 +1091,69 @@ describe("the model's values", () => {
     stop();
   });
 
+  it("saves an explicit background slot, rejects lookalikes and keeps reacting while sending", async () => {
+    const { server, tmux, gate, report } = await model();
+    const other = await model();
+    const open = vi.fn(async () => server.client);
+    bindOrigin(server.client, { open, requireOrigin: () => server.client });
+    const active: number[] = [];
+    const stop = reaction(
+      () => server.window(0)?.activePane?.id,
+      (id) => {
+        if (id !== undefined) active.push(id);
+      },
+    );
+    const peer = autorun(() => void other.server.sessions);
+    await settle();
+    const linkAt = (index: number) => ["W", 0, index, 0, "P", 0, 1, "P", 1, 0];
+    const work = ["S", 1, "work", "W", 1, 0, 1, "P", 2, 1];
+    const links = fields(
+      ...LISTING_RECORDS,
+      ...work,
+      ...linkAt(5),
+      ...linkAt(8),
+    );
+    report("mobx-listing.1", links);
+    other.report("mobx-listing.1", links);
+    const link = server.session(1)?.windows?.find((l) => l.index === 8);
+    const pane = link?.window.panes?.[0];
+    const foreign = other.server.pane(0);
+    const unrelated = server.pane(2);
+    if (!link || !pane || !foreign || !unrelated)
+      throw new Error("missing linked panes");
+    const before = gate.lines.length;
+    expect(link.location(foreign)).toBeUndefined();
+    expect(link.location(unrelated)).toBeUndefined();
+    const saved = link.location(pane);
+    if (!saved) throw new Error("missing selection");
+    expect(saved).toMatchObject({
+      session_id: "$1",
+      window_id: "@0",
+      window_index: 8,
+      pane_id: "%0",
+    });
+    expect(gate.lines).toHaveLength(before);
+    expect(open).not.toHaveBeenCalled();
+
+    gate.hold();
+    const pending = saved.sendOnly("reply");
+    expect(gate.lines.length).toBeGreaterThan(before);
+    for (const paneId of [1, 0]) {
+      tmux.emit({ type: "window-pane-changed", windowId: 0, paneId });
+      gate.overtake();
+    }
+    expect(active).toEqual([0, 1, 0]);
+    gate.release();
+    await pending;
+    report("mobx-listing.1", LISTING);
+    expect(link.location(pane)).toBeUndefined();
+    expect(saved.window_index).toBe(8);
+    peer();
+    stop();
+    other.server.dispose();
+    server.dispose();
+  });
+
   it("publishes a new selection when only the slot changes and none for a duplicate link", async () => {
     const { server, report } = await model();
     bindOrigin(server.client, {

@@ -135,6 +135,27 @@ Each connection has its own order. The model cannot reconstruct changes
 tmux never reported. See [notification coverage](#notifications-and-output)
 and the [design rationale](DIRECTION.md#observe-tmux-with-mobx).
 
+### Act on a background pane
+
+A window can be linked into two sessions. While rendering a picker, keep
+the link from `session.windows` with each pane from `link.window.panes`.
+Capture the choice before waiting for confirmation.
+
+```js
+async function removeFromSession(link, pane, confirm) {
+  const saved = link.location(pane);
+  if (!saved) throw new Error("The selection is no longer available");
+  if (await confirm(await saved.readText())) await saved.unlinkWindow();
+}
+```
+
+`location` checks the current model without opening another client or
+issuing a command. It returns a `PaneTarget` bound to the original watcher,
+session, window index, window and pane. Changing focus leaves it intact.
+A read can follow the same window after renumbering. Unlinking checks the
+original slot and refuses an ambiguous or replaced link. Keep the watcher
+open through the action. A saved target needs no cleanup of its own.
+
 For a shortcut, read `server.focus` and save `focus.location` when
 `focus.kind === "client"`.
 This `PaneTarget` is available only when the model can identify the

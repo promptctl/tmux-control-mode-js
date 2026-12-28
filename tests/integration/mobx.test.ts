@@ -18,7 +18,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { autorun, reaction, when } from "mobx";
-import { watchServer as observeServer } from "@promptctl/tmux-control-mode-js/mobx";
+import {
+  watchServer as observeServer,
+  type WatchedServer,
+} from "@promptctl/tmux-control-mode-js/mobx";
 import {
   followPane,
   type PaneTextState,
@@ -465,8 +468,46 @@ describe.skipIf(!RUN_INTEGRATION)(
       expect(clientPane(terminal.name)).toBe(1);
     });
 
+    const pickWorkLink = (model: WatchedServer) => {
+      const work = model.sessions?.find((session) => session.name === "work");
+      const link = work?.windows?.find(({ index }) => index === 4);
+      const pane = link?.window.panes?.[0];
+      const saved = pane && link?.location(pane);
+      if (!saved) throw new Error("missing selection for work:4");
+      return saved;
+    };
+
+    it("reads and unlinks the background choice after focus moves away and back", async () => {
+      const { model, terminal, location } = await linkedFocus(
+        "printf PICKED; exec sleep 60",
+      );
+      run("select-window", "-t", "work:0");
+      await until(location, (hit) => hit?.pane_id === "%1", "work:0 active");
+
+      // [LAW:no-ambient-temporal-coupling] Only the picker sees work:4
+      // at the time of the choice and again when the prompt is answered.
+      const saved = pickWorkLink(model);
+      const confirm = deferred<"confirmed">();
+      const text = confirm.promise.then(() => saved.readText());
+      run("select-window", "-t", "work:4");
+      await until(location, (hit) => hit?.pane_id === "%0", "visited work:4");
+      run("select-window", "-t", "work:0");
+      await until(location, (hit) => hit?.pane_id === "%1", "back to work:0");
+      confirm.resolve("confirmed");
+      expect(await text).toContain("PICKED");
+      await saved.unlinkWindow();
+      expect(run("list-windows", "-t", "work", "-F", "#{window_id}")).toBe(
+        "@1",
+      );
+      expect(paneIdOf("source:0")).toBe(0);
+      expect(clientPane(terminal.name)).toBe(1);
+    });
+
     it("refuses to unlink a reused slot or act through a disposed focus model", async () => {
-      const { model, location, saved } = await linkedFocus("sleep 60");
+      const { model, location, saved } = await linkedFocus(
+        "printf ORIGINAL; exec sleep 60",
+      );
+      const picked = pickWorkLink(model);
       run("move-window", "-s", "work:4", "-t", "work:7");
       const moved = await until(
         location,
@@ -478,11 +519,14 @@ describe.skipIf(!RUN_INTEGRATION)(
       // unlinked here. The saved choice must remove neither.
       run("new-window", "-dt", "source:1", "sleep", "60");
       run("link-window", "-d", "-s", "source:1", "-t", "work:4");
+      expect(await picked.readText()).toContain("ORIGINAL");
       await expect(saved.unlinkWindow()).rejects.toThrow();
+      await expect(picked.unlinkWindow()).rejects.toThrow();
       expect(paneIdOf("work:4")).toBe(2);
       expect(paneIdOf("work:7")).toBe(0);
 
       model.dispose();
+      await expect(picked.readText()).rejects.toThrow(/original watcher/);
       await expect(moved.unlinkWindow()).rejects.toThrow(/original watcher/);
       expect(paneIdOf("work:7")).toBe(0);
     });

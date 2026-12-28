@@ -3,6 +3,7 @@
 // model's feeds report.
 
 import type { PaneRect } from "../window-terminal/engine/window-model.js";
+import type { PaneTarget } from "../panes.js";
 import type { BytesSink } from "../pane-output.js";
 import type { PaneGeometry, PaneProcessStatus } from "../protocol/types.js";
 import {
@@ -13,6 +14,7 @@ import {
   type Fields,
   type ListedClient,
   type ListedClients,
+  type ListedLink,
   type Listing,
   type PaneExit,
 } from "./feeds.js";
@@ -41,6 +43,11 @@ export interface Model {
   /** The entity, while the listing holds its id. */
   session(id: number): Session | undefined;
   pane(id: number): Pane | undefined;
+  location(
+    sessionId: number,
+    link: ListedLink,
+    pane: Pane,
+  ): PaneTarget | undefined;
   content(paneId: number): PaneContent | undefined;
 }
 
@@ -52,6 +59,8 @@ export interface Model {
 export interface SessionWindow {
   readonly index: number;
   readonly window: Window;
+  /** Save a pane in this exact link. Undefined if the watcher cannot verify it. */
+  location(pane: Pane): PaneTarget | undefined;
 }
 
 /** A tmux session. Every value is undefined until tmux reports it. */
@@ -71,9 +80,10 @@ export class Session {
 
   /** Its windows, in index order. */
   get windows(): readonly SessionWindow[] | undefined {
-    return this.listed?.links.map(({ index, windowId }) => ({
-      index,
-      window: this.model.windowOf(windowId),
+    return this.listed?.links.map((link) => ({
+      index: link.index,
+      window: this.model.windowOf(link.windowId),
+      location: (pane: Pane) => this.model.location(this.id, link, pane),
     }));
   }
 
