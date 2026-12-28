@@ -445,7 +445,8 @@ describe.skipIf(!RUN_INTEGRATION)(
             kind: "status",
             status: 23,
           });
-          expect(await job.readText()).toContain("retained");
+          // Closing a pane can move even its first line into history on tmux 3.6.
+          expect(await job.readText({ history: "all" })).toContain("retained");
           expect(workspace.pane(job)?.window?.sessions?.[0]?.id).toBe(0);
         } finally {
           off();
