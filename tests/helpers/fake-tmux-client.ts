@@ -22,6 +22,10 @@
 
 // [LAW:one-way-deps] Browser-safe core only (see pane-stream.ts) — never the
 // Node-coupled root entry.
+import {
+  ClientSizeClaims,
+  type ClientSizeClaim,
+} from "../../src/client-size.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import type { AttachOptions, BytesSink } from "../../src/pane-output.js";
 import type { TmuxEventMap } from "../../src/emitter.js";
@@ -45,11 +49,8 @@ import type {
   SessionChangedMessage,
 } from "../../src/protocol/index.js";
 import {
-  refreshClientClearWindowSize,
-  refreshClientSize,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
-  refreshClientWindowSize,
   windowLayoutFields,
 } from "../../src/protocol/index.js";
 
@@ -155,6 +156,13 @@ export class FakeTmuxClient {
   // Default: never fail.
   private executeFailure: (command: string) => Error | null = () => null;
   private commandCounter = 0;
+  private executeGate: (command: string) => Promise<void> | undefined = () =>
+    undefined;
+  private sizes = new ClientSizeClaims(
+    (command) => this.execute(command),
+    false,
+  );
+  private ownSize = this.sizes.claim();
 
   // Round-trip latency injected into `execute()`. A consumer varies this to
   // measure visibility-toggle / reconnect-burst timing against a known
@@ -237,45 +245,48 @@ export class FakeTmuxClient {
       });
     };
     announceBegin("in-execute");
-    return new Promise((resolve, reject) => {
-      setTimeout(() => {
-        // [LAW:no-silent-failure] A scripted failure rejects — same shape as
-        // TmuxClient.execute, which rejects with a typed error on %error /
-        // transport loss. Resolution and rejection share the one macrotask
-        // boundary so timing stays deterministic across both paths.
-        announceBegin("with-reply");
-        if (failure !== null) {
-          reject(failure);
-          return;
-        }
-        // [LAW:dataflow-not-control-flow] Compute the success payload only on
-        // the path that consumes it — the failure path never needs it.
-        // [LAW:no-silent-failure] A captureHandler that throws models a command
-        // that failed to produce a body; reject (never let the throw escape the
-        // timer as an unhandled exception, and never resolve a bogus body). This
-        // keeps execute() total: it ALWAYS returns a promise that settles, like
-        // the real TmuxClient.execute, which never throws synchronously.
-        let output: string[];
-        try {
-          output = command.split(" ; ").flatMap((cmd) => {
-            const payload = this.captureHandler(cmd);
-            if (cmd.startsWith("display-message")) return [payload];
-            return payload === "" ? [] : payload.split("\n");
+    const reply = () =>
+      new Promise<CommandResponse>((resolve, reject) => {
+        setTimeout(() => {
+          // [LAW:no-silent-failure] A scripted failure rejects — same shape as
+          // TmuxClient.execute, which rejects with a typed error on %error /
+          // transport loss. Resolution and rejection share the one macrotask
+          // boundary so timing stays deterministic across both paths.
+          announceBegin("with-reply");
+          if (failure !== null) {
+            reject(failure);
+            return;
+          }
+          // [LAW:dataflow-not-control-flow] Compute the success payload only on
+          // the path that consumes it — the failure path never needs it.
+          // [LAW:no-silent-failure] A captureHandler that throws models a command
+          // that failed to produce a body; reject (never let the throw escape the
+          // timer as an unhandled exception, and never resolve a bogus body). This
+          // keeps execute() total: it ALWAYS returns a promise that settles, like
+          // the real TmuxClient.execute, which never throws synchronously.
+          let output: string[];
+          try {
+            output = command.split(" ; ").flatMap((cmd) => {
+              const payload = this.captureHandler(cmd);
+              if (cmd.startsWith("display-message")) return [payload];
+              return payload === "" ? [] : payload.split("\n");
+            });
+          } catch (err) {
+            reject(
+              err instanceof Error ? err : new Error("capture handler failed"),
+            );
+            return;
+          }
+          resolve({
+            commandNumber,
+            timestamp: Date.now(),
+            output,
+            success: true,
           });
-        } catch (err) {
-          reject(
-            err instanceof Error ? err : new Error("capture handler failed"),
-          );
-          return;
-        }
-        resolve({
-          commandNumber,
-          timestamp: Date.now(),
-          output,
-          success: true,
-        });
-      }, this.roundTripMs);
-    });
+        }, this.roundTripMs);
+      });
+    const gate = this.executeGate(command);
+    return gate === undefined ? reply() : gate.then(reply);
   }
 
   // [LAW:single-enforcer] `execute()` is the fake's ONE command path, as it is
@@ -295,10 +306,12 @@ export class FakeTmuxClient {
     return this.execute(refreshClientUnsubscribe(name));
   }
 
-  // The size methods are the plain commands, as on a connection with one
-  // consumer: no claims to share between.
+  claimSize(): ClientSizeClaim {
+    return this.sizes.claim();
+  }
+
   setSize(width: number, height: number): Promise<CommandResponse> {
-    return this.execute(refreshClientSize(width, height));
+    return this.ownSize.setSize(width, height);
   }
 
   setWindowSize(
@@ -306,11 +319,11 @@ export class FakeTmuxClient {
     width: number,
     height: number,
   ): Promise<CommandResponse> {
-    return this.execute(refreshClientWindowSize(windowId, width, height));
+    return this.ownSize.setWindowSize(windowId, width, height);
   }
 
   clearWindowSize(windowId: number): Promise<CommandResponse> {
-    return this.execute(refreshClientClearWindowSize(windowId));
+    return this.ownSize.clearWindowSize(windowId);
   }
 
   // [LAW:locality-or-seam] Pane bytes fan out via `sinks.dispatch` inside
@@ -342,7 +355,16 @@ export class FakeTmuxClient {
   setConnectionState(next: ConnectionState): void {
     if (sameState(this.currentState, next)) return;
     const previous = this.currentState;
-    if (next.status !== "ready") this.subscriptions.clear();
+    if (next.status !== "ready") {
+      this.subscriptions.clear();
+      if (previous.status === "ready") {
+        this.sizes = new ClientSizeClaims(
+          (command) => this.execute(command),
+          false,
+        );
+        this.ownSize = this.sizes.claim();
+      }
+    }
     this.currentState = next;
     this.dispatch({ type: "connection-state", state: next });
     if (previous.status === "reconnecting" && next.status === "ready") {
@@ -403,6 +425,11 @@ export class FakeTmuxClient {
    * `refresh-client -B` for the pane-size subscription, `capture-pane` /
    * `display-message` for the seed. Persistent, like `setExecuteResponse`.
    */
+  /** Hold a submitted command's reply until the test opens its gate. */
+  setExecuteGate(gate: (command: string) => Promise<void> | undefined): void {
+    this.executeGate = gate;
+  }
+
   setExecuteFailure(handler: (command: string) => Error | null): void {
     this.executeFailure = handler;
   }

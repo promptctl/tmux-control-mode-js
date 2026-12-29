@@ -1,287 +1,495 @@
-// tests/unit/subscription-ledger.test.ts
-// Isolation tests for SubscriptionLedger. The whole point of the GM4 split is
-// that this ledger is a composable unit: it needs only a `{ execute }` runner,
-// not a whole transport. These tests construct it standalone with a minimal
-// fake and pin its ONE invariant — first-owner subscribes, last-owner
-// unsubscribes — plus the inflight-promise race handling.
+import { describe, expect, it } from "vitest";
 
-import { describe, it, expect } from "vitest";
-
+import { TmuxClient } from "../../src/client.js";
 import {
-  SubscriptionLedger,
-  type SubscriptionLedgerDeps,
-} from "../../src/connectors/subscription-ledger.js";
-import { BridgeError } from "../../src/connectors/errors.js";
-import { TmuxCommandError } from "../../src/errors.js";
-import type { CommandResponse } from "../../src/protocol/types.js";
+  createBridgeConnection,
+  type Peer,
+} from "../../src/connectors/bridge-connection.js";
+import { createMainBridge } from "../../src/connectors/electron/main.js";
+import { createRendererBridge } from "../../src/connectors/electron/renderer.js";
+import type { BridgeError } from "../../src/connectors/errors.js";
 import {
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../../src/protocol/encoder.js";
+import type { CommandResponse } from "../../src/protocol/types.js";
+import type { TmuxTransport } from "../../src/transport/types.js";
+import { deferred } from "../helpers/deferred.js";
+import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { createIpcHub } from "./_helpers/ipc-hub.js";
+import { replyTo } from "./_helpers/wire.js";
 
-// ---------------------------------------------------------------------------
-// Minimal fake: a command runner that records every command and lets a test
-// control how each `execute` settles. This is the composability proof — the
-// ledger asks for nothing more than `Pick<TmuxConnection, "execute">`.
-// ---------------------------------------------------------------------------
+const NAME = "focus";
+const PANE = "#{pane_id}";
+const WINDOW = "#{window_id}";
+const subscribeCommand = (format: string) =>
+  refreshClientSubscribe(NAME, "", format);
+const removeCommand = refreshClientUnsubscribe(NAME);
 
-interface FakeRunner {
-  readonly deps: SubscriptionLedgerDeps;
-  readonly sent: string[];
-  /** Resolve/reject the NEXT execute with a controlled outcome. Defaults to OK. */
-  nextResult: { kind: "ok" } | { kind: "error"; err: unknown };
+interface Write {
+  accept(): void;
+  refuse(detail: string): void;
 }
 
-function okResponse(): CommandResponse {
-  return { commandNumber: 0, timestamp: 0, output: [], success: true };
-}
-
-function createFakeRunner(): FakeRunner {
-  const sent: string[] = [];
-  const runner: FakeRunner = {
-    sent,
-    nextResult: { kind: "ok" },
-    deps: {
-      client: {
-        execute(command: string): Promise<CommandResponse> {
-          sent.push(command);
-          const result = runner.nextResult;
-          runner.nextResult = { kind: "ok" };
-          return result.kind === "ok"
-            ? Promise.resolve(okResponse())
-            : Promise.reject(result.err);
-        },
-      },
+function clientWithHeldReplies(onWrite?: () => void) {
+  let feed!: (chunk: string) => void;
+  let wrote = deferred<Write>();
+  let sendRefusal: string | undefined;
+  const writes: string[] = [];
+  const resourceError = deferred<BridgeError>();
+  const transport: TmuxTransport = {
+    send(line) {
+      writes.push(line.split("\n", 1)[0]);
+      if (sendRefusal !== undefined) {
+        const reason = sendRefusal;
+        sendRefusal = undefined;
+        return { ok: false, reason, closing: false };
+      }
+      const commandNumber = writes.length * 2;
+      const current = wrote;
+      wrote = deferred<Write>();
+      current.resolve({
+        accept: () => feed(replyTo(line, [], "end", commandNumber)),
+        refuse: (detail) =>
+          feed(replyTo(line, [detail], "error", commandNumber)),
+      });
+      onWrite?.();
+      return { ok: true };
+    },
+    onData(handler) {
+      feed = handler;
+    },
+    onClose() {},
+    close() {},
+  };
+  const client = new TmuxClient(transport);
+  feed(STARTUP_GREETING);
+  return {
+    client,
+    writes,
+    nextWrite: () => wrote.promise,
+    feed,
+    resourceError,
+    refuseNextSend(reason: string) {
+      sendRefusal = reason;
     },
   };
-  return runner;
 }
 
-// [LAW:behavior-not-structure] Discriminate subscribe vs unsubscribe commands by
-// the encoder's own output for the subscription every test uses, not by a
-// wire-format regex. The encoder is the oracle: if its format changes, the
-// expected command changes with it, so these assert the ledger's SEMANTIC
-// behavior (it issued the canonical subscribe / unsubscribe for this name), not
-// a literal byte shape.
-const SUBSCRIBE_WIN = refreshClientSubscribe("win", "%*", "#{window_name}");
-const UNSUBSCRIBE_WIN = refreshClientUnsubscribe("win");
-const subscribes = (sent: readonly string[]): string[] =>
-  sent.filter((c) => c === SUBSCRIBE_WIN);
-const unsubscribes = (sent: readonly string[]): string[] =>
-  sent.filter((c) => c === UNSUBSCRIBE_WIN);
-
-describe("SubscriptionLedger (isolation)", () => {
-  it("is constructible standalone with only a command runner", () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    expect(ledger).toBeInstanceOf(SubscriptionLedger);
+function bridgeWithHeldReplies(onWrite?: () => void) {
+  const harness = clientWithHeldReplies(onWrite);
+  const bridge = createBridgeConnection({
+    client: harness.client,
+    forwardsLifecycle: false,
+    reportResumeFailure: () => {},
+    reportCoverageReleaseFailure: () => {},
+    reportResourceError: harness.resourceError.resolve,
   });
+  return {
+    ...harness,
+    bridge,
+    resourceError: harness.resourceError.promise,
+    subscribe: (peer: Peer, format = PANE) =>
+      bridge.subscribeForPeer(peer, NAME, "", format),
+    unsubscribe: (peer: Peer) => bridge.unsubscribeForPeer(peer, NAME),
+  };
+}
 
-  it("first owner subscribes tmux; matching second owner only bumps refcount", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
+describe("Bridge subscription ownership", () => {
+  it("shares the actual install reply with a reentrant matching caller", async () => {
+    let reenter: (() => void) | undefined;
+    const h = bridgeWithHeldReplies(() => reenter?.());
+    const first = h.bridge.registerPeer();
+    const second = h.bridge.registerPeer();
+    const other = h.bridge.registerPeer();
+    let join!: Promise<CommandResponse>;
+    let conflict!: Promise<CommandResponse>;
+    reenter = () => {
+      reenter = undefined;
+      join = h.subscribe(second);
+      conflict = h.subscribe(other, WINDOW);
+    };
 
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
-    await ledger.subscribe(b, "win", "%*", "#{window_name}");
+    const writing = h.nextWrite();
+    const install = h.subscribe(first);
+    await expect(conflict).rejects.toMatchObject({
+      code: "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
+    });
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+    (await writing).accept();
+    expect(await join).toEqual(await install);
 
-    // tmux saw exactly one subscribe — the second is a synthesized refcount bump.
-    expect(subscribes(runner.sent)).toHaveLength(1);
-  });
-
-  it("last owner triggers unsubscribe; a non-last owner does not", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
-    await ledger.subscribe(b, "win", "%*", "#{window_name}");
-
-    await ledger.unsubscribe(a, "win"); // b still owns → no tmux unsubscribe
-    expect(unsubscribes(runner.sent)).toHaveLength(0);
-
-    await ledger.unsubscribe(b, "win"); // last owner → tmux unsubscribe
-    expect(unsubscribes(runner.sent)).toHaveLength(1);
-  });
-
-  it("rejects a conflicting (what, format) for a held name", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
-
-    await expect(
-      ledger.subscribe(b, "win", "%*", "#{pane_title}"),
-    ).rejects.toMatchObject({ code: "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT" });
-  });
-
-  it("rejects unsubscribe of a name the peer does not own", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    ledger.register(a);
-
-    await expect(ledger.unsubscribe(a, "win")).rejects.toMatchObject({
+    await h.unsubscribe(first);
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+    await expect(h.unsubscribe(first)).rejects.toMatchObject({
       code: "BRIDGE_UNKNOWN_SUBSCRIPTION",
     });
+    const removing = h.nextWrite();
+    const released = h.unsubscribe(second);
+    (await removing).accept();
+    await released;
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
   });
 
-  it("rejects operations from an unregistered peer with BRIDGE_INTERNAL", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const ghost = { id: 99 };
-
-    await expect(
-      ledger.subscribe(ghost, "win", "%*", "#{window_name}"),
-    ).rejects.toBeInstanceOf(BridgeError);
-    await expect(
-      ledger.subscribe(ghost, "win", "%*", "#{window_name}"),
-    ).rejects.toMatchObject({ code: "BRIDGE_INTERNAL" });
-
-    // The parallel early-exit guard in unsubscribe rejects the same way.
-    await expect(ledger.unsubscribe(ghost, "win")).rejects.toMatchObject({
-      code: "BRIDGE_INTERNAL",
+  it("delivers an install refusal to both callers and leaves neither owning a name", async () => {
+    const h = bridgeWithHeldReplies();
+    const first = h.bridge.registerPeer();
+    const departed = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const accepted = h.subscribe(first);
+    const joined = h.subscribe(departed);
+    const results = Promise.allSettled([accepted, joined]);
+    h.bridge.removePeer(departed);
+    (await writing).refuse("unsupported format");
+    expect(await results).toEqual([
+      {
+        status: "rejected",
+        reason: expect.objectContaining({
+          message: expect.stringContaining("unsupported format"),
+        }),
+      },
+      {
+        status: "rejected",
+        reason: expect.objectContaining({
+          message: expect.stringContaining("unsupported format"),
+        }),
+      },
+    ]);
+    await expect(h.unsubscribe(first)).rejects.toMatchObject({
+      code: "BRIDGE_UNKNOWN_SUBSCRIPTION",
     });
+    const retrying = h.nextWrite();
+    const retried = h.subscribe(first);
+    (await retrying).accept();
+    await retried;
+    expect(h.writes).toEqual([subscribeCommand(PANE), subscribeCommand(PANE)]);
   });
 
-  it("inflight-race: a tmux rejection strands no queued joiner with a phantom", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
+  it("keeps the surviving joiner after late acceptance and releases it at bridge disposal", async () => {
+    const h = bridgeWithHeldReplies();
+    const departed = h.bridge.registerPeer();
+    const survivor = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const late = expect(h.subscribe(departed)).rejects.toMatchObject({
+      code: "BRIDGE_CLOSED",
+    });
+    const joined = h.subscribe(survivor);
+    h.bridge.removePeer(departed);
 
-    // First subscribe's execute rejects; the joiner queued on the same inflight
-    // promise must see the same rejection — never claim a phantom subscription.
-    runner.nextResult = {
-      kind: "error",
-      err: new TmuxCommandError({
-        commandNumber: 0,
-        timestamp: 0,
-        output: ["no such window"],
-        success: false,
+    (await writing).accept();
+    await late;
+    expect(await joined).toMatchObject({ success: true });
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+
+    const removing = h.nextWrite();
+    h.bridge.dispose();
+    expect(() => h.bridge.registerPeer()).toThrow("bridge is disposed");
+    (await removing).accept();
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+  });
+
+  it("reserves a replacement until the departed installer has failed", async () => {
+    const h = bridgeWithHeldReplies();
+    const departed = h.bridge.registerPeer();
+    const successor = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const failed = expect(h.subscribe(departed)).rejects.toThrow(
+      "unsupported format",
+    );
+    h.bridge.removePeer(departed);
+    const replacing = h.nextWrite();
+    const fresh = h.subscribe(successor, WINDOW);
+
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+    (await writing).refuse("unsupported format");
+    (await replacing).accept();
+    await Promise.all([failed, fresh]);
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      subscribeCommand(WINDOW),
+    ]);
+  });
+
+  it("cleans up a late success and orders a replacement and its release behind it", async () => {
+    const h = bridgeWithHeldReplies();
+    const departed = h.bridge.registerPeer();
+    const successor = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const late = expect(h.subscribe(departed)).rejects.toMatchObject({
+      code: "BRIDGE_CLOSED",
+    });
+    h.bridge.removePeer(departed);
+    const fresh = h.subscribe(successor, WINDOW);
+    const releaseFresh = h.unsubscribe(successor);
+
+    const removing = h.nextWrite();
+    (await writing).accept();
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+    await removing;
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+
+    const replacing = h.nextWrite();
+    (await removing).accept();
+    await replacing;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      subscribeCommand(WINDOW),
+    ]);
+
+    const removingReplacement = h.nextWrite();
+    (await replacing).accept();
+    (await removingReplacement).accept();
+    await Promise.all([late, fresh, releaseFresh]);
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      subscribeCommand(WINDOW),
+      removeCommand,
+    ]);
+  });
+
+  it("pairs two releases with separate claims by the same peer", async () => {
+    const h = bridgeWithHeldReplies();
+    const peer = h.bridge.registerPeer();
+    const firstWrite = h.nextWrite();
+    const first = h.subscribe(peer);
+    const firstRelease = h.unsubscribe(peer);
+    const second = h.subscribe(peer, WINDOW);
+    const secondRelease = h.unsubscribe(peer);
+
+    const firstRemove = h.nextWrite();
+    (await firstWrite).accept();
+    await firstRemove;
+    const secondWrite = h.nextWrite();
+    (await firstRemove).accept();
+    await secondWrite;
+    const secondRemove = h.nextWrite();
+    (await secondWrite).accept();
+    (await secondRemove).accept();
+    await Promise.all([first, firstRelease, second, secondRelease]);
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      subscribeCommand(WINDOW),
+      removeCommand,
+    ]);
+  });
+
+  it("retains a refused final release and lets a waiting matching caller share it", async () => {
+    const h = bridgeWithHeldReplies();
+    const first = h.bridge.registerPeer();
+    const second = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const installed = h.subscribe(first);
+    (await writing).accept();
+    await installed;
+
+    const removing = h.nextWrite();
+    const refused = expect(h.unsubscribe(first)).rejects.toThrow(
+      "refused removal",
+    );
+    const join = h.subscribe(second);
+    (await removing).refuse("refused removal");
+    await Promise.all([refused, join]);
+
+    await h.unsubscribe(second);
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+    const retrying = h.nextWrite();
+    const retry = h.unsubscribe(first);
+    (await retrying).accept();
+    await retry;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      removeCommand,
+    ]);
+  });
+
+  it("reports a refused release after departure and recovers the name on replacement", async () => {
+    const h = bridgeWithHeldReplies();
+    const departed = h.bridge.registerPeer();
+    const successor = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const installed = h.subscribe(departed);
+    (await writing).accept();
+    await installed;
+
+    const removing = h.nextWrite();
+    const refused = expect(h.unsubscribe(departed)).rejects.toThrow(
+      "refused cleanup",
+    );
+    h.bridge.removePeer(departed);
+    (await removing).refuse("refused cleanup");
+    await refused;
+    expect((await h.resourceError).toPayload()).toEqual(
+      expect.objectContaining({
+        code: "TMUX_ERROR",
+        message: expect.stringContaining("refused cleanup"),
       }),
-    };
-    const first = ledger.subscribe(a, "win", "%*", "#{window_name}");
-    const joiner = ledger.subscribe(b, "win", "%*", "#{window_name}");
+    );
 
-    await expect(first).rejects.toBeInstanceOf(TmuxCommandError);
-    await expect(joiner).rejects.toBeInstanceOf(TmuxCommandError);
-
-    // Record was rolled back: a fresh subscribe now re-issues to tmux.
-    runner.nextResult = { kind: "ok" };
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
-    expect(subscribes(runner.sent)).toHaveLength(2); // the failed one + the retry
+    const retrying = h.nextWrite();
+    const installedFresh = h.subscribe(successor, WINDOW);
+    const replacing = h.nextWrite();
+    (await retrying).accept();
+    (await replacing).accept();
+    await installedFresh;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      removeCommand,
+      subscribeCommand(WINDOW),
+    ]);
   });
+  it("keeps the upstream binding when an automatic release cannot send", async () => {
+    const h = bridgeWithHeldReplies();
+    const departed = h.bridge.registerPeer();
+    const successor = h.bridge.registerPeer();
+    const writing = h.nextWrite();
+    const installed = h.subscribe(departed);
+    (await writing).accept();
+    await installed;
 
-  it("releasePeer decrements refcounts and fires last-owner unsubscribe", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    ledger.register(a);
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
+    h.refuseNextSend("writer paused");
+    h.bridge.removePeer(departed);
+    expect((await h.resourceError).message).toContain("writer paused");
+    await h.subscribe(successor);
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
 
-    ledger.releasePeer(a); // sole owner drops → tmux unsubscribe
-    // releasePeer's unsubscribe is fire-and-forget; let its microtask settle.
-    await Promise.resolve();
-    expect(unsubscribes(runner.sent)).toHaveLength(1);
-  });
-
-  it("keeps only surviving owners while a shared subscribe is pending", async () => {
-    for (const firstLeaves of [true, false]) {
-      const runner = createFakeRunner();
-      const ledger = new SubscriptionLedger(runner.deps);
-      const a = { id: 1 },
-        b = { id: 2 };
-      ledger.register(a);
-      ledger.register(b);
-      const first = ledger.subscribe(a, "win", "%*", "#{window_name}");
-      const joined = ledger.subscribe(b, "win", "%*", "#{window_name}");
-      ledger.releasePeer(firstLeaves ? a : b);
-      await Promise.all([first, joined]);
-      expect(subscribes(runner.sent)).toHaveLength(1);
-      expect(unsubscribes(runner.sent)).toHaveLength(0);
-      await ledger.unsubscribe(firstLeaves ? b : a, "win");
-      expect(unsubscribes(runner.sent)).toHaveLength(1);
-    }
-  });
-
-  it("a retired failure cannot erase a replacement with the same name", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 },
-      b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
-    runner.nextResult = { kind: "error", err: new Error("retired") };
-    const old = ledger.subscribe(a, "win", "%*", "old");
-    runner.nextResult = { kind: "ok" };
-    ledger.releasePeer(a);
-    const next = ledger.subscribe(b, "win", "%*", "new");
-    await expect(old).rejects.toThrow("retired");
-    await next;
-    await ledger.unsubscribe(b, "win");
-    expect(unsubscribes(runner.sent)).toHaveLength(2);
-  });
-
-  it("preserves a later claim by the same peer before the first reply", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const peer = { id: 1 };
-    ledger.register(peer);
-    const claim = () => ledger.subscribe(peer, "win", "%*", "#{window_name}");
-    const release = () => ledger.unsubscribe(peer, "win");
-    await Promise.all([claim(), release(), claim()]);
-    await release();
-    const pair = [
-      refreshClientSubscribe("win", "%*", "#{window_name}"),
-      refreshClientUnsubscribe("win"),
-    ];
-    expect(runner.sent).toEqual(pair);
-  });
-
-  it("register throws loudly on double-registration instead of silently overwriting", () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    ledger.register(a);
-    expect(() => ledger.register(a)).toThrow(BridgeError);
-    expect(() => ledger.register(a)).toThrow(/already registered/);
-  });
-
-  it("dispose releases every peer, firing a last-owner unsubscribe per name", async () => {
-    const runner = createFakeRunner();
-    const ledger = new SubscriptionLedger(runner.deps);
-    const a = { id: 1 };
-    const b = { id: 2 };
-    ledger.register(a);
-    ledger.register(b);
-    await ledger.subscribe(a, "win", "%*", "#{window_name}");
-    await ledger.subscribe(b, "win", "%*", "#{window_name}"); // shared; refcount 2
-
-    ledger.dispose(); // releases both peers → last owner fires one tmux unsubscribe
-    await Promise.resolve();
-    expect(unsubscribes(runner.sent)).toHaveLength(1);
+    const removing = h.nextWrite();
+    const freed = h.unsubscribe(successor);
+    (await removing).accept();
+    await freed;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      removeCommand,
+    ]);
   });
 });
 
-it("keeps a refused removal owned for a later retry", async () => {
-  const runner = createFakeRunner();
-  const ledger = new SubscriptionLedger(runner.deps);
-  const peer = { id: 1 };
-  ledger.register(peer);
-  await ledger.subscribe(peer, "win", "%*", "#{window_name}");
-  runner.nextResult = { kind: "error", err: new Error("refused") };
-  await expect(ledger.unsubscribe(peer, "win")).rejects.toThrow("refused");
-  await ledger.unsubscribe(peer, "win");
-  expect(unsubscribes(runner.sent)).toHaveLength(2);
+describe("Electron subscription ownership on a shared tmux client", () => {
+  it("waits for a replaced host's pending install and cleanup before installing the new format", async () => {
+    const h = clientWithHeldReplies();
+    const hub = createIpcHub();
+    const firstHost = createMainBridge(h.client, hub.ipcMain);
+    const first = createRendererBridge(hub.createRenderer().ipcRenderer);
+    const installingFirst = h.nextWrite();
+    const abandoned = expect(
+      first.subscribeRaw(NAME, "", PANE),
+    ).rejects.toMatchObject({
+      code: "BRIDGE_ABORTED",
+    });
+    await installingFirst;
+    firstHost.dispose();
+
+    const nextHost = createMainBridge(h.client, hub.ipcMain);
+    const next = createRendererBridge(hub.createRenderer().ipcRenderer);
+    const installingNext = next.subscribeRaw(NAME, "", WINDOW);
+    await hub.settled();
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+
+    const removingFirst = h.nextWrite();
+    (await installingFirst).accept();
+    await removingFirst;
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+
+    const replacing = h.nextWrite();
+    (await removingFirst).accept();
+    (await replacing).accept();
+    await expect(installingNext).resolves.toMatchObject({ success: true });
+    await abandoned;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      subscribeCommand(WINDOW),
+    ]);
+    await expect(next.subscribeRaw(NAME, "", WINDOW)).resolves.toMatchObject({
+      success: true,
+    });
+    expect(h.writes).toHaveLength(3);
+
+    const delivered = deferred<string>();
+    next.on("subscription-changed", (event) => delivered.resolve(event.value));
+    h.feed("%subscription-changed focus $1 @7 0 %1 : @7\n");
+    expect(await delivered.promise).toBe("@7");
+    const removingNext = h.nextWrite();
+    const released = next.unsubscribe(NAME);
+    (await removingNext).accept();
+    await released;
+    expect(h.writes).toEqual([
+      subscribeCommand(PANE),
+      removeCommand,
+      subscribeCommand(WINDOW),
+      removeCommand,
+    ]);
+    nextHost.dispose();
+  });
+
+  it("shares one binding across concurrent hosts until the last owner leaves", async () => {
+    const h = clientWithHeldReplies();
+    const a = createIpcHub();
+    const b = createIpcHub();
+    const firstHost = createMainBridge(h.client, a.ipcMain);
+    const secondHost = createMainBridge(h.client, b.ipcMain);
+    const first = createRendererBridge(a.createRenderer().ipcRenderer);
+    const second = createRendererBridge(b.createRenderer().ipcRenderer);
+
+    const writing = h.nextWrite();
+    const install = first.subscribeRaw(NAME, "", PANE);
+    await writing;
+    const join = second.subscribeRaw(NAME, "", PANE);
+    await b.settled();
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+    (await writing).accept();
+    expect(await join).toEqual(await install);
+    await expect(second.subscribeRaw(NAME, "", WINDOW)).rejects.toMatchObject({
+      code: "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
+    });
+
+    firstHost.dispose();
+    await expect(second.subscribeRaw(NAME, "", PANE)).resolves.toMatchObject({
+      success: true,
+    });
+    expect(h.writes).toEqual([subscribeCommand(PANE)]);
+
+    const removing = h.nextWrite();
+    const release = second.unsubscribe(NAME);
+    (await removing).accept();
+    await release;
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+    secondHost.dispose();
+  });
+  it("withdraws a closed host's waiting admission before the shared cleanup replies", async () => {
+    const h = clientWithHeldReplies();
+    const a = createIpcHub();
+    const b = createIpcHub();
+    const firstHost = createMainBridge(h.client, a.ipcMain);
+    const secondHost = createMainBridge(h.client, b.ipcMain);
+    const first = createRendererBridge(a.createRenderer().ipcRenderer);
+    const second = createRendererBridge(b.createRenderer().ipcRenderer);
+
+    const writing = h.nextWrite();
+    const install = first.subscribeRaw(NAME, "", PANE);
+    (await writing).accept();
+    await install;
+
+    const removing = h.nextWrite();
+    const release = first.unsubscribe(NAME);
+    await removing;
+    const withdrawn = expect(
+      second.subscribeRaw(NAME, "", WINDOW),
+    ).rejects.toMatchObject({
+      code: "BRIDGE_ABORTED",
+    });
+    await b.settled();
+    secondHost.dispose();
+    await withdrawn;
+
+    (await removing).accept();
+    await release;
+    expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
+    firstHost.dispose();
+  });
 });

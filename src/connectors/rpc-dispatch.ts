@@ -47,7 +47,8 @@ export type ConnectionRpcRequest = Exclude<
       | "disableCrossSessionLayoutChange"
       | "setSize"
       | "setWindowSize"
-      | "clearWindowSize";
+      | "clearWindowSize"
+      | "sizeClaim";
   }
 >;
 

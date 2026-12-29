@@ -63,6 +63,9 @@ class FakeConnection implements BridgeConnection {
   sendKeys(target: string, keys: string): Promise<CommandResponse> {
     return this.execute(`send-keys -t ${target} ${keys}`);
   }
+  claimSize(): never {
+    throw new Error("unused size claim");
+  }
   setSize(): Promise<CommandResponse> {
     return this.execute("refresh-client -C");
   }

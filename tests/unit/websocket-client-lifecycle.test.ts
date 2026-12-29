@@ -734,6 +734,9 @@ describe("WebSocketTmuxClient — reply-stream reports", () => {
 });
 
 describe("WebSocketTmuxClient — cross-session layout coverage across reconnect", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
   // Answer every call frame on `ws` that has not been answered yet.
   function answerCalls(ws: MockWS, answered: Set<string>): void {
     for (const f of sentFrames(ws)) {
@@ -776,10 +779,7 @@ describe("WebSocketTmuxClient — cross-session layout coverage across reconnect
     }
 
     hub.fireClose(0, 1006, "abnormal");
-    const deadline = Date.now() + 100;
-    while (hub.sockets.length < 2 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 2));
-    }
+    await vi.advanceTimersByTimeAsync(1);
     hub.open(1);
     hub.welcome(1);
 
@@ -802,10 +802,7 @@ describe("WebSocketTmuxClient — cross-session layout coverage across reconnect
     hub.fireClose(0, 1006, "abnormal");
     const enabled = client.enableCrossSessionLayoutChange();
     const disabled = client.disableCrossSessionLayoutChange();
-    const deadline = Date.now() + 100;
-    while (hub.sockets.length < 2 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 2));
-    }
+    await vi.advanceTimersByTimeAsync(1);
     hub.open(1);
     hub.welcome(1);
 
@@ -825,15 +822,54 @@ describe("WebSocketTmuxClient — cross-session layout coverage across reconnect
 
     // The count settled at one: the next connection replays exactly one.
     hub.fireClose(1, 1006, "abnormal");
-    while (hub.sockets.length < 3 && Date.now() < deadline + 100) {
-      await new Promise((r) => setTimeout(r, 2));
-    }
+    await vi.advanceTimersByTimeAsync(1);
     hub.open(2);
     hub.welcome(2);
     expect(enableCalls(hub.sockets[2])).toBe(1);
     answerCalls(hub.sockets[2], answered);
     await client.close();
   });
+  it.each(["BRIDGE_COMMAND_DENIED", "BRIDGE_RATE_LIMITED"] as const)(
+    "replays an accepted enable after a disable is refused with %s",
+    async (code) => {
+      const { client, hub } = makeClient({ reconnect: true });
+      const connected = client.connect();
+      hub.open(0);
+      hub.welcome(0);
+      await connected;
+
+      const enabled = client.enableCrossSessionLayoutChange();
+      const answered = new Set<string>();
+      answerCalls(hub.sockets[0], answered);
+      await enabled;
+
+      const disabling = expect(
+        client.disableCrossSessionLayoutChange(),
+      ).rejects.toMatchObject({ code });
+      const disable = sentFrames(hub.sockets[0]).at(-1);
+      expect(disable).toMatchObject({
+        k: "call",
+        method: "disableCrossSessionLayoutChange",
+      });
+      hub.sockets[0].fire("message", {
+        data: encodeServerFrame({
+          k: "result",
+          id: disable!.id!,
+          ok: false,
+          error: { code, message: "disable refused before dispatch" },
+        }),
+      });
+      await disabling;
+
+      hub.fireClose(0, 1006, "connection lost");
+      await vi.advanceTimersByTimeAsync(1);
+      hub.open(1);
+      hub.welcome(1);
+      expect(enableCalls(hub.sockets[1])).toBe(1);
+      answerCalls(hub.sockets[1], answered);
+      await client.close();
+    },
+  );
 });
 
 describe("pane streams across a reconnect", () => {

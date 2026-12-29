@@ -8,6 +8,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../helpers/deferred.js";
 import { layoutString, ZOOMED_0, TWO_PANES } from "../../helpers/layout.js";
 import { scriptedTmux, world } from "../../helpers/scripted-window.js";
 
@@ -727,10 +728,92 @@ describe("window terminal — where keys go", () => {
 });
 
 describe("window terminal — dispose", () => {
-  it("removes its DOM, releases the declared size, and stops scheduling", async () => {
-    const { host, terminal, frames, sizeCommands, measureDispose } = await live(
-      { window: "box", font: 14 },
+  it("reports a refused disposal cleanup and retries the pending clear", async () => {
+    const { client, terminal, sizeCommands } = await live({
+      window: "box",
+      font: 14,
+    });
+    const clear = "refresh-client -C @1:";
+    const refusal = new TmuxCommandError({
+      commandNumber: 1,
+      timestamp: 0,
+      output: ["window size temporarily refused"],
+      success: false,
+    });
+    const held = deferred<undefined>();
+    const entered = deferred<undefined>();
+    const recompute = deferred<undefined>();
+    const seen = deferred<WindowTerminalError>();
+    let first = true;
+    client.setExecuteGate((command) => {
+      if (command === "refresh-client -C 114x34") recompute.resolve(undefined);
+      if (command !== clear || !first) return undefined;
+      first = false;
+      entered.resolve(undefined);
+      return held.promise;
+    });
+    client.setExecuteFailure((command) =>
+      command === clear && first ? refusal : null,
     );
+    terminal.onError(seen.resolve);
+
+    terminal.dispose();
+    await entered.promise;
+    held.resolve(undefined);
+    expect(await seen.promise).toMatchObject({
+      seam: "declare-size",
+      cause: refusal,
+    });
+    await recompute.promise;
+    expect(sizeCommands().slice(-3)).toEqual([
+      clear,
+      clear,
+      "refresh-client -C 114x34",
+    ]);
+  });
+
+  it("offers a retry that clears the disposed terminal after both automatic attempts fail", async () => {
+    const { client, terminal, sizeCommands, errors } = await live({
+      window: "box",
+      font: 14,
+    });
+    const clear = "refresh-client -C @1:";
+    const denied = new TmuxCommandError({
+      commandNumber: 1,
+      timestamp: 0,
+      output: ["cleanup denied"],
+      success: false,
+    });
+    client.setExecuteFailure((command) => (command === clear ? denied : null));
+    const exhausted = deferred<() => Promise<void>>();
+    terminal.onError(({ retry }) => {
+      if (retry !== undefined) exhausted.resolve(retry);
+    });
+
+    terminal.dispose();
+    const retry = await exhausted.promise;
+    expect(sizeCommands().slice(-2)).toEqual([clear, clear]);
+    expect(errors).toHaveLength(2);
+    expect(errors[1]).toMatchObject({
+      seam: "declare-size",
+      cause: denied,
+      retry,
+    });
+    await expect(retry()).rejects.toBe(denied);
+
+    client.setExecuteFailure(() => null);
+    await retry();
+    expect(sizeCommands().slice(-2)).toEqual([
+      clear,
+      "refresh-client -C 114x34",
+    ]);
+  });
+
+  it("removes its DOM and stops scheduling", async () => {
+    const { host, terminal, frames, measureDispose } = await live({
+      window: "box",
+      font: 14,
+    });
     observed?.(900, 480);
     expect(frames).toHaveLength(1);
     terminal.dispose();
@@ -740,8 +823,6 @@ describe("window terminal — dispose", () => {
       true,
     );
     expect(measureDispose).toHaveBeenCalledOnce();
-    await settle();
-    expect(sizeCommands().at(-1)).toBe("refresh-client -C @1:");
     expect(observed).toBeNull();
   });
 });

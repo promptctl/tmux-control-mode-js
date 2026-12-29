@@ -139,6 +139,7 @@ export function createMainBridge(
       reportResumeFailure: (f) => options.onResumeFailure?.(f),
       reportCoverageReleaseFailure: (e) =>
         options.onCoverageReleaseFailure?.(e),
+      reportResourceError: options.onResourceError,
     });
   } catch (err) {
     REGISTERED_IPC_MAINS.delete(ipcMain);
@@ -212,10 +213,8 @@ export function createMainBridge(
       // Tear down every page through the unified path: aborts in-flight
       // dispatches, removes page listeners from still-alive wcs (so
       // dispose doesn't leak handlers across bridge re-installations), and
-      // calls bridge.removePeer for each. Then bridge.dispose() flushes any
-      // residual pause state and unsubscribes any names the bridge created but
-      // no peer was holding (defense in depth — teardown should have taken care
-      // of all of them).
+      // calls bridge.removePeer for each. A borrowed client's pending effects
+      // settle through the shared ledgers even after this façade retires.
       registry.teardownAll();
       bridge.dispose();
       REGISTERED_IPC_MAINS.delete(ipcMain);

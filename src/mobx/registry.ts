@@ -2,7 +2,7 @@
 // The model's entities: one per id, made when first asked for, and dropped
 // once tmux no longer lists the id.
 
-import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
+import type { PaneConnection } from "../window-terminal/engine/pane-stream.js";
 import { createAtom, when, type IAtom } from "mobx";
 import { memo } from "./memo.js";
 import { paneScope } from "../pane-output.js";
@@ -26,7 +26,7 @@ import { PaneScreen, type ScreenHost } from "./screen.js";
 
 interface Content extends PaneContent {
   readonly screen: PaneScreen;
-  readonly releases: Map<() => void, TerminalConnection>;
+  readonly releases: Map<() => void, PaneConnection>;
 }
 
 /** One entity per id, so an entity read twice is the same object. */
@@ -96,7 +96,7 @@ export class Registry {
 
   content(paneId: number): Content {
     return memo(this.contents, paneId, () => {
-      const releases = new Map<() => void, TerminalConnection>();
+      const releases = new Map<() => void, PaneConnection>();
       return {
         releases,
         screen: new PaneScreen(paneId, this.host),
@@ -133,7 +133,7 @@ export class Registry {
 
   // [LAW:no-ambient-temporal-coupling] A session switch and its reverse
   // in the same chunk still leave a gap for panes the client stopped seeing.
-  sessionChanged(primary: TerminalConnection, id: number): void {
+  sessionChanged(primary: PaneConnection, id: number): void {
     if (!this.contents.size) return;
     const listing = this.model.listing;
     for (const [pane, { screen, releases }] of this.contents) {

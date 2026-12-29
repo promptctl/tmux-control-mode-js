@@ -38,7 +38,8 @@ import {
   type WindowRecord,
 } from "../protocol/types.js";
 import { CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME } from "../cross-session-layout-messages.js";
-import { paneTarget } from "../protocol/targets.js";
+import { isSizeSide } from "../client-size.js";
+import { isResourceId, paneTarget } from "../protocol/targets.js";
 import type { BridgeErrorCode } from "./errors.js";
 
 // ---------------------------------------------------------------------------
@@ -73,6 +74,17 @@ export function wireSplit(options: SplitOptions): WireSplit {
     ? { ...options, target: paneTarget(options.target) }
     : (options as WireSplit);
 }
+export type SizeClaimOperation =
+  | readonly [op: "setSize", width: number, height: number]
+  | readonly [
+      op: "setWindowSize" | "setTerminalSize",
+      windowId: number,
+      width: number,
+      height: number,
+    ]
+  | readonly [op: "clearWindowSize", windowId: number]
+  | readonly [op: "release"];
+
 interface RpcSpec {
   readonly execute: {
     readonly args: readonly [command: string];
@@ -108,6 +120,10 @@ interface RpcSpec {
   };
   readonly clearWindowSize: {
     readonly args: readonly [windowId: number];
+    readonly response: CommandResponse;
+  };
+  readonly sizeClaim: {
+    readonly args: readonly [id: number, ...operation: SizeClaimOperation];
     readonly response: CommandResponse;
   };
   readonly setPaneAction: {
@@ -170,16 +186,15 @@ export type RpcResponseMap = {
 // RpcProxyApi — the bridged surface a renderer-side proxy must implement.
 //
 // Derived directly from RpcRequest so adding a new variant flows into a new
-// required method on every proxy implementation. TmuxClientProxy (and any
-// future proxy for a different transport) must structurally satisfy this
-// type — TypeScript catches drift at compile time.
+// required method on every proxy implementation. The internal sizeClaim
+// message backs claimSize() handles through the shared adapter.
 //
 // [LAW:one-type-per-behavior] One type defines what every bridge proxy looks
 // like; concrete proxies are instances, not separate types.
 // ---------------------------------------------------------------------------
 
 export type RpcProxyApi = {
-  readonly [M in RpcMethod]: (
+  readonly [M in Exclude<RpcMethod, "sizeClaim">]: (
     ...args: [...RpcSpec[M]["args"]]
     // A null wire answer surfaces as `void`, matching TmuxClient's signature.
     // eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- the proxy's return type, spelled through a conditional
@@ -322,19 +337,35 @@ const VALIDATORS: Validators = Object.assign(
       }
       return [opts as WireSplit] as const;
     },
-    setSize: (args) =>
-      [
-        requireNonNegativeInteger(args, 0, "width"),
-        requireNonNegativeInteger(args, 1, "height"),
-      ] as const,
-    setWindowSize: (args) =>
-      [
-        requireNonNegativeInteger(args, 0, "windowId"),
-        requireNonNegativeInteger(args, 1, "width"),
-        requireNonNegativeInteger(args, 2, "height"),
-      ] as const,
-    clearWindowSize: (args) =>
-      [requireNonNegativeInteger(args, 0, "windowId")] as const,
+    setSize: parseSizeArgs,
+    setWindowSize: parseWindowSizeArgs,
+    clearWindowSize: parseWindowArgs,
+    sizeClaim: ([rawId, op, ...args]) => {
+      if (
+        typeof rawId !== "number" ||
+        !Number.isSafeInteger(rawId) ||
+        rawId < 1
+      ) {
+        throw new RpcError("INVALID_ARG", "sizeClaim: invalid claim id");
+      }
+      switch (op) {
+        case "setSize":
+          requireArityAtMost(args, 2);
+          return [rawId, op, ...parseSizeArgs(args)];
+        case "setWindowSize":
+        case "setTerminalSize":
+          requireArityAtMost(args, 3);
+          return [rawId, op, ...parseWindowSizeArgs(args)];
+        case "clearWindowSize":
+          requireArityAtMost(args, 1);
+          return [rawId, op, ...parseWindowArgs(args)];
+        case "release":
+          requireNoArgs(args);
+          return [rawId, op];
+        default:
+          throw new RpcError("INVALID_ARG", "sizeClaim: invalid operation");
+      }
+    },
     setPaneAction: (args) =>
       [
         requireNonNegativeInteger(args, 0, "paneId"),
@@ -429,6 +460,33 @@ export function parseRpcRequest(raw: unknown): RpcRequest {
 // ---------------------------------------------------------------------------
 // Validator helpers
 // ---------------------------------------------------------------------------
+
+// [LAW:single-enforcer] Scoped and unscoped sizes share the same checks.
+function parseSizeArgs(
+  args: readonly unknown[],
+  offset = 0,
+): readonly [number, number] {
+  const width = args[offset];
+  const height = args[offset + 1];
+  if (!isSizeSide(width) || !isSizeSide(height)) {
+    throw new RpcError("INVALID_ARG", "size must have two valid tmux sides");
+  }
+  return [width, height];
+}
+
+function parseWindowArgs(args: readonly unknown[]): readonly [number] {
+  const id = requireNonNegativeInteger(args, 0, "windowId");
+  if (!isResourceId(id)) {
+    throw new RpcError("INVALID_ARG", "window id is outside the tmux range");
+  }
+  return [id];
+}
+
+function parseWindowSizeArgs(
+  args: readonly unknown[],
+): readonly [number, number, number] {
+  return [...parseWindowArgs(args), ...parseSizeArgs(args, 1)];
+}
 
 function requireNoArgs(args: readonly unknown[]): readonly [] {
   if (args.length !== 0) {

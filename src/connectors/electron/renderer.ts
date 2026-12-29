@@ -1,3 +1,4 @@
+import { ProxySizeClaims } from "../proxy-size-claims.js";
 import { paneTarget } from "../../protocol/targets.js";
 import { wireSplit } from "../rpc.js";
 // src/connectors/electron/renderer.ts
@@ -47,6 +48,7 @@ import {
 import { TopologyRouter, type RunCommand } from "../../topology-router.js";
 import type { RpcProxyApi, RpcResponseMap } from "../rpc.js";
 import type {
+  ClientSizeClaim,
   ClientSizeSurface,
   SubscriptionSurface,
   TmuxConnection,
@@ -322,6 +324,16 @@ export class TmuxClientProxy
       method: "splitWindow",
       args: [options && wireSplit(options)],
     });
+  }
+
+  private readonly sizeClaims = new ProxySizeClaims(
+    () => !this.closed,
+    (id, operation) =>
+      this.invoke({ method: "sizeClaim", args: [id, ...operation] }),
+  );
+
+  claimSize(): ClientSizeClaim {
+    return this.sizeClaims.claim();
   }
 
   setSize(width: number, height: number): Promise<CommandResponse> {

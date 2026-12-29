@@ -1,37 +1,8 @@
 // src/connectors/bridge-connection.ts
-// Transport-agnostic per-peer bookkeeping for tmux-control-mode bridges.
-//
-// [LAW:decomposition] This module is the thin FAÇADE composing two ledgers with
-// zero overlapping invariants, each keyed on the shared `Peer` token:
-//   - SubscriptionLedger (../subscription-ledger.ts): subscription ownership +
-//     per-name refcount + inflight-promise race handling, so tmux only sees
-//     `subscribe(name, what, format)` on the first peer that asks and
-//     `unsubscribe(name)` when the last one drops it.
-//   - BackpressureLedger (../backpressure-ledger.ts): per-peer per-pane
-//     outstanding-byte accounting + the watermark loop that pauses / resumes
-//     panes via `client.setPaneAction(...)` based on the outstanding bytes
-//     of each pane's slowest peer.
-// The façade owns only the peer roster (token allocation + lifecycle) and wires
-// each public method to the ledger that owns it. It holds no ledger state.
-//
-// Why this bookkeeping is shared across transports:
-//   - The Electron bridge already implemented all of it inline; the WebSocket
-//     bridge never had any of it. Lifting the bookkeeping into one place is the
-//     only structural fix — re-implementing it on the WS side would just
-//     guarantee the same drift.
-//
-// What this module does NOT own:
-//   - Wire encoding (Electron IPC envelopes vs. WS JSON/binary frames).
-//   - Trust-boundary validation of inbound payloads (parseRpcRequest in
-//     ../rpc.ts is the single enforcer for that).
-//   - Peer lifecycle plumbing (Electron's WebContents.destroyed wiring, WS's
-//     close-frame + heartbeat handling). The transport drives the
-//     `registerPeer` / `removePeer` calls — this module is a passive map.
-//
-// [LAW:one-source-of-truth] Per-peer state lives in the ledgers; transports hold
-// a `Peer` token returned by `registerPeer` and pass it back on every subsequent
-// call. The token is the canonical handle; each ledger keeps its own slice of
-// that peer's state and drops it on `removePeer`.
+// Shared ownership and event routing for Electron and WebSocket bridges.
+// [LAW:one-source-of-truth] One roster admits operations, routes events, and
+// starts cleanup after removing the departing peer. Resource ledgers record
+// only their own claims and transitions.
 
 import type { CommandResponse } from "../protocol/types.js";
 
@@ -44,14 +15,16 @@ import {
   type MessageAbout,
 } from "../emitter.js";
 
+import { deliver } from "../deliver.js";
+import { TmuxCommandError, TmuxProtocolError } from "../errors.js";
 import type { Peer } from "./bridge-peer.js";
-import type { BridgeError } from "./errors.js";
+import { BridgeError, thrownMessage } from "./errors.js";
 import { SubscriptionLedger } from "./subscription-ledger.js";
-import { ClientSizeLedger } from "./client-size-ledger.js";
-import type { ClientSizeSurface } from "../client-size.js";
-import { CrossSessionLayoutLedger } from "./cross-session-layout-ledger.js";
+import { PeerSizes } from "./client-size-ledger.js";
+import { PeerLayoutCoverage } from "./cross-session-layout-ledger.js";
 import {
   BackpressureLedger,
+  backpressurePolicy,
   type ResumeFailure,
 } from "./backpressure-ledger.js";
 
@@ -80,6 +53,7 @@ export interface BridgeConnectionOptions<L extends boolean = boolean> {
    * refused. REQUIRED for the same reason as `reportResumeFailure`.
    */
   readonly reportCoverageReleaseFailure: (error: BridgeError) => void;
+  readonly reportResourceError?: (error: BridgeError) => void;
   /**
    * Whether the client's connection lifecycle ({@link LifecycleMessage})
    * crosses to peers. A transport fact: the Electron renderer mirrors the
@@ -97,6 +71,9 @@ export interface BridgeConnection<L extends boolean = boolean> {
   /** Allocate a peer token. Caller stores it and passes it back on every
    *  subsequent call referring to that peer. */
   registerPeer(): Peer;
+
+  /** Refuse dispatch for a peer that no longer belongs to the bridge. */
+  assertLive(peer: Peer): void;
 
   /** Drop every refcount and outstanding-byte slot this peer owned. Resumes
    *  any panes that were paused only because of this peer's lag. Idempotent
@@ -154,7 +131,7 @@ export interface BridgeConnection<L extends boolean = boolean> {
    * peer sharing it sees the others' sizes, and `removePeer` withdraws this
    * peer's.
    */
-  sizeOf(peer: Peer): ClientSizeSurface;
+  sizeOf(peer: Peer): PeerSizes;
 
   /**
    * Who `msg` crosses the bridge to. Classify once per event, then ask
@@ -210,12 +187,7 @@ export interface BridgeConnection<L extends boolean = boolean> {
    */
   clearPeerOutstanding(peer: Peer): void;
 
-  /**
-   * Tear down every peer through `removePeer`, then resume any panes the
-   * helper had paused so tmux is not left stuck. After this call the helper
-   * holds no peers, no refcounts, and no paused-pane state. Used by the
-   * Electron bridge's `dispose()` and the WS bridge's shutdown path.
-   */
+  /** Permanently close admission and release the resources of every peer. */
   dispose(): void;
 }
 
@@ -246,57 +218,122 @@ export type DeliveredRoute<L extends boolean> = Extract<
   }
 >;
 
+interface PeerEntry {
+  readonly coverage: PeerLayoutCoverage;
+  readonly sizes: PeerSizes;
+}
+
 const NO_ROUTE: EventRoute = { kind: "none" };
 
 export function createBridgeConnection<L extends boolean>(
   opts: BridgeConnectionOptions<L>,
 ): BridgeConnection<L> {
-  const { client, reportResumeFailure } = opts;
-
-  // Construct the backpressure ledger first: its constructor is the single
-  // enforcer of watermark-config validity and throws `BRIDGE_INVALID_ARG` on
-  // bad input, so an invalid config fails createBridgeConnection before any
-  // peer state or transport event listener is wired.
-  const backpressure = new BackpressureLedger({
-    client,
-    outputHighWatermark: opts.outputHighWatermark,
-    outputLowWatermark: opts.outputLowWatermark,
-    reportResumeFailure,
-  });
-  const subscription = new SubscriptionLedger({ client });
-  const crossSessionLayout = new CrossSessionLayoutLedger({
-    client,
-    reportReleaseFailure: opts.reportCoverageReleaseFailure,
-  });
-  const size = new ClientSizeLedger({ client });
-
-  // [LAW:one-source-of-truth] The façade holds NO peer roster of its own — each
-  // ledger is the single source of truth for its own peers (keyed by the shared
-  // `Peer` token) and owns their teardown. This closure keeps only the token
-  // counter; every peer-scoped call is pure fan-out to the two ledgers.
+  const { client, reportResourceError } = opts;
+  const policy = backpressurePolicy(opts);
+  const backpressure = BackpressureLedger.forClient(client);
+  const peers = new Map<Peer, PeerEntry>();
   let nextPeerId = 1;
+  let disposed = false;
+
+  function liveEntry(peer: Peer) {
+    const entry = peers.get(peer);
+    if (disposed || entry === undefined) {
+      throw new BridgeError(
+        "BRIDGE_CLOSED",
+        `peer ${peer.id} is no longer registered`,
+      );
+    }
+    return entry;
+  }
+
+  function assertLive(peer: Peer): void {
+    liveEntry(peer);
+  }
+
+  function reportRelease(
+    report: BridgeConnectionOptions["reportResourceError"],
+    context: string,
+    error: unknown,
+  ): void {
+    if (report === undefined) return;
+    const code =
+      error instanceof BridgeError
+        ? error.code
+        : error instanceof TmuxCommandError
+          ? "TMUX_ERROR"
+          : error instanceof TmuxProtocolError
+            ? "BRIDGE_PROTOCOL_ERROR"
+            : "BRIDGE_INTERNAL";
+    deliver(
+      [report],
+      new BridgeError(code, `${context}: ${thrownMessage(error)}`),
+    );
+  }
+
+  const subscription = new SubscriptionLedger({
+    client,
+    assertLive,
+    reportReleaseFailure: (name, error) =>
+      reportRelease(
+        reportResourceError,
+        `release of subscription "${name}" failed`,
+        error,
+      ),
+  });
+
+  function releaseSizes(peer: Peer, entry: PeerEntry): void {
+    void entry.sizes
+      .dispose()
+      .catch((error: unknown) =>
+        reportRelease(
+          reportResourceError,
+          `size release for peer ${peer.id} failed`,
+          error,
+        ),
+      );
+  }
+
+  function releaseCoverage(peer: Peer, entry: PeerEntry): void {
+    void entry.coverage
+      .dispose()
+      .catch((error: unknown) =>
+        reportRelease(
+          opts.reportCoverageReleaseFailure,
+          `cross-session layout release for peer ${peer.id} failed`,
+          error,
+        ),
+      );
+  }
+
+  function removePeer(peer: Peer): void {
+    const entry = peers.get(peer);
+    if (entry === undefined) return;
+    peers.delete(peer);
+    // [LAW:no-ambient-temporal-coupling] Invalidate stale size handles before
+    // cleanup that can synchronously reenter through transport callbacks.
+    releaseSizes(peer, entry);
+    releaseCoverage(peer, entry);
+    subscription.releasePeer(peer);
+    backpressure.clearPeers([peer], policy);
+  }
 
   return {
     registerPeer(): Peer {
+      if (disposed)
+        throw new BridgeError("BRIDGE_CLOSED", "bridge is disposed");
       const peer: Peer = { id: nextPeerId++ };
-      subscription.register(peer);
-      backpressure.register(peer);
-      crossSessionLayout.register(peer);
-      size.register(peer);
+      peers.set(peer, {
+        coverage: new PeerLayoutCoverage({
+          client,
+          assertLive: () => assertLive(peer),
+        }),
+        sizes: new PeerSizes(client),
+      });
       return peer;
     },
 
-    removePeer(peer: Peer): void {
-      // Idempotent: both `releasePeer` methods no-op on a peer they don't hold,
-      // so a second call against an unknown peer does nothing — no roster guard
-      // needed. Outstanding-release FIRST (resumes panes whose remaining sum
-      // drops to or below the low watermark), THEN subscription-release
-      // (last-owner unsubscribe); the two are independent tmux commands.
-      backpressure.releasePeer(peer);
-      subscription.releasePeer(peer);
-      crossSessionLayout.releasePeer(peer);
-      size.releasePeer(peer);
-    },
+    assertLive,
+    removePeer,
 
     subscribeForPeer(peer, name, what, format) {
       return subscription.subscribe(peer, name, what, format);
@@ -306,19 +343,21 @@ export function createBridgeConnection<L extends boolean>(
       return subscription.unsubscribe(peer, name);
     },
 
-    enableCrossSessionLayoutForPeer(peer) {
-      return crossSessionLayout.enable(peer);
+    async enableCrossSessionLayoutForPeer(peer) {
+      return liveEntry(peer).coverage.enable();
     },
 
-    disableCrossSessionLayoutForPeer(peer) {
-      return crossSessionLayout.disable(peer);
+    async disableCrossSessionLayoutForPeer(peer) {
+      return liveEntry(peer).coverage.disable();
     },
 
     sizeOf(peer) {
-      return size.sizeOf(peer);
+      return liveEntry(peer).sizes;
     },
 
     routeEvent(msg): EventRoute {
+      if (disposed) return NO_ROUTE;
+      backpressure.observe(msg, policy);
       if (isCrossSessionLayoutRelayFrame(msg)) return NO_ROUTE;
       // [LAW:types-are-the-program] exception: `eventSubject` is the one
       // classification and `msg` is about the subject it returns, but TS
@@ -328,6 +367,8 @@ export function createBridgeConnection<L extends boolean>(
 
     // [LAW:single-enforcer] The one place a subject meets its delivery rule.
     deliversTo(peer, route): route is DeliveredRoute<L> {
+      const entry = peers.get(peer);
+      if (disposed || entry === undefined) return false;
       switch (route.kind) {
         case "none":
         case "pane-table":
@@ -336,35 +377,40 @@ export function createBridgeConnection<L extends boolean>(
         case "reply-stream":
           return true;
         case "cross-session-layout":
-          return crossSessionLayout.isEnabled(peer);
+          return entry.coverage.receivesEvents;
         case "lifecycle":
           return opts.forwardsLifecycle;
       }
     },
 
     accountOutput(peer, paneId, bytes) {
-      backpressure.account(peer, paneId, bytes);
+      if (!disposed && peers.has(peer))
+        backpressure.account(peer, paneId, bytes, policy);
     },
 
     ackOutput(peer, paneId, bytes) {
-      backpressure.ack(peer, paneId, bytes);
+      if (!disposed && peers.has(peer))
+        backpressure.ack(peer, paneId, bytes, policy);
     },
 
     clearPeerOutstanding(peer) {
-      backpressure.clearPeer(peer);
+      if (!disposed && peers.has(peer)) backpressure.clearPeers([peer], policy);
     },
 
     dispose(): void {
-      // [LAW:decomposition] Each ledger tears down its own peers: the backpressure
-      // ledger releases every peer (resuming drained panes) then flushes any pane
-      // still paused, and the subscription ledger releases every peer (firing
-      // last-owner unsubscribes). The façade owns no roster to iterate — it fans
-      // out to the two owners. `dispose` closes over the ledger locals, so a
-      // destructured `const { dispose } = bridge; dispose();` still works.
-      backpressure.dispose();
-      subscription.dispose();
-      crossSessionLayout.dispose();
-      size.dispose();
+      if (disposed) return;
+      disposed = true;
+      const departing = [...peers];
+      peers.clear();
+      for (const [peer, entry] of departing) releaseSizes(peer, entry);
+      for (const [peer, entry] of departing) {
+        releaseCoverage(peer, entry);
+        subscription.releasePeer(peer);
+      }
+      backpressure.clearPeers(
+        departing.map(([peer]) => peer),
+        policy,
+      );
     },
   };
 }

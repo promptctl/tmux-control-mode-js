@@ -5,8 +5,9 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
-import { TmuxCommandError, TransportClosedError } from "../../src/errors.js";
+import { TmuxCommandError } from "../../src/errors.js";
 import type { BridgeError } from "../../src/connectors/errors.js";
+import { deferred } from "../helpers/deferred.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import {
   createBridgeConnection,
@@ -15,12 +16,15 @@ import {
 import type { Peer } from "../../src/connectors/bridge-peer.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
 import { parseRpcRequest, RpcError } from "../../src/connectors/rpc.js";
-import type { CrossSessionLayoutChangeMessage } from "../../src/cross-session-layout.js";
+import {
+  releaseCrossSessionLayout,
+  type CrossSessionLayoutChangeMessage,
+} from "../../src/cross-session-layout.js";
 import type { EmitterMessage } from "../../src/emitter.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 
 function makeBridge(forwardsLifecycle = false) {
-  const releaseFailures: BridgeError[] = [];
+  const releaseError = deferred<BridgeError>();
   const transport: TmuxTransport = {
     send: () => ({ ok: true }),
     onData() {},
@@ -34,13 +38,23 @@ function makeBridge(forwardsLifecycle = false) {
   const disable = vi
     .spyOn(client, "disableCrossSessionLayoutChange")
     .mockResolvedValue(undefined);
+  const release = vi
+    .spyOn(client, releaseCrossSessionLayout)
+    .mockResolvedValue(undefined);
   const bridge = createBridgeConnection({
     client,
     forwardsLifecycle,
     reportResumeFailure: () => undefined,
-    reportCoverageReleaseFailure: (e) => releaseFailures.push(e),
+    reportCoverageReleaseFailure: releaseError.resolve,
   });
-  return { client, bridge, enable, disable, releaseFailures };
+  return {
+    client,
+    bridge,
+    enable,
+    disable,
+    release,
+    releaseError: releaseError.promise,
+  };
 }
 
 function delivers(
@@ -49,10 +63,6 @@ function delivers(
   msg: EmitterMessage,
 ): boolean {
   return bridge.deliversTo(peer, bridge.routeEvent(msg));
-}
-
-async function flush(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Promise.resolve();
 }
 
 const change: CrossSessionLayoutChangeMessage = {
@@ -94,28 +104,6 @@ describe("BridgeConnection — cross-session layout coverage", () => {
     expect(disable).toHaveBeenCalledTimes(1);
   });
 
-  it("the peer's last call wins however enable and disable interleave", async () => {
-    const { bridge, enable, disable } = makeBridge();
-    const gates: (() => void)[] = [];
-    const gated = (): Promise<void> => new Promise<void>((r) => gates.push(r));
-    enable.mockImplementation(gated);
-    disable.mockImplementation(gated);
-    const peer = bridge.registerPeer();
-    const calls = [
-      bridge.enableCrossSessionLayoutForPeer(peer),
-      bridge.disableCrossSessionLayoutForPeer(peer),
-      bridge.enableCrossSessionLayoutForPeer(peer),
-      bridge.disableCrossSessionLayoutForPeer(peer),
-    ];
-    for (let i = 0; i < 20; i++) {
-      await flush();
-      gates.shift()?.();
-    }
-    await Promise.all(calls);
-    expect(delivers(bridge, peer, change)).toBe(false);
-    expect(enable.mock.calls.length).toBe(disable.mock.calls.length);
-  });
-
   it("routes lifecycle events only on transports that forward them, reply-stream reports on every transport, and topology-error nowhere", () => {
     const lifecycle = [
       { type: "reconnected" },
@@ -143,39 +131,6 @@ describe("BridgeConnection — cross-session layout coverage", () => {
         expect(delivers(bridge, peer, msg)).toBe(true);
       expect(delivers(bridge, peer, topology)).toBe(false);
     }
-  });
-
-  it("gives a removed peer's reference back, including one still enabling", async () => {
-    const { bridge, enable, disable } = makeBridge();
-    let resolveEnable!: () => void;
-    enable.mockReturnValueOnce(
-      new Promise<void>((r) => {
-        resolveEnable = r;
-      }),
-    );
-    const peer = bridge.registerPeer();
-    void bridge.enableCrossSessionLayoutForPeer(peer);
-    await flush();
-    expect(enable).toHaveBeenCalledTimes(1);
-    bridge.removePeer(peer);
-    await flush();
-    expect(disable).not.toHaveBeenCalled();
-    resolveEnable();
-    await flush();
-    expect(disable).toHaveBeenCalledTimes(1);
-  });
-
-  it("a rejected enable leaves the peer holding nothing", async () => {
-    const { bridge, enable, disable } = makeBridge();
-    enable.mockRejectedValueOnce(new Error("tmux said no"));
-    const peer = bridge.registerPeer();
-    await expect(bridge.enableCrossSessionLayoutForPeer(peer)).rejects.toThrow(
-      "tmux said no",
-    );
-    expect(delivers(bridge, peer, change)).toBe(false);
-    bridge.removePeer(peer);
-    await flush();
-    expect(disable).not.toHaveBeenCalled();
   });
 
   it("routes decoded events only to enabled peers and the relay's raw frames to none", async () => {
@@ -231,52 +186,104 @@ describe("BridgeConnection — cross-session layout coverage", () => {
     }
   });
 
-  it("refuses an enable for a removed peer, so no reference leaks past teardown", async () => {
-    const { bridge, enable } = makeBridge();
+  it("routes the first report while enable is pending and stops routing at departure", async () => {
+    const { bridge, enable, release } = makeBridge();
     const peer = bridge.registerPeer();
+    const other = bridge.registerPeer();
+    const started = deferred<undefined>();
+    const finish = deferred<undefined>();
+    const released = deferred<undefined>();
+    enable.mockImplementationOnce(() => {
+      started.resolve(undefined);
+      return finish.promise;
+    });
+    release.mockImplementationOnce(async () => released.resolve(undefined));
+    const enabling = expect(
+      bridge.enableCrossSessionLayoutForPeer(peer),
+    ).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
+
+    await started.promise;
+    const firstReport = {
+      type: "cross-session-layout-uncovered",
+      windowIds: [],
+    } as const;
+    expect(delivers(bridge, peer, firstReport)).toBe(true);
+    expect(delivers(bridge, other, firstReport)).toBe(false);
     bridge.removePeer(peer);
+    expect(delivers(bridge, peer, firstReport)).toBe(false);
+    expect(release).not.toHaveBeenCalled();
     await expect(
       bridge.enableCrossSessionLayoutForPeer(peer),
-    ).rejects.toMatchObject({ code: "BRIDGE_INTERNAL" });
-    expect(enable).not.toHaveBeenCalled();
+    ).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
+
+    finish.resolve(undefined);
+    await Promise.all([enabling, released.promise]);
+    expect(release).toHaveBeenCalledTimes(1);
   });
 
-  it("stops delivering at the disable, and reports a refused cleanup without leaving the peer enabled", async () => {
-    const { bridge, disable } = makeBridge();
-    let refuse!: (e: Error) => void;
-    disable.mockReturnValue(new Promise<void>((_, rej) => (refuse = rej)));
+  it("applies a disable after a failed enable before a later acquire", async () => {
+    const { bridge, enable, disable } = makeBridge();
     const peer = bridge.registerPeer();
-    await bridge.enableCrossSessionLayoutForPeer(peer);
+    const started = deferred<undefined>();
+    const finish = deferred<undefined>();
+    enable.mockImplementationOnce(() => {
+      started.resolve(undefined);
+      return finish.promise;
+    });
 
-    const disabling = bridge.disableCrossSessionLayoutForPeer(peer);
-    expect(delivers(bridge, peer, change)).toBe(false);
+    const first = expect(
+      bridge.enableCrossSessionLayoutForPeer(peer),
+    ).rejects.toThrow("refused");
+    await started.promise;
+    const pairedDisable = bridge.disableCrossSessionLayoutForPeer(peer);
+    const next = bridge.enableCrossSessionLayoutForPeer(peer);
+    finish.reject(new Error("refused"));
+    await Promise.all([first, pairedDisable, next]);
 
-    refuse(new Error("tmux refused"));
-    await expect(disabling).rejects.toThrow("tmux refused");
-    // The relay already has the reference back: a retry gives nothing back twice.
+    expect(enable).toHaveBeenCalledTimes(2);
+    expect(disable).not.toHaveBeenCalled();
+    expect(delivers(bridge, peer, change)).toBe(true);
     await bridge.disableCrossSessionLayoutForPeer(peer);
     expect(disable).toHaveBeenCalledTimes(1);
   });
 
-  it("reports a departed peer's release that a live tmux refused, and stays quiet when the connection is gone", async () => {
-    const { bridge, disable, releaseFailures } = makeBridge();
-    const refused = bridge.registerPeer();
-    const gone = bridge.registerPeer();
-    await bridge.enableCrossSessionLayoutForPeer(refused);
-    await bridge.enableCrossSessionLayoutForPeer(gone);
+  it("keeps coverage after an explicit disable is refused and retries that release", async () => {
+    const { bridge, disable } = makeBridge();
+    const peer = bridge.registerPeer();
+    await bridge.enableCrossSessionLayoutForPeer(peer);
+    disable.mockRejectedValueOnce(new Error("tmux refused"));
 
-    disable.mockRejectedValueOnce(
+    await expect(bridge.disableCrossSessionLayoutForPeer(peer)).rejects.toThrow(
+      "tmux refused",
+    );
+    expect(delivers(bridge, peer, change)).toBe(true);
+    await bridge.disableCrossSessionLayoutForPeer(peer);
+    expect(disable).toHaveBeenCalledTimes(2);
+    expect(delivers(bridge, peer, change)).toBe(false);
+  });
+
+  it("reports a refused departure without affecting surviving peers", async () => {
+    const { bridge, release, releaseError } = makeBridge();
+    const departed = bridge.registerPeer();
+    const other = bridge.registerPeer();
+    await bridge.enableCrossSessionLayoutForPeer(departed);
+    await bridge.enableCrossSessionLayoutForPeer(other);
+    release.mockRejectedValueOnce(
       new TmuxCommandError({
         success: false,
-        output: ["no such hook"],
-      } as never),
+        commandNumber: 1,
+        timestamp: 1,
+        output: ["refused cleanup"],
+      }),
     );
-    bridge.removePeer(refused);
-    await flush();
-    disable.mockRejectedValueOnce(new TransportClosedError("closed"));
-    bridge.removePeer(gone);
-    await flush();
 
-    expect(releaseFailures.map((e) => e.code)).toEqual(["TMUX_ERROR"]);
+    bridge.removePeer(departed);
+    expect(delivers(bridge, departed, change)).toBe(false);
+    expect(delivers(bridge, other, change)).toBe(true);
+    expect((await releaseError).toPayload()).toMatchObject({
+      code: "TMUX_ERROR",
+      message: expect.stringContaining("refused cleanup"),
+    });
+    expect(release).toHaveBeenCalledTimes(1);
   });
 });

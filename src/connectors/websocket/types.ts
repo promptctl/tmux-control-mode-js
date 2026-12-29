@@ -293,13 +293,19 @@ export type BridgeObservabilityEvent<Identity = unknown> =
   | {
       // A pane's resume (Continue) was refused by a live tmux while the
       // watermark loop wanted it flowing — the pane is still paused in tmux.
-      // The bridge keeps retrying on the next watermark crossing; this event
-      // is the observable signal that a live pane was stranded, replacing the
-      // silent swallow that made a stuck pane indistinguishable from a quiet
-      // one. [LAW:no-silent-failure]
+      // The bridge retries once even without further traffic.
+      // [LAW:no-silent-failure]
       readonly kind: "pane-resume-failed";
       readonly identity: Identity | undefined;
       readonly paneId: number;
+      readonly code: BridgeErrorCode;
+      readonly message: string;
+    }
+  | {
+      // A shared tmux resource operation or cleanup failed. Shared failures
+      // have no socket identity. [LAW:no-silent-failure]
+      readonly kind: "resource-error";
+      readonly identity: Identity | undefined;
       readonly code: BridgeErrorCode;
       readonly message: string;
     }

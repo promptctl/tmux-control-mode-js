@@ -1,207 +1,165 @@
 import { describe, expect, it } from "vitest";
+import { deferred } from "../../helpers/deferred.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import { TmuxCommandError, TransportClosedError } from "../../../src/errors.js";
 import { ClientSizeDeclarer } from "../../../src/window-terminal/sizing/client-size.js";
-
-async function settle(): Promise<void> {
-  for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0));
-}
 
 function setup() {
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
   const errors: unknown[] = [];
-  const declarer = new ClientSizeDeclarer({
-    connection: client,
-    windowId: "@3",
-    onError: (e) => errors.push(e),
-  });
-  // The per-window commands; the overall size that rides with each
-  // declaration has its own test below.
+  const terminal = (windowId: "@3" | "@4") =>
+    new ClientSizeDeclarer({
+      connection: client,
+      windowId,
+      onError: (e) => errors.push(e),
+    });
+  const declarer = terminal("@3");
   const sent = () =>
-    client.commands().filter((c) => c.startsWith("refresh-client -C @"));
-  return { client, declarer, errors, sent };
+    client.commands().filter((c) => c.startsWith("refresh-client -C"));
+  const windows = () =>
+    sent().filter((c) => c.startsWith("refresh-client -C @"));
+  return { client, declarer, errors, sent, terminal, windows };
 }
 
 const declare = (cols: number, rows: number) =>
   ({ kind: "declare", grid: { cols, rows } }) as const;
 
+const refusal = () =>
+  new TmuxCommandError({
+    commandNumber: 1,
+    timestamp: 0,
+    output: ["bad size argument"],
+    success: false,
+  });
+
 describe("ClientSizeDeclarer", () => {
-  it("a declaration also sets the client's overall size to the same grid", async () => {
-    const { client, declarer } = setup();
-    declarer.apply(declare(100, 30));
-    await settle();
-    declarer.apply({ kind: "release" });
-    await settle();
-    expect(client.commands()).toEqual([
+  it("declares both sizes and suppresses an accepted repeat", async () => {
+    const { declarer, sent } = setup();
+    await declarer.apply(declare(100, 30));
+    await declarer.apply(declare(100, 30));
+    expect(sent()).toEqual([
       "refresh-client -C 100x30",
       "refresh-client -C @3:100x30",
-      "refresh-client -C @3:",
     ]);
   });
 
-  it("when a terminal on the connection releases, the others send their claims again", async () => {
-    const { client, declarer: a } = setup();
-    const b = new ClientSizeDeclarer({
-      connection: client,
-      windowId: "@3",
-      onError: () => undefined,
+  it("while a declaration is in flight, retains only the latest frame", async () => {
+    const { client, declarer, windows } = setup();
+    const entered = deferred<undefined>();
+    const reply = deferred<undefined>();
+    client.setExecuteGate((command) => {
+      if (command !== "refresh-client -C @3:100x30") return undefined;
+      entered.resolve(undefined);
+      return reply.promise;
     });
-    const elsewhere = new ClientSizeDeclarer({
-      connection: new FakeTmuxClient(),
-      windowId: "@3",
-      onError: () => undefined,
-    });
-    const otherWindow = new ClientSizeDeclarer({
-      connection: client,
-      windowId: "@4",
-      onError: () => undefined,
-    });
-    a.apply(declare(100, 30));
-    b.apply(declare(90, 28));
-    otherWindow.apply(declare(60, 20));
-    elsewhere.apply(declare(70, 20));
-    await settle();
-    const before = client.commands().length;
 
-    // A's clear empties the slot B's claim was in; B fills it again. @4's
-    // slot is untouched, so its declarer sends nothing.
-    a.dispose();
-    await settle();
-    expect(client.commands().slice(before)).toEqual([
-      "refresh-client -C @3:",
-      "refresh-client -C 90x28",
-      "refresh-client -C @3:90x28",
-    ]);
-    // B's own next frame finds tmux holding its claim and sends nothing.
-    b.apply(declare(90, 28));
-    await settle();
-    expect(client.commands()).toHaveLength(before + 3);
-    b.dispose();
-    otherWindow.dispose();
-    elsewhere.dispose();
-  });
+    const first = declarer.apply(declare(100, 30));
+    await entered.promise;
+    void declarer.apply(declare(90, 30));
+    const last = declarer.apply(declare(80, 24));
+    reply.resolve(undefined);
+    await Promise.all([first, last]);
 
-  it("declares, and does not repeat a size tmux already has", async () => {
-    const { declarer, sent } = setup();
-    declarer.apply(declare(100, 30));
-    await settle();
-    declarer.apply(declare(100, 30));
-    await settle();
-    expect(sent()).toEqual(["refresh-client -C @3:100x30"]);
-  });
-
-  it("one command in flight; the latest claim wins", async () => {
-    const { declarer, sent } = setup();
-    declarer.apply(declare(100, 30));
-    declarer.apply(declare(90, 30));
-    declarer.apply(declare(80, 24));
-    await settle();
-    expect(sent()).toEqual([
+    expect(windows()).toEqual([
       "refresh-client -C @3:100x30",
       "refresh-client -C @3:80x24",
     ]);
   });
 
   it("hold sends nothing and keeps the declaration", async () => {
-    const { declarer, sent } = setup();
-    declarer.apply({ kind: "hold" });
-    await settle();
-    expect(sent()).toEqual([]);
-    declarer.apply(declare(100, 30));
-    await settle();
-    declarer.apply({ kind: "hold" });
-    await settle();
-    expect(sent()).toEqual(["refresh-client -C @3:100x30"]);
+    const { declarer, windows } = setup();
+    await declarer.apply({ kind: "hold" });
+    expect(windows()).toEqual([]);
+    await declarer.apply(declare(100, 30));
+    await declarer.apply({ kind: "hold" });
+    expect(windows()).toEqual(["refresh-client -C @3:100x30"]);
   });
 
-  it("release clears only what it declared", async () => {
-    const { declarer, sent } = setup();
-    declarer.apply({ kind: "release" });
-    await settle();
-    expect(sent()).toEqual([]);
-    declarer.apply(declare(100, 30));
-    declarer.apply({ kind: "release" });
-    await settle();
-    expect(sent()).toEqual([
-      "refresh-client -C @3:100x30",
-      "refresh-client -C @3:",
-    ]);
+  it("clearing an earlier terminal leaves both current sizes in place", async () => {
+    const { declarer: first, sent, terminal } = setup();
+    const current = terminal("@3");
+    await first.apply(declare(100, 30));
+    await current.apply(declare(90, 28));
+    const before = sent();
+
+    await first.apply({ kind: "release" });
+    expect(sent()).toEqual(before);
+    await current.apply(declare(90, 28));
+    expect(sent()).toEqual(before);
   });
 
-  it("dispose releases a declaration, then sends nothing", async () => {
-    const { declarer, sent } = setup();
-    declarer.apply(declare(100, 30));
-    await settle();
-    declarer.dispose();
-    declarer.apply(declare(50, 20));
-    await settle();
-    expect(sent()).toEqual([
+  it("disposing the latest terminal restores the prior overall and window sizes", async () => {
+    const { declarer: first, sent, terminal } = setup();
+    const latest = terminal("@3");
+    await first.apply(declare(100, 30));
+    await latest.apply(declare(90, 28));
+    const before = sent().length;
+
+    await latest.dispose();
+    await latest.apply(declare(50, 20));
+    await first.apply(declare(100, 30));
+    expect(sent().slice(before)).toEqual([
+      "refresh-client -C 100x30",
       "refresh-client -C @3:100x30",
-      "refresh-client -C @3:",
     ]);
   });
 
   it("dispose with nothing declared sends nothing", async () => {
     const { declarer, sent } = setup();
-    declarer.dispose();
-    await settle();
+    await declarer.dispose();
     expect(sent()).toEqual([]);
   });
 
-  it("declares again after the connection comes back", async () => {
-    const { client, declarer, sent } = setup();
-    declarer.apply(declare(100, 30));
-    await settle();
+  it("does not let an old declaration settle a new peer's equal-sized frame", async () => {
+    const { client, declarer, windows } = setup();
+    const entered = deferred<undefined>();
+    const reply = deferred<undefined>();
+    let held = false;
+    client.setExecuteGate((command) => {
+      if (held || command !== "refresh-client -C @3:100x30") return undefined;
+      held = true;
+      entered.resolve(undefined);
+      return reply.promise;
+    });
+
+    const old = declarer.apply(declare(100, 30));
+    await entered.promise;
     client.setConnectionState({ status: "reconnecting", attempt: 1 });
     client.setConnectionState({ status: "ready" });
-    declarer.apply(declare(100, 30));
-    await settle();
-    expect(sent()).toEqual([
+    await declarer.apply(declare(100, 30));
+    reply.resolve(undefined);
+    await old;
+    await declarer.apply(declare(100, 30));
+
+    expect(windows()).toEqual([
       "refresh-client -C @3:100x30",
       "refresh-client -C @3:100x30",
     ]);
   });
 
-  it("a refused size reaches onError once and is not sent again; another size is", async () => {
-    const { client, declarer, errors, sent } = setup();
-    const refusal = new TmuxCommandError({
-      commandNumber: 1,
-      timestamp: 0,
-      output: ["bad size argument"],
-      success: false,
-    });
-    client.setExecuteFailure(() => refusal);
-    for (let frame = 0; frame < 3; frame++) {
-      declarer.apply(declare(100, 30));
-      await settle();
-    }
-    expect(errors).toEqual([refusal]);
+  it("a refused size reaches onError and the same frame can retry it", async () => {
+    const { client, declarer, errors, windows } = setup();
+    const error = refusal();
+    client.setExecuteFailure((command) =>
+      command === "refresh-client -C @3:100x30" ? error : null,
+    );
+
+    await declarer.apply(declare(100, 30));
+    expect(errors).toEqual([error]);
     client.setExecuteFailure(() => null);
-    declarer.apply(declare(90, 30));
-    await settle();
-    expect(sent()).toEqual([
+    await declarer.apply(declare(100, 30));
+
+    expect(windows()).toEqual([
       "refresh-client -C @3:100x30",
-      "refresh-client -C @3:90x30",
+      "refresh-client -C @3:100x30",
     ]);
   });
 
-  it("a refusal reaches onError and the next claim is sent; a lost connection is not an error", async () => {
-    const { client, declarer, errors, sent } = setup();
-    const refusal = new TmuxCommandError({
-      commandNumber: 1,
-      timestamp: 0,
-      output: ["bad size"],
-      success: false,
-    });
-    client.setExecuteFailure(() => refusal);
-    declarer.apply(declare(100, 30));
-    await settle();
-    expect(errors).toEqual([refusal]);
+  it("a lost connection does not report a size refusal", async () => {
+    const { client, declarer, errors } = setup();
     client.setExecuteFailure(() => new TransportClosedError("gone"));
-    declarer.apply(declare(90, 30));
-    await settle();
-    expect(errors).toEqual([refusal]);
-    expect(sent()).toHaveLength(2);
+    await declarer.apply(declare(90, 30));
+    expect(errors).toEqual([]);
   });
 });

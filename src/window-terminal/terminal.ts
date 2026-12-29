@@ -128,7 +128,13 @@ export function createWindowTerminal(
   const declarer = new ClientSizeDeclarer({
     connection,
     windowId,
-    onError: (cause) => reportError({ seam: "declare-size", windowId, cause }),
+    onError: (cause, retry) =>
+      reportError({
+        seam: "declare-size",
+        windowId,
+        cause,
+        ...(retry === undefined ? {} : { retry }),
+      }),
   });
   const engine = new WindowEngine({
     connection,
@@ -158,7 +164,9 @@ export function createWindowTerminal(
     const cell = measure.cellAt(xterm.font, renderer.renderer);
     const solution = solve(sizing, box, cell, state.window.size);
     renderer.apply(renderPlan(state.window, solution));
-    declarer.apply(state.phase === "live" ? solution.claim : { kind: "hold" });
+    void declarer.apply(
+      state.phase === "live" ? solution.claim : { kind: "hold" },
+    );
   }
 
   const offEngineError = engine.onError(reportError);
@@ -213,11 +221,11 @@ export function createWindowTerminal(
       offState();
       offEngineError();
       offMetrics();
-      declarer.dispose();
+      // The terminal's error observers still own the outcome of size cleanup.
+      void declarer.dispose().then(() => errorListeners.clear());
       engine.dispose();
       renderer.dispose();
       measure.dispose();
-      errorListeners.clear();
     },
   };
 }

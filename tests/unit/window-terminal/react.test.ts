@@ -12,7 +12,10 @@ import type {
   WindowTerminal as Terminal,
   WindowTerminalOptions,
 } from "../../../src/window-terminal/terminal.js";
-import type { WindowTerminalState } from "../../../src/window-terminal/engine/window-model.js";
+import type {
+  WindowTerminalError,
+  WindowTerminalState,
+} from "../../../src/window-terminal/engine/window-model.js";
 
 interface Mounted {
   readonly options: WindowTerminalOptions;
@@ -20,6 +23,7 @@ interface Mounted {
   readonly updates: unknown[];
   disposed: boolean;
   emit(state: WindowTerminalState): void;
+  emitError(error: WindowTerminalError): void;
   readonly terminal: Terminal;
 }
 const mounted: Mounted[] = [];
@@ -27,6 +31,7 @@ const mounted: Mounted[] = [];
 vi.mock("../../../src/window-terminal/index.js", () => ({
   mountWindowTerminal(element: HTMLElement, options: WindowTerminalOptions) {
     const listeners = new Set<(s: WindowTerminalState) => void>();
+    const errors = new Set<(e: WindowTerminalError) => void>();
     const m: Mounted = {
       options,
       element,
@@ -34,6 +39,9 @@ vi.mock("../../../src/window-terminal/index.js", () => ({
       disposed: false,
       emit: (s) => {
         for (const cb of listeners) cb(s);
+      },
+      emitError: (e) => {
+        for (const cb of errors) cb(e);
       },
       terminal: {
         update: (settings) => m.updates.push(settings),
@@ -43,7 +51,10 @@ vi.mock("../../../src/window-terminal/index.js", () => ({
           cb({ phase: "connecting" });
           return () => listeners.delete(cb);
         },
-        onError: () => () => undefined,
+        onError(cb) {
+          errors.add(cb);
+          return () => errors.delete(cb);
+        },
         focus: () => undefined,
         dispose: () => {
           m.disposed = true;
@@ -160,6 +171,52 @@ describe("<WindowTerminal>", () => {
       { sizing: BOX },
       { xterm: {} },
     ]);
+  });
+
+  it("routes cleanup errors to the departing terminal's last committed callback", () => {
+    const first = vi.fn();
+    const committed = vi.fn();
+    const replacement = vi.fn();
+    render(
+      createElement(WindowTerminal, {
+        connection: CONN_A,
+        window: "@1",
+        onError: first,
+      }),
+    );
+    render(
+      createElement(WindowTerminal, {
+        connection: CONN_A,
+        window: "@1",
+        onError: committed,
+      }),
+    );
+    render(
+      createElement(WindowTerminal, {
+        connection: CONN_B,
+        window: "@2",
+        onError: replacement,
+      }),
+    );
+
+    const failure: WindowTerminalError = {
+      seam: "declare-size",
+      windowId: "@1",
+      cause: new Error("could not withdraw size"),
+      retry: () => Promise.resolve(),
+    };
+    expect(mounted[0].disposed).toBe(true);
+    mounted[0].emitError(failure);
+    expect(committed).toHaveBeenCalledWith(failure);
+    expect(first).not.toHaveBeenCalled();
+    expect(replacement).not.toHaveBeenCalled();
+
+    act(() => root.render(null));
+    expect(mounted[1].disposed).toBe(true);
+    const second = { ...failure, windowId: "@2" } as const;
+    mounted[1].emitError(second);
+    expect(replacement).toHaveBeenCalledWith(second);
+    expect(committed).toHaveBeenCalledOnce();
   });
 
   it("a new connection or window is a new terminal; the old one is disposed", () => {

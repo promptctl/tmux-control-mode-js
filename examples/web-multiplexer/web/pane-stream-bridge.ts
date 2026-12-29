@@ -20,6 +20,7 @@ import { makeAutoObservable, runInAction } from "mobx";
 // `/browser` subpath, never the root entry — the root pulls the Node-only
 // transport (`node:child_process`), which a browser bundle cannot resolve.
 import type {
+  ClientSizeClaim,
   ConnectionState,
   AttachOptions,
   BytesSink,
@@ -209,20 +210,8 @@ export class BridgePaneStreamClient
     return this.bridge.unsubscribe(name);
   }
 
-  setSize(width: number, height: number): Promise<CommandResponse> {
-    return this.bridge.setSize(width, height);
-  }
-
-  setWindowSize(
-    windowId: number,
-    width: number,
-    height: number,
-  ): Promise<CommandResponse> {
-    return this.bridge.setWindowSize(windowId, width, height);
-  }
-
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
-    return this.bridge.clearWindowSize(windowId);
+  claimSize(): ClientSizeClaim {
+    return this.bridge.claimSize();
   }
 
   attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {

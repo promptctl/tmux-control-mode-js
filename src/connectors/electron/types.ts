@@ -360,12 +360,7 @@ export interface MainBridgeOptions {
   /**
    * Observe a resume (Continue) that a live tmux refused, leaving a pane
    * stranded paused while the watermark loop wanted it flowing. The bridge
-   * still retries on the next watermark crossing; this hook is the observable
-   * signal that replaces the old silent swallow. [LAW:no-silent-failure]
-   *
-   * Opt-in, like the WebSocket server's `onEvent`: a main process that does
-   * not set it does not observe these failures. The failure is never dropped
-   * inside the bridge — the choice to look lives with the host.
+   * retries once even without further traffic. [LAW:no-silent-failure]
    */
   readonly onResumeFailure?: (failure: ResumeFailure) => void;
   /**
@@ -373,6 +368,11 @@ export interface MainBridgeOptions {
    * tmux refused. Opt-in, like `onResumeFailure`. [LAW:no-silent-failure]
    */
   readonly onCoverageReleaseFailure?: (error: BridgeError) => void;
+  /**
+   * Observe other shared resource operation or cleanup failures, including
+   * a pane Pause that tmux refused. [LAW:no-silent-failure]
+   */
+  readonly onResourceError?: (error: BridgeError) => void;
 }
 
 // [LAW:one-source-of-truth] Watermark defaults live in

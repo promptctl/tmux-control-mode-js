@@ -43,7 +43,10 @@ import {
 } from "./pane-output.js";
 import { TopologyRouter } from "./topology-router.js";
 import type { TopologyRouterOptions } from "./topology-router.js";
-import { CrossSessionLayoutRelay } from "./cross-session-layout.js";
+import {
+  CrossSessionLayoutRelay,
+  releaseCrossSessionLayout,
+} from "./cross-session-layout.js";
 import {
   ClientSizeClaims,
   type ClientSizeClaim,
@@ -570,6 +573,10 @@ export class TmuxClient
 
   disableCrossSessionLayoutChange(): Promise<void> {
     return this.crossSessionLayoutRelay.disable();
+  }
+
+  [releaseCrossSessionLayout](): Promise<void> {
+    return this.crossSessionLayoutRelay.release();
   }
 
   // ---------------------------------------------------------------------------

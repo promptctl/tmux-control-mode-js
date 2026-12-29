@@ -22,6 +22,8 @@ import type { DeliveryQueue } from "./delivery-queue.js";
 import {
   isAlreadyUnsubscribed,
   isConnectionGone,
+  isLiveSendRefusal,
+  successfulReply,
   TmuxCommandError,
 } from "./errors.js";
 import { displayMessageFormat, tmuxEscape } from "./protocol/encoder.js";
@@ -290,6 +292,8 @@ function failureReason(err: unknown): string {
 // CrossSessionLayoutRelay
 // ---------------------------------------------------------------------------
 
+export const releaseCrossSessionLayout = Symbol("releaseCrossSessionLayout");
+
 /**
  * Per-`TmuxClient` relay. Ref-counted `enable`/`disable` so more than one
  * local listener can ask for this coverage without duplicate subscriptions;
@@ -301,6 +305,7 @@ function failureReason(err: unknown): string {
 export class CrossSessionLayoutRelay {
   private refCount = 0;
   private subscribed = false;
+  private installing = false;
   private lastSeq = 0;
   // Bumped on every teardown; a delivery still fetching when its
   // subscription is torn down sees a different generation and emits nothing.
@@ -311,11 +316,9 @@ export class CrossSessionLayoutRelay {
   private reportedUncovered: readonly number[] | null = null;
   // A repair already waiting in the queue answers every delivery behind it.
   private repairQueued = false;
-  // [LAW:dataflow-not-control-flow] enable()/disable() — and coverage
-  // repair, so two deliveries never repair at once — serialize through
-  // this slot, and each step reconciles `subscribed` toward `refCount > 0`
-  // rather than acting on a decision taken before it waited — so racing
-  // calls, and a step that failed, leave state the next step corrects.
+  // [LAW:no-ambient-temporal-coupling] Each operation sees the preceding
+  // call's confirmed outcome, including an enable or a release tmux refused.
+  // Repair shares the queue so it cannot overlap subscription setup.
   private queue: Promise<void> = Promise.resolve();
   private readonly onSubscriptionChanged = (
     msg: SubscriptionChangedMessage,
@@ -336,39 +339,70 @@ export class CrossSessionLayoutRelay {
   ) {}
 
   private report(msg: CrossSessionLayoutMessage): void {
-    this.delivery.post(this.emit, msg);
+    if (this.receivesDeliveries) this.delivery.post(this.emit, msg);
   }
 
-  /** Idempotent-in-effect: safe to call from any process at any time. Rejects, and counts for nothing, if the subscription could not be set up. */
+  private get receivesDeliveries(): boolean {
+    // During setup, accept notifications arriving before tmux's reply.
+    // An installed subscription may have no owners after failed cleanup.
+    return this.installing || this.refCount > 0;
+  }
+
+  /** Acquires one local reference once the relay is available. */
   enable(): Promise<void> {
-    this.refCount += 1;
     return this.serialize(async () => {
       const joined = this.subscribed;
-      await this.delivery.settle(
-        () => this.reconcile(),
-        (reconciled) => {
-          if (!reconciled.ok) {
-            this.refCount -= 1;
-            throw reconciled.error;
-          }
-          // A listener joining a live subscription would otherwise never hear
-          // the current set: deliveries report only changes.
-          if (joined && this.reportedUncovered !== null) {
-            this.report({
-              type: "cross-session-layout-uncovered",
-              windowIds: this.reportedUncovered,
-            });
-          }
-        },
-      );
+      this.installing = !joined;
+      try {
+        await this.delivery.settle(
+          () => (joined ? Promise.resolve() : this.subscribe()),
+          (installed) => {
+            if (!installed.ok) throw installed.error;
+            this.refCount += 1;
+            // A listener joining a live subscription would otherwise never
+            // hear the current set: deliveries report only changes.
+            if (joined && this.reportedUncovered !== null) {
+              this.report({
+                type: "cross-session-layout-uncovered",
+                windowIds: this.reportedUncovered,
+              });
+            }
+          },
+        );
+      } finally {
+        this.installing = false;
+      }
     });
   }
 
-  /** Drops this relay's local subscription once the last local user is gone. The hook is never removed — see the class doc comment. */
+  /** Drops one local reference. A refused final unsubscribe can be retried. */
   disable(): Promise<void> {
-    if (this.refCount === 0) return this.queue;
-    this.refCount -= 1;
-    return this.serialize(() => this.reconcile());
+    return this.serialize(async () => {
+      if (this.refCount <= 1 && this.subscribed) await this.unsubscribe();
+      if (this.refCount > 0) this.refCount -= 1;
+    });
+  }
+
+  /** Retire a departing owner's reference even if tmux refuses clean-up. */
+  release(): Promise<void> {
+    return this.serialize(async () => {
+      if (this.refCount === 0) return;
+      this.refCount -= 1;
+      if (this.refCount > 0) return;
+      this.generation += 1;
+      try {
+        await this.unsubscribe();
+      } catch (error) {
+        // Bound background work to one retry. If tmux still owns the
+        // subscription, a later enable adopts it with a fresh reference.
+        try {
+          await this.unsubscribe();
+        } catch {
+          // The first refusal remains the automatic release's outcome.
+        }
+        throw error;
+      }
+    });
   }
 
   private serialize(step: () => Promise<void>): Promise<void> {
@@ -377,12 +411,6 @@ export class CrossSessionLayoutRelay {
     // so a failed step must not poison every step behind it.
     this.queue = run.catch(() => undefined);
     return run;
-  }
-
-  private async reconcile(): Promise<void> {
-    const wanted = this.refCount > 0;
-    if (wanted && !this.subscribed) await this.subscribe();
-    else if (!wanted && this.subscribed) await this.unsubscribe();
   }
 
   private async subscribe(): Promise<void> {
@@ -406,28 +434,39 @@ export class CrossSessionLayoutRelay {
     this.reportedUncovered = null;
     this.client.on("subscription-changed", this.onSubscriptionChanged);
     try {
-      await subscribeRaw(
-        this.client,
-        SUBSCRIPTION_NAME,
-        "",
-        SUBSCRIPTION_FORMAT,
+      successfulReply(
+        await subscribeRaw(
+          this.client,
+          SUBSCRIPTION_NAME,
+          "",
+          SUBSCRIPTION_FORMAT,
+        ),
       );
     } catch (err) {
-      this.client.off("subscription-changed", this.onSubscriptionChanged);
+      this.stopListening();
       throw err;
     }
     this.subscribed = true;
   }
 
   private async unsubscribe(): Promise<void> {
+    // If the connection went away it took the subscription with it. A
+    // refused send on a live connection still owns the subscription.
+    try {
+      successfulReply(await unsubscribe(this.client, SUBSCRIPTION_NAME));
+    } catch (err) {
+      const alreadyUnsubscribed = isConnectionGone(err)
+        ? !isLiveSendRefusal(err, this.client.connectionState)
+        : isAlreadyUnsubscribed(err);
+      if (!alreadyUnsubscribed) throw err;
+    }
+    this.stopListening();
+  }
+
+  private stopListening(): void {
     this.subscribed = false;
     this.generation += 1;
     this.client.off("subscription-changed", this.onSubscriptionChanged);
-    // A connection that is gone took the subscription with it: the state
-    // disable() asks for already holds.
-    await unsubscribe(this.client, SUBSCRIPTION_NAME).catch((err: unknown) => {
-      if (!isAlreadyUnsubscribed(err)) throw err;
-    });
   }
 
   private async handleDelivery(value: string): Promise<void> {
@@ -444,6 +483,7 @@ export class CrossSessionLayoutRelay {
     const { entries, skips } = decodeEntries(delivery.buffer);
     const plan = planDelivery(entries, this.lastSeq);
     this.lastSeq = plan.lastSeq;
+    if (!this.receivesDeliveries) return;
 
     for (const skip of skips) {
       this.report({ type: "cross-session-layout-decode-error", ...skip });
@@ -487,7 +527,8 @@ export class CrossSessionLayoutRelay {
         windowIds: uncovered,
       });
     }
-    if (uncovered.length === 0 || this.repairQueued) return;
+    if (uncovered.length === 0 || this.repairQueued || !this.receivesDeliveries)
+      return;
     this.repairQueued = true;
     // The caller of a repair is this delivery, which has nobody to reject
     // to; the step reports its own failures.

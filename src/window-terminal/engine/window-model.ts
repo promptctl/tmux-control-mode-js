@@ -100,6 +100,12 @@ export interface WindowTerminalError {
   readonly windowId: WindowId;
   readonly paneId?: PaneId;
   readonly cause: unknown;
+
+  /**
+   * When automatic disposal retries are exhausted, retry withdrawing this
+   * terminal's size. Rejects if a live connection still refuses the cleanup.
+   */
+  readonly retry?: () => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
