@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-29
+
 ### Changed
 
 - **Move named servers to `socketName` before upgrading.** `socketName`
@@ -1599,7 +1601,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.12.0...v0.13.0

@@ -868,9 +868,10 @@ Use the same options for probing and connecting. For example,
 `isTmuxServerAlive({ socketName: "work", env })` checks the named
 server in the environment you would pass to `connect`.
 `listTmuxSocketNames({ env })` lists directory entries, including
-stale sockets. A probe returns `false` for a missing server. If the
-probe times out or tmux fails for another reason, it throws. Keep the
-socket intact when its status is unknown.
+stale sockets. The probe runs synchronously with a one-second timeout.
+It returns `false` when tmux reports a missing or refused socket.
+A timeout or other failure throws. Keep the socket intact when its
+status is unknown.
 
 ```ts
 import { TmuxClient, latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
@@ -900,6 +901,11 @@ a process exit (`code`), a signal (`signal`), a WebSocket close (`code`
 and `reason` when supplied), an error (`operation` and `cause`), or a
 clean close without additional detail (`closed`). A WebSocket close
 with code 1000 can carry a message and still be clean.
+
+For process diagnostics, subscribe to
+`@promptctl/tmux-control-mode-js/transport` through Node's
+`diagnostics_channel`. It reports launches, launch and write failures,
+exits and discarded stderr counts. Events omit command and output text.
 
 A raw command can print the exact control-mode guards tmux uses to delimit
 its output. If a command and the following block repeat the same boundary,
