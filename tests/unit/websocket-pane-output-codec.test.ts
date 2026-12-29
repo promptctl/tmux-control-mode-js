@@ -44,23 +44,67 @@ describe("pane-output frame codec", () => {
     },
   );
 
-  it("rejects every nonzero flags byte, including the former extended layout", () => {
+  it.each([0, 1536, Number.MAX_SAFE_INTEGER])(
+    "round-trips extended age %s without changing the pane bytes",
+    (age) => {
+      const data = new Uint8Array([0, 0x7f, 0xff]);
+      const encoded = encodePaneOutput({ paneId: 7, data, age });
+      expect(decodePaneOutput(encoded)).toEqual({
+        type: "extended-output",
+        paneId: 7,
+        data,
+        age,
+      });
+    },
+  );
+
+  it.each([-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses to encode invalid age %s",
+    (age) => {
+      expect(() =>
+        encodePaneOutput({ paneId: 7, data: new Uint8Array(), age }),
+      ).toThrow(RangeError);
+    },
+  );
+
+  it("rejects an extended frame whose age is outside tmux's numeric range", () => {
+    const frame = encodePaneOutput({
+      paneId: 7,
+      data: new Uint8Array(),
+      age: Number.MAX_SAFE_INTEGER,
+    });
+    new DataView(frame.buffer).setBigUint64(
+      6,
+      BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+    );
+    expect(() => decodePaneOutput(frame)).toThrow(BridgeProtocolError);
+  });
+
+  it("rejects reserved flag bits even when the rest is a valid extended frame", () => {
     const frame = encodePaneOutput({
       paneId: 1,
-      data: new Uint8Array([0, 0, 0, 100, 0x61]),
+      data: new Uint8Array([0x61]),
+      age: 0,
     });
-    for (let flags = 1; flags <= 0xff; flags++) {
+    for (let flags = 2; flags <= 0xff; flags++) {
       frame[1] = flags;
       expect(() => decodePaneOutput(frame)).toThrow(BridgeProtocolError);
     }
   });
 
-  it("rejects a frame shorter than its header", () => {
-    const frame = encodePaneOutput({ paneId: 1, data: new Uint8Array() });
-    expect(() => decodePaneOutput(frame.subarray(0, 5))).toThrow(
-      BridgeProtocolError,
-    );
-  });
+  it.each([undefined, 0])(
+    "rejects the frame (age %s) if shorter than its header",
+    (age) => {
+      const frame = encodePaneOutput({
+        paneId: 1,
+        data: new Uint8Array(),
+        age,
+      });
+      expect(() => decodePaneOutput(frame.subarray(0, -1))).toThrow(
+        BridgeProtocolError,
+      );
+    },
+  );
 
   it("rejects a frame with the wrong magic byte", () => {
     const frame = encodePaneOutput({ paneId: 1, data: new Uint8Array() });

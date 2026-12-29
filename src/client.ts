@@ -38,13 +38,13 @@ import type {
 } from "./protocol/types.js";
 import { TypedEmitter } from "./emitter.js";
 import type { EmitterMessage, TmuxEventMap } from "./emitter.js";
+import type { AttachOptions, BytesSink } from "./pane-output.js";
 import {
-  type AttachOptions,
-  type BytesSink,
-  type ChunkPayload,
-} from "./pane-output.js";
-import { TopologyRouter } from "./topology-router.js";
-import type { TopologyRouterOptions } from "./topology-router.js";
+  TopologyRouter,
+  readOutputFlow,
+  type OutputFlowSnapshot,
+  type TopologyRouterOptions,
+} from "./topology-router.js";
 import {
   CrossSessionLayoutRelay,
   releaseCrossSessionLayout,
@@ -581,6 +581,10 @@ export class TmuxClient
     return this.crossSessionLayoutRelay.release();
   }
 
+  [readOutputFlow](): OutputFlowSnapshot | undefined {
+    return this.router[readOutputFlow]();
+  }
+
   // ---------------------------------------------------------------------------
   // Lifecycle (not on TmuxConnection — callers that attach sinks don't need it)
   // ---------------------------------------------------------------------------
@@ -818,11 +822,7 @@ export class TmuxClient
     // [LAW:single-enforcer] Native notifications and terminal readers
     // share one delivery order and the same output demand.
     if (isPaneOutput(msg)) {
-      const chunk: ChunkPayload =
-        msg.type === "extended-output"
-          ? { paneId: msg.paneId, data: msg.data, age: msg.age }
-          : { paneId: msg.paneId, data: msg.data };
-      this.router.dispatchBytes(chunk);
+      this.router.dispatchOutput(msg);
       return;
     }
 

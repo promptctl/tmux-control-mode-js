@@ -6,6 +6,7 @@
 
 import { websocketTransport } from "../../src/connectors/websocket/transport.js";
 import {
+  parseClientFrame,
   parseServerFrame,
   BridgeProtocolError,
 } from "../../src/connectors/websocket/protocol.js";
@@ -406,6 +407,48 @@ describe("parseServerFrame — event type validation", () => {
   it("still parses non-event frames (welcome) without change", () => {
     const frame = parseServerFrame(welcomeFrame);
     expect(frame.k).toBe("welcome");
+  });
+});
+
+describe("WebSocket handshake extensions", () => {
+  const welcome = {
+    k: "welcome",
+    limits: { requestTimeoutMs: 5000, heartbeatIntervalMs: 0, maxInflight: 4 },
+  };
+
+  it("reads optional flow facts without requiring them from old peers", () => {
+    const outputFlow = { paused: [7], off: [7, 8], noOutput: true };
+    expect(parseServerFrame(JSON.stringify(welcome))).toEqual(welcome);
+    expect(
+      parseServerFrame(JSON.stringify({ ...welcome, outputFlow })),
+    ).toEqual({
+      ...welcome,
+      outputFlow,
+    });
+  });
+
+  it.each([
+    [null, "welcome.outputFlow"],
+    [{ paused: [-1], off: [], noOutput: false }, "welcome.outputFlow.paused"],
+    [
+      { paused: [], off: [0x100000000], noOutput: true },
+      "welcome.outputFlow.off",
+    ],
+    [{ paused: [], off: [], noOutput: "yes" }, "welcome.outputFlow.noOutput"],
+  ])("rejects malformed flow facts %j", (outputFlow, field) => {
+    expect(() =>
+      parseServerFrame(JSON.stringify({ ...welcome, outputFlow })),
+    ).toThrow(field);
+  });
+
+  it("accepts only an affirmative opt-in to extended binary output", () => {
+    const oldHello = { k: "hello" };
+    const hello = { ...oldHello, extendedOutput: true };
+    expect(parseClientFrame(JSON.stringify(oldHello))).toEqual(oldHello);
+    expect(parseClientFrame(JSON.stringify(hello))).toEqual(hello);
+    expect(() =>
+      parseClientFrame(JSON.stringify({ ...hello, extendedOutput: "true" })),
+    ).toThrow("hello.extendedOutput");
   });
 });
 

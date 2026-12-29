@@ -40,6 +40,7 @@ import {
   TypedEmitter,
   routesPaneOutput,
   type EmitterMessage,
+  type EmitterTmuxMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
 
@@ -52,14 +53,12 @@ interface EmitterImpl {
   off(event: string, handler: (ev: never) => void): void;
 }
 import {
-  isPaneOutput,
   type CommandResponse,
   type CommandResult,
-  type OutputMessage,
+  type PaneOutputMessage,
   type PaneAction,
   type PaneRecord,
   type SessionRecord,
-  type TmuxMessage,
   type WindowRecord,
 } from "../../protocol/types.js";
 import type {
@@ -692,7 +691,7 @@ export class WebSocketTmuxClient
 
   // Socket listeners, bound once.
   private readonly onOpen = (ws: BrowserWebSocketLike): void => {
-    sendOn(ws, encodeClientFrame({ k: "hello" }));
+    sendOn(ws, encodeClientFrame({ k: "hello", extendedOutput: true }));
   };
 
   // Error events in the browser are opaque. Treat as a connection error; the
@@ -796,7 +795,7 @@ export class WebSocketTmuxClient
   // The stream: a bad frame is reported, and the connection stays up.
   private static readonly stream: PhaseReader<Ready> = {
     fault: (self, _ready, err) => self.emitError(err),
-    output: (self, _ready, msg) => self.dispatchEvent(msg),
+    output: (self, _ready, msg) => self.router.dispatchOutput(msg),
     frames: {
       welcome: (self, _ready, f) =>
         self.emitError(outOfPhase(f.k, "after welcome")),
@@ -841,11 +840,15 @@ export class WebSocketTmuxClient
     // [LAW:no-ambient-temporal-coupling] Deliver the old stream's gap
     // before reconnected starts a new picture, even on a quiet pane.
     // A synchronous reply during replay belongs to the new stream.
-    this.router.onTransportReady(ready.run, () => {
-      this.setConnectionState({ status: "ready" });
-      this.replayCrossSessionLayoutEnables(conn);
-      this.outbox.flush();
-    });
+    this.router.onTransportReady(
+      ready.run,
+      () => {
+        this.setConnectionState({ status: "ready" });
+        this.replayCrossSessionLayoutEnables(conn);
+        this.outbox.flush();
+      },
+      frame.outputFlow,
+    );
     // [LAW:no-ambient-temporal-coupling] A replay or a ready listener can
     // close this socket synchronously. Only a welcome that survived both
     // leaves an explicit caller a connection it can use.
@@ -872,14 +875,7 @@ export class WebSocketTmuxClient
     this.delivery.post(this.notifyDraining, deadlineMs);
   }
 
-  private dispatchEvent(msg: TmuxMessage | OutputChange): void {
-    // [LAW:single-enforcer] Pane bytes flow exclusively through the router's
-    //   byte-dispatch path. ChunkPayload strips wire discriminator fields before
-    //   dispatch — sinks receive only {paneId, data}.
-    if (isPaneOutput(msg)) {
-      this.router.dispatchBytes({ paneId: msg.paneId, data: msg.data });
-      return;
-    }
+  private dispatchEvent(msg: EmitterTmuxMessage | OutputChange): void {
     // [LAW:one-source-of-truth] Topology mutations live in TopologyRouter.
     //   This adapter remains unaware of topology update logic.
     this.router.handleNotification(msg);
@@ -1136,7 +1132,7 @@ export class WebSocketTmuxClient
 
 /** One message the socket delivered, decoded: a text frame, or the pane
  *  output a binary frame carries. */
-type Inbound = ReceivedServerFrame | OutputMessage;
+type Inbound = ReceivedServerFrame | PaneOutputMessage;
 
 // [LAW:parse-dont-validate] The one decoder of what the socket delivers, for
 //   both phases. Anything that is not a frame throws a BridgeError.
@@ -1229,7 +1225,7 @@ interface PhaseReader<Ctx> {
   readonly output: (
     self: WebSocketTmuxClient,
     ctx: Ctx,
-    msg: OutputMessage,
+    msg: PaneOutputMessage,
   ) => void;
   readonly frames: FrameHandlers<Ctx>;
 }

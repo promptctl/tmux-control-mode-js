@@ -40,7 +40,7 @@ import {
   type CommandResponse,
   type CommandResult,
   type PaneAction,
-  type OutputMessage,
+  type PaneOutputMessage,
   type PaneRecord,
   type SessionRecord,
   type WindowRecord,
@@ -62,7 +62,7 @@ import {
   type InvokeRequest,
   type InvokeResultEnvelope,
   type InvokeReturn,
-  type IpcEventMessage,
+  type AddressedEvent,
   type IpcRendererLike,
   type IpcRendererOnListener,
   type ProxyId,
@@ -194,8 +194,8 @@ export class TmuxClientProxy
     //   proxy on the page hears `IPC.event`, and each takes the messages
     //   addressed to it. onEvent splits those into bytes and events. Each IPC
     //   event is one step.
-    this.eventHandler = (_event, { to, msg }) => {
-      if (to === this.address) this.delivery.step(this.onEvent, msg);
+    this.eventHandler = (_event, event) => {
+      if (event.to === this.address) this.delivery.step(this.onEvent, event);
     };
     this.ipc.on(IPC.event, this.eventHandler);
 
@@ -211,7 +211,7 @@ export class TmuxClientProxy
   //   `PaneOutputMessage`, so announcing a byte message is a compile error,
   //   which is what enforces the split on the renderer side.
   // Bound once: an IPC event steps with no closure.
-  private readonly onEvent = (msg: IpcEventMessage): void => {
+  private readonly onEvent = ({ msg, outputFlow }: AddressedEvent): void => {
     if (msg.type === "invoke-reply") {
       this.settle(msg.id, msg.result);
       return;
@@ -219,7 +219,7 @@ export class TmuxClientProxy
     if (isPaneOutput(msg)) {
       this.account(msg);
       // [LAW:single-enforcer] Byte dispatch routes through the router.
-      this.router.dispatchBytes({ paneId: msg.paneId, data: msg.data });
+      this.router.dispatchOutput(msg);
       return;
     }
     // [LAW:no-ambient-temporal-coupling] Connection state drives the router's
@@ -227,7 +227,7 @@ export class TmuxClientProxy
     if (msg.type === "connection-state") {
       this.currentConnectionState = msg.state;
       if (msg.state.status === "ready") {
-        this.router.onTransportReady(this.run);
+        this.router.onTransportReady(this.run, undefined, outputFlow);
       } else if (msg.state.status === "closed") {
         this.router.onTransportClose();
       }
@@ -533,7 +533,7 @@ export class TmuxClientProxy
 
   // [LAW:single-enforcer] Called from the byte-only branch of `onEvent`,
   // so `msg` is statically the pane-output arm of `IpcEventMessage`.
-  private account(msg: OutputMessage): void {
+  private account(msg: PaneOutputMessage): void {
     const next = (this.pendingAck.get(msg.paneId) ?? 0) + msg.data.byteLength;
     if (next < this.ackBatchBytes) {
       this.pendingAck.set(msg.paneId, next);

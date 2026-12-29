@@ -16,7 +16,11 @@
 // keep Electron out of the library's dependencies entirely.
 
 import type { EmitterMessage } from "../../emitter.js";
-import type { CommandResponse, OutputMessage } from "../../protocol/types.js";
+import type {
+  CommandResponse,
+  PaneOutputMessage,
+} from "../../protocol/types.js";
+import type { OutputFlowSnapshot } from "../../topology-router.js";
 import type { BridgeErrorPayload as BridgeErrorPayloadType } from "../errors.js";
 import type { ResumeFailure } from "../bridge-connection.js";
 import type { RpcMethod, RpcRequest, RpcResponseMap } from "../rpc.js";
@@ -56,8 +60,7 @@ export type RendererSendChannel =
 /**
  * What main sends a renderer on `IPC.event`: an event of the main-side client
  * (`client.on("*")`, plus the connection-state snapshot a late joiner gets), a
- * pane's output bytes from the renderer's `BytesSink`, which sends tmux's
- * `%output` and `%extended-output` alike as `output`, or an invoke's reply.
+ * pane's output bytes from the renderer's `BytesSink`, or an invoke's reply.
  *
  * [LAW:types-are-the-program] The channel's payload is declared once, here,
  * and both ends are typed against it: `WebContentsLike.send` checks every
@@ -65,7 +68,7 @@ export type RendererSendChannel =
  */
 export type IpcEventMessage =
   | EmitterMessage
-  | OutputMessage
+  | PaneOutputMessage
   | InvokeReplyMessage;
 
 /**
@@ -91,6 +94,8 @@ export type ProxyId = number;
 export interface AddressedEvent {
   readonly to: ProxyId;
   readonly msg: IpcEventMessage;
+  /** Current coverage on the targeted registration's connection state. */
+  readonly outputFlow?: OutputFlowSnapshot;
 }
 
 /**
