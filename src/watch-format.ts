@@ -76,7 +76,9 @@ export interface FormatQuery {
 // [LAW:no-silent-failure] Declining a removed selector prevents fallback to the active context.
 function rejectWhat(query: object): void {
   if ("what" in query)
-    throw new TypeError("Use target instead of what for format queries.");
+    throw new TypeError(
+      "Use target instead of what. For the active context, omit the selector.",
+    );
 }
 
 /** Read several named expressions together. Names stay in JavaScript. */

@@ -506,10 +506,13 @@ await watch.dispose();
 ```
 
 Use a pane ID or window ID to watch one resource. Omit `target` for the
-active context. To follow all panes or all windows in the attached session,
-use tmux's `%*` or `@*` respectively. Each group uses one native subscription.
-For example, this reports which pane's title changed, even when several
-panes have the same title.
+active context. tmux samples [format subscriptions](SPEC.md#14-subscriptions)
+about once a second. The watch delivers each report as it arrives. A change
+that reverses between samples can go unreported.
+
+Use `%*` for all panes or `@*` for all windows in the attached session.
+Each group uses one native subscription. This example identifies the pane
+even when several panes have the same title.
 
 ```ts
 const titles = tmux.watchFormat({ target: "%*", format: "#{pane_title}" }, state => {
