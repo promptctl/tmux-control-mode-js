@@ -19,7 +19,11 @@ import {
 } from "./protocol/encoder.js";
 import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
-import { recordFields as readRecordFields } from "./protocol/record.js";
+import {
+  recordFields as readRecordFields,
+  stripTransportCR,
+} from "./protocol/record.js";
+import { activePaneIds, finishPane, type Decoder } from "./sinks/decoder.js";
 import { resourceId, parseSigilId } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 import { TmuxReplyFormatError } from "./errors.js";
@@ -188,51 +192,103 @@ export interface PaneListEntry {
 
 export { PANE_LIST_FORMAT } from "./protocol/encoder.js";
 
-type PlacedPane = PaneMeta & { readonly floating: boolean };
+export type ScopedOutput = "window" | "session";
+export type PaneRouting = Pick<PaneMeta, "windowId"> & Partial<PaneMeta>;
+export interface WindowLinks {
+  readonly windowId: number;
+  sessions?: Pick<PaneMeta, "sessionId" | "sessionIds">;
+  at: number;
+  invalidated?: true;
+}
 
-/** What a layout or refresh contradicted in the table, and so which query re-places it. */
+type Placement =
+  | {
+      readonly kind: "present";
+      readonly windowId: number;
+      readonly at: number;
+      readonly presentAt: number;
+      readonly floating?: boolean;
+    }
+  | { readonly kind: "missing"; readonly windowId: number; readonly at: number }
+  | { readonly kind: "unknown" | "retired"; readonly at: number };
+
+function windowOf(placement: Placement): number | undefined {
+  return "windowId" in placement ? placement.windowId : undefined;
+}
+
+/** What a layout or listing contradicted and which queries can re-place it. */
 export interface Contradiction {
-  // Windows moved-in panes left, whose membership any earlier query misstates.
   readonly leftWindows: ReadonlySet<number>;
-  // Tiled panes a layout or listing omits. Only a query about the pane itself
-  // can say where each went: another window, maybe one in a session tmux
-  // sends no layout for, or nowhere because it exited.
   readonly lostPanes: ReadonlySet<number>;
 }
 
 /**
- * Maintains the paneId → {sessionId, windowId} table from bootstrap queries
- * and tmux topology notifications.
- *
- * [LAW:one-source-of-truth] This is the sole writer to the topology table.
- *   SinkRegistry.dispatch is the sole reader. No second table exists.
+ * [LAW:one-source-of-truth] The only pane membership table. The latest
+ * evidence on each entry also fences listings that answered out of order.
  */
 export class PaneTopologyManager {
-  // [LAW:one-source-of-truth] paneId → {sessionId, windowId, floating}.
-  private readonly table = new Map<number, PlacedPane>();
-  // Reverse index: windowId → Set<paneId>. Needed for O(panes-in-window)
-  // removal on window-close and for differential update on layout-change.
-  private readonly windowIndex = new Map<number, Set<number>>();
+  private readonly table = new Map<number, Placement>();
+  // Window membership is shared by all its panes and waiting admissions.
+  private readonly links = new Map<number, WindowLinks>();
 
-  get(paneId: number): PaneMeta | undefined {
-    return this.table.get(paneId);
+  get(
+    paneId: number,
+  ): (PaneMeta & { readonly floating?: boolean }) | undefined {
+    const entry = this.table.get(paneId);
+    if (entry?.kind !== "present") return;
+    const sessions = this.links.get(entry.windowId)?.sessions;
+    if (sessions)
+      return {
+        ...sessions,
+        windowId: entry.windowId,
+        floating: entry.floating,
+      };
   }
 
-  /**
-   * Enumerate every pane currently known to the topology.
-   *
-   * Interest counts and client-wide interruptions both need the known panes.
-   * Returns the live key
-   * iterator — callers must consume it synchronously (the tracker does), as a
-   * concurrent topology mutation would invalidate it.
-   */
-  paneIds(): IterableIterator<number> {
-    return this.table.keys();
+  routing(paneId: number): PaneRouting | undefined {
+    const entry = this.table.get(paneId);
+    if (entry?.kind === "present")
+      return {
+        windowId: entry.windowId,
+        ...this.links.get(entry.windowId)?.sessions,
+      };
   }
 
-  // [LAW:one-source-of-truth] Group a listing before publishing placements.
-  // Old links must not survive a refresh of the same window.
-  private place(entries: readonly PaneListEntry[]) {
+  windowLinks(windowId: number): WindowLinks {
+    let links = this.links.get(windowId);
+    if (!links) {
+      links = { windowId, at: 0 };
+      this.links.set(windowId, links);
+    }
+    return links;
+  }
+
+  observeOutput(paneId: number, at: number): boolean {
+    const entry = this.table.get(paneId);
+    if (entry && entry.kind !== "retired") return false;
+    this.table.set(paneId, { kind: "unknown", at });
+    return true;
+  }
+
+  *paneIds(): IterableIterator<number> {
+    for (const [id, entry] of this.table)
+      if (entry.kind !== "retired") yield id;
+  }
+
+  windowOf(paneId: number): number | undefined {
+    const entry = this.table.get(paneId);
+    return entry && windowOf(entry);
+  }
+
+  hasNewerEvidence(paneId: number, at: number): boolean {
+    const entry = this.table.get(paneId);
+    return (
+      entry !== undefined &&
+      (entry.at > at || (entry.kind === "present" && entry.presentAt > at))
+    );
+  }
+
+  private group(entries: readonly PaneListEntry[]) {
     const windows = new Map<
       number,
       { sessions: Set<number>; panes: Map<number, boolean> }
@@ -246,125 +302,175 @@ export class PaneTopologyManager {
       group.sessions.add(sessionId);
       group.panes.set(paneId, floating);
     }
-    for (const [windowId, { sessions, panes }] of windows) {
-      const sessionIds = [...sessions];
-      const sessionId = sessionIds[0];
-      for (const [paneId, floating] of panes)
-        this.table.set(
-          paneId,
+    return windows;
+  }
+
+  private place(entries: readonly PaneListEntry[], at: number): Set<number> {
+    const leftWindows = new Set<number>();
+    for (const [windowId, { sessions, panes }] of this.group(entries)) {
+      const links = this.windowLinks(windowId);
+      if (links.at <= at) {
+        const sessionIds = [...sessions];
+        links.sessions =
           sessionIds.length === 1
-            ? { sessionId, windowId, floating }
-            : { sessionId, sessionIds, windowId, floating },
-        );
-    }
-  }
-
-  /**
-   * Wholesale replace the topology table from a full pane listing.
-   * Called on bootstrap (list-panes -a) and on sessions-changed.
-   */
-  seed(entries: readonly PaneListEntry[]): void {
-    this.table.clear();
-    this.windowIndex.clear();
-    this.place(entries);
-    for (const { paneId, windowId } of entries) {
-      let set = this.windowIndex.get(windowId);
-      if (set === undefined) {
-        set = new Set();
-        this.windowIndex.set(windowId, set);
+            ? { sessionId: sessionIds[0] }
+            : { sessionId: sessionIds[0], sessionIds };
+        links.at = at;
       }
-      set.add(paneId);
+      for (const [paneId, floating] of panes) {
+        const entry = this.table.get(paneId);
+        const oldWindow = this.windowOf(paneId);
+        if (entry && entry.at > at && entry.kind !== "unknown") {
+          if (entry.kind === "present" && oldWindow !== windowId)
+            leftWindows.add(windowId);
+          continue;
+        }
+        if (
+          entry?.kind === "present" &&
+          entry.presentAt > at &&
+          oldWindow !== windowId
+        ) {
+          leftWindows.add(windowId);
+          continue;
+        }
+        if (oldWindow !== undefined && oldWindow !== windowId)
+          leftWindows.add(oldWindow);
+        this.table.set(paneId, {
+          kind: "present",
+          at,
+          presentAt: Math.max(
+            at,
+            entry?.kind === "present" ? entry.presentAt : 0,
+          ),
+          windowId,
+          floating,
+        });
+      }
     }
+    return leftWindows;
   }
 
-  /**
-   * Differential update for one window from a listing of it (`list-panes -t
-   * @W`, or `-t %P` for a pane in it): removes panes that moved away or
-   * closed, adds and re-places the rest. A tiled pane it removes is lost, as
-   * with a layout's omission.
-   */
+  clear(): void {
+    this.table.clear();
+    this.links.clear();
+  }
+
+  /** A full listing supersedes older membership, including missing panes. */
+  seed(
+    entries: readonly PaneListEntry[],
+    at = 0,
+    preserve: (paneId: number) => boolean = () => false,
+  ): ReadonlySet<number> {
+    for (const id of this.table.keys())
+      if (!this.hasNewerEvidence(id, at) && !preserve(id))
+        this.table.delete(id);
+    return this.place(entries, at);
+  }
+
+  keepOnly(panes: ReadonlySet<number>): void {
+    for (const id of this.table.keys())
+      if (!panes.has(id)) this.table.delete(id);
+  }
+
   updateWindow(
     windowId: number,
     entries: readonly Omit<PaneListEntry, "windowId">[],
+    at = 0,
   ): Contradiction {
-    const prev = this.windowIndex.get(windowId);
     const next = new Set(entries.map((e) => e.paneId));
-
-    // Remove panes no longer in this window.
-    // [LAW:one-source-of-truth] Only delete when table still maps the pane to
-    // this window. A concurrent refresh for another window may have already
-    // updated the entry — if so, that newer mapping is authoritative.
-    const lost = new Set<number>();
-    for (const paneId of prev ?? []) {
-      const meta = this.table.get(paneId);
-      if (!next.has(paneId) && meta?.windowId === windowId) {
-        this.table.delete(paneId);
-        if (!meta.floating) lost.add(paneId);
-      }
+    const lostPanes = new Set<number>();
+    for (const [id, entry] of this.table) {
+      if (
+        windowOf(entry) !== windowId ||
+        next.has(id) ||
+        this.hasNewerEvidence(id, at)
+      )
+        continue;
+      if (entry.kind === "missing") continue;
+      lostPanes.add(id);
+      this.table.set(id, { kind: "missing", windowId, at });
     }
-
-    // Add / update entries
-    this.place(entries.map((e) => ({ ...e, windowId })));
-
-    if (next.size === 0) {
-      this.windowIndex.delete(windowId);
-    } else {
-      this.windowIndex.set(windowId, next);
-    }
-    return { leftWindows: new Set(), lostPanes: lost };
+    const leftWindows = this.place(
+      entries.map((e) => ({ ...e, windowId })),
+      at,
+    );
+    return { leftWindows, lostPanes };
   }
 
-  /**
-   * Unplace every pane whose placement a layout of `windowId` contradicts:
-   * one it lists that the table maps to another window (moved in), and a
-   * tiled one the table maps here that it omits (broken out or floated). A
-   * floating pane is never in a layout (tmux 3.8), so its omission says
-   * nothing. Until a query re-places them they match no window/session scope.
-   */
+  /** tmux 3.8 omits floating panes from layouts, even when they still exist. */
   unplaceContradicted(
     windowId: number,
     layoutPanes: readonly number[],
+    at = 0,
+    track: (id: number) => boolean = () => true,
   ): Contradiction {
     const listed = new Set(layoutPanes);
-    const lost = new Set<number>();
-    for (const paneId of this.windowIndex.get(windowId) ?? []) {
-      const meta = this.table.get(paneId);
+    const lostPanes = new Set<number>();
+    for (const [id, entry] of this.table) {
       if (
-        !listed.has(paneId) &&
-        meta?.windowId === windowId &&
-        !meta.floating
-      ) {
-        this.table.delete(paneId);
-        lost.add(paneId);
-      }
+        this.hasNewerEvidence(id, at) ||
+        windowOf(entry) !== windowId ||
+        listed.has(id) ||
+        entry.kind === "missing" ||
+        (entry.kind === "present" && entry.floating)
+      )
+        continue;
+      this.table.set(id, { kind: "missing", windowId, at });
+      lostPanes.add(id);
     }
-    const left = new Set<number>();
-    for (const paneId of listed) {
-      const meta = this.table.get(paneId);
-      if (meta !== undefined && meta.windowId !== windowId) {
-        this.table.delete(paneId);
-        left.add(meta.windowId);
-      }
+    const leftWindows = new Set<number>();
+    for (const id of listed) {
+      if (!this.table.has(id) && !track(id)) continue;
+      const oldWindow = this.observePaneWindow(id, windowId, at);
+      if (oldWindow !== undefined) leftWindows.add(oldWindow);
     }
-    return { leftWindows: left, lostPanes: lost };
+    return { leftWindows, lostPanes };
   }
 
-  /**
-   * Unplace all panes belonging to a window: its membership changed
-   * (window-add / window-close) or its refresh found it gone.
-   */
-  removeWindow(windowId: number): void {
-    const panes = this.windowIndex.get(windowId);
-    if (panes === undefined) return;
-    for (const paneId of panes) {
-      // [LAW:one-source-of-truth] Only remove when table still maps the pane to
-      // this window. windowIndex may lag behind table if the pane moved to
-      // another window and that window's refresh ran first.
-      if (this.table.get(paneId)?.windowId === windowId) {
-        this.table.delete(paneId);
-      }
+  /** A layout or active-pane notification can prove the window before links. */
+  observePaneWindow(
+    paneId: number,
+    windowId: number,
+    at: number,
+  ): number | undefined {
+    const entry = this.table.get(paneId);
+    if (this.hasNewerEvidence(paneId, at)) return;
+    if (entry?.kind === "present" && entry.windowId === windowId) {
+      this.table.set(paneId, { ...entry, presentAt: at });
+      return;
     }
-    this.windowIndex.delete(windowId);
+    const oldWindow = this.windowOf(paneId);
+    this.table.set(paneId, { kind: "present", windowId, at, presentAt: at });
+    // An earlier omission already queried the source.
+    if (entry?.kind !== "missing" && oldWindow !== windowId) return oldWindow;
+  }
+
+  /** The window's membership is suspect, but its panes may still live. */
+  removeWindow(windowId: number, at = 0): number[] {
+    const links = this.links.get(windowId);
+    if (links && links.at <= at) {
+      links.invalidated = true;
+      this.links.delete(windowId);
+    }
+    const unplaced: number[] = [];
+    for (const [id, entry] of this.table) {
+      if (windowOf(entry) !== windowId || this.hasNewerEvidence(id, at))
+        continue;
+      if (entry.kind !== "missing")
+        this.table.set(id, { kind: "missing", windowId, at });
+      unplaced.push(id);
+    }
+    return unplaced;
+  }
+
+  retirePane(paneId: number, at: number): void {
+    this.table.set(paneId, { kind: "retired", at });
+  }
+
+  /** Once there are no replies left, none can revive a retired pane. */
+  pruneRetired(): void {
+    for (const [id, entry] of this.table)
+      if (entry.kind === "retired") this.table.delete(id);
   }
 }
 
@@ -376,25 +482,13 @@ export class PaneTopologyManager {
 // IS the attachment's identity, so the same sink attached twice is two entries.
 interface Attachment {
   readonly seq: number;
-  readonly sink: BytesSink;
+  readonly sink: Decoder;
 }
 
 // Internal per-scope bucket of attachments, in attach order.
 type Bucket = Set<Attachment>;
 
-// [LAW:one-source-of-truth] A live bucket also includes readers that
-// joined after this pane's last write. Only earlier readers can lose it.
-interface Recipients {
-  readonly bucket: Bucket;
-  by: number;
-}
-
-function* readers({ bucket, by }: Recipients): Iterable<BytesSink> {
-  for (const { sink, seq } of bucket) {
-    if (seq > by) break;
-    yield sink;
-  }
-}
+type ScopedCutoff = Partial<Record<ScopedOutput, number>>;
 
 /**
  * Which attachments a dispatch may write to.
@@ -410,8 +504,17 @@ function* readers({ bucket, by }: Recipients): Iterable<BytesSink> {
 //   reached pane/server scopes again would duplicate delivery, so it cannot be
 //   expressed.
 export type DispatchAdmission =
-  | { readonly kind: "live" }
-  | { readonly kind: "replay"; readonly attachedBy: number };
+  | {
+      readonly kind: "live";
+      readonly scopes?: readonly ScopedOutput[];
+      readonly after?: ScopedCutoff;
+    }
+  | {
+      readonly kind: "replay";
+      readonly attachedBy: number;
+      readonly scopes?: readonly ScopedOutput[];
+      readonly after?: ScopedCutoff;
+    };
 
 export const liveAdmission: DispatchAdmission = { kind: "live" };
 
@@ -439,7 +542,10 @@ export class SinkRegistry {
   // [LAW:one-source-of-truth] A move only interrupts a reader if bytes
   // actually went elsewhere. Remember the last recipients, not a copy of
   // the topology, which may change several times between two chunks.
-  private readonly lastScoped = new Map<number, Recipients[]>();
+  private readonly lastScoped = {
+    window: new Map<number, Set<Attachment>>(),
+    session: new Map<number, Set<Attachment>>(),
+  };
 
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
@@ -459,6 +565,13 @@ export class SinkRegistry {
     return () => {
       const removed = bucket.delete(attachment);
       if (!removed) return;
+      if (scope.kind === "window" || scope.kind === "session") {
+        const history = this.lastScoped[scope.kind];
+        for (const [id, prior] of history) {
+          prior.delete(attachment);
+          if (!prior.size) history.delete(id);
+        }
+      }
       if (bucket.size === 0) this.pruneEmptyBucket(scope);
       sink.end();
     };
@@ -472,38 +585,14 @@ export class SinkRegistry {
    *   no bootstrap = no extra command on the wire.
    */
   hasTopologyDependentSinks(): boolean {
-    return this.sessionAttachments.size > 0 || this.windowAttachments.size > 0;
+    return this.hasScopedReaders("session") || this.hasScopedReaders("window");
   }
 
-  // ---------------------------------------------------------------------------
-  // Admitting-attachment counts — read surface for PaneInterestTracker
-  //
-  // [LAW:decomposition] Counting is a distinct concern from byte dispatch. The
-  //   registry owns the buckets, so it answers "how many attachments admit this
-  //   scope"; it does NOT own the topology needed to sum a pane's admit count
-  //   across scopes (that join lives in PaneInterestTracker). Each count is the
-  //   bucket size — `?? 0` maps "no bucket for this id" to the domain value
-  //   zero, not a defensive guard. [LAW:no-defensive-null-guards]
-  // ---------------------------------------------------------------------------
-
-  /** Attachments admitting every pane (serverScope). */
-  serverAttachmentCount(): number {
-    return this.serverAttachments.size;
-  }
-
-  /** Attachments admitting every pane in the given session. */
-  sessionAttachmentCount(sessionId: number): number {
-    return this.sessionAttachments.get(sessionId)?.size ?? 0;
-  }
-
-  /** Attachments admitting every pane in the given window. */
-  windowAttachmentCount(windowId: number): number {
-    return this.windowAttachments.get(windowId)?.size ?? 0;
-  }
-
-  /** Attachments admitting exactly this pane. */
-  paneAttachmentCount(paneId: number): number {
-    return this.paneAttachments.get(paneId)?.size ?? 0;
+  hasScopedReaders(scope: ScopedOutput): boolean {
+    return (
+      (scope === "session" ? this.sessionAttachments : this.windowAttachments)
+        .size > 0
+    );
   }
 
   /**
@@ -533,64 +622,138 @@ export class SinkRegistry {
    */
   dispatch(
     msg: ChunkPayload,
-    meta: PaneMeta | undefined,
-    admission: DispatchAdmission = liveAdmission,
+    meta: PaneRouting | undefined,
+    admission: DispatchAdmission,
   ): void {
-    // A pane sink may attach a server sink during write(). The new sink
-    // only participates in subsequent chunks.
-    const everyScope = admission.kind === "live";
-    const paneSnap = everyScope
-      ? snapshotBucket(this.paneAttachments.get(msg.paneId))
-      : undefined;
-    // Keep the direct pane/server path allocation-free.
-    const scoped =
-      meta && this.hasTopologyDependentSinks()
-        ? this.scopedBuckets(meta)
-        : undefined;
-    const snapshots = scoped?.map(snapshotBucket);
-    const serverSnap = everyScope
-      ? snapshotBucket(this.serverAttachments)
-      : undefined;
-
-    const by =
-      admission.kind === "live"
-        ? Number.POSITIVE_INFINITY
-        : admission.attachedBy;
-    if (scoped) this.trackReaders(msg.paneId, scoped, by);
-    writeSnapshot(paneSnap, msg, by);
-    if (snapshots) for (const snap of snapshots) writeSnapshot(snap, msg, by);
-    writeSnapshot(serverSnap, msg, by);
+    this.select(msg.paneId, meta, admission, this.writeSelected, msg);
   }
 
-  private scopedBuckets(meta: PaneMeta): Bucket[] {
+  /** [LAW:single-enforcer] Idle demand and dispatch use the same selection. */
+  hasLiveReader(paneId: number, meta: PaneRouting | undefined): boolean {
+    return this.select(paneId, meta, liveAdmission, hasReader, undefined);
+  }
+
+  private select<T, A>(
+    paneId: number,
+    meta: PaneRouting | undefined,
+    admission: DispatchAdmission,
+    use: (
+      pane: Bucket | undefined,
+      window: Bucket[] | undefined,
+      session: Bucket[] | undefined,
+      server: Bucket | undefined,
+      by: number,
+      after: ScopedCutoff | undefined,
+      arg: A,
+    ) => T,
+    arg: A,
+  ): T {
+    const scopes = admission.scopes;
+    const window =
+      meta &&
+      (!scopes || scopes.includes("window")) &&
+      this.hasScopedReaders("window")
+        ? this.scopedBuckets("window", meta)
+        : undefined;
+    const session =
+      meta?.sessionId !== undefined &&
+      (!scopes || scopes.includes("session")) &&
+      this.hasScopedReaders("session")
+        ? this.scopedBuckets("session", meta)
+        : undefined;
+    return admission.kind === "live"
+      ? use(
+          this.paneAttachments.get(paneId),
+          window,
+          session,
+          this.serverAttachments,
+          this.lastSeq,
+          admission.after,
+          arg,
+        )
+      : use(
+          undefined,
+          window,
+          session,
+          undefined,
+          admission.attachedBy,
+          admission.after,
+          arg,
+        );
+  }
+
+  private readonly writeSelected = (
+    pane: Bucket | undefined,
+    window: Bucket[] | undefined,
+    session: Bucket[] | undefined,
+    server: Bucket | undefined,
+    by: number,
+    after: ScopedCutoff | undefined,
+    msg: ChunkPayload,
+  ): void => {
+    // Freeze all scopes before the first sink can attach or detach.
+    const paneSnap = snapshotBucket(pane);
+    const windows = window?.map(snapshotBucket);
+    const sessions = session?.map(snapshotBucket);
+    const serverSnap = snapshotBucket(server);
+    if (window)
+      this.trackReaders("window", msg.paneId, window, by, after?.window ?? 0);
+    if (session)
+      this.trackReaders(
+        "session",
+        msg.paneId,
+        session,
+        by,
+        after?.session ?? 0,
+      );
+    writeSnapshot(paneSnap, msg, by);
+    if (windows)
+      for (const snap of windows) writeSnapshot(snap, msg, by, after?.window);
+    if (sessions)
+      for (const snap of sessions) writeSnapshot(snap, msg, by, after?.session);
+    writeSnapshot(serverSnap, msg, by);
+  };
+
+  private scopedBuckets(scope: ScopedOutput, meta: PaneRouting): Bucket[] {
     const buckets: Bucket[] = [];
-    const window = this.windowAttachments.get(meta.windowId);
-    if (window) buckets.push(window);
-    if (this.sessionAttachments.size)
+    if (scope === "window") {
+      const window = this.windowAttachments.get(meta.windowId);
+      if (window) buckets.push(window);
+    } else if (meta.sessionId !== undefined) {
       for (const id of meta.sessionIds ?? [meta.sessionId]) {
         const session = this.sessionAttachments.get(id);
         if (session) buckets.push(session);
       }
+    }
     return buckets;
   }
 
   private trackReaders(
+    scope: ScopedOutput,
     paneId: number,
-    current: Bucket[] | undefined,
+    current: Bucket[],
     by: number,
-  ) {
-    const previous = this.lastScoped.get(paneId);
-    const cutoff = Math.min(by, this.lastSeq);
-    if (current?.length)
-      this.lastScoped.set(
-        paneId,
-        current.map((bucket) => ({ bucket, by: cutoff })),
-      );
-    else this.lastScoped.delete(paneId);
-    if (previous)
-      for (const reader of previous)
-        if (!current?.includes(reader.bucket))
-          this.notifyGap(reader.bucket, paneId, Math.min(reader.by, by));
+    after: number,
+  ): void {
+    const history = this.lastScoped[scope];
+    const prior = history.get(paneId) ?? new Set<Attachment>();
+    for (const attachment of prior) {
+      if (
+        attachment.seq <= after ||
+        attachment.seq > by ||
+        current.some((bucket) => bucket.has(attachment))
+      )
+        continue;
+      prior.delete(attachment);
+      attachment.sink.gap?.(paneId);
+    }
+    for (const bucket of current)
+      for (const attachment of bucket) {
+        if (attachment.seq > by) break;
+        if (attachment.seq > after) prior.add(attachment);
+      }
+    if (prior.size) history.set(paneId, prior);
+    else history.delete(paneId);
   }
 
   private notifyGap(
@@ -599,7 +762,10 @@ export class SinkRegistry {
     by: number,
   ): void {
     if (!bucket) return;
-    for (const sink of readers({ bucket, by })) sink.gap?.(paneId);
+    for (const { sink, seq } of bucket) {
+      if (seq > by) break;
+      sink.gap?.(paneId);
+    }
   }
 
   /** Pane and server readers always receive output immediately. */
@@ -611,31 +777,48 @@ export class SinkRegistry {
     else this.notifyGap(this.paneAttachments.get(paneId), paneId, by);
     this.notifyGap(this.serverAttachments, paneId, by);
   }
-  scopedPaneIds() {
-    return this.lastScoped.keys();
+  *scopedPaneIds(): IterableIterator<number> {
+    yield* this.lastScoped.window.keys();
+    yield* this.lastScoped.session.keys();
   }
 
   /** Readers with an earlier prefix may end before a held gap replays. */
-  *scopedReaders(paneId: number, by: number): Iterable<BytesSink> {
-    for (const { bucket, by: cutoff } of this.lastScoped.get(paneId) ?? [])
-      yield* readers({ bucket, by: Math.min(cutoff, by) });
+  *scopedReaders(
+    scope: ScopedOutput,
+    paneId: number,
+    by: number,
+  ): Iterable<BytesSink> {
+    for (const { sink, seq } of this.lastScoped[scope].get(paneId) ?? [])
+      if (seq <= by) yield sink;
   }
 
-  /** Previous readers can still have a prefix. Current members also
-   * need the break even when they joined after the last write. */
+  /** A scoped break can affect prior recipients and newly admitted readers. */
   scopedGap(
     paneId: number,
     by = this.lastSeq,
-    meta?: PaneMeta,
+    meta?: PaneRouting,
     notified?: ReadonlySet<BytesSink>,
+    scopes: readonly ScopedOutput[] = ["window", "session"],
+    after?: ScopedCutoff,
   ): void {
-    const current = meta && this.scopedBuckets(meta);
-    this.trackReaders(paneId, current, by);
-    this.lastScoped.delete(paneId);
-    if (current)
-      for (const bucket of current)
-        for (const sink of readers({ bucket, by }))
-          if (!notified?.has(sink)) sink.gap?.(paneId);
+    for (const scope of scopes) {
+      const from = after?.[scope] ?? 0;
+      const previous = this.lastScoped[scope].get(paneId);
+      const affected = new Set<Attachment>();
+      for (const attachment of previous ?? [])
+        if (attachment.seq > from && attachment.seq <= by) {
+          previous?.delete(attachment);
+          affected.add(attachment);
+        }
+      if (!previous?.size) this.lastScoped[scope].delete(paneId);
+      if (meta)
+        for (const bucket of this.scopedBuckets(scope, meta))
+          for (const attachment of bucket)
+            if (attachment.seq > from && attachment.seq <= by)
+              affected.add(attachment);
+      for (const { sink } of affected)
+        if (!notified?.has(sink)) sink.gap?.(paneId);
+    }
   }
 
   /**
@@ -688,9 +871,22 @@ export class SinkRegistry {
     ];
   }
 
+  *decodedPaneIds(): Iterable<number> {
+    for (const bucket of this.buckets())
+      for (const { sink } of bucket) yield* sink[activePaneIds]?.() ?? [];
+  }
+
+  finishPaneHistory(paneId: number): void {
+    this.lastScoped.window.delete(paneId);
+    this.lastScoped.session.delete(paneId);
+    for (const bucket of this.buckets())
+      for (const { sink } of bucket) sink[finishPane]?.(paneId);
+  }
+
   /** Notify attachments that survived the loss of the previous stream. */
   gap(attachedBy: number): void {
-    this.lastScoped.clear();
+    this.lastScoped.window.clear();
+    this.lastScoped.session.clear();
     // [LAW:no-ambient-temporal-coupling] The sequence excludes new
     // arrivals. Live Set iteration skips a sibling disposed mid-delivery.
     for (const bucket of this.buckets()) {
@@ -711,7 +907,8 @@ export class SinkRegistry {
    * transport adapter re-implements the sweep.
    */
   endAll(): void {
-    this.lastScoped.clear();
+    this.lastScoped.window.clear();
+    this.lastScoped.session.clear();
     const buckets = this.buckets();
     const attached = buckets.flatMap((bucket) => [...bucket]);
     // Clear the buckets first so existing disposers cannot double-end.
@@ -729,17 +926,28 @@ export class SinkRegistry {
         return; // serverAttachments is never pruned
       case "session":
         this.sessionAttachments.delete(scope.sessionId);
-        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
+        if (this.sessionAttachments.size === 0) this.lastScoped.session.clear();
         return;
       case "window":
         this.windowAttachments.delete(scope.windowId);
-        if (!this.hasTopologyDependentSinks()) this.lastScoped.clear();
+        if (this.windowAttachments.size === 0) this.lastScoped.window.clear();
         return;
       case "pane":
         this.paneAttachments.delete(scope.paneId);
         return;
     }
   }
+}
+
+function hasReader(
+  pane: Bucket | undefined,
+  window: Bucket[] | undefined,
+  session: Bucket[] | undefined,
+  server: Bucket | undefined,
+): boolean {
+  return Boolean(
+    pane?.size || window?.length || session?.length || server?.size,
+  );
 }
 
 // A bucket's membership frozen at dispatch entry. Three shapes, no wrapper
@@ -777,128 +985,20 @@ function snapshotBucket(bucket: Bucket | undefined): SinkSnapshot {
 // [LAW:dataflow-not-control-flow] Dispatches on the snapshot's shape, not on
 //   any behavioral condition — the write to each frozen member runs the same
 //   way regardless of how membership was materialized. Live dispatch passes
-//   attachedBy = +∞, so the seq comparison admits every member.
+//   the current attach sequence, so the comparison admits every snapshot member.
 function writeSnapshot(
   snap: SinkSnapshot,
   msg: ChunkPayload,
   attachedBy: number,
+  after = 0,
 ): void {
   if (snap === undefined) return;
   if (Array.isArray(snap)) {
-    for (const a of snap) if (a.seq <= attachedBy) a.sink.write(msg);
+    for (const a of snap)
+      if (a.seq > after && a.seq <= attachedBy) a.sink.write(msg);
     return;
   }
-  if (snap.seq <= attachedBy) snap.sink.write(msg);
-}
-
-// ---------------------------------------------------------------------------
-// PaneInterestTracker — derives per-pane interest from scope attachments
-// ---------------------------------------------------------------------------
-
-/**
- * Notified when a pane crosses the boundary between "some attachment admits
- * it" (interesting) and "none does" (idle).
- *
- * [LAW:effects-at-boundaries] The tracker that drives this listener is pure —
- *   it computes transitions and calls these methods. Whatever acts on the
- *   world (pausing/continuing tmux panes) implements this interface at the
- *   boundary; the tracker never touches tmux itself.
- */
-export interface PaneInterestListener {
-  onPaneBecameInteresting(paneId: number): void;
-  onPaneBecameIdle(paneId: number): void;
-}
-
-/**
- * Derives, for every pane in the interest universe, whether any attachment
- * admits it — and fires {@link PaneInterestListener} on each transition.
- *
- * A pane's **admitting-attachment count** is the scope-correct sum:
- *
- * ```
- * admit(p) = paneAttachmentCount(p)
- *          + windowAttachmentCount(window(p))
- *          + sum(sessionAttachmentCount(s) for s in sessions(p))
- *          + serverAttachmentCount()
- * ```
- *
- * The pane is *interesting* iff `admit(p) > 0`. The **universe** of panes is
- * every pane known to topology plus every pane named by a pane-scoped
- * attachment (the latter may not yet be in topology).
- *
- * [LAW:dataflow-not-control-flow] `recompute()` rebuilds the whole interest map
- *   from current data (topology + attachment counts) and diffs against the
- *   prior map on every mutating event — attach, dispose, and every topology
- *   mutation. There is no per-event "which panes are affected" branching: the
- *   same full recompute runs every time, and the data decides which panes
- *   transitioned. This is correct under topology moves for free — a pane that
- *   moves from an admitting session to a non-admitting one simply recomputes to
- *   a different admit count. recompute() is off the per-chunk hot path (it runs
- *   only on attach/dispose/topology events), so the O(universe) sweep is cheap.
- * [LAW:single-enforcer] The interest map is the sole record of which panes are
- *   currently interesting. The listener is told only the deltas.
- */
-export class PaneInterestTracker {
-  // [LAW:one-source-of-truth] paneId → interesting. A pane absent from this map
-  //   is outside the tracked universe (topology does not know it and no
-  //   pane-scope attachment names it). Reassigned wholesale each recompute.
-  private state = new Map<number, boolean>();
-
-  constructor(
-    private readonly registry: SinkRegistry,
-    private readonly topology: PaneTopologyManager,
-    private readonly listener: PaneInterestListener,
-  ) {}
-
-  /**
-   * Recompute every pane's interest and fire the listener on each transition.
-   *
-   * Transitions fired:
-   * - **interesting**: a pane enters the universe already interesting, or flips
-   *   idle → interesting.
-   * - **idle**: a pane enters the universe with no admitting attachment (the
-   *   join pulse that lets a suppressor pause a freshly-discovered idle pane),
-   *   or flips interesting → idle.
-   *
-   * A pane that *leaves* the universe (topology dropped it and no pane-scope
-   * attachment names it) fires nothing — the pane is gone from tmux, so neither
-   * pausing nor continuing it is meaningful.
-   */
-  recompute(): void {
-    const serverCount = this.registry.serverAttachmentCount();
-
-    // Universe = topology panes ∪ pane-scope-named panes. Both iterators are
-    // consumed synchronously here, before any mutation can invalidate them.
-    const next = new Map<number, boolean>();
-    for (const paneId of this.topology.paneIds()) {
-      next.set(paneId, this.isInteresting(paneId, serverCount));
-    }
-    for (const paneId of this.registry.paneScopedPaneIds()) {
-      next.set(paneId, this.isInteresting(paneId, serverCount));
-    }
-
-    // Diff against prior state. A pane whose interest is unchanged — including
-    // one no longer in the universe (absent from `next`) — produces no call.
-    for (const [paneId, interesting] of next) {
-      if (this.state.get(paneId) === interesting) continue;
-      if (interesting) this.listener.onPaneBecameInteresting(paneId);
-      else this.listener.onPaneBecameIdle(paneId);
-    }
-
-    this.state = next;
-  }
-
-  private isInteresting(paneId: number, serverCount: number): boolean {
-    const meta = this.topology.get(paneId);
-    if (serverCount || this.registry.paneAttachmentCount(paneId)) return true;
-    if (!meta) return false;
-    return (
-      this.registry.windowAttachmentCount(meta.windowId) > 0 ||
-      (meta.sessionIds ?? [meta.sessionId]).some(
-        (id) => this.registry.sessionAttachmentCount(id) > 0,
-      )
-    );
-  }
+  if (snap.seq > after && snap.seq <= attachedBy) snap.sink.write(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -925,21 +1025,10 @@ export class PaneInterestTracker {
  *   flow skipping an operation.
  */
 export class TopologyEpochTracker {
-  private bootstrapGen = 0;
-  // [LAW:types-are-the-program] The gen of the latest supersedeAll — a
-  //   bootstrap start, or a connection change that started none.
-  //   Distinct from bootstrapGen, which is also bumped by invalidateWindow: a
-  //   window-add/-close invalidates an in-flight bootstrap's SUCCESS (its seed
-  //   can predate the window's change) but does NOT start a replacement, so it
-  //   must not make a genuine bootstrap FAILURE look superseded. The success path
-  //   asks isBootstrapCurrent; the failure path asks isLatestBootstrap — two
-  //   distinct staleness questions, one enforcer. [LAW:single-enforcer]
-  private latestSupersedeGen = 0;
-  // [LAW:types-are-the-program] Global monotone counter: every window
-  //   refresh and locate draws a gen strictly greater than all before it, so
-  //   gens order those queries against each other in send order.
-  //   A gen never aliases one drawn before a clear of windowMarks.
-  private windowEpoch = 0;
+  private bootstrap = 0;
+  private bootstrapInvalidated = false;
+  // A single chronology orders listings and layout evidence.
+  private revision = 0;
   // The windowEpoch at the latest supersedeAll: a listing sent at or before it
   // is stale whatever window it lists.
   private supersededAt = 0;
@@ -950,7 +1039,10 @@ export class TopologyEpochTracker {
   // Each window's latest layout pane list since the last bootstrap started:
   // a bootstrap reply can predate a move these record, so its seed is checked
   // against them once (takeLayouts).
-  private readonly layoutsSinceBootstrap = new Map<number, readonly number[]>();
+  private readonly layoutsSinceBootstrap = new Map<
+    number,
+    { readonly panes: readonly number[]; readonly at: number }
+  >();
 
   /**
    * Call immediately before the `list-panes -a` execute(). Returns captured gen.
@@ -961,7 +1053,7 @@ export class TopologyEpochTracker {
    */
   startBootstrap(): number {
     this.supersedeAll();
-    return this.latestSupersedeGen;
+    return this.bootstrap;
   }
 
   /**
@@ -972,14 +1064,15 @@ export class TopologyEpochTracker {
    */
   supersedeAll(): void {
     this.windowMarks.clear();
-    this.supersededAt = this.windowEpoch;
+    this.supersededAt = ++this.revision;
     this.layoutsSinceBootstrap.clear();
-    this.latestSupersedeGen = ++this.bootstrapGen;
+    this.bootstrap = this.revision;
+    this.bootstrapInvalidated = false;
   }
 
   /** Call before applying seed(). Returns false if a newer event superseded this query. */
   isBootstrapCurrent(gen: number): boolean {
-    return this.bootstrapGen === gen;
+    return this.isLatestBootstrap(gen) && !this.bootstrapInvalidated;
   }
 
   /**
@@ -994,12 +1087,18 @@ export class TopologyEpochTracker {
    * must be reported. [LAW:no-silent-failure]
    */
   isLatestBootstrap(gen: number): boolean {
-    return this.latestSupersedeGen === gen;
+    return this.bootstrap === gen;
   }
 
   /** Call on every `layout-change`, with the panes its layout lists. */
-  recordLayout(windowId: number, panes: readonly number[]): void {
-    this.layoutsSinceBootstrap.set(windowId, panes);
+  recordLayout(windowId: number, panes: readonly number[]): number {
+    const at = this.markPresence();
+    this.layoutsSinceBootstrap.set(windowId, { panes, at });
+    return at;
+  }
+
+  markPresence(): number {
+    return ++this.revision;
   }
 
   /** Call on a `layout-change` that did not parse: its window's last list no longer holds. */
@@ -1008,15 +1107,17 @@ export class TopologyEpochTracker {
   }
 
   /** Call after a current bootstrap seeds. Returns and forgets the layouts recorded since it started. */
-  takeLayouts(): [number, readonly number[]][] {
-    const taken = [...this.layoutsSinceBootstrap];
+  takeLayouts() {
+    const taken = [...this.layoutsSinceBootstrap].sort(
+      ([, a], [, b]) => a.at - b.at,
+    );
     this.layoutsSinceBootstrap.clear();
     return taken;
   }
 
   /** Call immediately before the `list-panes -t @W` execute(). Returns captured gen. */
   startWindowRefresh(windowId: number): number {
-    const gen = ++this.windowEpoch;
+    const gen = ++this.revision;
     this.windowMarks.set(windowId, gen);
     return gen;
   }
@@ -1027,7 +1128,7 @@ export class TopologyEpochTracker {
    * comes, so the locate marks no window.
    */
   startLocate(): number {
-    return ++this.windowEpoch;
+    return ++this.revision;
   }
 
   /**
@@ -1063,9 +1164,12 @@ export class TopologyEpochTracker {
    * Invalidates any in-flight bootstrap (its reply can predate the change).
    * The refresh the change starts supersedes the window's listings in flight.
    */
-  invalidateWindow(windowId: number): void {
-    this.bootstrapGen++;
+  invalidateWindow(windowId: number): number {
+    this.bootstrapInvalidated = true;
     this.layoutsSinceBootstrap.delete(windowId);
+    const at = ++this.revision;
+    this.windowMarks.set(windowId, at);
+    return at;
   }
 }
 
@@ -1079,14 +1183,12 @@ export class TopologyEpochTracker {
  *
  * Returns null for a line that does not match.
  *
- * This is response-block output, where `TmuxParser.processLine()` no longer
- * strips a trailing `\r` run (needed so raw `capture-pane -p` bytes
- * survive) — so on a CRLF transport, the last line of this list can
- * legitimately carry one, and (per a doubled-up CRLF) more than one. `\r*$`
- * tolerates any run of them, as `recordFields` does for the record lines.
+ * Trailing carriage returns belong to the formatted transport record.
  */
 export function parsePaneListLine(line: string): PaneListEntry | null {
-  const m = line.match(/^%(\d+) @(\d+) \$(\d+)(?: ([01]?))?\r*$/);
+  const m = stripTransportCR(line).match(
+    /^%(\d+) @(\d+) \$(\d+)(?: ([01]?))?$/,
+  );
   if (m === null) return null;
   return completeRecord<PaneListEntry>({
     paneId: parseUint(m[1]),

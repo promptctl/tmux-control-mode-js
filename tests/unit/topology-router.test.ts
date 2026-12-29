@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { TmuxClient } from "../../src/client.js";
 import { attachLineSink } from "../../src/line-sink.js";
 import { DeliveryQueue } from "../../src/delivery-queue.js";
 import { HELD_BYTES_LIMIT, TopologyRouter } from "../../src/topology-router.js";
@@ -17,7 +18,11 @@ import type {
 } from "../../src/pane-output.js";
 import { windowScope, sessionScope, paneScope } from "../../src/pane-output.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
-import { TmuxCommandError } from "../../src/errors.js";
+import { TmuxCommandError, TransportSendError } from "../../src/errors.js";
+import type { TmuxTransport } from "../../src/transport/types.js";
+import { deferred } from "../helpers/deferred.js";
+import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { replyTo } from "./_helpers/wire.js";
 import { BridgeError } from "../../src/connectors/errors.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 
@@ -80,6 +85,44 @@ const noop: (cmd: string) => Promise<CommandResponse> = () =>
 function newRouter(options?: TopologyRouterOptions): TopologyRouter {
   return new TopologyRouter(new DeliveryQueue(), () => undefined, options);
 }
+
+it("reports a refused idle Pause while the native connection can still deliver bytes", async () => {
+  const sent: string[] = [];
+  let feed: (chunk: string) => void = () => undefined;
+  const transport: TmuxTransport = {
+    send(line) {
+      sent.push(line);
+      return line.startsWith("refresh-client -A '%5:pause'")
+        ? { ok: false, reason: "writer busy", closing: false }
+        : { ok: true };
+    },
+    onData(callback) {
+      feed = callback;
+    },
+    onClose() {},
+    close() {},
+  };
+  const client = new TmuxClient(transport, { idlePaneSuppression: true });
+  const refusal = deferred<Error>();
+  client.on("topology-error", ({ error }) => refusal.resolve(error));
+  feed(STARTUP_GREETING);
+  expect(sent[0]).toContain("list-panes -a ");
+  feed(replyTo(sent[0], ["%5 @2 $1"]));
+  expect(await refusal.promise).toMatchObject({
+    paneId: 5,
+    cause: expect.any(TransportSendError),
+  });
+  expect(client.connectionState.status).toBe("ready");
+
+  const sink = makeSink();
+  client.attachBytesSink(sink, { scope: paneScope(5) });
+  feed("%output %5 hello\n");
+  expect(sink.chunks.map(({ data }) => new TextDecoder().decode(data))).toEqual(
+    ["hello"],
+  );
+  expect(sent).toHaveLength(2);
+  client.close();
+});
 
 // ---------------------------------------------------------------------------
 // 1. Transport lifecycle
@@ -1006,6 +1049,26 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(first.events).toContain("gap 6");
     expect(later.events).toEqual(["5:after"]);
   });
+  it("replays a client-wide break before output once the reported window's session links arrive", async () => {
+    const router = newRouter();
+    const window = trace(router, windowScope(2));
+    const session = trace(router, sessionScope(1));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+
+    router.handleNotification({ type: "output-disabled" });
+    router.handleNotification(layoutChange(2, "b262,80x24,0,0,5"));
+    router.handleNotification({ type: "output-enabled" });
+    write(router, 5, "after pause");
+    expect(window.events).toEqual(["gap 5", "5:after pause"]);
+    expect(session.events).toEqual([]);
+
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await Promise.resolve();
+    expect(session.events).toEqual(window.events);
+    router.onTransportClose();
+  });
+
   it("keeps both client-wide breaks around a held line", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();
@@ -1218,54 +1281,6 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.onTransportClose();
   });
 
-  it("keeps synchronous resumed output behind the pause while applying a listing", async () => {
-    const router = newRouter({ idlePaneSuppression: true });
-    const session = trace(router, sessionScope(1));
-    const { run, replies } = controlledRun();
-    let resume = false;
-    router.onTransportReady((cmd) => {
-      if (!cmd.startsWith("refresh-client")) return run(cmd);
-      if (resume && cmd.includes("%5:continue")) {
-        router.handleNotification({ type: "continue", paneId: 5 });
-        write(router, 5, "POST\n");
-      }
-      return Promise.resolve(makeOkResponse());
-    });
-    const rows = makeOkResponse(["%5 @2 $1"]);
-    replies[0].resolve(rows);
-    await settle();
-    write(router, 5, "ORIG");
-    router.handleNotification({ type: "window-add", windowId: 2 });
-    write(router, 5, "PRE");
-    router.handleNotification({ type: "pause", paneId: 5 });
-    resume = true;
-    replies[1].resolve(rows);
-    await settle();
-    expect(session.events).toEqual(["5:ORIG", "5:PRE", "gap 5", "5:POST\n"]);
-  });
-
-  it("reports a refused continue when a viewer needs a paused pane", async () => {
-    const errors: Error[] = [];
-    const router = new TopologyRouter(
-      new DeliveryQueue(),
-      (e) => errors.push(e),
-      { idlePaneSuppression: true },
-    );
-    const { run, replies } = controlledRun();
-    router.onTransportReady(run);
-    replies[0].resolve(makeOkResponse(["%1 @1 $1"]));
-    await settle();
-    router.handleNotification({ type: "pause", paneId: 1 });
-    router.attachBytesSink(makeSink(), { scope: paneScope(1) });
-    const last = replies.at(-1);
-    expect(last?.cmd).toContain("%1:continue");
-    const cause = new Error("refused");
-    last?.reject(cause);
-    await settle();
-    expect(errors.map((e) => e.cause)).toEqual([cause]);
-    router.onTransportClose();
-  });
-
   it("starts idle suppression afresh and sends nothing to the retired runner", async () => {
     const router = newRouter({ idlePaneSuppression: true });
     const first = controlledRun();
@@ -1283,6 +1298,11 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(next.replies.map((r) => r.cmd)).toContain(
       "refresh-client -A '%1:pause'",
     );
+    const replacementSent = next.replies.length;
+    first.replies[1].resolve(makeOkResponse());
+    await Promise.resolve();
+    expect(first.replies).toHaveLength(sent);
+    expect(next.replies).toHaveLength(replacementSent);
     router.onTransportClose();
   });
 
@@ -1604,8 +1624,8 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     const rows = makeOkResponse(["%5 @2 $1"]);
     locates[0].resolve(rows);
     await settle();
-    router.handleNotification({ type: "sessions-changed" });
-    replies[1].resolve(makeOkResponse());
+    router.handleNotification({ type: "window-close", windowId: 2 });
+    replies[1].reject(windowGone("@2"));
     await settle();
     expect(reader.events).toEqual(["5:PRE"]);
     write(router, 5, "LOST");
@@ -2022,7 +2042,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     answerRefresh(s.replies, 2);
     answerLocate(s.locates, 5, 3);
     await settle();
-    expect(s.newSession.chunks).toHaveLength(0);
+    expect(paneIdsOf(s.newSession)).toEqual([5]);
     expect(asked(s.replies, "-t @3 ")).toBe(1);
     answerRefresh(s.replies, 3);
     await settle();
@@ -2030,6 +2050,390 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(paneIdsOf(s.newSession)).toEqual([5]);
     expect(paneIdsOf(s.newWindow)).toEqual([5]);
     expect(asked(s.replies, "list-panes -a ")).toBe(0);
+  });
+
+  it("keeps newer destination membership after a source listing answers last", async () => {
+    const router = newRouter();
+    const source = trace(router, windowScope(2));
+    const destination = trace(router, windowScope(3));
+    const linked = trace(router, sessionScope(3));
+    const direct = trace(router, paneScope(5));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%4 @2 $1", "%6 @3 $2"]));
+    await Promise.resolve();
+
+    router.handleNotification(layoutChange(2, "0000,80x24,0,0,4"));
+    const staleSource = replies.at(-1)!;
+    router.handleNotification({ type: "window-add", windowId: 3 });
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "held");
+    expect(direct.events).toEqual(["5:held"]);
+    expect(destination.events).toEqual(["5:held"]);
+    expect(linked.events).toEqual([]);
+
+    replies
+      .at(-1)!
+      .resolve(makeOkResponse([...AFTER[3], "%5 @3 $3", "%6 @3 $3"]));
+    await Promise.resolve();
+    staleSource.resolve(makeOkResponse(BEFORE.slice(0, 2)));
+    await Promise.resolve();
+    write(router, 5, "live");
+    expect(source.events).toEqual([]);
+    expect(destination.events).toEqual(["5:held", "5:live"]);
+    expect(linked.events).toEqual(destination.events);
+    expect(direct.events).toEqual(destination.events);
+  });
+
+  it("routes a move and its reversal before any listing answers", async () => {
+    const router = newRouter();
+    const a = trace(router, windowScope(2));
+    const b = trace(router, windowScope(3));
+    const first = trace(router, sessionScope(1));
+    const second = trace(router, sessionScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(BEFORE));
+    await Promise.resolve();
+
+    write(router, 5, "prefix");
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "three\n");
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 2,
+      paneId: 5,
+    });
+    write(router, 5, "two\n");
+    expect(a.events).toEqual(["5:prefix", "gap 5", "5:two\n"]);
+    expect(b.events).toEqual(["5:three\n", "gap 5"]);
+    expect(first.events).toEqual(a.events);
+    expect(second.events).toEqual(b.events);
+    for (const reply of replies.slice(1).reverse()) {
+      reply.resolve(
+        makeOkResponse(
+          reply.cmd.includes("-t @2 ") ? BEFORE.slice(0, 2) : [BEFORE[2]],
+        ),
+      );
+      await Promise.resolve();
+    }
+    expect(a.events).toEqual(first.events);
+    expect(b.events).toEqual(second.events);
+    expect(a.events).toHaveLength(3);
+    expect(b.events).toHaveLength(2);
+    router.onTransportClose();
+  });
+
+  it("replays missing session links for the window that received the bytes", async () => {
+    const router = newRouter();
+    const a = trace(router, windowScope(2));
+    const b = trace(router, windowScope(3));
+    const first = trace(router, sessionScope(1));
+    const second = trace(router, sessionScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(BEFORE.slice(0, 2)));
+    await Promise.resolve();
+
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "three");
+    router.handleNotification({ type: "pause", paneId: 5 });
+    router.handleNotification({ type: "continue", paneId: 5 });
+    router.handleNotification({
+      type: "window-pane-changed",
+      paneId: 5,
+      windowId: 2,
+    });
+    write(router, 5, "two");
+    expect(a.events).toEqual(["5:two"]);
+    expect(b.events).toEqual(["5:three", "gap 5"]);
+    expect(first.events).toEqual([]);
+    expect(second.events).toEqual([]);
+
+    const bReply = [...replies]
+      .reverse()
+      .find(({ cmd }) => cmd.includes("-t @3 "))!;
+    bReply.resolve(makeOkResponse(["%6 @3 $2"]));
+    await Promise.resolve();
+    expect(first.events).toEqual(["5:two"]);
+    expect(second.events).toEqual(["5:three", "gap 5"]);
+    router.onTransportClose();
+  });
+
+  it("honors a newer active-pane report over an older contradictory bootstrap", async () => {
+    const router = newRouter();
+    const a = trace(router, windowScope(2));
+    const b = trace(router, windowScope(3));
+    const oldSession = trace(router, sessionScope(1));
+    const currentSession = trace(router, sessionScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse([...AFTER[2], ...AFTER[3]]));
+    await Promise.resolve();
+
+    router.handleNotification({ type: "sessions-changed" });
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 3,
+      paneId: 5,
+    });
+    replies[1].resolve(makeOkResponse(BEFORE));
+    await Promise.resolve();
+    write(router, 5, "three");
+    expect(a.events).toEqual([]);
+    expect(oldSession.events).toEqual([]);
+    expect(b.events).toEqual(["5:three"]);
+    expect(currentSession.events).toEqual(b.events);
+    router.onTransportClose();
+  });
+
+  it("invalidates a contradicted source window while only direct readers are attached", async () => {
+    const router = newRouter();
+    const server = trace(router);
+    const oldWindow = trace(router, windowScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(BEFORE));
+    await Promise.resolve();
+    write(router, 5, "original");
+    oldWindow.stop();
+
+    router.handleNotification(layoutChange(2, LAYOUT_4));
+    const source = trace(router, windowScope(2));
+    const destination = trace(router, windowScope(3));
+    write(router, 5, "moved");
+    expect(server.events).toEqual(["5:original", "5:moved"]);
+    expect(source.events).toEqual([]);
+    expect(destination.events).toEqual([]);
+    replies.at(-1)!.resolve(makeOkResponse([...AFTER[2], ...AFTER[3]]));
+    await Promise.resolve();
+    expect(source.events).toEqual([]);
+    expect(destination.events).toEqual(["5:moved"]);
+    router.onTransportClose();
+  });
+
+  it("finishes a pane after definitive absence even when newer window refreshes also omit it", async () => {
+    const router = newRouter();
+    const direct: string[] = [];
+    const scoped: string[] = [];
+    attachLineSink(router, ({ line }) => direct.push(line));
+    attachLineSink(router, ({ line }) => scoped.push(line), {
+      scope: windowScope(2),
+    });
+    const { run, replies, locates } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(BEFORE));
+    await Promise.resolve();
+    write(router, 5, "final");
+    router.handleNotification(layoutChange(2, LAYOUT_4));
+    router.handleNotification(
+      layoutChange(2, "821f,80x24,0,0{40x24,0,0,4,39x24,41,0,6}"),
+    );
+    replies.at(-1)!.resolve(makeOkResponse(["%4 @2 $1", "%6 @2 $1"]));
+    await Promise.resolve();
+    replies[1].resolve(makeOkResponse(["%4 @2 $1"]));
+    await Promise.resolve();
+    locates[0].reject(paneGone("%5"));
+    await Promise.resolve();
+    expect(direct).toEqual(["final"]);
+    expect(scoped).toEqual(["final"]);
+    router.onTransportClose();
+  });
+
+  it.each(["close", "layout"] as const)(
+    "verifies current absence after a %s outdates a locate and its output",
+    async (trigger) => {
+      const router = newRouter();
+      const direct: string[] = [];
+      attachLineSink(router, ({ line }) => direct.push(line));
+      trace(router, windowScope(2));
+      const { run, replies, locates } = controlledRun();
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%4 @2 $1"]));
+      await Promise.resolve();
+      write(router, 5, "first");
+      write(router, 5, " second");
+      if (trigger === "close") {
+        router.handleNotification({ type: "window-close", windowId: 9 });
+        replies[1].reject(windowGone("@9"));
+      } else {
+        router.handleNotification(layoutChange(2, LAYOUT_4));
+        replies[1].resolve(makeOkResponse(["%4 @2 $1"]));
+      }
+      locates[0].reject(paneGone("%5"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(replies.at(-1)?.cmd).toContain("list-panes -a ");
+      expect(direct).toEqual([]);
+      replies.at(-1)!.resolve(makeOkResponse(["%4 @2 $1"]));
+      await Promise.resolve();
+      expect(direct).toEqual(["first second"]);
+      router.onTransportClose();
+    },
+  );
+
+  it.each([
+    "last scoped reader detaches",
+    "shared window survives unlink",
+  ] as const)("confirms pane retirement when %s", async (outcome) => {
+    const router = newRouter();
+    const direct: string[] = [];
+    const scoped: string[] = [];
+    attachLineSink(router, ({ line }) => direct.push(line));
+    const stopScoped = attachLineSink(router, ({ line }) => scoped.push(line), {
+      scope: windowScope(2),
+    });
+    const { run, replies, locates } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(
+      makeOkResponse(["%5 @2 $1", "%5 @2 $2", "%6 @2 $1", "%6 @2 $2"]),
+    );
+    await Promise.resolve();
+    write(router, 5, "tail");
+    router.handleNotification({ type: "window-close", windowId: 2 });
+    if (outcome === "last scoped reader detaches") {
+      stopScoped();
+      replies[1].reject(windowGone("@2"));
+    } else replies[1].resolve(makeOkResponse(["%6 @2 $2"]));
+    await Promise.resolve();
+    await Promise.resolve();
+    const check = replies.at(-1)!;
+    expect(check.cmd).toContain("list-panes -a ");
+    expect(direct).toEqual([]);
+    expect(locates).toHaveLength(0);
+    check.resolve(
+      makeOkResponse(
+        outcome === "shared window survives unlink" ? ["%6 @2 $2"] : [],
+      ),
+    );
+    await Promise.resolve();
+    expect(direct).toEqual(["tail"]);
+    expect(scoped).toEqual(["tail"]);
+    router.onTransportClose();
+  });
+
+  it("gives late session readers known bytes immediately while older output waits for links", async () => {
+    const router = newRouter();
+    const original = trace(router, sessionScope(1));
+    const other = trace(router, sessionScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%4 @2 $1", "%5 @2 $1"]));
+    await Promise.resolve();
+
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "uncertain");
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 2,
+      paneId: 5,
+    });
+    const late = trace(router, sessionScope(1));
+    write(router, 5, "known");
+    expect(late.events).toEqual(["5:known"]);
+    expect(original.events).toEqual([]);
+    expect(other.events).toEqual([]);
+    late.stop();
+
+    replies
+      .at(-1)!
+      .resolve(
+        makeOkResponse(["%4 @2 $1", "%5 @2 $1", "%6 @3 $1", "%6 @3 $2"]),
+      );
+    await Promise.resolve();
+    expect(original.events).toEqual(["5:uncertain", "5:known"]);
+    expect(other.events).toEqual(["5:uncertain", "gap 5"]);
+    expect(late.events).toEqual(["5:known", "end"]);
+    router.onTransportClose();
+  });
+
+  it("replays a newly placed suffix to late readers while earlier placements are unresolved", async () => {
+    const router = newRouter();
+    const original = trace(router, sessionScope(1));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%4 @2 $1", "%5 @2 $1"]));
+    await Promise.resolve();
+
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "uncertain");
+    const late = trace(router, sessionScope(1));
+    const bootstrap = replies.at(-1)!;
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 4,
+      paneId: 5,
+    });
+    write(router, 5, "second");
+    expect(late.events).toEqual([]);
+    expect(original.events).toEqual([]);
+
+    const window = replies.find(({ cmd }) => cmd.includes("-t @4 "))!;
+    window.resolve(makeOkResponse(["%7 @4 $1", "%5 @4 $1"]));
+    await Promise.resolve();
+    write(router, 5, "third");
+    expect(late.events).toEqual(["5:second", "5:third"]);
+    expect(original.events).toEqual([]);
+    late.stop();
+
+    bootstrap.resolve(
+      makeOkResponse(["%4 @2 $1", "%6 @3 $1", "%7 @4 $1", "%5 @4 $1"]),
+    );
+    await Promise.resolve();
+    expect(original.events).toEqual(["5:uncertain", "5:second", "5:third"]);
+    expect(late.events).toEqual(["5:second", "5:third", "end"]);
+    router.onTransportClose();
+  });
+
+  it("reconciles a pending idle Pause when a move can admit the pane", async () => {
+    const router = newRouter({ idlePaneSuppression: true });
+    const reader = trace(router, sessionScope(2));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1", "%6 @3 $2"]));
+    await Promise.resolve();
+    const pause = replies[1];
+    expect(pause.cmd).toContain("%5:pause");
+
+    router.handleNotification(layoutChange(3, LAYOUT_6_5));
+    write(router, 5, "live");
+    expect(reader.events).toEqual(["5:live"]);
+    expect(replies.some(({ cmd }) => cmd.includes("%5:continue"))).toBe(false);
+    pause.resolve(makeOkResponse());
+    await Promise.resolve();
+    expect(replies.at(-1)?.cmd).toContain("%5:continue");
+
+    answerRefresh(replies, 2);
+    answerRefresh(replies, 3);
+    await Promise.resolve();
+    expect(reader.events).toEqual(["5:live"]);
+    router.onTransportClose();
+  });
+
+  it("keeps a direct reader's tail when an active-pane notice outdates an absence reply", async () => {
+    const router = newRouter();
+    const lines: string[] = [];
+    attachLineSink(router, ({ line }) => lines.push(line));
+    const { run, replies } = controlledRun();
+    router.onTransportReady(run);
+    write(router, 5, "pre");
+    expect(replies).toEqual([]);
+
+    router.handleNotification({ type: "window-close", windowId: 2 });
+    await Promise.resolve();
+    expect(replies).toHaveLength(1);
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 3,
+      paneId: 5,
+    });
+    replies[0].resolve(makeOkResponse([]));
+    await Promise.resolve();
+    expect(lines).toEqual([]);
+    write(router, 5, "fix\n");
+    expect(lines).toEqual(["prefix"]);
+    expect(replies).toHaveLength(1);
+    router.onTransportClose();
   });
 
   it("routes a moved pane with no query about it when the new window's layout comes first", async () => {

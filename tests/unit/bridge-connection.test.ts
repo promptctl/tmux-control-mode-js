@@ -14,6 +14,12 @@ import {
 } from "../../src/connectors/bridge-connection.js";
 import { BridgeError } from "../../src/connectors/errors.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
+import { paneScope, serverScope } from "../../src/pane-output.js";
+import {
+  listPaneTopology,
+  refreshClientPaneAction,
+} from "../../src/protocol/encoder.js";
+import { PaneAction } from "../../src/protocol/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { replyTo, sentinelBlock } from "./_helpers/wire.js";
 
@@ -121,7 +127,219 @@ const pauseCount = (t: FakeTransport, paneId: number): number =>
 const continueCount = (t: FakeTransport, paneId: number): number =>
   t.sent.filter((c) => c.includes(`%${paneId}:continue`)).length;
 
+describe("BridgeConnection — automatic pane flow", () => {
+  it("retires pressure for a missing pane and keeps pressure on moved and newer panes", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const bridge = createBridgeConnection({
+      client,
+      forwardsLifecycle: false,
+      outputHighWatermark: 3,
+      outputLowWatermark: 1,
+      reportResumeFailure: () => undefined,
+      reportCoverageReleaseFailure: () => undefined,
+    });
+    const peer = bridge.registerPeer();
+    const detach = client.attachBytesSink({
+      write: ({ paneId, data }) =>
+        bridge.accountOutput(peer, paneId, data.length),
+      end: () => undefined,
+    });
+
+    t.feed("%output %7 abc\n%output %8 abc\n%output %9 a\n");
+    expect(pauseCount(t, 7)).toBe(1);
+    expect(pauseCount(t, 8)).toBe(1);
+    t.feed(replyTo(t.sent[0], ["%pause %7"]));
+    t.feed(replyTo(t.sent[1], ["%pause %8"]));
+    await flush();
+
+    t.feed("%window-close @2\n");
+    await flush();
+    expect(t.sent[2]).toContain(listPaneTopology());
+    t.feed("%output %9 bc\n");
+    expect(pauseCount(t, 9)).toBe(1);
+    t.feed(replyTo(t.sent[2], ["%8 @3 $0 0"]));
+    t.feed(replyTo(t.sent[3], ["%pause %9"]));
+    await flush();
+
+    for (const paneId of [7, 8, 9]) bridge.ackOutput(peer, paneId, 3);
+    expect(continueCount(t, 7)).toBe(0);
+    expect(continueCount(t, 8)).toBe(1);
+    expect(continueCount(t, 9)).toBe(1);
+    client.close();
+    detach();
+    bridge.dispose();
+  });
+
+  it("keeps an unplaced pane paused after its only forwarder detaches during a pending Pause", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport, { idlePaneSuppression: true });
+    const bridge = createBridgeConnection({
+      client,
+      forwardsLifecycle: false,
+      outputHighWatermark: 3,
+      outputLowWatermark: 1,
+      reportResumeFailure: () => undefined,
+      reportCoverageReleaseFailure: () => undefined,
+    });
+    const peer = bridge.registerPeer();
+    const detach = client.attachBytesSink(
+      {
+        write: ({ paneId, data }) =>
+          bridge.accountOutput(peer, paneId, data.length),
+        end: () => undefined,
+      },
+      { scope: serverScope },
+    );
+    t.feed(STARTUP_GREETING);
+    expect(t.sent[0]).toContain(listPaneTopology());
+
+    t.feed("%output %5 hello\n");
+    expect(pauseCount(t, 5)).toBe(1);
+    detach();
+    bridge.dispose();
+    t.feed(replyTo(t.sent[0], ["%7 @2 $0 0"]));
+    t.feed(replyTo(t.sent[1], ["%pause %5"]));
+    await flush();
+    expect(pauseCount(t, 5)).toBe(1);
+    expect(continueCount(t, 5)).toBe(0);
+
+    const chunks: string[] = [];
+    const stop = client.attachBytesSink(
+      {
+        write: ({ data }) => chunks.push(new TextDecoder().decode(data)),
+        end: () => undefined,
+      },
+      { scope: paneScope(5) },
+    );
+    expect(continueCount(t, 5)).toBe(1);
+    t.feed("%continue %5\n%output %5 resumed\n");
+    expect(chunks).toEqual(["resumed"]);
+    client.close();
+    stop();
+  });
+
+  it("keeps an idle pane paused after the peer drains and honors a refill during resume", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport, { idlePaneSuppression: true });
+    const sink = { write: () => undefined, end: () => undefined };
+    const scope = paneScope(7);
+    const detach = client.attachBytesSink(sink, { scope });
+    const failures: Error[] = [];
+    client.on("topology-error", ({ error }) => failures.push(error));
+    t.feed(STARTUP_GREETING);
+    expect(t.sent[0]).toContain(listPaneTopology());
+    t.feed(replyTo(t.sent[0], ["%7 @2 $0 0"]));
+    const bridge = createBridgeConnection({
+      client,
+      forwardsLifecycle: false,
+      outputHighWatermark: 100,
+      outputLowWatermark: 25,
+      reportResumeFailure: () => undefined,
+      reportCoverageReleaseFailure: () => undefined,
+    });
+    const peer = bridge.registerPeer();
+    expect(t.sent).toHaveLength(1);
+
+    bridge.accountOutput(peer, 7, 100);
+    expect(pauseCount(t, 7)).toBe(1);
+    detach();
+    bridge.ackOutput(peer, 7, 100);
+    t.feed(replyTo(t.sent[1], ["%pause %7"]));
+    await flush();
+    expect(pauseCount(t, 7)).toBe(1);
+    expect(continueCount(t, 7)).toBe(0);
+
+    const stop = client.attachBytesSink(sink, { scope });
+    expect(continueCount(t, 7)).toBe(1);
+    bridge.accountOutput(peer, 7, 100);
+    t.feed(replyTo(t.sent[2], ["resume denied"], "error"));
+    await flush();
+    expect(failures).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("resume denied"),
+      }),
+    ]);
+    expect(continueCount(t, 7)).toBe(1);
+    expect(pauseCount(t, 7)).toBe(1);
+
+    bridge.ackOutput(peer, 7, 100);
+    expect(continueCount(t, 7)).toBe(2);
+    t.feed(replyTo(t.sent[3], ["%continue %7"]));
+    await flush();
+    bridge.dispose();
+    client.close();
+    stop();
+  });
+
+  it("preserves an explicit pause when a reader attaches to a different pane", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport, { idlePaneSuppression: true });
+    const sink = { write: () => undefined, end: () => undefined };
+    const stop = client.attachBytesSink(sink, { scope: paneScope(7) });
+    t.feed(STARTUP_GREETING);
+    t.feed(replyTo(t.sent[0], ["%7 @2 $0 0"]));
+    expect(t.sent).toHaveLength(1);
+
+    const explicit = client.execute(
+      refreshClientPaneAction(7, PaneAction.Pause),
+    );
+    t.feed(replyTo(t.sent[1], ["%pause %7"]));
+    await explicit;
+    const stopOther = client.attachBytesSink(sink, { scope: paneScope(8) });
+    expect(t.sent).toHaveLength(2);
+    expect(continueCount(t, 7)).toBe(0);
+
+    client.close();
+    stopOther();
+    stop();
+  });
+});
+
 describe("BridgeConnection — resume (Continue) failure", () => {
+  it.each(["end", "error"] as const)(
+    "discards a late Continue %s while the client drains",
+    async (terminator) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t.transport);
+      t.feed(STARTUP_GREETING);
+      const failures: ResumeFailure[] = [];
+      const bridge = createBridgeConnection({
+        client,
+        forwardsLifecycle: false,
+        outputHighWatermark: 3,
+        outputLowWatermark: 1,
+        reportResumeFailure: (failure) => failures.push(failure),
+        reportCoverageReleaseFailure: () => undefined,
+      });
+      const peer = bridge.registerPeer();
+
+      bridge.accountOutput(peer, 7, 3);
+      t.feed(replyTo(t.sent[0], ["%pause %7"]));
+      await flush();
+      bridge.ackOutput(peer, 7, 3);
+      expect(continueCount(t, 7)).toBe(1);
+      if (terminator === "end") bridge.accountOutput(peer, 7, 3);
+
+      t.feed("%exit disconnected\n");
+      expect(client.connectionState.status).toBe("closing");
+      t.feed(
+        replyTo(
+          t.sent[1],
+          terminator === "error" ? ["no current target"] : ["%continue %7"],
+          terminator,
+        ),
+      );
+      await flush();
+      expect(client.connectionState.status).toBe("closing");
+      expect(failures).toEqual([]);
+      expect(t.sent).toHaveLength(2);
+      t.transport.close();
+      bridge.dispose();
+    },
+  );
+
   it("reports a live-pane Continue rejection and retries without further traffic", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);

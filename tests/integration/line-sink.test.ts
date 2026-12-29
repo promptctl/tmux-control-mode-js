@@ -257,7 +257,7 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
     dispose();
   }, 15000);
 
-  // ── LINE-13: multiple line consumers, one pane (shared decoder) ──────────
+  // ── LINE-13: multiple line consumers, one pane ──────────
 
   it("LINE-13: N consumers on the same pane each receive every line", async () => {
     const session = uniqueName("multi");
@@ -287,7 +287,6 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
       `not every consumer received ${marker}`,
     );
 
-    // All three consumers saw the same line set (shared buffer).
     expect(seenA).toEqual(seenB);
     expect(seenB).toEqual(seenC);
 
@@ -412,7 +411,7 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
 
   // ── LINE-16: buffered tail flush on detach (no newline) ───────────────────
 
-  it("LINE-16: detaching the last consumer flushes a partial trailing line", async () => {
+  it("LINE-16: detaching flushes a partial trailing line", async () => {
     const session = uniqueName("flush");
     client = await attachSession(socketName, session);
 

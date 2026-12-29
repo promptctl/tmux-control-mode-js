@@ -8,6 +8,13 @@ export function recordFormat(fields: readonly string[]): string {
   return fields.map((field) => `${field}\t`).join("");
 }
 
+/** Remove the trailing carriage returns from a formatted transport record. */
+export function stripTransportCR(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 0x0d) end--;
+  return text.slice(0, end);
+}
+
 /**
  * The fields of the records `text` holds, in order, or undefined when it does
  * not end with a field's tab. A trailing `\r` run is a CRLF transport's
@@ -17,6 +24,6 @@ export function recordFormat(fields: readonly string[]): string {
 // [LAW:single-enforcer] Every record a format of `recordFormat` makes is read
 //   here, a reply line and a subscription value alike.
 export function recordFields(text: string): string[] | undefined {
-  const fields = text.replace(/\r*$/, "").split("\t");
+  const fields = stripTransportCR(text).split("\t");
   return fields.pop() === "" ? fields : undefined;
 }

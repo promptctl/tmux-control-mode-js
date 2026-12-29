@@ -29,7 +29,11 @@ import {
 import type { ConnectionState } from "../../src/connection-state.js";
 import type { AttachOptions, BytesSink } from "../../src/pane-output.js";
 import type { TmuxEventMap } from "../../src/emitter.js";
-import { SinkRegistry, serverScope } from "../../src/pane-output.js";
+import {
+  liveAdmission,
+  SinkRegistry,
+  serverScope,
+} from "../../src/pane-output.js";
 import { seedCaptureFooter } from "./seed-state.js";
 import { SEED_STATE_FORMAT } from "../../src/window-terminal/engine/seed-builder.js";
 import type {
@@ -524,7 +528,7 @@ export class FakeTmuxClient {
     //   `FakeEmitterMessage`) cannot reach byte messages, matching
     //   production where `EmitterMessage` excludes `PaneOutputMessage`.
     if (msg.type === "output") {
-      this.sinks.dispatch(msg, undefined);
+      this.sinks.dispatch(msg, undefined, liveAdmission);
       return;
     }
     this.listeners.get(msg.type)?.forEach((h) => h(msg));

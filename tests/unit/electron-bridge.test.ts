@@ -22,11 +22,12 @@ import {
   isConnectionGone,
   TmuxCommandError,
   TmuxInvalidCommandError,
+  TmuxReplyFormatError,
 } from "../../src/errors.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
 import { createBridgeConnection } from "../../src/connectors/bridge-connection.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
-import type { TmuxMessage } from "../../src/protocol/types.js";
+import { PaneAction, type TmuxMessage } from "../../src/protocol/types.js";
 import { paneScope, sessionScope } from "../../src/pane-output.js";
 import {
   IPC,
@@ -51,8 +52,10 @@ import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 import { seedCaptureFooter } from "../helpers/seed-state.js";
 import {
+  listPaneTopology,
   refreshClientClearFlags,
   refreshClientClearWindowSize,
+  refreshClientPaneAction,
   refreshClientSetFlags,
   refreshClientUnsubscribe,
   refreshClientWindowSize,
@@ -334,6 +337,59 @@ describe("Electron IPC bridge — C3 prototype pollution", () => {
 // ---------------------------------------------------------------------------
 
 describe("Electron IPC bridge — C4 backpressure", () => {
+  it("reports a failed presence check for a pane still paused after its byte backlog drains", async () => {
+    const hub = createIpcHub();
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const resourceErrors: BridgeError[] = [];
+    const resumeFailures: number[] = [];
+    const bridge = createMainBridge(client, hub.ipcMain, {
+      outputHighWatermark: 100,
+      outputLowWatermark: 25,
+      onResourceError: (error) => resourceErrors.push(error),
+      onResumeFailure: ({ paneId }) => resumeFailures.push(paneId),
+    });
+    const renderer = hub.createRenderer();
+    renderer.ipcRenderer.send(IPC.register, RAW_PROXY);
+    await hub.settled();
+
+    const pause = refreshClientPaneAction(7, PaneAction.Pause);
+    const resume = refreshClientPaneAction(7, PaneAction.Continue);
+    t.feed(`%output %7 ${"x".repeat(100)}\n`);
+    await hub.settled();
+    expect(t.commands()).toEqual([pause]);
+    t.answer(["%pause %7"]);
+    renderer.ipcRenderer.send(IPC.ack, RAW_PROXY, { paneId: 7, bytes: 100 });
+    await hub.settled();
+    t.answer(["resume denied"], "error");
+    await hub.settled();
+    t.answer(["resume denied again"], "error");
+    await hub.settled();
+    expect(resumeFailures).toEqual([7, 7]);
+    expect(t.commands()).toEqual([pause, resume, resume]);
+
+    t.feed("%window-close @2\n");
+    await hub.settled();
+    expect(t.commands()).toEqual([pause, resume, resume, listPaneTopology()]);
+    t.answer(["unreadable"]);
+    await hub.settled();
+    expect(resourceErrors).toEqual([
+      expect.objectContaining({
+        code: "BRIDGE_PROTOCOL_ERROR",
+        cause: expect.any(TmuxReplyFormatError),
+      }),
+    ]);
+
+    t.feed("%output %7 x\n");
+    await hub.settled();
+    expect(t.commands().at(-1)).toBe(resume);
+    t.answer(["%continue %7"]);
+    await hub.settled();
+    bridge.dispose();
+    client.close();
+  });
+
   it("emits setPaneAction(Pause) once per-pane outstanding crosses the high watermark", async () => {
     const hub = createIpcHub();
     const t = createFakeTransport();

@@ -83,6 +83,27 @@ describe("createTextStreamSink", () => {
     ]);
   });
 
+  it("keeps independent characters in one server reader and flushes only uninterrupted tails", () => {
+    const router = new TopologyRouter(new DeliveryQueue(), () => {});
+    const seen: string[] = [];
+    const stop = router.attachBytesSink(
+      createTextStreamSink((text) => seen.push(text)),
+    );
+
+    router.dispatchBytes(msg(Uint8Array.of(0xc3), 1));
+    router.dispatchBytes(msg(Uint8Array.of(0xe2), 2));
+    router.dispatchBytes(msg(Uint8Array.of(0xa9), 1));
+    router.dispatchBytes(msg(Uint8Array.of(0x82, 0xac), 2));
+    expect(seen).toEqual(["", "", "é", "€"]);
+
+    router.dispatchBytes(msg(Uint8Array.of(0xc3), 1));
+    router.dispatchBytes(msg(Uint8Array.of(0xc3), 2));
+    router.handleNotification({ type: "pause", paneId: 1 });
+    stop();
+    stop();
+    expect(seen).toEqual(["", "", "é", "€", "", "", "�"]);
+  });
+
   it("treats each factory call as an independent decoder", () => {
     // Each sink gets one half of what would be a valid multi-byte
     // sequence if they shared a decoder. With independent decoders,
