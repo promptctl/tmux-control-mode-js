@@ -33,6 +33,8 @@ import {
   TransportSendError,
 } from "../../src/errors.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
+import type { EmitterMessage, TmuxEventMap } from "../../src/emitter.js";
 import { paneScope, sessionScope, windowScope } from "../../src/pane-output.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import { block, replyTo, sentinelBlock, sentinelOf } from "./_helpers/wire.js";
@@ -811,35 +813,58 @@ describe("TmuxClient — consumer code runs between messages", () => {
     );
   });
 
-  it("a listener that throws mid-read leaves the rest of the read delivered, and its error reported", () => {
-    const reported: (() => void)[] = [];
-    vi.stubGlobal("queueMicrotask", (fn: () => void) => reported.push(fn));
-    try {
-      const t = createFakeTransport();
-      const client = new TmuxClient(t);
-      t.feed(STARTUP_GREETING);
-      const boom = new Error("listener broke");
-      client.on("window-add", () => {
-        throw boom;
-      });
-      const adds = vi.fn();
-      const all = vi.fn();
-      client.on("window-add", adds);
-      client.on("*", all);
-      const closes = vi.fn();
-      client.on("window-close", closes);
+  it("keeps named and wildcard peers in wire order through faults and re-registration", () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    t.feed(STARTUP_GREETING);
+    const namedFault = new Error("named listener");
+    const wildcardFault = new Error("wildcard listener");
+    const seen: string[] = [];
+    const named = ({ windowId }: TmuxEventMap["window-add"]) =>
+      seen.push("named:" + windowId);
+    const wildcard = (ev: EmitterMessage) => {
+      if (ev.type === "window-add") seen.push("wildcard:" + ev.windowId);
+    };
 
-      expect(() => t.feed("%window-add @1\n%window-close @1\n")).not.toThrow();
-      expect(adds).toHaveBeenCalledTimes(1);
-      expect(all).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "window-add" }),
-      );
-      expect(closes).toHaveBeenCalledTimes(1);
-      expect(reported).toHaveLength(1);
-      expect(() => reported[0]?.()).toThrow(boom);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    client.on("window-add", ({ windowId }) => {
+      if (windowId !== 1) return;
+      client.off("window-add", named);
+      client.on("window-add", named);
+      client.on("window-add", () => seen.push("new named"));
+      client.off("*", wildcard);
+      client.on("*", wildcard);
+      client.on("*", (ev) => seen.push("new wildcard:" + ev.type));
+      throw namedFault;
+    });
+    client.on("window-add", named);
+    client.on("window-add", named);
+    client.on("window-add", ({ windowId }) => seen.push("peer:" + windowId));
+    client.on("*", (ev) => {
+      if (ev.type === "window-add" && ev.windowId === 1) throw wildcardFault;
+    });
+    client.on("*", wildcard);
+    client.on("*", wildcard);
+    client.on("*", (ev) => seen.push("forward:" + ev.type));
+
+    const errors = captureHostErrors(() => {
+      t.feed("%window-add @1\n%window-add @2\n%window-close @2\n");
+    });
+
+    expect(seen).toEqual([
+      "peer:1",
+      "forward:window-add",
+      "peer:2",
+      "named:2",
+      "new named",
+      "forward:window-add",
+      "wildcard:2",
+      "new wildcard:window-add",
+      "forward:window-close",
+      "new wildcard:window-close",
+    ]);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(namedFault);
+    expect(errors[1]).toBe(wildcardFault);
   });
 
   it("'exit' is heard before 'closed'", () => {
@@ -883,32 +908,46 @@ describe("TmuxClient — consumer code runs between messages", () => {
     expect(fresh).toEqual(["after"]);
   });
 
-  it("over ./mock, a command a throwing listener sends still resolves, and the mock keeps serving", async () => {
-    vi.stubGlobal("queueMicrotask", () => {});
-    try {
-      const server = new MockTmuxServer({
-        greeting: [{ type: "window-add", windowId: 2 }],
-        respond: (cmd) =>
-          cmd.startsWith("list-windows")
-            ? { kind: "ok", output: ["@2 editor"] }
-            : undefined,
-      });
-      const client = new TmuxClient(server);
-      let sent: Promise<CommandResponse> | undefined;
-      client.on("window-add", () => {
-        sent = client.execute("list-windows");
-        throw new Error("listener broke");
-      });
+  it("resolves mock commands FIFO after raw subscriber faults and a nested send", async () => {
+    const command = (name: string) => "display-message -p " + name;
+    const server = new MockTmuxServer({
+      respond: (line) => ({ kind: "ok", output: [line] }),
+    });
+    const firstFault = new Error("notification listener");
+    const rawFault = new Error("raw subscriber");
+    let nested!: Promise<CommandResponse>;
+    server.onData((chunk) => {
+      if (chunk !== command("first") + "\n") return;
+      nested = client.execute(command("nested"));
+      void nested.catch(() => undefined);
+      throw rawFault;
+    });
+    const client = new TmuxClient(server);
+    server.start();
+    const replies: string[] = [];
+    server.onData((chunk) => {
+      if (chunk.startsWith("display-message")) replies.push(chunk.trimEnd());
+    });
+    let first!: Promise<CommandResponse>;
+    client.on("window-add", () => {
+      first = client.execute(command("first"));
+      void first.catch(() => undefined);
+      throw firstFault;
+    });
 
-      server.start();
-
-      await expect(sent).resolves.toMatchObject({ output: ["@2 editor"] });
-      await expect(client.execute("list-windows")).resolves.toMatchObject({
-        output: ["@2 editor"],
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const errors = captureHostErrors(() => {
+      server.emit({ type: "window-add", windowId: 2 });
+    });
+    const later = client.execute(command("later"));
+    expect(replies).toEqual(["first", "nested", "later"].map(command));
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(firstFault);
+    expect(errors[1]).toBe(rawFault);
+    await expect(first).resolves.toMatchObject({ output: [command("first")] });
+    await expect(nested).resolves.toMatchObject({
+      output: [command("nested")],
+    });
+    await expect(later).resolves.toMatchObject({ output: [command("later")] });
   });
 });
 

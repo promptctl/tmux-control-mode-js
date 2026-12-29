@@ -16,6 +16,7 @@ import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
 import { paneScope, serverScope, sessionScope } from "../../src/pane-output.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 import { replyTo } from "./_helpers/wire.js";
 
 // ---------------------------------------------------------------------------
@@ -273,6 +274,49 @@ describe("TmuxClient.attachBytesSink (pane scope)", () => {
 // ---------------------------------------------------------------------------
 
 describe("TmuxClient.attachBytesSink (server scope)", () => {
+  it("delivers the same bytes, gap and close to a peer when an earlier attachment throws", () => {
+    const transport = createFakeTransport();
+    const client = new TmuxClient(transport);
+    const firstFailure = new Error("write failed");
+    const gapFailure = new Error("gap failed");
+    const endFailure = new Error("end failed");
+    const received: string[] = [];
+    const decoder = new TextDecoder();
+    transport.feed(STARTUP_GREETING);
+    const stopFailing = client.attachBytesSink({
+      write({ data }) {
+        if (decoder.decode(data) === "before") throw firstFailure;
+      },
+      gap() {
+        throw gapFailure;
+      },
+      end() {
+        throw endFailure;
+      },
+    });
+    const stopPeer = client.attachBytesSink({
+      write: ({ data }) => received.push(decoder.decode(data)),
+      gap: (paneId) => received.push(`gap ${paneId}`),
+      end: () => received.push("end"),
+    });
+
+    const errors = captureHostErrors(() => {
+      transport.feed("%output %1 before\n");
+      transport.feed("%pause %1\n");
+      transport.feed("%continue %1\n");
+      transport.feed("%output %1 after\n");
+      transport.triggerClose();
+      stopFailing();
+      stopPeer();
+    });
+
+    expect(received).toEqual(["before", "gap 1", "after", "end"]);
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toBe(firstFailure);
+    expect(errors[1]).toBe(gapFailure);
+    expect(errors[2]).toBe(endFailure);
+  });
+
   it("delivers every byte chunk on every pane to the sink", () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t);

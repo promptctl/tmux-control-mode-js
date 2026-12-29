@@ -17,6 +17,7 @@
 
 import { bytesToLatin1 } from "../../protocol/byte-codec.js";
 import type { TmuxTransport, SendResult } from "../../transport/types.js";
+import { deliver } from "../../protocol/deliver.js";
 import { createCloseGate } from "../../transport/close-gate.js";
 import { terminateLine } from "../../transport/line-termination.js";
 import {
@@ -70,7 +71,7 @@ function websocketTransport(ws: BrowserWebSocketLike): TmuxTransport {
 
   ws.addEventListener("message", (event: { data: unknown }) => {
     const chunk = decodeFrame(event.data);
-    dataCallbacks.forEach((cb) => cb(chunk));
+    deliver(dataCallbacks, chunk);
   });
 
   // [LAW:single-enforcer] `close` is the sole dispatcher. Per the WebSocket

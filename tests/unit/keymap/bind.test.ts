@@ -135,6 +135,61 @@ describe("KeymapBinding state observation", () => {
     expect(states).toEqual([{ mode: "prefix" }, { mode: "root" }]);
   });
 
+  it("publishes nested keys in order with the matching getter and command", () => {
+    const f = fakeClient();
+    const b = bindKeymap(f.client, defaultTmuxKeymap());
+    const handled: boolean[] = [];
+    const stopPrefix = b.onStateChange(({ mode }) => {
+      if (mode !== "prefix") return;
+      stopPrefix();
+      handled.push(b.handleKey(parseChord("c")), b.handleKey(parseChord("a")));
+    });
+    const stopRoot = b.onStateChange(({ mode }) => {
+      if (mode !== "root") return;
+      stopRoot();
+      handled.push(
+        b.handleKey(parseChord("C-b")),
+        b.handleKey(parseChord("%")),
+      );
+    });
+    const seen: [KeymapState, KeymapState][] = [];
+    b.onStateChange((state) => seen.push([state, b.state]));
+
+    expect(b.handleKey(parseChord("C-b"))).toBe(true);
+
+    expect(handled).toEqual([true, false, true, true]);
+    expect(seen.map(([state]) => state.mode)).toEqual([
+      "prefix",
+      "root",
+      "prefix",
+      "root",
+    ]);
+    for (const [state, current] of seen) expect(current).toBe(state);
+    expect(b.state).toBe(seen.at(-1)?.[0]);
+    expect(f.commands).toEqual(["new-window", "split-window -h"]);
+  });
+
+  it("delivers to a re-registered listener starting at the next state change", () => {
+    const f = fakeClient();
+    const b = bindKeymap(f.client, defaultTmuxKeymap());
+    const seen: KeymapState["mode"][] = [];
+    const peer = ({ mode }: KeymapState) => seen.push(mode);
+    const stopFirst = b.onStateChange(() => {
+      stopFirst();
+      stopOldPeer();
+      b.onStateChange(peer);
+      b.onStateChange(peer);
+    });
+    const stopOldPeer = b.onStateChange(peer);
+
+    b.handleKey(parseChord("C-b"));
+    expect(seen).toEqual([]);
+
+    stopOldPeer();
+    b.handleKey(parseChord("Z"));
+    expect(seen).toEqual(["root"]);
+  });
+
   it("onStateChange unsubscribe stops delivery", () => {
     const f = fakeClient();
     const b = bindKeymap(f.client, defaultTmuxKeymap());

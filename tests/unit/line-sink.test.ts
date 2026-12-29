@@ -8,6 +8,7 @@ import {
 } from "../../src/pane-output.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import { TopologyRouter } from "../../src/topology-router.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 function newRouter() {
   return new TopologyRouter(new DeliveryQueue(), () => {});
@@ -47,6 +48,54 @@ function holdListing() {
 }
 
 describe("attachLineSink (unit)", () => {
+  it("delivers later lines and pane tails after callback failures and discards the interrupted tail", () => {
+    const client = newRouter();
+    const firstFailure = new Error("first line failed");
+    const gapFailure = new Error("gap failed");
+    const tailFailure = new Error("first final tail failed");
+    const seen: (LineEvent | number | undefined)[] = [];
+    const write = (paneId: number, text: string) =>
+      client.dispatchBytes(out(paneId, Buffer.from(text)));
+    const stop = attachLineSink(
+      client,
+      (event) => {
+        seen.push(event);
+        if (event.line === "first") throw firstFailure;
+        if (event.paneId === 2) throw tailFailure;
+      },
+      {
+        onGap(paneId) {
+          seen.push(paneId);
+          throw gapFailure;
+        },
+      },
+    );
+
+    const errors = captureHostErrors(() => {
+      write(1, "first\nsecond\ninterrupted ");
+      write(2, "first tail");
+      write(3, "second tail");
+      client.handleNotification({ type: "output-disabled", paneId: 1 });
+      client.handleNotification({ type: "output-enabled", paneId: 1 });
+      write(1, "resumed\n");
+      client.onTransportClose();
+      stop();
+    });
+
+    expect(seen).toEqual([
+      { paneId: 1, line: "first" },
+      { paneId: 1, line: "second" },
+      1,
+      { paneId: 1, line: "resumed" },
+      { paneId: 2, line: "first tail" },
+      { paneId: 3, line: "second tail" },
+    ]);
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toBe(firstFailure);
+    expect(errors[1]).toBe(gapFailure);
+    expect(errors[2]).toBe(tailFailure);
+  });
+
   it("reports breaks between lines and within a character", () => {
     const c = newRouter();
     const log: (string | number | undefined)[] = [];

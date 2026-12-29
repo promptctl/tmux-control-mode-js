@@ -8,6 +8,7 @@ import {
   type StdioPipe,
 } from "node:child_process";
 import type { TmuxTransport, SendResult, SpawnOptions } from "./types.js";
+import { deliver } from "../protocol/deliver.js";
 import { createCloseGate } from "./close-gate.js";
 import { terminateLine } from "./line-termination.js";
 
@@ -114,7 +115,7 @@ export function spawnTmuxIn(
   child.stdout.setEncoding("latin1");
   child.stdout.on("data", (chunk: string) => {
     spoke = true;
-    dataCallbacks.forEach((cb) => cb(chunk));
+    deliver(dataCallbacks, chunk);
   });
 
   // [LAW:single-enforcer] `close` and `error` can both fire for one death

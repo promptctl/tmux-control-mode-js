@@ -7,10 +7,24 @@
 
 // @vitest-environment happy-dom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { deferred } from "../../helpers/deferred.js";
-import { layoutString, ZOOMED_0, TWO_PANES } from "../../helpers/layout.js";
+import {
+  layoutString,
+  ZOOMED_0,
+  TWO_PANES,
+  THREE_PANES,
+} from "../../helpers/layout.js";
 import { scriptedTmux, world } from "../../helpers/scripted-window.js";
+import { captureHostErrors } from "../_helpers/host-errors.js";
 
 // One mock Terminal per pane. `open` puts xterm's helper textarea in the pane,
 // and `focus` focuses it, so DOM focus moves as it does with the real xterm.
@@ -129,6 +143,13 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
+function fakeReplies(): void {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+}
+
 function mount(
   sizing?: Sizing,
   cellAt: ReturnType<WindowTerminalPorts["measure"]>["cellAt"] = () =>
@@ -191,10 +212,13 @@ function mount(
 
 async function live(...args: Parameters<typeof mount>) {
   const m = mount(...args);
-  await settle();
+  const drainReplies = vi.isFakeTimers()
+    ? () => vi.runAllTimersAsync()
+    : settle;
+  await drainReplies();
   observed?.(800, 480);
   m.flush();
-  await settle();
+  await drainReplies();
   return m;
 }
 
@@ -417,26 +441,48 @@ describe("window terminal — what is drawn", () => {
     expect(terminals[1].options.theme).toEqual({ background: "#111" });
   });
 
-  it("an onError listener that updates on a refused option leaves every pane on its options", async () => {
+  it("a nested update's refusal reaches a peer after all refusals from the outer update", async () => {
+    fakeReplies();
     const { terminal } = await live();
-    const plain = terminals[0].options;
-    terminals[0].options = new Proxy(plain, {
-      set(o, key, value: { background?: string }) {
-        if (key === "theme" && value.background === "#111") {
-          throw new Error("an addon refused the theme");
-        }
-        return Reflect.set(o, key, value);
-      },
+    const first = new Error("pane %0 refused the first theme");
+    const second = new Error("pane %1 refused the first theme");
+    const nested = new Error("pane %0 refused the second theme");
+    const observerFault = new Error("error observer failed");
+    terminals.forEach((term, i) => {
+      term.options = new Proxy(term.options, {
+        set(o, key, value: { background?: string }) {
+          if (key === "theme" && value.background === "#111") {
+            throw i === 0 ? first : second;
+          }
+          if (key === "theme" && value.background === "#222" && i === 0) {
+            throw nested;
+          }
+          return Reflect.set(o, key, value);
+        },
+      });
     });
-    const off = terminal.onError(() => {
-      off();
-      terminal.update({ xterm: { theme: { background: "#222" } } });
+    terminal.onError(({ cause }) => {
+      if (cause === first) {
+        terminal.update({ xterm: { theme: { background: "#222" } } });
+        throw observerFault;
+      }
     });
-    terminal.update({ xterm: { theme: { background: "#111" } } });
-    expect(terminals.map((t) => t.options.theme)).toEqual([
-      { background: "#222" },
-      { background: "#222" },
+    const reports: [string | undefined, unknown][] = [];
+    terminal.onError(({ paneId, cause }) => reports.push([paneId, cause]));
+
+    expect(
+      captureHostErrors(() => {
+        terminal.update({ xterm: { theme: { background: "#111" } } });
+      }),
+    ).toEqual([observerFault]);
+    expect(reports).toEqual([
+      ["%0", first],
+      ["%1", second],
+      ["%0", nested],
     ]);
+    expect(terminals[1].options.theme).toEqual({ background: "#222" });
+    terminal.dispose();
+    await vi.runAllTimersAsync();
   });
 
   it("the cell the solver measures is the one xterm draws: family, line height and letter spacing", async () => {
@@ -534,46 +580,35 @@ describe("window terminal — the size claim", () => {
     ]);
   });
 
-  it("an onError listener that throws on a refused size does not stop the next size", async () => {
-    const thrown: unknown[] = [];
-    const microtask = vi
-      .spyOn(globalThis, "queueMicrotask")
-      .mockImplementation((cb) => {
-        try {
-          cb();
-        } catch (err) {
-          thrown.push(err);
-        }
-      });
-    try {
-      const m = mount({ window: "box", font: 14 });
-      const bug = new Error("host bug");
-      m.terminal.onError(() => {
-        throw bug;
-      });
-      m.client.setExecuteFailure((c) =>
-        c.startsWith("refresh-client -C @1:114x34")
-          ? new TmuxCommandError({
-              commandNumber: 1,
-              timestamp: 0,
-              output: ["size too small or too big"],
-              success: false,
-            })
-          : null,
-      );
-      await settle();
-      observed?.(800, 480);
-      m.flush();
-      await settle();
-      expect(thrown).toContain(bug);
-      observed?.(700, 480);
-      m.flush();
-      await settle();
-      expect(m.sizeCommands()).toContain("refresh-client -C @1:100x34");
-      m.terminal.dispose();
-    } finally {
-      microtask.mockRestore();
-    }
+  it("a refused size is reported and the next box can declare another size", async () => {
+    fakeReplies();
+    const m = mount({ window: "box", font: 14 });
+    const seen = deferred<WindowTerminalError>();
+    const refused = new TmuxCommandError({
+      commandNumber: 1,
+      timestamp: 0,
+      output: ["size too small or too big"],
+      success: false,
+    });
+    m.terminal.onError(seen.resolve);
+    m.client.setExecuteFailure((c) =>
+      c === "refresh-client -C @1:114x34" ? refused : null,
+    );
+    await vi.runAllTimersAsync();
+    observed?.(800, 480);
+    m.flush();
+    await vi.runAllTimersAsync();
+    expect(await seen.promise).toMatchObject({
+      seam: "declare-size",
+      cause: refused,
+    });
+
+    observed?.(700, 480);
+    m.flush();
+    await vi.runAllTimersAsync();
+    expect(m.sizeCommands()).toContain("refresh-client -C @1:100x34");
+    m.terminal.dispose();
+    await vi.runAllTimersAsync();
   });
 
   it("tmux owns the window: nothing is declared", async () => {
@@ -690,6 +725,78 @@ describe("window terminal — where keys go", () => {
     expect(state.phase === "live" && state.window.focus).toBe("%0");
   });
 
+  it("nested public focus moves the keyboard with each published pane before paint", async () => {
+    fakeReplies();
+    const { pane, terminal } = await live();
+    terminal.onState((state) => {
+      if (state.phase === "live" && state.window.focus === "%0") {
+        terminal.focus(1);
+      }
+    });
+    const seen: [string, boolean, boolean][] = [];
+    terminal.onState((state) => {
+      if (state.phase !== "live") return;
+      const { focus } = state.window;
+      seen.push([
+        focus,
+        terminal.state === state,
+        pane(focus)?.contains(document.activeElement) === true,
+      ]);
+    });
+    seen.length = 0;
+    terminal.focus(0);
+    expect(seen).toEqual([
+      ["%0", true, true],
+      ["%1", true, true],
+    ]);
+    expect(pane("%1")?.contains(document.activeElement)).toBe(true);
+    terminal.dispose();
+    await vi.runAllTimersAsync();
+  });
+
+  it("reports a failed focus movement before a nested focus can dispose the terminal", async () => {
+    fakeReplies();
+    const { errors, host, pane, terminal } = await live();
+    terminal.focus(0);
+    const initial = terminal.state;
+    const broken = new Error("cannot focus xterm");
+    const right = terminals.find((t) =>
+      pane("%1")?.contains(t.element ?? null),
+    );
+    expect(right).toBeDefined();
+    right!.focus.mockImplementationOnce(() => {
+      terminal.focus(0);
+      throw broken;
+    });
+
+    const seen: unknown[] = [];
+    const currentFocus = () => {
+      const current = terminal.state;
+      return current.phase === "live" ? current.window.focus : null;
+    };
+    terminal.onError((error) => {
+      seen.push(["error", error.paneId, currentFocus()]);
+    });
+    terminal.onState((state) => {
+      if (state === initial || state.phase !== "live") return;
+      seen.push(["state", state.window.focus, currentFocus()]);
+      if (state.window.focus === "%0") terminal.dispose();
+    });
+
+    terminal.focus(1);
+
+    expect(seen).toEqual([
+      ["error", "%1", "%1"],
+      ["state", "%1", "%1"],
+      ["state", "%0", "%0"],
+    ]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ seam: "render", paneId: "%1" });
+    expect(errors[0].cause).toBe(broken);
+    expect(host.children).toHaveLength(0);
+    await vi.runAllTimersAsync();
+  });
+
   it("focus refuses an id that is not a pane id", async () => {
     const { terminal } = await live();
     expect(() => terminal.focus("@0" as never)).toThrow(RangeError);
@@ -728,6 +835,63 @@ describe("window terminal — where keys go", () => {
 });
 
 describe("window terminal — dispose", () => {
+  it("reports an addon activation failure once even when activation disposed the window", async () => {
+    fakeReplies();
+    let activate: () => void = () => undefined;
+    const { terminal, client, host, errors } = await live(
+      undefined,
+      undefined,
+      {
+        addons: () => [
+          { activate: () => activate(), dispose: () => undefined },
+        ],
+      },
+    );
+    const fault = new Error("addon activation failed after disposal");
+    activate = () => {
+      terminal.dispose();
+      throw fault;
+    };
+
+    const hostErrors = captureHostErrors(() => {
+      client.injectLayoutChange(1, THREE_PANES, THREE_PANES, "*");
+    });
+    expect(hostErrors).toHaveLength(1);
+    expect(hostErrors[0]).toBe(fault);
+    expect(errors).toEqual([]);
+    expect(terminals).toHaveLength(3);
+    for (const drawn of terminals) expect(drawn.dispose).toHaveBeenCalledOnce();
+    expect(host.children).toHaveLength(0);
+    expect(client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
+    await vi.runAllTimersAsync();
+  });
+
+  it("ends the window if an addon disposes it while the first pane is opening", async () => {
+    fakeReplies();
+    const activate = vi.fn(() => {
+      mounted.terminal.dispose();
+    });
+    const addons = vi.fn(() => [{ activate, dispose: vi.fn() }]);
+    const mounted = mount(undefined, undefined, { addons });
+
+    await vi.runAllTimersAsync();
+    expect(addons).toHaveBeenCalledOnce();
+    expect(activate).toHaveBeenCalledOnce();
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0].dispose).toHaveBeenCalledOnce();
+    expect(mounted.host.children).toHaveLength(0);
+    expect(mounted.client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
+    expect(mounted.client.connectionState.status).toBe("ready");
+  });
+
   it("reports a refused disposal cleanup and retries the pending clear", async () => {
     const { client, terminal, sizeCommands } = await live({
       window: "box",
@@ -809,21 +973,112 @@ describe("window terminal — dispose", () => {
     ]);
   });
 
-  it("removes its DOM and stops scheduling", async () => {
-    const { host, terminal, frames, measureDispose } = await live({
+  it("a throwing pane cannot prevent siblings, subscriptions, DOM, metrics, or size from releasing", async () => {
+    fakeReplies();
+    const {
+      client,
+      host,
+      terminal,
+      frames,
+      measureDispose,
+      metrics,
+      sizeCommands,
+    } = await live({
       window: "box",
       font: 14,
     });
+    const fault = new Error("pane disposal failed");
+    terminals[0].dispose.mockImplementationOnce(() => {
+      throw fault;
+    });
     observed?.(900, 480);
     expect(frames).toHaveLength(1);
-    terminal.dispose();
+    let thrown: unknown;
+    try {
+      terminal.dispose();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(fault);
     expect(frames).toHaveLength(0);
     expect(host.children).toHaveLength(0);
     expect(terminals.every((t) => t.dispose.mock.calls.length === 1)).toBe(
       true,
     );
     expect(measureDispose).toHaveBeenCalledOnce();
+    expect(metrics.size).toBe(0);
     expect(observed).toBeNull();
+    await vi.runAllTimersAsync();
+    expect(sizeCommands()).toContain("refresh-client -C @1:");
+    expect(client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
+    expect(client.connectionState.status).toBe("ready");
+  });
+
+  it("a failed renderer acquisition releases any scheduled frame and the terminal's measure", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const client = scriptedTmux(world());
+    const observerFault = new Error("observer could not watch the root");
+    const measureFault = new Error("measure could not release");
+    const disconnect = vi.fn();
+    const cancelFrame = vi.fn();
+    const disposeMeasure = vi.fn(() => {
+      throw measureFault;
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: ResizeObserverCallback) {}
+        observe() {
+          this.callback(
+            [
+              {
+                contentRect: { width: 800, height: 480 },
+              } as ResizeObserverEntry,
+            ],
+            this as unknown as ResizeObserver,
+          );
+          throw observerFault;
+        }
+        disconnect = disconnect;
+      },
+    );
+    let thrown: unknown;
+    try {
+      createWindowTerminal(
+        host,
+        { connection: client, window: 1 },
+        {
+          measure: () => ({
+            cellAt: () => () => ({ width: 8, height: 16 }),
+            onChange: () => () => {},
+            dispose: disposeMeasure,
+          }),
+          frame: () => cancelFrame,
+          now: () => 0,
+        },
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AggregateError);
+    expect((thrown as AggregateError).errors).toEqual([
+      observerFault,
+      measureFault,
+    ]);
+    expect(cancelFrame).toHaveBeenCalledOnce();
+    expect(disposeMeasure).toHaveBeenCalledOnce();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(host.children).toHaveLength(0);
+    expect(client.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
   });
 });
 

@@ -35,6 +35,7 @@ import type {
 import type { TmuxTransport, SendResult } from "../../src/transport/types.js";
 import type { EmitterMessage } from "../../src/emitter.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -295,6 +296,37 @@ describe("withChaos — decorator over a fake transport", () => {
     inner.push("%window-add @1\n");
     expect(got).toEqual(["%window-add @1\n"]);
   });
+
+  it.each([0, 10])(
+    "preserves other subscribers after a fault with %sms latency",
+    (delay) => {
+      const clock = new ManualClock();
+      const inner = new FakeTransport();
+      const chaos = withChaos(inner, {
+        clock,
+        latencyMs: { min: delay, max: delay },
+      });
+      const seen: string[] = [];
+      const fault = new Error("chaos observer");
+      chaos.onData((chunk) => {
+        if (chunk !== "A") return;
+        chaos.onData((next) => seen.push("late:" + next));
+        throw fault;
+      });
+      chaos.onData((chunk) => seen.push("peer:" + chunk));
+
+      const errors = captureHostErrors(() => {
+        inner.push("A");
+        inner.push("B");
+        if (delay > 0) expect(seen).toEqual([]);
+        clock.advance(delay);
+      });
+
+      expect(seen).toEqual(["peer:A", "peer:B", "late:B"]);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBe(fault);
+    },
+  );
 
   it("drops inbound chunks at dropRate 1", () => {
     const inner = new FakeTransport();

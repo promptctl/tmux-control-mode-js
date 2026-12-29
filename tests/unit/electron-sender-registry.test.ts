@@ -34,6 +34,7 @@ import {
   type ProxyPeer,
 } from "../../src/connectors/electron/sender-registry.js";
 import { createIpcHub, type FakeRenderer } from "./_helpers/ipc-hub.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 // Two proxies' addresses on one page.
 const P: ProxyId = 7;
@@ -580,6 +581,58 @@ describe("SenderRegistry — broadcast", () => {
       { to: Q, msg: { type: "reconnected" } },
     ]);
     expect(bridge.removePeer).not.toHaveBeenCalled();
+  });
+
+  it("continues across pages after one send fails and skips proxies replaced during it", () => {
+    const registry = new SenderRegistry({
+      bridge: makeBridge(),
+      client: makeClient(),
+    });
+    const first = makeControllableWc();
+    const second = makeControllableWc();
+    registry.register(first.event, P);
+    registry.register(first.event, Q);
+    registry.register(second.event, P);
+    registry.register(second.event, Q);
+    first.sends.length = 0;
+    second.sends.length = 0;
+    const fault = new Error("first WebContents send");
+    const seen: string[] = [];
+    const send = first.wc.send;
+    first.wc.send = function (channel, payload) {
+      if (payload.msg.type === "window-add" && payload.to === P) {
+        seen.push("first");
+        registry.unregister(second.event, P);
+        registry.register(second.event, P);
+        throw fault;
+      }
+      send.call(this, channel, payload);
+    };
+
+    const add = { type: "window-add", windowId: 2 } as const;
+    const close = { type: "window-close", windowId: 2 } as const;
+    const errors = captureHostErrors(() => {
+      registry.broadcast(add);
+      registry.broadcast(close);
+    });
+
+    expect(seen).toEqual(["first"]);
+    expect(first.sends).toEqual([
+      { to: Q, msg: add },
+      { to: P, msg: close },
+      { to: Q, msg: close },
+    ]);
+    expect(second.sends).toEqual([
+      {
+        to: P,
+        msg: { type: "connection-state", state: { status: "connecting" } },
+      },
+      { to: Q, msg: add },
+      { to: Q, msg: close },
+      { to: P, msg: close },
+    ]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBe(fault);
   });
 
   it("reaps a sender that became destroyed without firing its destroyed handler", () => {

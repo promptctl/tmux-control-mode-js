@@ -20,6 +20,8 @@
 //   a document not rendering) throws: a guessed size would lay every pane out
 //   wrong with no signal.
 
+import { deliver, Listeners } from "../../deliver.js";
+import { cleanup, rollback } from "../cleanup.js";
 import type { CellAt, CellSize } from "./solve.js";
 
 const REPEAT = 32;
@@ -101,26 +103,53 @@ export function createCellMeasure(win: Window): CellMeasure {
   // The glyph is what costs a measurement; each renderer's cell is
   // arithmetic on it.
   const chars = new Map<string, CellSize>();
-  const listeners = new Set<() => void>();
+  const listeners = new Listeners<void>();
+  let disposed = false;
   const changed = (): void => {
+    if (disposed) return;
     chars.clear();
-    for (const cb of listeners) cb();
+    deliver(listeners.snapshot(), undefined);
   };
 
   // The device pixel ratio has no change event; a media query on the
   // current ratio stops matching when it moves, and is re-armed on the new one.
   let dprQuery: MediaQueryList | null = null;
   const onDpr = (): void => {
-    armDpr();
-    changed();
+    if (disposed) return;
+    try {
+      armDpr();
+    } finally {
+      changed();
+    }
   };
-  const armDpr = (): void => {
-    dprQuery?.removeEventListener("change", onDpr);
+  function disarmDpr(): void {
+    const query = dprQuery;
+    dprQuery = null;
+    query?.removeEventListener("change", onDpr);
+  }
+  function armDpr(): void {
+    disarmDpr();
     dprQuery = win.matchMedia(`(resolution: ${win.devicePixelRatio}dppx)`);
-    dprQuery.addEventListener("change", onDpr);
-  };
-  armDpr();
-  doc.fonts.addEventListener("loadingdone", changed);
+    try {
+      dprQuery.addEventListener("change", onDpr);
+    } catch (error) {
+      rollback(error, disarmDpr);
+    }
+  }
+  const fonts = doc.fonts;
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    listeners.clear();
+    chars.clear();
+    cleanup(disarmDpr, () => fonts.removeEventListener("loadingdone", changed));
+  }
+  try {
+    armDpr();
+    fonts.addEventListener("loadingdone", changed);
+  } catch (error) {
+    rollback(error, dispose);
+  }
 
   return {
     cellAt({ fontFamily: family, lineHeight, letterSpacing }, renderer) {
@@ -150,14 +179,8 @@ export function createCellMeasure(win: Window): CellMeasure {
       };
     },
     onChange(cb) {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
+      return disposed ? () => undefined : listeners.add(cb);
     },
-    dispose() {
-      dprQuery?.removeEventListener("change", onDpr);
-      doc.fonts.removeEventListener("loadingdone", changed);
-      listeners.clear();
-      chars.clear();
-    },
+    dispose,
   };
 }

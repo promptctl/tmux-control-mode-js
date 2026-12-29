@@ -29,7 +29,7 @@ import type {
   ReconnectedMessage,
   TopologyErrorMessage,
 } from "./connection-state.js";
-import { deliver, type Listener } from "./deliver.js";
+import { deliver, Listeners } from "./deliver.js";
 import type { OutputChange } from "./protocol/encoder.js";
 export type { OutputChange };
 import type { CrossSessionLayoutMessage } from "./cross-session-layout.js";
@@ -196,8 +196,7 @@ type AnyHandler = (event: never) => void;
  * `attachBytesSink` on `TmuxClient`.
  */
 export class TypedEmitter {
-  private readonly handlers = new Map<string, Set<AnyHandler>>();
-  private readonly wildcardHandlers = new Set<AnyHandler>();
+  private readonly handlers = new Map<string, Listeners<never>>();
 
   on<K extends keyof TmuxEventMap>(
     event: K,
@@ -205,16 +204,12 @@ export class TypedEmitter {
   ): void;
   on(event: "*", handler: (event: EmitterMessage) => void): void;
   on(event: string, handler: AnyHandler): void {
-    if (event === "*") {
-      this.wildcardHandlers.add(handler);
-      return;
+    let registrations = this.handlers.get(event);
+    if (registrations === undefined) {
+      registrations = new Listeners();
+      this.handlers.set(event, registrations);
     }
-    let set = this.handlers.get(event);
-    if (set === undefined) {
-      set = new Set();
-      this.handlers.set(event, set);
-    }
-    set.add(handler);
+    registrations.add(handler);
   }
 
   off<K extends keyof TmuxEventMap>(
@@ -223,16 +218,10 @@ export class TypedEmitter {
   ): void;
   off(event: "*", handler: (event: EmitterMessage) => void): void;
   off(event: string, handler: AnyHandler): void {
-    if (event === "*") {
-      this.wildcardHandlers.delete(handler);
-      return;
-    }
-    const set = this.handlers.get(event);
-    if (set === undefined) return;
-    set.delete(handler);
-    if (set.size === 0) {
-      this.handlers.delete(event);
-    }
+    const registrations = this.handlers.get(event);
+    if (registrations === undefined) return;
+    registrations.delete(handler);
+    if (registrations.size === 0) this.handlers.delete(event);
   }
 
   // [LAW:types-are-the-program] `emit`'s parameter is `EmitterMessage`, which
@@ -241,9 +230,12 @@ export class TypedEmitter {
   //   sink channel is the only path for bytes. This is the type-level fix
   //   for the misdecode footgun: there is no overload, no escape hatch.
   emit(event: EmitterMessage): void {
-    const set = this.handlers.get(event.type);
-    // A throwing observer must not hide a disconnect from later listeners.
-    if (set) deliver(set as Set<Listener<EmitterMessage>>, event);
-    deliver(this.wildcardHandlers as Set<Listener<EmitterMessage>>, event);
+    const named = this.handlers.get(event.type)?.snapshot();
+    const wildcard = this.handlers.get("*")?.snapshot();
+    // Snapshot both groups before invoking any listener. A function that is
+    // removed and added again is a new registration, like any other addition.
+    const payload = event as never;
+    if (named) deliver(named, payload);
+    if (wildcard) deliver(wildcard, payload);
   }
 }

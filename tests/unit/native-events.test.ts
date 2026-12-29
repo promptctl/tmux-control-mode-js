@@ -242,33 +242,6 @@ it("signals a client-wide gap only when tmux accepts no-output", async () => {
   expect(seen).toStrictEqual([{}]);
 });
 
-it("disposes each registration of a listener independently", () => {
-  const { client, feed } = attached();
-  const names: string[] = [];
-  const outputs: number[] = [];
-  const rename = ({ session_name }: Notifications["session-renamed"]) =>
-    names.push(session_name);
-  const write = ({ data }: Notifications["output"]) => {
-    outputs.push(data[0]);
-    data.fill(0);
-  };
-  const stopRename = subscribe(client, "session-renamed", rename);
-  const stopSecondRename = subscribe(client, "session-renamed", rename);
-  const stopOutput = subscribe(client, "output", write);
-  const stopSecondOutput = subscribe(client, "output", write);
-  feed("%session-renamed $0 one\n%output %1 A\n");
-  stopRename();
-  stopOutput();
-  stopRename();
-  stopOutput();
-  feed("%session-renamed $0 two\n%output %1 B\n");
-  stopSecondRename();
-  stopSecondOutput();
-  feed("%session-renamed $0 three\n%output %1 C\n");
-  expect(names).toEqual(["one", "one", "two"]);
-  expect(outputs).toEqual([65, 65, 66]);
-});
-
 it("reports a transport failure once and settles an outstanding command", async () => {
   const { client, disconnect } = attached();
   const exits: Notifications["exit"][] = [];
@@ -281,22 +254,54 @@ it("reports a transport failure once and settles an outstanding command", async 
 });
 
 it.each([
-  ["output", "%output %0 A\n"],
-  ["window-renamed", "%window-renamed @2 snow\n"],
+  ["output", "%output %0 A\n", "65"],
+  ["window-renamed", "%window-renamed @2 snow\n", "snow"],
 ] as const)(
-  "starts new %s registrations at the next notification",
-  (event, line) => {
+  "replaces one of two %s registrations during delivery",
+  (event, line, value) => {
     const { client, feed } = attached();
     const seen: string[] = [];
-    const stop = subscribe(client, event, () => {
-      seen.push("first");
-      stop();
-      cancelPeer();
-      subscribe(client, event, () => seen.push("new"));
+    const peer = (notice: Notifications[typeof event]) => {
+      if ("data" in notice) {
+        seen.push(String(notice.data[0]));
+        notice.data.fill(0);
+      } else {
+        seen.push(notice.window_name);
+      }
+    };
+    let reads = 0;
+    let stopReplacement: (() => void) | undefined;
+    const stopFirst = subscribe(client, event, () => {
+      if (++reads !== 2) return;
+      seen.push("replaced");
+      stopFirst();
+      stopPeer();
+      stopReplacement = subscribe(client, event, peer);
     });
-    const cancelPeer = subscribe(client, event, () => seen.push("cancelled"));
-    subscribe(client, event, () => seen.push("retained"));
-    feed(line + line);
-    expect(seen).toEqual(["first", "retained", "retained", "new"]);
+    const stopPeer = subscribe(client, event, peer);
+    const stopOther = subscribe(client, event, peer);
+    const stopRetained = subscribe(client, event, () => seen.push("retained"));
+
+    feed(line + line + line);
+    stopPeer();
+    stopOther();
+    feed(line);
+    stopReplacement?.();
+    stopRetained();
+    feed(line);
+
+    expect(seen).toEqual([
+      value,
+      value,
+      "retained",
+      "replaced",
+      value,
+      "retained",
+      value,
+      "retained",
+      value,
+      "retained",
+      value,
+    ]);
   },
 );

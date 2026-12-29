@@ -248,7 +248,7 @@ function topologyError(query: string, value: unknown): Error {
  */
 export class TopologyRouter {
   // [LAW:single-enforcer] SinkRegistry is the one byte-dispatch path.
-  private readonly sinks = new SinkRegistry();
+  private readonly sinks = new SinkRegistry((sink) => this.posting(sink));
   // The runner and its observations are live together. An answer only
   // describes the connection that was asked.
   // [LAW:no-ambient-temporal-coupling] none → live → (lost →) none.
@@ -497,8 +497,7 @@ export class TopologyRouter {
           this.connection.phase === "live" &&
             this.connection.automatic.hasPendingPause(scope.paneId),
         );
-      const posted = this.posting(sink);
-      const dispose = this.sinks.attach(posted, scope);
+      const dispose = this.sinks.attach(sink, scope);
       // [LAW:dataflow-not-control-flow] Bootstrap trigger is driven by the data
       //   of the scope value and the connection's phase — not by a flag.
       if (
@@ -514,7 +513,6 @@ export class TopologyRouter {
       this.reconcileInterest();
       return () =>
         this.delivery.step(() => {
-          posted.cancel();
           dispose();
           if (this.connection.phase === "live") this.pruneHeld(this.connection);
           this.reconcileInterest();

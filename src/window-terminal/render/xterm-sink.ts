@@ -34,7 +34,9 @@
 //   consumer↔renderer; the latter is intentionally permeable.
 
 import { Terminal } from "@xterm/xterm";
-import type { IDisposable, ITerminalAddon } from "@xterm/xterm";
+import type { IDisposable } from "@xterm/xterm";
+import { deliver, invoke, Listeners } from "../../deliver.js";
+import { cleanup, rollback } from "../cleanup.js";
 import type { TerminalSink } from "../engine/terminal-sink.js";
 import {
   optionWrites,
@@ -50,25 +52,6 @@ import { countCellsAsTmux, requireCellsAsTmux } from "../cells/tmux-cells.js";
 const utf8Encoder = new TextEncoder();
 
 const DEFAULT_FONT_SIZE = 14;
-
-// Dispose each of `owned`, then throw `err`. A dispose that throws as well
-// is not lost: the error leaves as an AggregateError, `err` first.
-function release(err: unknown, owned: readonly IDisposable[]): never {
-  const failures: unknown[] = [];
-  for (const d of owned) {
-    try {
-      d.dispose();
-    } catch (e) {
-      failures.push(e);
-    }
-  }
-  throw failures.length === 0
-    ? err
-    : new AggregateError(
-        [err, ...failures],
-        "an xterm failed to open, and releasing it threw as well",
-      );
-}
 
 export interface XtermSinkOptions {
   readonly container: HTMLElement;
@@ -108,10 +91,9 @@ export class XtermSink implements TerminalSink {
   // rows, a renderer addon its canvases.
   private readonly screen: Element;
   // Fires when the screen's children change: a renderer took over.
-  private readonly rendererListeners = new Set<() => void>();
-  private readonly rendererObserver = new MutationObserver(() => {
-    for (const cb of this.rendererListeners) cb();
-  });
+  private readonly rendererListeners = new Listeners<void>();
+  private readonly rendererObserver: MutationObserver;
+  private readonly releaseAddons: (() => void)[] = [];
 
   constructor(opts: XtermSinkOptions) {
     this.container = opts.container;
@@ -129,17 +111,11 @@ export class XtermSink implements TerminalSink {
       // No FitAddon: cols/rows are tmux's, from `resize()`, never fitted to
       // the container.
     });
-    // [LAW:one-source-of-truth] xterm fills every option of a terminal it
-    //   constructed, so it supplies each reset value; the terminal keeps no
-    //   table of xterm's defaults.
-    this.base = { ...this.terminal.options };
-    // The sink owns the terminal and every addon the factory made. If any
-    // step throws, the terminal (and with it each addon xterm took, the one
-    // whose activate threw included) and the addons it never took are
-    // released before the error leaves.
-    let addons: readonly ITerminalAddon[] = [];
-    let taken = 0;
+    let observer: MutationObserver | undefined;
     try {
+      // [LAW:one-source-of-truth] xterm fills every option of a terminal it
+      // constructed, so it supplies each reset value.
+      this.base = { ...this.terminal.options };
       // Before a byte is written, and checked again once every addon loaded.
       countCellsAsTmux(this.terminal.unicode);
       // Before the addons load: one may need an option.
@@ -150,18 +126,30 @@ export class XtermSink implements TerminalSink {
         throw new Error("xterm opened without a screen element");
       }
       this.screen = screen;
-      addons = (opts.addons ?? (() => []))();
+      const addons = opts.addons?.() ?? [];
+      // xterm wraps loaded addons' disposal to run once, even when
+      // activation fails. Its own reverse disposal loop stops on a throw.
+      // Resolve each wrapper when releasing so every addon gets its turn.
       for (const addon of addons) {
-        taken += 1;
-        this.terminal.loadAddon(addon);
+        this.releaseAddons.unshift(() => addon.dispose());
       }
+      for (const addon of addons) this.terminal.loadAddon(addon);
       requireCellsAsTmux(this.terminal.unicode);
       // Watched once the terminal stands: the renderer it opened with is
       // read at the first layout, and only a later change needs telling.
-      this.rendererObserver.observe(screen, { childList: true });
+      this.rendererObserver = observer = new MutationObserver(() => {
+        deliver(this.rendererListeners.snapshot(), undefined);
+      });
+      observer.observe(screen, { childList: true });
       this.visibility = new VisibilityTracker(this.container);
     } catch (err) {
-      release(err, [this.terminal, ...addons.slice(taken)]);
+      this.isDisposed = true;
+      rollback(
+        err,
+        () => observer?.disconnect(),
+        ...this.releaseAddons,
+        () => this.terminal.dispose(),
+      );
     }
   }
 
@@ -236,16 +224,13 @@ export class XtermSink implements TerminalSink {
   dispose(): void {
     if (this.isDisposed) return;
     this.isDisposed = true;
-    this.visibility.dispose();
-    this.rendererObserver.disconnect();
     this.rendererListeners.clear();
-
-    // xterm.dispose() detaches DOM nodes and releases its internal listeners.
-    // Our own `isDisposed` guard at the top of this method already prevents a
-    // second call here, so any throw from xterm reflects a real disposal
-    // failure (corrupt internal state, double-dispose from outside our
-    // wrapper) — surfacing it is more useful than swallowing it.
-    this.terminal.dispose();
+    cleanup(
+      () => this.visibility.dispose(),
+      () => this.rendererObserver.disconnect(),
+      ...this.releaseAddons.splice(0),
+      () => this.terminal.dispose(),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -267,11 +252,27 @@ export class XtermSink implements TerminalSink {
     if (this.isDisposed) {
       return () => undefined;
     }
-    const subs: IDisposable[] = [
-      this.terminal.onData((text) => handler(utf8Encoder.encode(text))),
-      this.terminal.onBinary((data) => handler(latin1ToBytes(data))),
-    ];
-    return () => subs.forEach((d) => d.dispose());
+    let active = true;
+    const text = this.terminal.onData((data) => {
+      if (active && !this.isDisposed) invoke(handler, utf8Encoder.encode(data));
+    });
+    let binary: IDisposable;
+    try {
+      binary = this.terminal.onBinary((data) => {
+        if (active && !this.isDisposed) invoke(handler, latin1ToBytes(data));
+      });
+    } catch (error) {
+      active = false;
+      rollback(error, () => text.dispose());
+    }
+    return () => {
+      if (!active) return;
+      active = false;
+      cleanup(
+        () => text.dispose(),
+        () => binary.dispose(),
+      );
+    };
   }
 
   /** In-place font-size set. NEVER reconstructs the Terminal. */
@@ -326,8 +327,7 @@ export class XtermSink implements TerminalSink {
    * DOM renderer took the pane back. The returned function detaches it.
    */
   onRendererChange(cb: () => void): () => void {
-    this.rendererListeners.add(cb);
-    return () => this.rendererListeners.delete(cb);
+    return this.isDisposed ? () => undefined : this.rendererListeners.add(cb);
   }
 
   /** Focus the underlying xterm. Safe after dispose (no-op). */

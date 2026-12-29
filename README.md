@@ -886,6 +886,24 @@ The raw `subscription-changed` event uses `null` wherever tmux reports
 `-`. Check `event.paneId !== null` to include pane zero. Unrecognized
 `%` lines outside reply blocks arrive through `unguarded-line`.
 
+### Sharing a stream
+
+On `TmuxClient`, named listeners run before wildcard listeners. Both
+groups are chosen when delivery starts. A listener added by another
+listener starts with the next event. Removing a listener before its turn
+skips it, even if the same function is registered again. A late transport
+close subscriber still receives the original close reason immediately.
+
+If a listener or output reader throws, the other consumers still receive
+the update. A line reader also gets the remaining lines in the chunk.
+The library reports each synchronous exception to the host on a microtask.
+Handle expected failures inside your callback. An uncaught exception can
+end a Node process, and a `try` around the command won't catch it.
+
+For adapters using `DeliveryQueue`, a custom reporter receives callback
+errors. If the reporter itself throws, the host receives that exception
+and the operation keeps its own return value or error.
+
 Use `attachLineSink` from `/protocol` for UTF-8 lines tagged with their
 `paneId`. Each reader starts with the bytes it receives. If a pane prints
 `abc`, a second reader attaches, and the pane prints `def\n`, the first

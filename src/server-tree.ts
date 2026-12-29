@@ -11,7 +11,7 @@ import { escapeFreeTextField, readFreeText } from "./protocol/free-text.js";
 import { listingFormat, listingRows, numericId } from "./protocol/listing.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
-import { deliver, type Listener } from "./deliver.js";
+import { deliver, Listeners, type Listener } from "./deliver.js";
 import { DeliveryQueue } from "./delivery-queue.js";
 import { dimension } from "./pane-screen.js";
 import {
@@ -607,7 +607,7 @@ function observeTree(client: Connection, observe: Listener<Update>): Watch {
 // [LAW:no-shared-mutable-globals] One listing subscription per borrowed
 // connection. The last observer takes responsibility for remote cleanup.
 interface Shared extends Watch {
-  readonly listeners: Set<Listener<Update>>;
+  readonly listeners: Listeners<Update>;
   latest?: Update["state"];
 }
 const watches = new WeakMap<Connection, Shared>();
@@ -623,13 +623,14 @@ function subscribe(client: Connection, listener: Listener<Update>): Shared {
   // the connection synchronously, even while registering the first watch.
   const queue = new DeliveryQueue();
   const shared: Shared = {
-    listeners: new Set([listener]),
+    listeners: new Listeners<Update>(),
     dispose: () => watch.dispose(),
   };
+  shared.listeners.add(listener);
   watches.set(client, shared);
   const send = (update: Update) => {
     shared.latest = update.state;
-    deliver(shared.listeners, update);
+    deliver(shared.listeners.snapshot(), update);
   };
   const watch = observeTree(client, (update) =>
     queue.step(() => queue.post(send, update)),
