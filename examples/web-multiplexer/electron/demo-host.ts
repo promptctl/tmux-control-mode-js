@@ -153,9 +153,17 @@ export class DemoHost {
   listSockets(): readonly string[] {
     const c = this.connection;
     const attached = c.kind === "connected" ? c.link.socket : null;
-    return this.deps
-      .socketNames()
-      .filter((name) => name !== attached && this.deps.isAlive(name));
+    return this.deps.socketNames().filter((name) => {
+      if (name === attached) return false;
+      try {
+        return this.deps.isAlive(name);
+      } catch (err) {
+        console.warn(
+          `[electron] cannot probe socket "${name}": ${describeError(err)}`,
+        );
+        return false;
+      }
+    });
   }
 
   /** The connection as the page reads it. */

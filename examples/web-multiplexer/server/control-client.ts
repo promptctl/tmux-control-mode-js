@@ -21,14 +21,14 @@ import {
 import { spawnTmux } from "@promptctl/tmux-control-mode-js/transport";
 import { SYSTEM_CLOCK, type Clock } from "../shared/clock.js";
 import { describeError } from "../shared/describe-error.js";
-import { demoAttachArgs } from "./tmux-target.js";
+import { demoAttachArgs, demoSocket } from "./tmux-target.js";
 
 /** Start a control client. Injectable so tests can run one over a fake transport. */
 export type SpawnControlClient = () => TmuxClient;
 
 /** A `tmux -C` client against the demo's target server. */
-export function spawnDemoClient(socket?: string): TmuxClient {
-  return new TmuxClient(spawnTmux(demoAttachArgs(socket)));
+export function spawnDemoClient(socketName = demoSocket()): TmuxClient {
+  return new TmuxClient(spawnTmux(demoAttachArgs(), { socketName }));
 }
 
 /**

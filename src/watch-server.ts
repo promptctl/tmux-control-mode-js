@@ -2,8 +2,9 @@
 // Spawn arguments and client options for a connection that watches a whole
 // tmux server without disturbing it — tmux-server-events-6sp.s3u, 6sp.6fc.
 
-import { spawnTmux, type SpawnOptions } from "./transport/index.js";
-import { spawnEnvironment, spawnTmuxIn } from "./transport/spawn.js";
+import type { SpawnOptions } from "./transport/index.js";
+import { snapshotSpawnOptions } from "./transport/address.js";
+import { spawnTmuxIn } from "./transport/spawn.js";
 import {
   bindOrigin,
   type FromWatcher,
@@ -101,10 +102,10 @@ function attach(
     typeof session === "string" ? `=${session}` : sessionIdOf(session),
   ];
 }
-export interface ConnectOptions extends SpawnOptions {
+export type ConnectOptions = SpawnOptions & {
   /** Exact session name or numeric ID. Omit for tmux's normal choice. */
   readonly targetSession?: string | number;
-}
+};
 
 export type Watcher = TmuxClient & FromWatcher;
 
@@ -113,46 +114,45 @@ export type WatcherLaunch = WatcherOptions & { readonly cwd?: string };
 // [LAW:single-enforcer] The primary, previews and MobX sources share
 // one snapshot of the settings that determine which server tmux reaches.
 export function spawnWatcher(options: WatcherOptions) {
-  const { socketPath, tmuxPath, targetSession, onSessionEnd } = options;
   const launch = {
-    socketPath,
-    tmuxPath,
-    targetSession,
-    onSessionEnd,
-    env: spawnEnvironment(options),
-    cwd: process.cwd(),
+    ...snapshotSpawnOptions(options),
+    targetSession: options.targetSession,
+    onSessionEnd: options.onSessionEnd,
   };
   const { client } = spawnWatcherProcess(launch);
   return { watcher: withPreviews(client, launch), launch };
 }
 
-export interface NativeConnectOptions extends SpawnOptions {
+export type NativeAttachOptions = SpawnOptions & {
   /** Native attach-session -t target. Omit to let tmux choose. */
   readonly session?: string;
+};
+
+export type NativeConnectOptions = NativeAttachOptions & {
   /** Cancel a pending attach. Once connected, the caller owns the client. */
   readonly signal?: AbortSignal;
-}
+};
 
 // [LAW:domain-language] Pass the native target directly as an argv word.
 // Direct observers see tmux’s output without a size claim or idle pauses.
-export async function attachNative({
-  session,
-  signal,
-  ...spawn
-}: NativeConnectOptions): Promise<Watcher> {
+export async function attachNative(
+  options: NativeConnectOptions,
+): Promise<Watcher> {
+  const { signal } = options;
   // [LAW:no-ambient-temporal-coupling] An attach can run hooks. Skip it
   // entirely if canceled, and keep its deadline out of future previews.
   signal?.throwIfAborted();
-  return ready(openNative({ session, ...spawn }, "script").watcher, signal);
+  return ready(openNative(options, "script").watcher, signal);
 }
 
 // A session target has the same tmux meaning for a script and for a graph.
 // The graph requests output on demand and follows the server across detach.
 export function openNative(
-  { session, ...spawn }: Omit<NativeConnectOptions, "signal">,
+  options: NativeAttachOptions,
   purpose: "script" | "observe",
 ) {
-  const launch = { ...spawn, cwd: process.cwd(), env: spawnEnvironment(spawn) };
+  const launch = { ...snapshotSpawnOptions(options), session: options.session };
+  const { session } = launch;
   const flags = purpose === "observe" ? WATCH_CLIENT_FLAGS : SESSION_FLAGS;
   const args = ["-N", "attach-session", "-E", "-f", flags];
   if (session !== undefined) {
@@ -193,14 +193,10 @@ function withPreviews(client: TmuxClient, launch: WatcherLaunch): Watcher {
   return bindOrigin(client, { open, requireOrigin });
 }
 
-export function spawnWatcherProcess({
-  targetSession,
-  onSessionEnd,
-  cwd,
-  ...spawn
-}: WatcherLaunch) {
+export function spawnWatcherProcess(launch: WatcherLaunch) {
+  const { targetSession, onSessionEnd, cwd } = launch;
   const args = watchServerArgs(targetSession, onSessionEnd);
-  const transport = spawnTmuxIn(args, spawn, cwd);
+  const transport = spawnTmuxIn(args, launch, cwd);
   return {
     client: new TmuxClient(transport, watchServerOptions),
     transport,
@@ -222,18 +218,25 @@ async function ready<T extends TmuxClient>(
 }
 
 /** Attach an interactive control client to an existing server. Close it when done. */
-export async function connect({
-  targetSession,
-  ...spawn
-}: ConnectOptions = {}): Promise<TmuxClient> {
-  return ready(new TmuxClient(spawnTmux(attach(targetSession), spawn)));
+export async function connect(
+  options: ConnectOptions = {},
+): Promise<TmuxClient> {
+  const launch = {
+    ...snapshotSpawnOptions(options),
+    targetSession: options.targetSession,
+  };
+  return ready(
+    new TmuxClient(
+      spawnTmuxIn(attach(launch.targetSession), launch, launch.cwd),
+    ),
+  );
 }
 
-export interface WatcherOptions extends ConnectOptions {
+export type WatcherOptions = ConnectOptions & {
   /** Leave session destruction to tmux's detach-on-destroy policy instead
    * of asking to move to another session. */
   readonly onSessionEnd?: "switch" | "server-default";
-}
+};
 
 /** Attach a watcher excluded from sizing, with output on demand. */
 export async function connectWatcher(

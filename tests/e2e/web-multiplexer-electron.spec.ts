@@ -44,24 +44,15 @@ import {
   type ElectronApplication,
   type Page,
 } from "@playwright/test";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js/transport";
-
+import { killTmuxServer } from "../helpers/reap-test-sockets.js";
+import { tmux } from "../helpers/tmux-cli.js";
 import { e2eSocketName } from "./socket-naming.js";
 import { cleanSessionArgs } from "./tmux-shell.js";
-
-// [LAW:single-enforcer] All tmux subprocess invocations cross the
-// process boundary as argv arrays. Socket/session names never pass
-// through shell parsing — mirrors the wrapper in the Electron main
-// process (examples/web-multiplexer/electron/main.ts).
-function tmux(socket: string, args: readonly string[]): void {
-  execFileSync("tmux", ["-L", socket, ...args], { stdio: "ignore" });
-}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Demo workspace root — Electron is launched against this directory so it
@@ -88,32 +79,7 @@ const APP_ENV = {
 };
 
 function killServer(): void {
-  try {
-    const names = execFileSync(
-      "tmux",
-      ["-L", SOCKET, "list-sessions", "-F", "#{session_name}"],
-      {
-        encoding: "utf8",
-      },
-    )
-      .split("\n")
-      .filter((line) => line.length > 0);
-    for (const name of names) {
-      tmux(SOCKET, ["kill-session", "-t", name]);
-    }
-  } catch {
-    // Server not running, or has no sessions left — fine.
-  }
-  // Belt-and-suspenders: tmux unlinks its socket once its last session is
-  // killed (exit-empty is on by default), but if the Electron app already
-  // exited (and tmux died with it via its parent-pipe close), tmux had no
-  // chance to clean up. Remove the file ourselves — it's only ever the
-  // path THIS test created.
-  try {
-    rmSync(join(tmuxSocketDir(), SOCKET), { force: true });
-  } catch {
-    // No file — fine.
-  }
+  killTmuxServer(SOCKET);
 }
 
 // The picker swap test creates a SECOND isolated socket on the side and
@@ -123,25 +89,7 @@ function killServer(): void {
 const altSockets = new Set<string>();
 function killAltSockets(): void {
   for (const name of altSockets) {
-    try {
-      const sessionNames = execFileSync(
-        "tmux",
-        ["-L", name, "list-sessions", "-F", "#{session_name}"],
-        { encoding: "utf8" },
-      )
-        .split("\n")
-        .filter((line) => line.length > 0);
-      for (const sessionName of sessionNames) {
-        tmux(name, ["kill-session", "-t", sessionName]);
-      }
-    } catch {
-      // Server already gone, or has no sessions left.
-    }
-    try {
-      rmSync(join(tmuxSocketDir(), name), { force: true });
-    } catch {
-      // Best effort.
-    }
+    killTmuxServer(name);
   }
   altSockets.clear();
 }
@@ -243,15 +191,7 @@ test("output printed before launch is drawn by the pane's seed", async () => {
   const sentinel = `SEED_${Date.now().toString(36).toUpperCase()}`;
   tmux(SOCKET, ["send-keys", "-t", SESSION, `printf ${sentinel}`, "Enter"]);
   await expect
-    .poll(() =>
-      execFileSync(
-        "tmux",
-        ["-L", SOCKET, "capture-pane", "-p", "-t", SESSION],
-        {
-          encoding: "utf8",
-        },
-      ),
-    )
+    .poll(() => tmux(SOCKET, ["capture-pane", "-p", "-t", SESSION]))
     .toContain(sentinel);
 
   const app = await electron.launch({
@@ -302,19 +242,13 @@ test("a real click in legacy mouse mode reaches the pane's program", async () =>
     );
     await expect
       .poll(() =>
-        execFileSync(
-          "tmux",
-          [
-            "-L",
-            SOCKET,
-            "display-message",
-            "-p",
-            "-t",
-            SESSION,
-            "#{pane_current_command}",
-          ],
-          { encoding: "utf8" },
-        ).trim(),
+        tmux(SOCKET, [
+          "display-message",
+          "-p",
+          "-t",
+          SESSION,
+          "#{pane_current_command}",
+        ]),
       )
       .toBe("cat");
 

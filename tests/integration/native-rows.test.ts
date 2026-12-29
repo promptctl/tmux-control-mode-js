@@ -5,8 +5,8 @@ import { readUntil, tmux, uniqueSocket } from "../helpers/integration.js";
 // [LAW:effects-at-boundaries] Only the fixture creates sessions. It owns
 // precisely these sessions on a fresh socket.
 async function fixture({ onTestFinished }: TestContext) {
-  const socketPath = uniqueSocket("rows");
-  const run = (...args: string[]) => tmux(socketPath, args);
+  const socketName = uniqueSocket("rows");
+  const run = (...args: string[]) => tmux(socketName, args);
   for (const session of ["work", "review"]) {
     run("new-session", "-ds", session, "sleep 60");
     onTestFinished(() => {
@@ -14,7 +14,7 @@ async function fixture({ onTestFinished }: TestContext) {
     });
   }
   async function attach(session: string) {
-    const client = await connect({ socketPath, session });
+    const client = await connect({ socketName, session });
     onTestFinished(() => client.close());
     return client;
   }

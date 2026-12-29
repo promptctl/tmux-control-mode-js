@@ -11,7 +11,11 @@ export {
   type ClientSizeClaim,
   type StartupState,
 } from "./client.js";
-export type { TmuxTransport, SendResult } from "./transport/types.js";
+export type {
+  TmuxTransport,
+  SendResult,
+  TransportClose,
+} from "./protocol/transport.js";
 export type { ConnectionState, TopologyError } from "./connection-state.js";
 export type {
   LineRequests,

@@ -28,6 +28,7 @@ import type { TmuxMessage } from "../../../src/protocol/types.js";
 import type {
   SendResult,
   TmuxTransport,
+  TransportClose,
 } from "../../../src/transport/types.js";
 import { PaneStream } from "../../../src/window-terminal/engine/pane-stream.js";
 import { SEED_STATE_FORMAT } from "../../../src/window-terminal/engine/seed-builder.js";
@@ -114,7 +115,7 @@ class Gate implements TmuxTransport {
   onData(receiver: (chunk: string) => void): void {
     this.receivers.push(receiver);
   }
-  onClose(callback: (reason?: string) => void): void {
+  onClose(callback: (end: TransportClose) => void): void {
     this.tmux.onClose(callback);
   }
   close(): void {

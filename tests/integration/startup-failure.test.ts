@@ -33,7 +33,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     // rejection's reason when the attach turns out to have failed.
     const connect = (args: string[]) => {
       const transport = spawnTmux(["-f", "/dev/null", ...args], {
-        socketPath: socketName,
+        socketName,
       });
       client = new TmuxClient(transport);
       return {

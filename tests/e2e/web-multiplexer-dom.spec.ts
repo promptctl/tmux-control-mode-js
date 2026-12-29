@@ -21,29 +21,13 @@
 
 import { test, expect, _electron as electron } from "@playwright/test";
 import type { ElectronApplication, Page } from "@playwright/test";
-import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { tmuxSocketDir } from "@promptctl/tmux-control-mode-js/transport";
-
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
+import { tmux } from "../helpers/tmux-cli.js";
 import { e2eSocketName } from "./socket-naming.js";
 import { cleanSessionArgs, E2E_SHELL } from "./tmux-shell.js";
-
-// [LAW:single-enforcer] All tmux subprocess invocations cross the
-// process boundary as argv arrays. Mirrors the wrapper in the Electron
-// main process and the sister electron spec.
-function tmux(socket: string, args: readonly string[]): void {
-  execFileSync("tmux", ["-L", socket, ...args], { stdio: "ignore" });
-}
-
-function tmuxOutput(socket: string, args: readonly string[]): string {
-  return execFileSync("tmux", ["-L", socket, ...args], {
-    encoding: "utf8",
-  }).trim();
-}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(__dirname, "..", "..", "examples", "web-multiplexer");
@@ -56,15 +40,6 @@ function freshSocket(): string {
     process.pid,
     Date.now() + Math.floor(Math.random() * 1000),
   );
-}
-
-function killSocket(name: string): void {
-  killTmuxServer(name);
-  try {
-    rmSync(join(tmuxSocketDir(), name), { force: true });
-  } catch {
-    // Best effort.
-  }
 }
 
 interface AppHandle {
@@ -96,7 +71,7 @@ async function launchApp(): Promise<AppHandle> {
 }
 
 async function disposeApp(handle: AppHandle): Promise<void> {
-  // [LAW:single-enforcer] killSocket must run unconditionally — it owns
+  // [LAW:single-enforcer] Fixture shutdown must run unconditionally — it owns
   // cleanup of THIS test's per-run socket, and a Playwright/Electron
   // shutdown reject would otherwise leak the tmux server into
   // subsequent runs.
@@ -106,7 +81,7 @@ async function disposeApp(handle: AppHandle): Promise<void> {
     await handle.page.close();
     await handle.app.close();
   } finally {
-    killSocket(handle.socket);
+    killTmuxServer(handle.socket);
   }
 }
 
@@ -395,7 +370,7 @@ test("a pane resized again and again holds its history once and keeps following 
   const handle = await launchApp();
   try {
     const { page, socket } = handle;
-    const PANE = tmuxOutput(socket, [
+    const PANE = tmux(socket, [
       "display-message",
       "-p",
       "-t",
@@ -406,7 +381,7 @@ test("a pane resized again and again holds its history once and keeps following 
     // tmux's grid is the truth: its screen rows, and its lines (history and
     // screen, one each).
     const tmuxGrid = (): { rows: number; lines: number } => {
-      const [history, height] = tmuxOutput(socket, [
+      const [history, height] = tmux(socket, [
         "display-message",
         "-p",
         "-t",
@@ -478,7 +453,7 @@ test("a pane resized again and again holds its history once and keeps following 
           ).join("\n"),
         PANE,
       );
-      const tmuxScreen = tmuxOutput(socket, ["capture-pane", "-p", "-t", PANE]);
+      const tmuxScreen = tmux(socket, ["capture-pane", "-p", "-t", PANE]);
       return `xterm:\n${xterm}\n--- tmux:\n${tmuxScreen}`;
     };
     // xterm shows a row that reads exactly `text`: the output, not the echo
@@ -497,7 +472,7 @@ test("a pane resized again and again holds its history once and keeps following 
     // A split below halves the pane and closing it restores the height:
     // each is a new pane size, so the pane is captured again.
     for (let i = 0; i < 3; i++) {
-      const below = tmuxOutput(socket, [
+      const below = tmux(socket, [
         "split-window",
         "-v",
         "-P",

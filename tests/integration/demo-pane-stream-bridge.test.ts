@@ -232,7 +232,7 @@ describeTopologyMoves("BridgePaneStreamClient", async (socketName, session) => {
     () =>
       new TmuxClient(
         spawnTmux(["attach-session", "-t", session], {
-          socketPath: socketName,
+          socketName,
         }),
       ),
   );

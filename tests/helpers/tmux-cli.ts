@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { tmuxInvocation } from "../../src/transport/address.js";
+import { requireTestRunDirectory } from "./reap-test-sockets.js";
 
 /**
  * Run `tmux args...` against the isolated server `socketName` and return its
@@ -9,14 +11,16 @@ import { execFileSync } from "node:child_process";
  * arguments (`-F`, `-c`, display formats) still expand `#{...}`. stderr is
  * piped so a failure's error carries tmux's reason.
  * [LAW:single-enforcer] The one place a vitest suite builds a tmux invocation
- * against a server (the Playwright specs in tests/e2e keep their own, as does the reaper's
- * kill-server, which targets another run's TMUX_TMPDIR).
+ * against a server in its own run. The reaper can also target a dead run.
  * [LAW:effects-at-boundaries] Capture baselines need the stdout bytes, including
  * trailing spaces and blank rows; normal CLI assertions can use trimmed text.
  */
 export function tmuxBytes(socketName: string, args: readonly string[]): Buffer {
-  return execFileSync("tmux", ["-f", "/dev/null", "-L", socketName, ...args], {
+  const { binary, socketArgs, env } = tmuxInvocation({ socketName });
+  requireTestRunDirectory(env);
+  return execFileSync(binary, ["-f", "/dev/null", ...socketArgs, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
+    env,
   });
 }
 

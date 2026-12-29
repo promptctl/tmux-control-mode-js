@@ -36,7 +36,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       tmux(socketName, ["new-session", "-d", "-s", "a"]);
       client = new TmuxClient(
         spawnTmux(["-f", "/dev/null", "attach-session", "-t", "=a"], {
-          socketPath: socketName,
+          socketName,
         }),
       );
       await waitReady(client);

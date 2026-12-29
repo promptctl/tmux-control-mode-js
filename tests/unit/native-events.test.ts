@@ -1,4 +1,5 @@
 import { expect, expectTypeOf, it } from "vitest";
+import type { TransportClose } from "../../src/protocol/transport.js";
 import { TmuxClient } from "../../src/client.js";
 import { TransportClosedError } from "../../src/errors.js";
 import { subscribe, type Notifications } from "../../src/native-events.js";
@@ -12,7 +13,7 @@ import { block, replyTo, sentinelBlock } from "./_helpers/wire.js";
 // replies at this boundary lets one read contain notifications between blocks.
 function attached() {
   let receive!: (wire: string) => void;
-  let disconnect!: (reason?: string) => void;
+  let disconnect!: (end: TransportClose) => void;
   const sent: string[] = [];
   const client = new TmuxClient({
     onData(callback) {
@@ -26,7 +27,7 @@ function attached() {
       return { ok: true };
     },
     close() {
-      disconnect();
+      disconnect({ kind: "closed" });
     },
   });
   receive(STARTUP_GREETING);
@@ -188,7 +189,7 @@ it("interrupts native and line readers once per switch, even back to the same pa
   );
   expect(seen).toEqual(["before", 5, 5, "PLOY", "done"]);
   expect(native).toEqual([{}, {}]);
-  disconnect();
+  disconnect({ kind: "closed" });
   expect(seen).toEqual(["before", 5, 5, "PLOY", "done", "tail"]);
 });
 
@@ -247,7 +248,7 @@ it("reports a transport failure once and settles an outstanding command", async 
   const exits: Notifications["exit"][] = [];
   subscribe(client, "exit", (value) => exits.push(value));
   const pending = client.execute("list-sessions");
-  disconnect("lost café");
+  disconnect({ kind: "exit", code: 1, stderr: "lost café" });
   client.close();
   await expect(pending).rejects.toBeInstanceOf(TransportClosedError);
   expect(exits).toStrictEqual([{ reason: "lost café" }]);

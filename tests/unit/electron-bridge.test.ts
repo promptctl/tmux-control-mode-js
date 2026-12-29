@@ -26,7 +26,10 @@ import {
 } from "../../src/errors.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
 import { createBridgeConnection } from "../../src/connectors/bridge-connection.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import { PaneAction, type TmuxMessage } from "../../src/protocol/types.js";
 import type { TopologyError } from "../../src/protocol.js";
 import { paneScope, sessionScope } from "../../src/pane-output.js";
@@ -79,12 +82,12 @@ interface FakeTransport {
   feed(chunk: string): void;
   /** tmux's reply to the oldest line it has not answered yet. */
   answer(output?: readonly string[], terminator?: "end" | "error"): void;
-  fireClose(reason?: string): void;
+  fireClose(end: TransportClose): void;
 }
 
 function createFakeTransport(): FakeTransport {
   let dataCb: ((chunk: string) => void) | null = null;
-  let closeCb: ((reason?: string) => void) | null = null;
+  let closeCb: ((end: TransportClose) => void) | null = null;
   const sent: string[] = [];
   const unanswered: string[] = [];
 
@@ -101,7 +104,7 @@ function createFakeTransport(): FakeTransport {
       closeCb = cb;
     },
     close() {
-      closeCb?.("closed");
+      closeCb?.({ kind: "closed" });
     },
   };
 
@@ -116,8 +119,8 @@ function createFakeTransport(): FakeTransport {
       if (line === undefined) throw new Error("no line is awaiting a reply");
       feed(replyTo(line, output, terminator));
     },
-    fireClose(reason) {
-      closeCb?.(reason);
+    fireClose(end) {
+      closeCb?.(end);
     },
   };
 }
@@ -861,7 +864,11 @@ describe("Electron IPC bridge — event forwarding", () => {
     await hub.settled();
     expect(events).toEqual(["first: recovered", "second: recovered"]);
 
-    t.fireClose("EPIPE");
+    t.fireClose({
+      kind: "error",
+      operation: "write",
+      cause: new Error("EPIPE"),
+    });
     await hub.settled();
     expect(proxy.connectionState.status).toBe("closed");
     expect(events).toEqual([
@@ -1249,7 +1256,11 @@ describe("Electron IPC bridge — method dispatch", () => {
     const proxy = createRendererBridge(renderer.ipcRenderer);
 
     const callPromise = proxy.execute("list-windows");
-    t.fireClose("EPIPE");
+    t.fireClose({
+      kind: "error",
+      operation: "write",
+      cause: new Error("EPIPE"),
+    });
 
     await expect(callPromise).rejects.toMatchObject({
       code: "BRIDGE_CLOSED",

@@ -25,7 +25,7 @@ import { NotificationListeners, type Notifications } from "../native-events.js";
 import type { TmuxVersion } from "../tmux-compat.js";
 import {
   openNative,
-  type NativeConnectOptions,
+  type NativeAttachOptions,
   type WatcherLaunch,
   type Watcher,
 } from "../watch-server.js";
@@ -78,7 +78,7 @@ import { parseVariableName } from "./variable.js";
 export type { Focus } from "./focus.js";
 export type { Held } from "./reconcile.js";
 
-export type WatchServerOptions = Omit<NativeConnectOptions, "signal">;
+export type WatchServerOptions = NativeAttachOptions;
 
 /**
  * A tmux server, as MobX observables. A value costs tmux something only

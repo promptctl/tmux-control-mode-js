@@ -20,12 +20,15 @@
 //   import, erased at runtime), no clock unless one is injected. The same build
 //   runs in Node tests and the browser tutorial.
 
-import type { TmuxTransport, SendResult } from "../transport/types.js";
-import { createCloseGate } from "../transport/close-gate.js";
-import { deliver } from "../protocol/deliver.js";
+import {
+  createTransportGate,
+  type TmuxTransport,
+  type SendResult,
+  type TransportClose,
+} from "../protocol/transport.js";
 import { CONTROL_FLAGS, type TmuxMessage } from "../protocol/types.js";
 import { serializeMessage } from "../protocol/serializer.js";
-import { parseSentinelWord, unknownCommandReply } from "../protocol/encoder.js";
+import { unknownCommandReply } from "../protocol/encoder.js";
 
 // ---------------------------------------------------------------------------
 // Scenario — the policy seam
@@ -77,6 +80,10 @@ export interface MockServerOptions {
 }
 
 const DEFAULT_SCENARIO: MockScenario = {};
+
+function messageLine(message: TmuxMessage): string {
+  return serializeMessage(message) + "\n";
+}
 
 // tmux's answer to a line whose braces do not balance (tmux 3.8a).
 const SYNTAX_ERROR: CommandReply = {
@@ -159,38 +166,13 @@ export class MockTmuxServer implements TmuxTransport {
   private readonly scenario: MockScenario;
   private readonly now: () => number;
 
-  private readonly dataCallbacks: ((chunk: string) => void)[] = [];
-
-  // [LAW:one-source-of-truth] Same shared gate the real transports use — one
-  // definition of "closed, and why" and exactly-once dispatch, not a third
-  // independent copy of the pattern.
-  private readonly closeGate = createCloseGate();
+  private readonly gate = createTransportGate();
 
   // [LAW:single-enforcer] Command numbering lives here only — one monotonic
   // counter, incremented per block, shared by a block's begin and end/error
   // guards. The client correlates by FIFO order, not by this value (SPEC §4);
   // the number is opaque-but-faithful.
   private commandNumber = 0;
-
-  // Line buffer for inbound commands — tmux reads LF-terminated input
-  // (EVBUFFER_EOL_LF), so a `send()` may carry a partial or batched command;
-  // we split on "\n" and act per complete line.
-  private inputBuffer = "";
-
-  // Each TmuxClient write is an application line followed by its sentinel.
-  // A raw application line can also be followed by another command.
-  private sentinelMayFollow = false;
-
-  // [LAW:no-ambient-temporal-coupling] Outbound delivery is owned by an explicit
-  // trampoline, never event-loop timing. send()/emit()/start() ENQUEUE whole
-  // wire lines and call flush(); flush is re-entrancy-guarded, so a notification
-  // produced synchronously while a prior line is being delivered (e.g. the
-  // bootstrap command TmuxClient issues the instant it sees the greeting) is
-  // appended and drained by the outer loop — never delivered re-entrantly into
-  // the parser. Delivery is synchronous + deterministic; real tmux's async
-  // timing is out of scope here and is added by the chaos decorator (.19).
-  private readonly outbound: string[] = [];
-  private flushing = false;
 
   private started = false;
 
@@ -210,40 +192,36 @@ export class MockTmuxServer implements TmuxTransport {
   // -------------------------------------------------------------------------
 
   send(command: string): SendResult {
-    // [LAW:no-silent-failure] A closed mock refuses like a dead tmux would —
-    // the seam's contract, not a test convenience.
-    if (this.closeGate.state().closed) {
-      return this.closeGate.deniedSend();
-    }
-    this.inputBuffer += command;
-
-    // [LAW:dataflow-not-control-flow] Every complete line runs the same handle
-    // step; the line's content (empty = detach, else a command) decides the
-    // effect, not a branch on whether to process. The `!closed` guard is not
-    // a control-flow branch on content — it stops the batch the instant a
-    // line closes the transport, since a detach mid-batch (SPEC §4.1) ends
-    // the connection and no line after it was ever going to reach a live
-    // tmux.
-    let newlineIdx = this.inputBuffer.indexOf("\n");
-    while (newlineIdx !== -1 && !this.closeGate.state().closed) {
-      const line = this.inputBuffer.slice(0, newlineIdx);
-      this.inputBuffer = this.inputBuffer.slice(newlineIdx + 1);
-      this.handleCommandLine(line);
-      newlineIdx = this.inputBuffer.indexOf("\n");
+    const bytes = this.gate.prepare(command);
+    if (typeof bytes !== "string") return bytes;
+    if (bytes === "\n") {
+      this.close();
+    } else {
+      const newline = bytes.indexOf("\n");
+      const replies = this.lineReplies(bytes.slice(0, newline));
+      const sentinel = bytes.slice(newline + 1, -1);
+      if (sentinel !== "")
+        replies.push({
+          kind: "error",
+          output: [unknownCommandReply(sentinel)],
+        });
+      // Queue each reply and its sentinel together so a listener can send
+      // again without interleaving a new reply into this packet.
+      this.gate.data(replies.flatMap((reply) => this.replyBlock(reply)));
     }
     return { ok: true };
   }
 
   onData(callback: (chunk: string) => void): void {
-    this.dataCallbacks.push(callback);
+    this.gate.onData(callback);
   }
 
-  onClose(callback: (reason?: string) => void): void {
-    this.closeGate.onClose(callback);
+  onClose(callback: (end: TransportClose) => void): void {
+    this.gate.onClose(callback);
   }
 
   close(): void {
-    this.closeGate.dispatch(undefined);
+    this.gate.finish({ kind: "closed" });
   }
 
   // -------------------------------------------------------------------------
@@ -263,24 +241,20 @@ export class MockTmuxServer implements TmuxTransport {
    * without it, a client attached to this server would stay "connecting".
    */
   start(): void {
-    if (this.closeGate.state().closed || this.started) return;
+    if (this.gate.closed || this.started) return;
     this.started = true;
     const number = ++this.commandNumber;
     const timestamp = this.now();
-    this.enqueueMessage({
-      type: "begin",
-      timestamp,
-      commandNumber: number,
-      flags: 0,
-    });
-    this.enqueueMessage({
-      type: "end",
-      timestamp,
-      commandNumber: number,
-      flags: 0,
-    });
-    for (const msg of this.scenario.greeting ?? []) this.enqueueMessage(msg);
-    this.flush();
+    this.gate.data([
+      messageLine({
+        type: "begin",
+        timestamp,
+        commandNumber: number,
+        flags: 0,
+      }),
+      messageLine({ type: "end", timestamp, commandNumber: number, flags: 0 }),
+      ...(this.scenario.greeting ?? []).map(messageLine),
+    ]);
   }
 
   /**
@@ -290,9 +264,7 @@ export class MockTmuxServer implements TmuxTransport {
    * (SPEC_MANIFEST §4.1) holds by construction. [LAW:single-enforcer]
    */
   emit(msg: TmuxMessage): void {
-    if (this.closeGate.state().closed) return;
-    this.enqueueMessage(msg);
-    this.flush();
+    if (!this.gate.closed) this.gate.data(messageLine(msg));
   }
 
   /** Convenience for the 90% case: push a `%output` chunk for one pane. */
@@ -314,30 +286,7 @@ export class MockTmuxServer implements TmuxTransport {
   // Internal — command framing (the mechanism)
   // -------------------------------------------------------------------------
 
-  private handleCommandLine(line: string): void {
-    // A bare newline (empty command line) is the detach byte — tmux exits the
-    // control client (SPEC §4.1). Faithful: end the connection.
-    if (line === "") {
-      this.closeGate.dispatch(undefined);
-      return;
-    }
-
-    // A sentinel line names no command, so it gets tmux's answer to every
-    // such line, its parse error; the scenario answers the commands. tmux
-    // answers each command with its own block, and runs none after the
-    // first that fails.
-    for (const reply of this.lineReplies(line)) this.enqueueBlock(reply);
-    this.flush();
-  }
-
   private lineReplies(line: string): CommandReply[] {
-    const sentinel = this.sentinelMayFollow && parseSentinelWord(line) !== null;
-    // [LAW:no-ambient-temporal-coupling] Advance input framing before any
-    // reply can synchronously drive the next send.
-    this.sentinelMayFollow = !sentinel;
-    if (sentinel) {
-      return [{ kind: "error", output: [unknownCommandReply(line)] }];
-    }
     const commands = commandsOf(line);
     if (commands === undefined) return [SYNTAX_ERROR];
     this.commandLog.push(...commands);
@@ -350,27 +299,21 @@ export class MockTmuxServer implements TmuxTransport {
     return replies;
   }
 
-  private enqueueBlock(reply: CommandReply): void {
+  private replyBlock(reply: CommandReply): string[] {
     const number = ++this.commandNumber;
     const timestamp = this.now();
 
-    // [LAW:one-source-of-truth] begin/end/error are serialized through the same
-    // serializeMessage as every other message — guard lines are not special-
-    // cased strings. The whole block is enqueued atomically (Block Purity).
-    this.enqueueMessage({
-      type: "begin",
+    // [LAW:one-source-of-truth] Guards use the same serializer as notifications.
+    const guard = {
       timestamp,
       commandNumber: number,
       flags: CONTROL_FLAGS,
-    });
-    for (const outLine of reply.output ?? []) this.enqueueLine(outLine);
-    const terminator = reply.kind === "error" ? "error" : "end";
-    this.enqueueMessage({
-      type: terminator,
-      timestamp,
-      commandNumber: number,
-      flags: CONTROL_FLAGS,
-    });
+    } as const;
+    return [
+      messageLine({ type: "begin", ...guard }),
+      ...(reply.output ?? []).map((line) => line + "\n"),
+      messageLine({ type: reply.kind === "error" ? "error" : "end", ...guard }),
+    ];
   }
 
   private commandReply(command: string): CommandReply {
@@ -386,34 +329,6 @@ export class MockTmuxServer implements TmuxTransport {
         kind: "error",
         output: [err instanceof Error ? err.message : String(err)],
       };
-    }
-  }
-
-  private enqueueMessage(msg: TmuxMessage): void {
-    this.enqueueLine(serializeMessage(msg));
-  }
-
-  // One wire line → one delivered chunk, LF-terminated (tmux output is line-
-  // oriented). The parser tolerates any chunking, but per-line delivery keeps
-  // the tutorial's wire view honest and gives the chaos decorator a clean seam.
-  private enqueueLine(line: string): void {
-    this.outbound.push(line + "\n");
-  }
-
-  private flush(): void {
-    // [LAW:no-ambient-temporal-coupling] Re-entrancy guard: a nested flush()
-    // (reached when delivering a line synchronously drives the client to send a
-    // command) just returns; the outer loop drains whatever it enqueued. So the
-    // client's parser.feed is never called re-entrantly.
-    if (this.flushing) return;
-    this.flushing = true;
-    try {
-      while (this.outbound.length > 0) {
-        const chunk = this.outbound.shift() as string;
-        deliver(this.dataCallbacks, chunk);
-      }
-    } finally {
-      this.flushing = false;
     }
   }
 }

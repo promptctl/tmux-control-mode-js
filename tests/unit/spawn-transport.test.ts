@@ -1,188 +1,285 @@
-// tests/unit/spawn-transport.test.ts
-// Behavior-level tests for the spawn transport's lifecycle seam — the
-// regression gate for tmux-lifecycle-zng.1. No tmux required: spawnTmux takes
-// `tmuxPath`, so these tests spawn `sh` (the `-C -u` it prepends are sh's
-// noclobber and nounset options, harmless to these scripts) to script child
-// death deterministically.
-//
-// The three contract clauses under test:
-//   (a) send on a dead transport is loud — a typed refusal, not a silent void
-//   (b) a write in the EPIPE window (child dead, `close` not yet dispatched)
-//       cannot crash the host process
-//   (c) closeCallbacks fire exactly once, with the true reason — a transport
-//       error is never re-reported as a clean exit
+import { ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { TmuxClient, TransportClosedError } from "../../src/protocol.js";
+import {
+  spawnTmux,
+  type TmuxTransport,
+  type TransportClose,
+} from "../../src/transport/index.js";
+import { deferred } from "../helpers/deferred.js";
+import { STARTUP_GREETING } from "./_helpers/greeting.js";
 
-import { spawnTmux } from "../../src/transport/spawn.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+const WATCHDOG_MS = 5_000;
+const CHILD_WATCHDOG = `setTimeout(() => process.exit(124), ${WATCHDOG_MS * 2});`;
+const FINAL_OUTPUT = "final output\n";
 
-function shTransport(script: string): TmuxTransport {
-  return spawnTmux(["-c", script], { tmuxPath: "sh" });
+function shell(script: string, ...args: string[]): TmuxTransport {
+  // The prepended -C and -u are valid POSIX sh options.
+  return spawnTmux(["-c", script, "transport-fixture", ...args], {
+    tmuxPath: "/bin/sh",
+  });
 }
 
-function collectCloses(transport: TmuxTransport): (string | undefined)[] {
-  const reasons: (string | undefined)[] = [];
-  transport.onClose((reason) => reasons.push(reason));
-  return reasons;
+function nodeChild(script: string): TmuxTransport {
+  return shell('exec "$1" -e "$2"', process.execPath, script);
 }
 
-async function until(
-  condition: () => boolean,
-  what: string,
-  timeoutMs = 2000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 10));
+function startupChild(beforeGreeting = ""): TmuxTransport {
+  return nodeChild(`
+    const { closeSync, writeSync } = require("node:fs");
+    ${CHILD_WATCHDOG}
+    process.on("SIGTERM", () => {
+      writeSync(1, ${JSON.stringify(FINAL_OUTPUT)});
+      process.exit(0);
+    });
+    ${beforeGreeting}
+    writeSync(1, ${JSON.stringify(STARTUP_GREETING)});
+  `);
+}
+
+function observe(transport: TmuxTransport) {
+  interface CloseObservation {
+    end: TransportClose;
+    output: string;
+  }
+  const closed = deferred<CloseObservation>();
+  const closes: CloseObservation[] = [];
+  let output = "";
+  transport.onData((chunk) => {
+    output += chunk;
+  });
+  transport.onClose((end) => {
+    const observation = { end, output };
+    closes.push(observation);
+    closed.resolve(observation);
+  });
+  return {
+    closed: closed.promise,
+    closes,
+    get output() {
+      return output;
+    },
+  };
+}
+
+async function withinWatchdog<T>(promise: Promise<T>, description: string) {
+  const timeout = deferred<never>();
+  const timer = setTimeout(
+    () => timeout.reject(new Error(`Timed out waiting for ${description}`)),
+    WATCHDOG_MS,
+  );
+  try {
+    return await Promise.race([promise, timeout.promise]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 25));
+function stopStreamHolder(output: string): void {
+  const holderPid = /^([1-9]\d*)\n/u.exec(output)?.[1];
+  if (holderPid === undefined) return;
+  try {
+    process.kill(Number(holderPid), "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
 
-describe("spawnTmux lifecycle seam", () => {
-  it("(c) dispatches close exactly once with the exit reason on child exit", async () => {
-    const transport = shTransport("exit 3");
-    const reasons = collectCloses(transport);
-
-    await until(() => reasons.length > 0, "close dispatch");
-    await tick(); // window for any duplicate dispatch to (wrongly) land
-    expect(reasons).toEqual(["exit 3"]);
+describe("spawnTmux", () => {
+  it("accepts a send on a live transport", async () => {
+    const transport = shell("exec cat >/dev/null");
+    const { closed } = observe(transport);
+    try {
+      expect(transport.send("list-windows")).toEqual({ ok: true });
+    } finally {
+      transport.close();
+      await withinWatchdog(closed, "the fixture to close");
+    }
   });
 
-  it("(c) reports a clean exit as an undefined reason, once", async () => {
-    const transport = shTransport("exit 0");
-    const reasons = collectCloses(transport);
-
-    await until(() => reasons.length > 0, "close dispatch");
-    await tick();
-    expect(reasons).toEqual([undefined]);
-  });
-
-  it("(c) spawn failure dispatches once with the error, never re-reported as exit", async () => {
-    const transport = spawnTmux([], {
-      tmuxPath: "/nonexistent/definitely-not-tmux",
+  it("settles an accepted command after stdin fails without a second send", async ({
+    onTestFinished,
+  }) => {
+    const diagnostics = "@promptctl/tmux-control-mode-js/transport";
+    const events: unknown[] = [];
+    const record = (event: unknown) => {
+      events.push(event);
+    };
+    subscribe(diagnostics, record);
+    onTestFinished(() => {
+      unsubscribe(diagnostics, record);
     });
-    const reasons = collectCloses(transport);
 
-    await until(() => reasons.length > 0, "error dispatch");
-    // Node emits `close` after `error` for a failed spawn — the old code
-    // dispatched both, downgrading the ENOENT to a clean exit. Give that
-    // second event time to land and assert it was suppressed.
-    await tick();
-    expect(reasons).toHaveLength(1);
-    expect(reasons[0]).toMatch(/ENOENT/);
+    // Receiving startup proves that the still-running child's stdin was closed.
+    const stderr = "diagnostic fixture: café\n";
+    const transport = startupChild(`
+      closeSync(0);
+      writeSync(2, ${JSON.stringify(stderr)});
+    `);
+    const observed = observe(transport);
+    const send = vi.spyOn(transport, "send");
+    const client = new TmuxClient(transport);
+    try {
+      await client.waitForStartup(AbortSignal.timeout(WATCHDOG_MS));
+      const pending = client
+        .execute("display-message -p test")
+        .catch((error: unknown) => error);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveReturnedWith({ ok: true });
+
+      const [error, close] = await withinWatchdog(
+        Promise.all([pending, observed.closed]),
+        "the accepted command to reject and the transport to close",
+      );
+      expect(error).toBeInstanceOf(TransportClosedError);
+      expect(error).toMatchObject({
+        reason: expect.stringMatching(/transport write failed/u),
+      });
+      expect(close.end).toMatchObject({ kind: "error", operation: "write" });
+      expect(close.output).toBe(STARTUP_GREETING + FINAL_OUTPUT);
+      expect(client.connectionState).toMatchObject({
+        status: "closed",
+        reason: "transport-error",
+      });
+      expect(send).toHaveBeenCalledTimes(1);
+      transport.close();
+      expect(transport.send("list-windows")).toMatchObject({
+        ok: false,
+        closing: true,
+        reason: expect.stringMatching(/transport write failed/u),
+      });
+      expect(observed.closes).toEqual([close]);
+      const pid = expect.any(Number);
+      expect(events).toHaveLength(4);
+      expect(events).toEqual(
+        expect.arrayContaining([
+          { event: "spawn", pid },
+          { event: "stdin-failure", pid },
+          { event: "exit", pid, code: 0, signal: null },
+          { event: "stderr-discarded", pid, codeUnits: stderr.length },
+        ]),
+      );
+    } finally {
+      send.mockRestore();
+      client.close();
+    }
   });
 
-  // What a tmux that cannot reach a server does: nothing on stdout, its
-  // reason on stderr, a non-zero exit.
-  it.each([
-    {
-      child: "fails without writing to stdout: what it wrote to stderr",
-      script: "echo 'no server running on /tmp/Málaga' >&2; exit 1",
-      reason: "no server running on /tmp/Málaga",
-    },
-    {
-      child: "fails after writing to stdout: its exit code",
-      script: "echo warning >&2; echo %exit; exit 1",
-      reason: "exit 1",
-    },
-    {
-      child: "exits cleanly: no reason, whatever it wrote to stderr",
-      script: "echo warning >&2; exit 0",
-      reason: undefined,
-    },
-    {
-      child: "is killed: the signal, whatever it wrote to stderr",
-      script: "echo warning >&2; kill -TERM $$",
-      reason: "SIGTERM",
-    },
-    {
-      child: "fails after flooding stderr: the last 4096 characters",
-      script: "head -c 10000 /dev/zero | tr '\\0' x >&2; echo end >&2; exit 1",
-      reason: "x".repeat(4092) + "end",
-    },
-  ])("(c) a child that $child", async ({ script, reason }) => {
-    const reasons = collectCloses(shTransport(script));
-
-    await until(() => reasons.length > 0, "close dispatch");
-    expect(reasons).toEqual([reason]);
-  });
-
-  it("(a) send after close refuses with the death reason", async () => {
-    const transport = shTransport("exit 3");
-    const reasons = collectCloses(transport);
-    await until(() => reasons.length > 0, "close dispatch");
-
-    const result = transport.send("list-windows");
-    expect(result).toEqual({
-      ok: false,
-      reason: "transport closed: exit 3",
-      closing: true,
-    });
-  });
-
-  it("close releases a wait-exit child through EOF and refuses sends immediately", async () => {
-    // [LAW:no-ambient-temporal-coupling] %exit proves the child now ignores
-    // SIGTERM. read returns 1 on EOF and 0 on a line. Bash's -t bounds the
-    // child's lifetime beyond the test's deadline if close fails.
-    const transport = shTransport(
-      `exec bash -c 'trap "" TERM; echo %exit; read -r -t 5 line'`,
-    );
-    const reasons = collectCloses(transport);
-    let output = "";
-    transport.onData((chunk) => {
-      output += chunk;
-    });
-    await until(() => output.includes("%exit\n"), "child waiting for EOF");
-
-    transport.close();
-    transport.close();
+  it("refuses admission and reports a typed spawn failure", async () => {
+    // An executable file cannot be a directory containing another executable.
+    const transport = spawnTmux([], { tmuxPath: `${process.execPath}/tmux` });
+    const { closed } = observe(transport);
     expect(transport.send("list-windows")).toMatchObject({
       ok: false,
       closing: true,
     });
-    expect(reasons).toEqual([]);
-
-    await until(() => reasons.length > 0, "child to receive EOF");
-    expect(reasons).toEqual(["exit 1"]);
-  });
-
-  it("(b) an EPIPE-window write does not crash the process and turns sends loud", async () => {
-    // The child closes its stdin (the pipe's read end) but stays alive, so the
-    // transport's `close` has NOT fired — writes land squarely in the window
-    // where the old code let stdin emit an unlistened `error` and kill the host.
-    // `exec sleep` replaces sh, so transport.close() kills the pipe-holding
-    // process itself and the child's `close` event fires promptly.
-    const transport = shTransport("exec 0<&-; echo ready; exec sleep 5");
-    let sawReady = false;
-    transport.onData((chunk) => {
-      sawReady = sawReady || chunk.includes("ready");
+    const { end } = await withinWatchdog(closed, "the spawn failure");
+    expect(end).toMatchObject({
+      kind: "error",
+      operation: "spawn",
+      cause: expect.any(Error),
     });
-    const reasons = collectCloses(transport);
-
-    await until(() => sawReady, "child to close its stdin");
-    expect(reasons).toHaveLength(0);
-
-    // Accepted for transmission — the transport cannot yet know the pipe is
-    // dead. The EPIPE arrives asynchronously; surviving it IS the assertion.
-    expect(transport.send("list-windows")).toEqual({ ok: true });
-
-    await until(() => !transport.send("list-windows").ok, "EPIPE to surface");
-    const refused = transport.send("list-windows");
-    expect(refused.ok).toBe(false);
-    expect(refused).toMatchObject({ closing: true });
-    if (!refused.ok) expect(refused.reason).toMatch(/EPIPE/);
-    // The child never exited — the loud refusal came from the stdin failure,
-    // not from a close dispatch.
-    expect(reasons).toHaveLength(0);
-
-    transport.close();
-    await until(() => reasons.length > 0, "close after kill");
   });
 
-  it("send on a live transport is accepted", async () => {
-    const transport = shTransport("exec cat >/dev/null");
-    expect(transport.send("list-windows")).toEqual({ ok: true });
-    transport.close();
+  it("gives the caller the nonzero exit and readable startup stderr", async () => {
+    const stderr = "échec au démarrage — 東京";
+    const transport = shell('printf "%s\\n" "$1" >&2; exit 9', stderr);
+    const { closed } = observe(transport);
+    const client = new TmuxClient(transport);
+
+    await expect(
+      client.waitForStartup(AbortSignal.timeout(WATCHDOG_MS)),
+    ).rejects.toThrow(stderr);
+    const { end } = await withinWatchdog(closed, "the nonzero exit");
+    expect(end).toEqual({ kind: "exit", code: 9, stderr });
+  });
+
+  it("reports a signal that killed the child", async () => {
+    const transport = shell('kill -s TERM "$$"');
+    const { closed } = observe(transport);
+    const { end } = await withinWatchdog(closed, "the signaled exit");
+    expect(end).toEqual({ kind: "signal", signal: "SIGTERM" });
+  });
+
+  it("refuses sends immediately on local close and delivers final stdout", async () => {
+    const transport = startupChild();
+    const observed = observe(transport);
+    const client = new TmuxClient(transport);
+    try {
+      await client.waitForStartup(AbortSignal.timeout(WATCHDOG_MS));
+      transport.close();
+      transport.close();
+      expect(transport.send("list-windows")).toMatchObject({
+        ok: false,
+        closing: true,
+      });
+      const close = await withinWatchdog(observed.closed, "local shutdown");
+      expect(close).toEqual({
+        end: { kind: "exit", code: 0 },
+        output: STARTUP_GREETING + FINAL_OUTPUT,
+      });
+      expect(observed.closes).toEqual([close]);
+    } finally {
+      transport.close();
+    }
+  });
+
+  it("delivers queued bytes and closes while a descendant holds the streams", async () => {
+    const transport = shell(
+      `"$1" -e "$2" &
+       printf '%s\\n\\200\\237final stdout\\n' "$!"
+       exit 9`,
+      process.execPath,
+      `${CHILD_WATCHDOG}
+       process.on("exit", () => require("node:fs").writeSync(1, "holder watchdog\\n"));`,
+    );
+    const observed = observe(transport);
+    try {
+      const close = await withinWatchdog(
+        observed.closed,
+        "the owning process to exit",
+      );
+      expect(close.output).toMatch(/^\d+\n\x80\x9ffinal stdout\n$/u);
+      expect(close.end).toEqual({ kind: "exit", code: 9 });
+    } finally {
+      transport.close();
+      stopStreamHolder(observed.output);
+    }
+  });
+
+  it("reports a close error when signaling fails and the child does not exit", () => {
+    const transport = nodeChild(CHILD_WATCHDOG);
+    const observed = observe(transport);
+    const denied = Object.assign(new Error("Fixture refused termination"), {
+      code: "EPERM",
+    });
+    const kill = vi
+      .spyOn(ChildProcess.prototype, "kill")
+      .mockImplementation(function (this: ChildProcess) {
+        this.emit("error", denied);
+        return false;
+      });
+    vi.useFakeTimers();
+    try {
+      transport.close();
+      expect(transport.send("list-windows")).toMatchObject({
+        ok: false,
+        closing: true,
+      });
+      expect(observed.closes).toEqual([]);
+      vi.runAllTimers();
+      expect(observed.closes).toEqual([
+        {
+          end: { kind: "error", operation: "close", cause: denied },
+          output: "",
+        },
+      ]);
+    } finally {
+      const child = kill.mock.contexts.at(0);
+      kill.mockRestore();
+      vi.useRealTimers();
+      if (child instanceof ChildProcess) child.kill("SIGKILL");
+      transport.close();
+    }
   });
 });

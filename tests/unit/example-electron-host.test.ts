@@ -167,13 +167,7 @@ describe("DemoHost: the first attach", () => {
     vi.stubEnv("TMUX", "/tmp/tmux-501/other,123,0");
     const r = await connectedRig();
     expect(attach(r, 0).socket).toBe("default");
-    expect(demoAttachArgs()).toEqual([
-      "-N",
-      "-L",
-      "default",
-      "attach-session",
-      "-E",
-    ]);
+    expect(demoAttachArgs()).toEqual(["-N", "attach-session", "-E"]);
     expect(await r.handlers.hostConnection()).toEqual({
       kind: "connected",
       socket: "default",
@@ -271,6 +265,25 @@ describe("DemoHost: the first attach", () => {
 });
 
 describe("DemoHost.switchTo", () => {
+  it("offers a healthy neighbor when probing another socket fails", async () => {
+    const r = await connectedRig({
+      isAlive: (socket) => {
+        if (socket === "b") throw new Error("probe timed out");
+        return socket === "c";
+      },
+    });
+
+    expect(r.handlers.listSockets()).toEqual(["c"]);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("probe timed out"),
+    );
+    const switched = r.handlers.switchSocket("c");
+    attach(r, 1).server.start();
+    await switched;
+    expect(r.host.view()).toEqual({ kind: "connected", socket: "c" });
+    r.host.shutdown();
+  });
+
   it("fails visibly when the new client ends, and a later switch connects", async () => {
     const r = await connectedRig();
 
@@ -298,13 +311,6 @@ describe("DemoHost.switchTo", () => {
     attach(r, 1).server.start();
     await switched;
     expect(attach(r, 1).socket).toBe("b");
-    expect(demoAttachArgs(attach(r, 1).socket)).toEqual([
-      "-N",
-      "-L",
-      "b",
-      "attach-session",
-      "-E",
-    ]);
   });
 
   it("refuses a socket with no live server, and leaves the connection be", async () => {

@@ -18,7 +18,10 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
 import { releaseCrossSessionLayout } from "../../src/cross-session-layout.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 
 import {
   createWebSocketBridge,
@@ -223,7 +226,7 @@ interface FakeTransport {
 
 function createFakeTransport(): FakeTransport {
   let dataCb: ((chunk: string) => void) | null = null;
-  let closeCb: ((reason?: string) => void) | null = null;
+  let closeCb: ((end: TransportClose) => void) | null = null;
   const sent: string[] = [];
   const transport: TmuxTransport = {
     send(cmd) {
@@ -237,7 +240,7 @@ function createFakeTransport(): FakeTransport {
       closeCb = cb;
     },
     close() {
-      closeCb?.("closed");
+      closeCb?.({ kind: "exit", code: 1, stderr: "closed" });
     },
   };
   return {

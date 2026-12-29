@@ -11,11 +11,12 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The demo resolves the package to dist/; its client must come from there too.
-import { TmuxClient } from "@promptctl/tmux-control-mode-js/protocol";
 import {
+  TmuxClient,
   type TmuxTransport,
   type SendResult,
-} from "@promptctl/tmux-control-mode-js/transport";
+  type TransportClose,
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { CollabInput } from "../../examples/web-multiplexer/server/collab-input.js";
 import {
   MirrorRegistry,
@@ -28,7 +29,7 @@ import { ManualClock } from "../../src/chaos/index.js";
 class SilentTransport implements TmuxTransport {
   readonly sent: string[] = [];
   private dataCb: ((chunk: string) => void) | undefined;
-  private closeCb: ((reason?: string) => void) | undefined;
+  private closeCb: ((end: TransportClose) => void) | undefined;
   private ended = false;
 
   send(command: string): SendResult {
@@ -38,21 +39,21 @@ class SilentTransport implements TmuxTransport {
   onData(callback: (chunk: string) => void): void {
     this.dataCb = callback;
   }
-  onClose(callback: (reason?: string) => void): void {
+  onClose(callback: (end: TransportClose) => void): void {
     this.closeCb = callback;
   }
   close(): void {
-    this.end(undefined);
+    this.end({ kind: "closed" });
   }
   /** tmux answers the command it was started with, so the client is ready. */
   attach(): void {
     this.dataCb?.("%begin 1 1 0\n%end 1 1 0\n");
   }
-  /** The transport ends — `undefined` for a local close, a reason for tmux's exit. */
-  end(reason: string | undefined): void {
+  /** End the transport without answering the pending command. */
+  end(end: TransportClose): void {
     if (this.ended) return;
     this.ended = true;
-    this.closeCb?.(reason);
+    this.closeCb?.(end);
   }
 }
 
@@ -128,7 +129,7 @@ describe("CollabInput.sendKeyBytes never rejects", () => {
     const input = new CollabInput(spawn, clock);
     const sent = input.sendKeyBytes(3, new Uint8Array([0x61]));
     const transport = await inFlight(transports);
-    transport.end("server exited");
+    transport.end({ kind: "exit", code: 1, stderr: "server exited" });
     await sent;
     expect(vi.mocked(console.warn).mock.calls).toEqual([
       ["[collab] tmux connection ended: server exited"],
@@ -151,7 +152,7 @@ describe("CollabInput.sendKeyBytes never rejects", () => {
     const { transports, spawn } = silentTmux(false);
     const input = new CollabInput(spawn);
     const sent = input.sendKeyBytes(3, new Uint8Array([0x61]));
-    transports[0].end("no server running");
+    transports[0].end({ kind: "exit", code: 1, stderr: "no server running" });
     await sent;
     expect(vi.mocked(console.warn).mock.calls).toEqual([
       ["[collab] tmux connection ended: no server running"],
@@ -182,7 +183,11 @@ describe("MirrorRegistry.addViewer never rejects", () => {
     const registry = new MirrorRegistry(spawn);
     const { viewer, frames, closed } = recordingViewer();
     const joined = registry.addViewer(3, viewer);
-    (await inFlight(transports)).end("server exited");
+    (await inFlight(transports)).end({
+      kind: "exit",
+      code: 1,
+      stderr: "server exited",
+    });
     await joined;
     expect(frames).toEqual([
       { kind: "error", message: "tmux connection lost" },
@@ -199,7 +204,7 @@ describe("MirrorRegistry.addViewer never rejects", () => {
     const registry = new MirrorRegistry(spawn);
     const { viewer, frames, closed } = recordingViewer();
     const joined = registry.addViewer(3, viewer);
-    transports[0].end("no server running");
+    transports[0].end({ kind: "exit", code: 1, stderr: "no server running" });
     await joined;
     expect(frames).toEqual([
       { kind: "error", message: "tmux connection lost" },

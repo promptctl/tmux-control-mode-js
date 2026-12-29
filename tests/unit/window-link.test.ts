@@ -1,4 +1,5 @@
 import { expect, it, type TestContext } from "vitest";
+import type { TransportClose } from "../../src/protocol/transport.js";
 import { TmuxClient } from "../../src/client.js";
 import { PaneActionError } from "../../src/errors.js";
 import { bindOrigin, paneSelection, selection } from "../../src/pane-origin.js";
@@ -18,7 +19,7 @@ function workspace(
   const sent: string[] = [];
   let destination = new Set([0, 4, 6]);
   let feed: (bytes: string) => void;
-  let close: (reason?: string) => void;
+  let close: (end: TransportClose) => void;
   const client = new TmuxClient({
     send(line) {
       sent.push(line);
@@ -38,7 +39,12 @@ function workspace(
         // The acknowledged slot is removed and the same window is linked
         // elsewhere before the caller could read tmux again.
         if (refusal === undefined) destination = new Set([...destination, 9]);
-        if (disconnect) close("review observer disconnected");
+        if (disconnect)
+          close({
+            kind: "exit",
+            code: 1,
+            stderr: "review observer disconnected",
+          });
         else feed(sentinelBlock(5, line));
       } else {
         reads.push("panes");

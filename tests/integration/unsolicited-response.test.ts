@@ -30,7 +30,7 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     const connect = (args: string[]) => {
       const connected = new TmuxClient(
-        spawnTmux(["-f", "/dev/null", ...args], { socketPath: socketName }),
+        spawnTmux(["-f", "/dev/null", ...args], { socketName }),
       );
       client = connected;
       const unsolicited: CommandResponse[] = [];

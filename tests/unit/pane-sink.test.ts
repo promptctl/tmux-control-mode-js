@@ -14,7 +14,10 @@ import { TmuxClient } from "../../src/client.js";
 import { TmuxReplyFormatError } from "../../src/errors.js";
 import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
 import { paneScope, serverScope, sessionScope } from "../../src/pane-output.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { captureHostErrors } from "./_helpers/host-errors.js";
 import { replyTo } from "./_helpers/wire.js";
@@ -25,13 +28,13 @@ import { replyTo } from "./_helpers/wire.js";
 
 interface FakeTransport extends TmuxTransport {
   feed(chunk: string): void;
-  triggerClose(reason?: string): void;
+  triggerClose(end?: TransportClose): void;
   sentCommands: readonly string[];
 }
 
 function createFakeTransport(): FakeTransport {
   const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
+  const closeCallbacks: ((end: TransportClose) => void)[] = [];
   const sent: string[] = [];
   return {
     send(command: string) {
@@ -48,8 +51,8 @@ function createFakeTransport(): FakeTransport {
     feed(chunk): void {
       dataCallbacks.forEach((cb) => cb(chunk));
     },
-    triggerClose(reason): void {
-      closeCallbacks.forEach((cb) => cb(reason));
+    triggerClose(end: TransportClose = { kind: "closed" }): void {
+      closeCallbacks.forEach((cb) => cb(end));
     },
     get sentCommands(): readonly string[] {
       return sent;

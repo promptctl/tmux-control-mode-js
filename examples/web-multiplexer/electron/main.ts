@@ -62,7 +62,7 @@ async function start(): Promise<void> {
   const llmConfig = llmConfigFromEnv();
   const host = new DemoHost({
     socketNames: listTmuxSocketNames,
-    isAlive: isTmuxServerAlive,
+    isAlive: (socketName) => isTmuxServerAlive({ socketName }),
     attach: spawnDemoClient,
     // ipcMain is a process singleton: one bridge at a time, which the host
     // disposes before it installs the next.

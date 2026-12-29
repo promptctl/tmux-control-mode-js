@@ -8,7 +8,10 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { createMainBridge } from "../../src/connectors/electron/main.js";
 import { createRendererBridge } from "../../src/connectors/electron/renderer.js";
@@ -25,12 +28,12 @@ const HEARTBEAT_ON = parseHeartbeatInterval("heartbeatIntervalMs", 30_000);
 // ---------------------------------------------------------------------------
 interface FakeTransport extends TmuxTransport {
   feed(chunk: string): void;
-  triggerClose(reason?: string): void;
+  triggerClose(end?: TransportClose): void;
 }
 
 function createFakeTransport(): FakeTransport {
   const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
+  const closeCallbacks: ((end: TransportClose) => void)[] = [];
   return {
     send() {
       return { ok: true } as const;
@@ -45,8 +48,8 @@ function createFakeTransport(): FakeTransport {
     feed(chunk): void {
       dataCallbacks.forEach((cb) => cb(chunk));
     },
-    triggerClose(reason): void {
-      closeCallbacks.forEach((cb) => cb(reason));
+    triggerClose(end: TransportClose = { kind: "closed" }): void {
+      closeCallbacks.forEach((cb) => cb(end));
     },
   };
 }
@@ -93,7 +96,7 @@ describe("TmuxClient — connection state", () => {
     client.on("connection-state", (ev) => states.push(ev.state));
 
     t.feed("%begin 1 1 0\n%end 1 1 0\n");
-    t.triggerClose(); // undefined reason = clean exit
+    t.triggerClose({ kind: "exit", code: 0 });
 
     expect(client.connectionState).toEqual({
       status: "closed",
@@ -337,12 +340,16 @@ describe("TmuxClientProxy (Electron renderer) — connection state", () => {
     const proxy = createRendererBridge(renderer.ipcRenderer);
     await hub.settled();
 
-    t.triggerClose("EPIPE");
+    t.triggerClose({
+      kind: "error",
+      operation: "write",
+      cause: new Error("EPIPE"),
+    });
     await hub.settled();
     expect(proxy.connectionState).toEqual({
       status: "closed",
       reason: "transport-error",
-      detail: "EPIPE",
+      detail: "transport write failed: EPIPE",
     });
 
     proxy.close();

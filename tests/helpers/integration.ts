@@ -266,7 +266,7 @@ export async function attachClient(
   const client = new TmuxClient(
     wrapTransport(
       spawnTmux(["attach-session", "-t", sessionName], {
-        socketPath: socketName,
+        socketName,
       }),
     ),
     clientOptions,

@@ -15,14 +15,17 @@
 //     only effects (timing, fan-out to consumers) live here, at the boundary.
 //   [LAW:effects-at-boundaries]
 //
-// Chaos is INBOUND-ONLY (server→client). `send`/`onClose`/`close` pass straight
+// Chaos is INBOUND-ONLY (server→client). `send` and `close` pass straight
 // through: dropping a client command would desync the mock's command FIFO from
 // the client's pending-promise FIFO — a transport-correlation failure, not the
 // parser/state-machine stress this ticket is about. Outbound chaos is a separate
 // concern and deliberately out of scope. [LAW:decomposition]
 
-import { deliver } from "../protocol/deliver.js";
-import type { TmuxTransport } from "../transport/types.js";
+import {
+  createTransportGate,
+  type TmuxTransport,
+  type TransportClose,
+} from "../protocol/transport.js";
 import { mulberry32 } from "./rng.js";
 import {
   corruptChunk,
@@ -258,10 +261,15 @@ export function withChaos(
   const latency = validateLatency(opts.latencyMs ?? { min: 0, max: 0 });
   const kinds = opts.corruptions ?? ALL_CORRUPTIONS;
 
-  const consumers: ((chunk: string) => void)[] = [];
-  const publish = (payload: string): void => deliver(consumers, payload);
+  const gate = createTransportGate();
+  let scheduled = 0;
+  let end: TransportClose | undefined;
+  const finishWhenDrained = (): void => {
+    if (end !== undefined && scheduled === 0) gate.finish(end);
+  };
 
   inner.onData((chunk) => {
+    if (end !== undefined) return;
     const plan = planChunk(chunk, {
       random,
       dropRate,
@@ -270,17 +278,24 @@ export function withChaos(
       kinds,
     });
     if (plan.kind === "drop") return;
-    if (plan.delayMs > 0)
-      clock.schedule(() => publish(plan.payload), plan.delayMs);
-    else publish(plan.payload);
+    if (plan.delayMs > 0) {
+      scheduled += 1;
+      clock.schedule(() => {
+        gate.data(plan.payload);
+        scheduled -= 1;
+        finishWhenDrained();
+      }, plan.delayMs);
+    } else gate.data(plan.payload);
+  });
+  inner.onClose((closed) => {
+    end ??= closed;
+    finishWhenDrained();
   });
 
   return {
     send: (command) => inner.send(command),
-    onData: (cb) => {
-      consumers.push(cb);
-    },
-    onClose: (cb) => inner.onClose(cb),
+    onData: gate.onData,
+    onClose: gate.onClose,
     close: () => inner.close(),
   };
 }

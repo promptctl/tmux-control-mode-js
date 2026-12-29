@@ -347,7 +347,7 @@ async function attachMain(
 ): Promise<{ sent: string[]; close(): void }> {
   const sent: string[] = [];
   const inner = spawnTmux(["attach-session", "-t", session], {
-    socketPath: socketName,
+    socketName,
   });
   const client = new TmuxClient({
     send: (cmd) => {

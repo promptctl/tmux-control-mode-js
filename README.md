@@ -69,13 +69,17 @@ chooses the server and session as it would for `tmux attach-session` in the
 same environment. You can specify either or both.
 
 ```ts
-const tmux = await connect({ socketPath: "default", session: "=work" });
+const tmux = await connect({ socketName: "default", session: "=work" });
 ```
 
 - `session` is a native `attach-session -t` target. Use `"=work"` for an
   exact name or `"$1"` for a session ID.
-- `socketPath` is a socket name (`-L`) or a path containing `/` (`-S`).
-  `tmuxPath` chooses the executable. `env` supplies the child environment
+- Use `socketName` for `tmux -L` or `socketPath` for `tmux -S`.
+  For example, `socketName: "cell.sock"` selects a named server in the
+  tmux socket directory. `socketPath: "cell.sock"` selects a file in the
+  working directory. **When upgrading from 0.15, change named sockets
+  to `socketName` before connecting.** Paths containing `/` keep their meaning.
+- `tmuxPath` chooses the executable. `env` supplies the child environment
   in place of the default `process.env`.
 - If tmux does not answer within 10 seconds, the client releases the pending
   attachment and `connect()` rejects with `TmuxStartupTimeoutError`.
@@ -101,7 +105,7 @@ Examples that use `tmux` below assume a connected client inside that lifetime.
 ## Observe tmux with MobX
 
 `watchServer()` owns a watcher and needs `mobx` 7 and `@xterm/headless` 6.
-It accepts the same `socketPath` and tmux `session` target as `connect`.
+It accepts the same server and `session` options as `connect`.
 Use `watchServer({ session: "=work" })` for an exact name. The watcher
 requests pane output on demand and asks tmux to switch sessions when its
 attached session ends. Dispose it to release its attachments.
@@ -800,7 +804,7 @@ a version check.
   start the process there. Avoid raw `respawn-pane` on older servers.
   It can crash tmux while a control client is attached. An empty pane can
   also cause a new attach from inside tmux to fail with a nesting warning.
-  To connect during that interval, pass an explicit `socketPath` and an
+  To connect during that interval, pass a `socketName` or `socketPath` and an
   `env` without `TMUX`.
 
 The tmux host needs `/usr/bin/env -C` for `tmux.launch`. The program name
@@ -860,6 +864,15 @@ For custom transports, byte-preserving replies or individual response
 blocks, import `TmuxClient` from `/protocol`. The Node-only `/transport`
 entry point supplies `spawnTmux` and socket discovery.
 
+Use the same options for probing and connecting. For example,
+`isTmuxServerAlive({ socketName: "work", env })` checks the named
+server in the environment you would pass to `connect`.
+`listTmuxSocketNames({ env })` lists directory entries, including
+stale sockets. The probe runs synchronously with a one-second timeout.
+It returns `false` when tmux reports a missing or refused socket.
+A timeout or other failure throws. Keep the socket intact when its
+status is unknown.
+
 ```ts
 import { TmuxClient, latin1ToBytes } from "@promptctl/tmux-control-mode-js/protocol";
 import { spawnTmux } from "@promptctl/tmux-control-mode-js/transport";
@@ -874,6 +887,25 @@ try {
   client.close();
 }
 ```
+
+When implementing a transport, accept a command and its correlation
+marker in one write. A direct `transport.send` accepts a single command
+with an optional trailing LF. A bare LF detaches. A successful send
+means the transport accepted the write. Only a reply confirms what tmux
+did. Once shutdown starts, new sends fail while earlier replies can
+still arrive.
+
+The first `onData` subscriber also gets any buffered startup bytes.
+`onClose` receives a `TransportClose` object. Use `end.kind` to distinguish
+a process exit (`code`), a signal (`signal`), a WebSocket close (`code`
+and `reason` when supplied), an error (`operation` and `cause`), or a
+clean close without additional detail (`closed`). A WebSocket close
+with code 1000 can carry a message and still be clean.
+
+For process diagnostics, subscribe to
+`@promptctl/tmux-control-mode-js/transport` through Node's
+`diagnostics_channel`. It reports launches, launch and write failures,
+exits and discarded stderr counts. Events omit command and output text.
 
 A raw command can print the exact control-mode guards tmux uses to delimit
 its output. If a command and the following block repeat the same boundary,

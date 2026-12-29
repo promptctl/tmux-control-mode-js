@@ -39,6 +39,7 @@ import { TmuxClient } from "../../src/client.js";
 import { ServerModel, watchServer } from "../../src/mobx/server.js";
 import type { ChunkPayload } from "../../src/pane-output.js";
 import { spawnTmux } from "../../src/transport/spawn.js";
+import type { TransportClose } from "../../src/transport/types.js";
 import { watchServerArgs, watchServerOptions } from "../../src/watch-server.js";
 import {
   readUntil,
@@ -84,10 +85,26 @@ describe.skipIf(!RUN_INTEGRATION)(
     });
 
     afterEach(() => {
-      for (const stop of holds.splice(0)) stop();
-      server?.dispose();
-      killTmuxServer(inner);
-      if (outer !== undefined) killTmuxServer(outer);
+      // The outer server's pane runs a client attached to the inner server.
+      // End that client before shutting down the server it is attached to.
+      const cleanup = [
+        ...holds.splice(0),
+        () => server?.dispose(),
+        () => {
+          if (outer !== undefined) killTmuxServer(outer);
+        },
+        () => killTmuxServer(inner),
+      ];
+      const failures: unknown[] = [];
+      for (const stop of cleanup) {
+        try {
+          stop();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length)
+        throw new AggregateError(failures, "MobX fixture cleanup failed");
     });
 
     const run = (...args: string[]) => tmux(inner, args);
@@ -117,12 +134,19 @@ describe.skipIf(!RUN_INTEGRATION)(
      */
     const watch = (
       session: string,
-      receive = (deliver: () => void) => deliver(),
+      {
+        receive = (deliver) => deliver(),
+        onClose,
+      }: {
+        receive?: (deliver: () => void) => void;
+        onClose?: (end: TransportClose) => void;
+      } = {},
     ): ServerModel => {
       const transport = recordingTransport(
-        spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
+        spawnTmux(watchServerArgs(session), { socketName: inner, env: ENV }),
         sent,
       );
+      if (onClose) transport.onClose(onClose);
       const hearing = {
         ...transport,
         onData: (cb: (chunk: string) => void) =>
@@ -132,7 +156,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           }),
       };
       server = new ServerModel(new TmuxClient(hearing, watchServerOptions), {
-        socketPath: inner,
+        socketName: inner,
         env: ENV,
       });
       return server;
@@ -369,7 +393,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       start("work", "printf REMOTE; exec sleep 60");
       await attachTerminal("work");
       const model = observeServer({
-        socketPath: inner,
+        socketName: inner,
         session: "$0",
         env: ENV,
       });
@@ -406,7 +430,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         return;
       start("work", "sleep 60");
       start("other", "sleep 60");
-      const options = { socketPath: inner, session: "=other", env: ENV };
+      const options = { socketName: inner, session: "=other", env: ENV };
       const workspace = observeServer(options);
       const peer = observeServer(options);
       try {
@@ -468,7 +492,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("link-window", "-s", "@0", "-t", "work:4");
       const terminal = await attachTerminal("work");
       const model = observeServer({
-        socketPath: inner,
+        socketName: inner,
         session: "$0",
         env: ENV,
       });
@@ -688,7 +712,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const a = uniqueName("a");
       start(a);
       const model = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + a,
         env: ENV,
       });
@@ -1072,7 +1096,8 @@ describe.skipIf(!RUN_INTEGRATION)(
       const [a, b] = [uniqueName("a"), uniqueName("b")];
       start(a);
       start(b);
-      const model = watch(a);
+      const transportClosed = deferred<TransportClose>();
+      const model = watch(a, { onClose: transportClosed.resolve });
       const client = await attachTerminal(a);
       const terminal = () => {
         const found = model.clients?.find((c) => c.name === client.name);
@@ -1144,11 +1169,30 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
 
       run("kill-server");
-      await until(
-        () => model.connection,
-        equalTo({ status: "closed", reason: "exit" }),
-        "the connection closed",
-      );
+      const [connection, end] = await Promise.all([
+        until(
+          () => model.connection,
+          (connection) => connection.status === "closed",
+          "the connection closed",
+        ),
+        transportClosed.promise,
+      ]);
+      if (end.kind === "exit") {
+        expect(end.code).toBe(0);
+        expect(connection).toMatchObject({ status: "closed", reason: "exit" });
+      } else {
+        // Observer writes can encounter a closed pipe as the server exits.
+        // Require the underlying write error before accepting that outcome.
+        expect(end).toMatchObject({
+          kind: "error",
+          operation: "write",
+          cause: { code: expect.stringMatching(/^(EPIPE|ECONNRESET)$/) },
+        });
+        expect(connection).toMatchObject({
+          status: "closed",
+          reason: "transport-error",
+        });
+      }
     });
 
     it("finds text on a pane's screen, drawn before or after, past wide characters", async () => {
@@ -1479,7 +1523,7 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     function watchWhole(session: string): ServerModel {
       server = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + session,
         env: ENV,
       });
@@ -1498,9 +1542,11 @@ describe.skipIf(!RUN_INTEGRATION)(
       // other source, regardless of when tmux checks subscriptions.
       let paused = false;
       const pending: (() => void)[] = [];
-      const model = watch("work", (deliver) => {
-        if (paused) pending.push(deliver);
-        else deliver();
+      const model = watch("work", {
+        receive: (deliver) => {
+          if (paused) pending.push(deliver);
+          else deliver();
+        },
       });
       const pane = () => model.pane(id);
       hold(() => pane()?.content);
@@ -1707,7 +1753,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("link-window", "-d", "-s", a, "-t", b + ":8");
       const model = watchWhole(a);
       const peer = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + a,
         env: ENV,
       });
