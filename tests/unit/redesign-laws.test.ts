@@ -1,6 +1,6 @@
 // tests/unit/redesign-laws.test.ts
 // Hard-won-lessons named test suite. One describe block per domain truth from
-// design-docs/redesign-z31-type-shape.md §20. All 14 items are covered here.
+// design-docs/redesign-z31-type-shape.md §20.
 // Tests are behavioral (what) not structural (how); each slug is the lesson id.
 
 import { describe, expect, it, vi } from "vitest";
@@ -29,11 +29,6 @@ import {
   MIN_TMUX_VERSION,
   REQUEST_REPORT_MIN_VERSION,
 } from "../../src/tmux-compat.js";
-import { createWebSocketBridge } from "../../src/connectors/websocket/server.js";
-import {
-  WEBSOCKET_OPEN,
-  type ServerWebSocketLike,
-} from "../../src/connectors/websocket/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 
@@ -87,8 +82,7 @@ function out(paneId: number, data: Uint8Array | number[]): ChunkPayload {
   };
 }
 
-// FakeTransport — minimal TmuxTransport used by TmuxClient in fifo and
-// backpressure tests.
+// FakeTransport — minimal TmuxTransport used by the FIFO tests.
 class FakeTransport implements TmuxTransport {
   readonly sent: string[] = [];
   private dataCb: ((chunk: string) => void) | null = null;
@@ -110,68 +104,6 @@ class FakeTransport implements TmuxTransport {
   inject(chunk: string): void {
     this.dataCb?.(chunk);
   }
-}
-
-// FakeWs — minimal ServerWebSocketLike used by the backpressure test.
-// Mirrors the shape expected by createWebSocketBridge.
-type WsListener = (...args: unknown[]) => void;
-
-function createFakeWs(): ServerWebSocketLike & {
-  setBuffered(n: number): void;
-  feedClient(frame: object): void;
-  readonly outbound: (string | Uint8Array)[];
-} {
-  let buffered = 0;
-  const listeners: Record<string, WsListener | undefined> = {};
-  const outbound: (string | Uint8Array)[] = [];
-
-  const ws = {
-    readyState: WEBSOCKET_OPEN as number,
-    get bufferedAmount() {
-      return buffered;
-    },
-    setBuffered(n: number) {
-      buffered = n;
-    },
-    feedClient(frame: object) {
-      listeners["message"]?.(JSON.stringify(frame), false);
-    },
-    outbound,
-    send(data: string | ArrayBufferLike | ArrayBufferView) {
-      if (typeof data === "string") {
-        outbound.push(data);
-      } else if (data instanceof Uint8Array) {
-        outbound.push(data);
-      } else {
-        outbound.push(new Uint8Array(data as ArrayBuffer));
-      }
-    },
-    ping(_d?: unknown, _m?: boolean, _cb?: (err?: Error) => void) {
-      listeners["pong"]?.();
-    },
-    close(_code?: number, _reason?: string) {
-      ws.readyState = 3;
-    },
-    terminate() {
-      ws.readyState = 3;
-    },
-    on(event: string, handler: WsListener) {
-      listeners[event] = handler;
-    },
-  };
-  // [LAW:types-are-the-program] Cast required because the ServerWebSocketLike
-  // `on()` overloads cannot be satisfied by a single-signature implementation.
-  return ws as unknown as ReturnType<typeof createFakeWs>;
-}
-
-// Drain the microtask queue — used by async backpressure test.
-async function flushMicrotasks(): Promise<void> {
-  // Three drains: the hello → running transition chains three internal awaits
-  // (safeAuthenticate, createClient, state assignment). Same reasoning as
-  // websocket-bridge.test.ts.
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
 }
 
 // ---------------------------------------------------------------------------
@@ -359,47 +291,6 @@ describe("topology-race", () => {
     expect(tracker.isLatestBootstrap(genA)).toBe(false);
     expect(tracker.isBootstrapCurrent(genB)).toBe(true);
     expect(tracker.isLatestBootstrap(genB)).toBe(true);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 6. backpressure-all-frames
-// ---------------------------------------------------------------------------
-
-describe("backpressure-all-frames", () => {
-  it("a non-pane-output JSON event frame unpauses a slow consumer after the OS buffer drains", async () => {
-    const t = new FakeTransport();
-    const client = new TmuxClient(t);
-    const bridge = createWebSocketBridge({
-      createClient: () => client,
-      outputHighWatermark: 100,
-      outputLowWatermark: 25,
-    });
-
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws as unknown as ServerWebSocketLike);
-    ws.feedClient({ k: "hello" });
-    await flushMicrotasks();
-
-    // Slow consumer: bufferedAmount above low watermark.
-    ws.setBuffered(80);
-
-    // Drive pane 5 across the high watermark — pause fires once.
-    for (let i = 0; i < 5; i++) {
-      t.inject(`%output %5 ${"x".repeat(30)}\n`);
-    }
-    await flushMicrotasks();
-    expect(t.sent.filter((c) => c.includes("%5:pause"))).toHaveLength(1);
-
-    // OS buffer drains while pane output stays silent (pane is paused).
-    // A non-pane-output JSON notification arrives — it routes through the
-    // same wsSend() → maybeFlushBuffered() chokepoint and observes the drain,
-    // resuming the paused pane.
-    ws.setBuffered(0);
-    t.inject("%session-changed $0 main\n");
-    await flushMicrotasks();
-
-    expect(t.sent.filter((c) => c.includes("%5:continue"))).toHaveLength(1);
   });
 });
 

@@ -52,8 +52,8 @@ import {
 // the pure pane-output core from `browser.ts`, never the root entry `index.ts`
 // (which pulls the Node-only transport and breaks browser bundlers).
 import type {
-  ClientSizeSurface,
   SubscriptionSurface,
+  TmuxClient,
   TmuxConnection,
 } from "../../client.js";
 import type { Outcome } from "../../delivery-queue.js";
@@ -83,7 +83,7 @@ import { recordFields, recordFormat } from "../../protocol/record.js";
 export type PaneSink = Pick<TerminalSink, "resize" | "seed" | "write"> &
   Partial<Pick<TerminalSink, "isVisible">>;
 export type PaneConnection = TmuxConnection & SubscriptionSurface;
-export type TerminalConnection = PaneConnection & ClientSizeSurface;
+export type TerminalConnection = PaneConnection & Pick<TmuxClient, "claimSize">;
 import {
   getScheduler,
   type ReseedPriority,

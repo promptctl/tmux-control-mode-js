@@ -14,7 +14,7 @@ import {
   type TmuxCommand,
 } from "../protocol/encoder.js";
 import type { CommandResponse } from "../protocol/types.js";
-import type { TerminalConnection } from "../window-terminal/engine/pane-stream.js";
+import type { PaneConnection } from "../window-terminal/engine/pane-stream.js";
 import { paneNumber, parsePaneId } from "../window-terminal/ids.js";
 
 /** One subscription held open on the server and its explicitly named ids. */
@@ -26,15 +26,7 @@ export interface HeldSubscription {
 /** What the seam asks of the model's client. */
 export type SeamClient = Pick<
   TmuxClient,
-  | "connectionState"
-  | "execute"
-  | "request"
-  | "on"
-  | "off"
-  | "attachBytesSink"
-  | "setSize"
-  | "setWindowSize"
-  | "clearWindowSize"
+  "connectionState" | "execute" | "request" | "on" | "off" | "attachBytesSink"
 >;
 
 /**
@@ -44,7 +36,7 @@ export type SeamClient = Pick<
  */
 // [LAW:single-enforcer] The one record of what the screens hold on the
 //   server: what tmux answered for each subscription, and each attachment.
-export class Seam implements TerminalConnection {
+export class Seam implements PaneConnection {
   private readonly held = observable.map<string, readonly number[]>(undefined, {
     deep: false,
   });
@@ -127,22 +119,6 @@ export class Seam implements TerminalConnection {
     return this.answered(refreshClientUnsubscribe(name), () =>
       this.held.delete(name),
     );
-  }
-
-  setSize(width: number, height: number): Promise<CommandResponse> {
-    return this.client.setSize(width, height);
-  }
-
-  setWindowSize(
-    windowId: number,
-    width: number,
-    height: number,
-  ): Promise<CommandResponse> {
-    return this.client.setWindowSize(windowId, width, height);
-  }
-
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
-    return this.client.clearWindowSize(windowId);
   }
 
   // `command` as a line of its own: what tmux answered is recorded by

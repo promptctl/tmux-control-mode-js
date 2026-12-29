@@ -6,6 +6,33 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+### Changed
+
+- Each window terminal owns its size on a shared client. Direct, Electron
+  and WebSocket consumers can use `client.claimSize()` and
+  `claim.setTerminalSize(windowId, width, height)` for the same behavior.
+  Custom window terminal connections must forward `claimSize()`. Upgrade
+  both sides of a bridge together for the new `sizeClaim` RPC.
+- Bridge hosts can observe automatic resource failures through
+  `onResourceError` in Electron or the WebSocket `resource-error` event.
+
+### Fixed
+
+- Retrying a refused resize or cleanup sends the outstanding change.
+  Disposing a terminal releases its overall and per-window sizes. If
+  cleanup still fails after one retry, the terminal reports the failure
+  with a `retry()` function through `onError`, including in React.
+- Peers sharing a tmux client share matching subscriptions. A late reply
+  or a departing peer cannot cancel a surviving peer’s subscription.
+  Reinstalling a bridge on a borrowed client preserves the same ordering.
+  A closing socket cannot start a call after delayed authorization.
+  Failed setup no longer consumes a later request for layout coverage.
+- A slow reader that catches up during a pause gets a matching resume
+  after tmux accepts the pause. A refused resume gets a bounded retry
+  even when the pane cannot send more output.
+
 ## [0.8.1] - 2026-12-29
 
 ### Fixed
@@ -1412,7 +1439,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.6.0...v0.7.0

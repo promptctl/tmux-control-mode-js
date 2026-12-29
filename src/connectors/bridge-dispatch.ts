@@ -5,7 +5,7 @@
 // outcomes, and that classification is identical for every transport:
 //   1. intercept the bridge-stateful methods (subscribeRaw / unsubscribe /
 //      enableCrossSessionLayoutChange / disableCrossSessionLayoutChange /
-//      setSize / setWindowSize / clearWindowSize) so ownership + refcount
+//      setSize / setWindowSize / clearWindowSize / sizeClaim) so ownership + refcount
 //      stay enforced by the shared BridgeConnection,
 //      dispatching everything else through `dispatchRpcRequest`;
 //   2. a tmux `%error` reply (TmuxCommandError) is a SUCCESSFUL bridge call
@@ -91,6 +91,7 @@ export async function dispatchBridgeRequest(
   req: RpcRequest,
 ): Promise<BridgeOutcome> {
   try {
+    bridge.assertLive(peer);
     const response = await runBridgeDispatch(bridge, client, peer, req);
     return { kind: "ok", response };
   } catch (err) {
@@ -135,6 +136,10 @@ function runBridgeDispatch(
   }
   if (req.method === "clearWindowSize") {
     return bridge.sizeOf(peer).clearWindowSize(...req.args);
+  }
+  if (req.method === "sizeClaim") {
+    const [id, ...operation] = req.args;
+    return bridge.sizeOf(peer).dispatch(id, operation);
   }
   return dispatchRpcRequest(client, req);
 }

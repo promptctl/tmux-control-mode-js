@@ -857,6 +857,57 @@ fields, so `what` cannot contain a colon and `format` can. None of these
 fields can contain a NUL. The direct, WebSocket and Electron clients all
 reject invalid arguments with `TmuxInvalidCommandError` before sending.
 
+### Sharing one tmux client
+
+Each window terminal manages its own size. For a custom renderer, take a
+claim from the direct client or its Electron or WebSocket proxy. Use the
+numeric window ID from the protocol. This example fits `@3` to a grid.
+
+```ts
+const size = client.claimSize();
+try {
+  await size.setTerminalSize(3, 110, 35);
+  // Render the window. Update the same claim when the grid changes.
+} finally {
+  await size.release();
+}
+```
+
+tmux uses an overall client size and per-window overrides. The helper sets
+both. The most recent live claim for each wins. Releasing it restores the
+previous live size for that target, even when two renderers share one
+proxy. tmux has no command to unset the overall grid. When the last
+size is released, the library uses tmux's `ignore-size` flag so the
+client stops influencing window sizes. If tmux refuses a declaration,
+retry the same grid. If release fails, retry `release()` on that claim.
+Per-window sizes require tmux 3.3 or later.
+
+A claim belongs to one connection. After WebSocket reconnection, take
+a new claim and declare the grid again. The window terminal handles
+this for you. If you supply a custom connection to `mountWindowTerminal`,
+forward `claimSize()` to the underlying client.
+
+A window terminal reports a refused size change through `onError`. On
+disposal it retries cleanup once. If the bridge still refuses, the final
+error carries a `retry()` function. After the refusal clears, await
+`error.retry()` to release the original claim. This also works from the
+React component's `onError` callback after unmount.
+
+Electron renderers and WebSocket connections borrowing the same
+`TmuxClient` share matching named subscriptions. A different format
+under the same name conflicts. Closing one peer leaves the others
+subscribed. You can reinstall a bridge on that client while earlier
+requests are still settling. A delayed cleanup waits its turn on the
+same subscription or pane.
+
+Upgrade both sides of the bridge together for scoped sizes. Hosts that
+authorize RPCs individually should account for `sizeClaim`. To observe
+cleanup and flow-control failures, use `onResourceError`, `onResumeFailure`
+and `onCoverageReleaseFailure` on Electron. The WebSocket server reports
+`resource-error`, `pane-resume-failed` and `cross-session-layout-release-failed`
+through `onEvent`. A failure shared by several sockets has no single
+socket identity.
+
 ## Optional integrations
 
 - **Browser and Electron.** Use `WebSocketTmuxClient` from `/websocket/client`

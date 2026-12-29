@@ -17,6 +17,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
+import { releaseCrossSessionLayout } from "../../src/cross-session-layout.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 
 import {
@@ -41,12 +42,14 @@ import {
   type ServerFrame,
 } from "../../src/connectors/websocket/protocol.js";
 import {
+  WEBSOCKET_CLOSING,
   WEBSOCKET_OPEN,
   type ServerWebSocketLike,
 } from "../../src/connectors/websocket/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { replyTo } from "./_helpers/wire.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
+import { refreshClientUnsubscribe } from "../../src/protocol/encoder.js";
 import { MESSAGE_SAMPLES } from "../../src/conformance/samples.js";
 import { isPaneOutput } from "../../src/protocol/types.js";
 
@@ -193,7 +196,7 @@ function createFakeWs(
       queueMicrotask(() => listeners.pong?.());
     },
     close(code?: number, reason?: string) {
-      readyState = 3;
+      readyState = WEBSOCKET_CLOSING;
       closeCalls.push({ code, reason });
     },
     terminate() {
@@ -270,6 +273,152 @@ function readJsonFrames(ws: FakeWs): ServerFrame[] {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
+  it("withdraws peer ownership on bye before a held authorization can dispatch", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    let authorize!: () => void;
+    let started!: () => void;
+    const held = new Promise<void>((resolve) => {
+      authorize = resolve;
+    });
+    const authorizing = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      authorize: async ({ args }) => {
+        if (args[0] === "later") {
+          started();
+          await held;
+        }
+        return { allow: true };
+      },
+    });
+    const ws = createFakeWs();
+    const closed = bridge.handleConnection(ws);
+    ws.feedClient({ k: "hello" });
+    await nextTurn();
+    ws.feedClient({
+      k: "call",
+      id: "held",
+      method: "subscribeRaw",
+      args: ["title", "", "#{pane_title}"],
+    });
+    await nextTurn();
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await nextTurn();
+    ws.feedClient({
+      k: "call",
+      id: "pending",
+      method: "subscribeRaw",
+      args: ["later", "", "#{pane_id}"],
+    });
+    await authorizing;
+    ws.feedClient({ k: "bye" });
+    expect(ws.readyState).toBe(WEBSOCKET_CLOSING);
+    await nextTurn();
+    expect(t.sent).toHaveLength(2);
+    expect(commandOf(t.sent[1])).toBe(refreshClientUnsubscribe("title"));
+    t.feed(replyTo(t.sent[1], [], "end", 2));
+
+    authorize();
+    await nextTurn();
+    expect(t.sent).toHaveLength(2);
+    ws.fireClose();
+    await closed;
+  });
+
+  it("shares names and flow across borrowed sockets and orders a replacement behind the last release", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const disposed: (string | undefined)[] = [];
+    const bridge = createWebSocketBridge({
+      authenticate: (request) => ({ ok: true, identity: request.url }),
+      createClient: () => client,
+      disposeClient: (borrowed, ctx) => {
+        expect(borrowed).toBe(client);
+        disposed.push(ctx.identity);
+      },
+      outputHighWatermark: 100,
+      outputLowWatermark: 25,
+    });
+    function connect(url: string) {
+      const ws = createFakeWs();
+      void bridge.handleConnection(ws, { url, headers: {} });
+      ws.feedClient({ k: "hello" });
+      return ws;
+    }
+    function subscribe(ws: FakeWs, id: string, format = "#{pane_title}") {
+      ws.feedClient({
+        k: "call",
+        id,
+        method: "subscribeRaw",
+        args: ["title", "", format],
+      });
+    }
+    const a = connect("/a");
+    const b = connect("/b");
+    await nextTurn();
+    subscribe(a, "a");
+    subscribe(b, "b");
+    subscribe(b, "conflict", "#{pane_id}");
+    await nextTurn();
+    expect(t.sent).toHaveLength(1);
+    expect(readJsonFrames(b)).toContainEqual(
+      expect.objectContaining({
+        id: "conflict",
+        ok: false,
+        error: expect.objectContaining({
+          code: "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
+        }),
+      }),
+    );
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await nextTurn();
+    expect(readJsonFrames(a)).toContainEqual(
+      expect.objectContaining({ id: "a", ok: true }),
+    );
+    expect(readJsonFrames(b)).toContainEqual(
+      expect.objectContaining({ id: "b", ok: true }),
+    );
+
+    a.setBuffered(80);
+    b.setBuffered(80);
+    t.feed(`%output %7 ${"x".repeat(100)}\n`);
+    expect(t.sent).toHaveLength(2);
+    expect(t.sent[1]).toContain("%7:pause");
+    a.fireClose();
+    t.feed(replyTo(t.sent[1], [], "end", 2));
+    await nextTurn();
+    expect(disposed).toEqual(["/a"]);
+    expect(t.sent).toHaveLength(2);
+    b.setBuffered(0);
+    t.feed("%session-changed $0 main\n");
+    expect(t.sent[2]).toContain("%7:continue");
+    t.feed(replyTo(t.sent[2], [], "end", 3));
+    await nextTurn();
+
+    b.fireClose();
+    const c = connect("/c");
+    await nextTurn();
+    expect(commandOf(t.sent[3])).toBe(refreshClientUnsubscribe("title"));
+    subscribe(c, "c", "#{pane_id}");
+    await nextTurn();
+    expect(t.sent).toHaveLength(4);
+    t.feed(replyTo(t.sent[3], [], "end", 4));
+    await nextTurn();
+    expect(t.sent[4]).toContain("#{pane_id}");
+    t.feed(replyTo(t.sent[4], [], "end", 5));
+    await nextTurn();
+    expect(readJsonFrames(c)).toContainEqual(
+      expect.objectContaining({ id: "c", ok: true }),
+    );
+    expect(disposed).toEqual(["/a", "/b"]);
+    c.fireClose();
+  });
+
   it("expires a stalled approval without blocking the next registration of that name", async () => {
     vi.useFakeTimers();
     try {
@@ -513,7 +662,7 @@ describe("WebSocket bridge — qz5.5 C3 backpressure", () => {
     expect(pauseCmds).toHaveLength(1);
   });
 
-  it("clears outstanding and resumes when bufferedAmount drains below low watermark", async () => {
+  it("waits for Pause acceptance after bufferedAmount drains below low", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
@@ -537,13 +686,14 @@ describe("WebSocket bridge — qz5.5 C3 backpressure", () => {
     expect(t.sent.filter((c) => c.includes("%3:pause"))).toHaveLength(1);
     expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(0);
 
-    // Now drain the OS buffer (simulating the slow consumer catching up).
-    // The next send observes bufferedAmount <= low and clears outstanding;
-    // setPaneAction(Continue) fires exactly once.
+    // A write observes the buffer drain before tmux has accepted Pause.
     ws.setBuffered(0);
-    t.feed(`%output %3 ${"x".repeat(1)}\n`);
+    t.feed("%output %3 x\n");
     await flush();
+    expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(0);
 
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await flush();
     expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(1);
   });
 
@@ -577,6 +727,9 @@ describe("WebSocket bridge — qz5.5 C3 backpressure", () => {
     await flush();
     expect(t.sent.filter((c) => c.includes("%5:pause"))).toHaveLength(1);
     expect(t.sent.filter((c) => c.includes("%5:continue"))).toHaveLength(0);
+
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await flush();
 
     // Simulate the OS buffer draining while pane output stays silent (tmux
     // stops emitting %5 because it's paused). A non-pane tmux notification
@@ -801,17 +954,7 @@ describe("WebSocket bridge — zng.5 handshake races", () => {
 // ---------------------------------------------------------------------------
 
 async function flush(): Promise<void> {
-  // Three microtask drains. The hello → running transition chains three
-  // awaits internally — safeAuthenticate (resolves synchronously when no
-  // auth hook is configured but still consumes a microtask), createClient
-  // (same), and the post-construction state assignment that unblocks
-  // subsequent dispatch. Reducing this to two leaves the next call frame
-  // racing the state being still "pending-hello" and the bridge sends a
-  // fatal. Any tighter coupling than three drains would be an internal
-  // brittleness signal worth fixing in the bridge, not the test.
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  await nextTurn();
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,7 +1288,7 @@ describe("WebSocket bridge — onHello failure-path observability (zng.5.1)", ()
     t.feed(STARTUP_GREETING);
     let disposeCalls = 0;
     // client.off is pushed onto the release stack right after client.on
-    // succeeds, so it is popped FIRST during unwind — above bridge.dispose()
+    // succeeds, so it is popped FIRST during unwind — above removePeer()
     // and disposeClientSafely, both further down the stack. Making it throw
     // (via attachBytesSink failing, which triggers the catch after client.on
     // already succeeded) proves those two still run despite it.
@@ -1391,6 +1534,123 @@ describe("WebSocket bridge — onHello failure-path observability (zng.5.1)", ()
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — cross-session layout coverage", () => {
+  it("admits layout disable after held enable authorization without blocking a format subscription", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    let allow!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      allow = resolve;
+    });
+    const coverage: string[] = [];
+    vi.spyOn(client, "enableCrossSessionLayoutChange").mockImplementation(
+      async () => {
+        coverage.push("enable");
+      },
+    );
+    vi.spyOn(client, "disableCrossSessionLayoutChange").mockImplementation(
+      async () => {
+        coverage.push("disable");
+      },
+    );
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      authorize: async ({ method }) => {
+        if (method === "enableCrossSessionLayoutChange") await gate;
+        return { allow: true };
+      },
+    });
+    const socket = createFakeWs();
+    void bridge.handleConnection(socket);
+    socket.feedClient({ k: "hello" });
+    await nextTurn();
+
+    socket.feedClient({
+      k: "call",
+      id: "enable",
+      method: "enableCrossSessionLayoutChange",
+      args: [],
+    });
+    socket.feedClient({
+      k: "call",
+      id: "disable",
+      method: "disableCrossSessionLayoutChange",
+      args: [],
+    });
+    socket.feedClient({
+      k: "call",
+      id: "subscription",
+      method: "subscribeRaw",
+      args: ["cross-session-layout", "", "#{pane_id}"],
+    });
+    await nextTurn();
+    expect(coverage).toEqual([]);
+    expect(readJsonFrames(socket).filter((f) => f.k === "result")).toEqual([]);
+    expect(t.sent).toHaveLength(1);
+    expect(t.sent[0]).toContain("#{pane_id}");
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await nextTurn();
+    expect(readJsonFrames(socket)).toContainEqual(
+      expect.objectContaining({ id: "subscription", ok: true }),
+    );
+
+    allow();
+    await nextTurn();
+    expect(coverage).toEqual(["enable", "disable"]);
+    expect(readJsonFrames(socket)).toContainEqual(
+      expect.objectContaining({ id: "disable", ok: true }),
+    );
+    socket.fireClose();
+  });
+
+  it("keeps a default size call behind held scoped size authorization", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport, { ignoreSize: true });
+    t.feed(STARTUP_GREETING);
+    let allow!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      allow = resolve;
+    });
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      authorize: async ({ method }) => {
+        if (method === "sizeClaim") await gate;
+        return { allow: true };
+      },
+    });
+    const socket = createFakeWs();
+    void bridge.handleConnection(socket);
+    socket.feedClient({ k: "hello" });
+    await nextTurn();
+    socket.feedClient({
+      k: "call",
+      id: "scoped",
+      method: "sizeClaim",
+      args: [1, "setWindowSize", 3, 90, 20],
+    });
+    socket.feedClient({
+      k: "call",
+      id: "unscoped",
+      method: "setWindowSize",
+      args: [3, 100, 30],
+    });
+    await nextTurn();
+    expect(t.sent).toEqual([]);
+
+    allow();
+    await nextTurn();
+    expect(commandOf(t.sent[0])).toBe("refresh-client -C @3:90x20");
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await nextTurn();
+    expect(commandOf(t.sent[1])).toBe("refresh-client -C @3:100x30");
+    t.feed(replyTo(t.sent[1], [], "end", 2));
+    await nextTurn();
+    expect(readJsonFrames(socket)).toContainEqual(
+      expect.objectContaining({ id: "unscoped", ok: true }),
+    );
+    socket.fireClose();
+  });
+
   it("delivers decoded events only to the connection that enabled them, and the relay's raw frames to none", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -1399,7 +1659,7 @@ describe("WebSocket bridge — cross-session layout coverage", () => {
       .spyOn(client, "enableCrossSessionLayoutChange")
       .mockResolvedValue(undefined);
     const disable = vi
-      .spyOn(client, "disableCrossSessionLayoutChange")
+      .spyOn(client, releaseCrossSessionLayout)
       .mockResolvedValue(undefined);
     const bridge = createWebSocketBridge({ createClient: () => client });
 

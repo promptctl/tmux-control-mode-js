@@ -19,7 +19,7 @@ import { asError } from "../errors.js";
 import { countCellsAsTmux } from "../window-terminal/cells/tmux-cells.js";
 import {
   PaneStream,
-  type TerminalConnection,
+  type PaneConnection,
 } from "../window-terminal/engine/pane-stream.js";
 import {
   cellResized,
@@ -36,7 +36,7 @@ type HeadlessTerminal = InstanceType<typeof Terminal>;
 
 /** What a screen needs from the model that draws it. */
 export interface ScreenHost {
-  connectionFor(paneId: number): TerminalConnection | undefined;
+  connectionFor(paneId: number): PaneConnection | undefined;
   /** The screen's observation changed: reconcile once the current task's edits are done. */
   schedule(): void;
 }
@@ -64,13 +64,13 @@ export interface Screen {
 // A failed start is retried only when the screen is observed again.
 type Drawn =
   | { readonly kind: "idle" }
-  | { readonly kind: "starting"; readonly connection: TerminalConnection }
+  | { readonly kind: "starting"; readonly connection: PaneConnection }
   | {
       readonly kind: "drawing";
-      readonly connection: TerminalConnection;
+      readonly connection: PaneConnection;
       readonly drawing: Drawing;
     }
-  | { readonly kind: "failed"; readonly connection: TerminalConnection };
+  | { readonly kind: "failed"; readonly connection: PaneConnection };
 
 /** A screen the model draws while it is observed. */
 export class PaneScreen implements Screen {
@@ -80,7 +80,7 @@ export class PaneScreen implements Screen {
   //   says whether to draw: `reconcile` alone starts it. It stops as the
   //   reconcile finds it unobserved, as its pane goes, or as the model closes.
   private observed = false;
-  private interrupted: TerminalConnection | undefined;
+  private interrupted: PaneConnection | undefined;
   private drawn: Drawn = { kind: "idle" };
   // The pane's cell in the last layout of its window tmux sent, drawn or
   // not, so a layout heard once a drawing starts tells whether it resized
@@ -148,7 +148,7 @@ export class PaneScreen implements Screen {
     return (this.answers.get(text) ?? this.answer(text)).get();
   }
 
-  lost(source: TerminalConnection): void {
+  lost(source: PaneConnection): void {
     if (this.drawn.kind === "idle" || this.drawn.connection !== source) return;
     this.interrupted = source;
     this.stop();
@@ -227,7 +227,7 @@ export class PaneScreen implements Screen {
       : undefined;
   }
 
-  private start(connection: TerminalConnection): void {
+  private start(connection: PaneConnection): void {
     const report = (failure: Error | undefined): void =>
       runInAction(() => this.failureBox.set(failure));
     // [LAW:no-ambient-temporal-coupling] Attaching a sink can deliver
@@ -278,7 +278,7 @@ class Drawing {
 
   constructor(
     paneId: number,
-    connection: TerminalConnection,
+    connection: PaneConnection,
     changed: () => void,
     report: (failure: Error | undefined) => void,
     resumed: boolean,

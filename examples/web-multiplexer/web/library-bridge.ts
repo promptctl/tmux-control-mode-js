@@ -21,6 +21,7 @@ import {
 } from "@promptctl/tmux-control-mode-js/protocol";
 import type {
   ChunkPayload,
+  ClientSizeClaim,
   ClientSizeSurface,
   ConnectionState,
   SubscriptionSurface,
@@ -57,6 +58,7 @@ import { describeError } from "../shared/describe-error.ts";
 /** What both library connections offer the page. */
 export interface BridgeConnection
   extends TmuxConnection, ClientSizeSurface, SubscriptionSurface {
+  claimSize(): ClientSizeClaim;
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
   close(): void | Promise<void>;
 }
@@ -176,6 +178,14 @@ export class LibraryBridge implements TmuxBridge {
     return this.call({ kind: "sendKeys", target, keys }, (c) =>
       c.sendKeys(target, keys),
     );
+  }
+
+  claimSize(): ClientSizeClaim {
+    const link = this.link;
+    if (link.kind === "none") {
+      throw new BridgeError("BRIDGE_CLOSED", "bridge has no connection");
+    }
+    return link.connection.claimSize();
   }
 
   // [LAW:one-source-of-truth] A size call goes through the connection's own

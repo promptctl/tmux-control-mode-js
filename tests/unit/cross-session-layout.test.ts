@@ -14,7 +14,12 @@ import {
 import type { CrossSessionLayoutMessage } from "../../src/cross-session-layout.js";
 import type { TmuxConnection } from "../../src/client.js";
 import { DeliveryQueue } from "../../src/delivery-queue.js";
-import { TmuxCommandError, TransportClosedError } from "../../src/errors.js";
+import {
+  TmuxCommandError,
+  TransportClosedError,
+  TransportSendError,
+} from "../../src/errors.js";
+import { deferred } from "../helpers/deferred.js";
 import type {
   CommandResponse,
   SubscriptionChangedMessage,
@@ -128,6 +133,13 @@ function fakeConnection(
   const failures: { prefix: string; error: Error }[] = [];
   const pendingFetches: (() => void)[] = [];
   let holdFetches = false;
+  let heldCommand:
+    | {
+        prefix: string;
+        sent: ReturnType<typeof deferred<undefined>>;
+        reply: ReturnType<typeof deferred<undefined>>;
+      }
+    | undefined;
   const respond = (output: string[]): CommandResponse => ({
     commandNumber: sent.length,
     timestamp: 0,
@@ -137,6 +149,12 @@ function fakeConnection(
   const conn: TmuxConnection = {
     execute(command: string): Promise<CommandResponse> {
       sent.push(command);
+      if (heldCommand && command.startsWith(heldCommand.prefix)) {
+        const held = heldCommand;
+        heldCommand = undefined;
+        held.sent.resolve(undefined);
+        return held.reply.promise.then(() => respond([]));
+      }
       const failIdx = failures.findIndex((f) => command.startsWith(f.prefix));
       if (failIdx !== -1) {
         const [{ error }] = failures.splice(failIdx, 1);
@@ -178,6 +196,16 @@ function fakeConnection(
     handlers,
     fail: (prefix: string, error: Error = commandError(prefix)) =>
       failures.push({ prefix, error }),
+    hold: (prefix: string) => {
+      const sent = deferred<undefined>();
+      const reply = deferred<undefined>();
+      heldCommand = { prefix, sent, reply };
+      return {
+        sent: sent.promise,
+        accept: reply.resolve,
+        refuse: reply.reject,
+      };
+    },
     holdFetches: () => {
       holdFetches = true;
     },
@@ -339,14 +367,37 @@ describe("CrossSessionLayoutRelay", () => {
     expect(fake.sent.at(-1)).toMatch(/^refresh-client -B/);
   });
 
-  it("recovers after a failed enable instead of staying broken", async () => {
+  it("pairs a queued disable with a failed first enable before acquiring again", async () => {
     const fake = fakeConnection();
     const { relay } = relayOver(fake);
-    fake.fail("set-hook");
-    await expect(relay.enable()).rejects.toThrow(/set-hook/);
-    await relay.enable();
-    expect(subscribes(fake.sent)).toBe(1);
+    const firstInstall = fake.hold("refresh-client -B");
+    const first = expect(relay.enable()).rejects.toThrow("refused");
+    await firstInstall.sent;
+
+    const pairedDisable = relay.disable();
+    const next = relay.enable();
+    firstInstall.refuse(new Error("refused"));
+    await Promise.all([first, pairedDisable, next]);
+    expect(subscribes(fake.sent)).toBe(2);
     expect(fake.handlers.size).toBe(1);
+
+    await relay.disable();
+    expect(subscribes(fake.sent)).toBe(3);
+    expect(fake.handlers.size).toBe(0);
+  });
+
+  it("reports coverage before tmux acknowledges the install", async () => {
+    const fake = fakeConnection();
+    const { relay, emitted } = relayOver(fake);
+    const pending = fake.hold("refresh-client -B");
+    const enabling = relay.enable();
+    await pending.sent;
+    fake.deliver("");
+    expect(emitted).toEqual([
+      { type: "cross-session-layout-uncovered", windowIds: [] },
+    ]);
+    pending.accept(undefined);
+    await enabling;
   });
 
   it("detaches its listener when the subscribe itself fails", async () => {
@@ -366,12 +417,44 @@ describe("CrossSessionLayoutRelay", () => {
     expect(fake.handlers.size).toBe(0);
   });
 
-  it("rejects disable when a live tmux refuses the unsubscribe", async () => {
+  it("continues delivering after a live send refusal and retries the last unsubscribe", async () => {
     const fake = fakeConnection();
-    const { relay } = relayOver(fake);
+    const { relay, emitted } = relayOver(fake);
+    await relay.enable();
+    fake.fail(
+      "refresh-client -B",
+      new TransportSendError("temporarily unavailable"),
+    );
+    await expect(relay.disable()).rejects.toThrow("temporarily unavailable");
+    fake.deliver("");
+    expect(emitted).toEqual([
+      { type: "cross-session-layout-uncovered", windowIds: [] },
+    ]);
+
+    await relay.disable();
+    expect(subscribes(fake.sent)).toBe(3);
+    expect(fake.handlers.size).toBe(0);
+  });
+
+  it("retires a departed owner even if both cleanup attempts are refused", async () => {
+    const fake = fakeConnection();
+    const { relay, emitted } = relayOver(fake);
     await relay.enable();
     fake.fail("refresh-client -B");
-    await expect(relay.disable()).rejects.toBeInstanceOf(TmuxCommandError);
+    fake.fail("refresh-client -B");
+    await expect(relay.release()).rejects.toBeInstanceOf(TmuxCommandError);
+    expect(subscribes(fake.sent)).toBe(3);
+    fake.deliver("");
+    expect(emitted).toEqual([]);
+
+    await relay.enable();
+    expect(subscribes(fake.sent)).toBe(3);
+    expect(emitted).toEqual([
+      { type: "cross-session-layout-uncovered", windowIds: [] },
+    ]);
+    await relay.disable();
+    expect(subscribes(fake.sent)).toBe(4);
+    expect(fake.handlers.size).toBe(0);
   });
 
   it("emits nothing from a fetch still in flight when disable resolves", async () => {

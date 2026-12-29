@@ -1,233 +1,322 @@
-// src/connectors/subscription-ledger.ts
-// [LAW:decomposition] Subscription ownership + per-name refcount, extracted
-// from createBridgeConnection. This ledger's ONE invariant is: tmux sees
-// `subscribe(name, what, format)` on the first peer that asks and
-// `unsubscribe(name)` when the last one drops it. It shares nothing with the
-// backpressure ledger except the opaque `Peer` token it indexes on.
-//
-// [LAW:single-enforcer] The subscription refcount lives in EXACTLY this file.
-// Both transports (electron/main.ts, websocket/server.ts) compose the bridge;
-// neither re-implements the bookkeeping. The refcount is
-// `SubscriptionRecord.owners.size` — one Set per name, defined and mutated only
-// here.
-// [LAW:one-source-of-truth] Per-peer ownership is a bidirectional index kept in
-// lockstep: `subscriptions` maps name → record (whose `owners` set is the
-// refcount) and `ownedByPeer` maps peer → the names it holds. Every add/remove
-// touches both; there is no third representation.
-
-import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
+import type { TmuxConnection } from "../client.js";
+import {
+  isConnectionGone,
+  isLiveSendRefusal,
+  successfulReply,
+} from "../errors.js";
 import {
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../protocol/encoder.js";
-import type { TmuxConnection } from "../client.js";
+import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
 
-import { BridgeError } from "./errors.js";
 import type { Peer } from "./bridge-peer.js";
+import { BridgeError } from "./errors.js";
 
-interface SubscriptionRecord {
-  /** Canonical (what, format) for this name — set by the first subscriber. */
+interface Binding {
   readonly what: string;
   readonly format: string;
-  /** Peers currently holding this name (refcount = owners.size). */
-  readonly owners: Set<Peer>;
-  inflight: Promise<CommandResponse> | undefined;
+  readonly peers: Set<Peer>;
+}
+
+// [LAW:types-are-the-program] An installing binding has interested peers.
+// An installed binding has accepted owners. Removal reserves the name and
+// retains any live explicit owner until success.
+type NameState =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "installing";
+      readonly binding: Binding;
+      readonly result: Promise<CommandResponse>;
+    }
+  | { readonly kind: "installed"; readonly binding: Binding }
+  | { readonly kind: "removing"; readonly binding: Binding };
+
+type Removable = Extract<NameState, { kind: "installing" | "installed" }>;
+type Available = Exclude<NameState, { kind: "removing" }>;
+
+interface SubscriptionRequest {
+  readonly peer: Peer;
+  readonly admit: (state: Available) => void;
+  readonly reject: (error: BridgeError) => void;
+}
+
+interface SubscriptionName {
+  state: NameState;
+  requests: SubscriptionRequest[];
+  draining: boolean;
+}
+
+const IDLE = { kind: "idle" } as const;
+
+function pendingReply() {
+  let resolve!: (reply: CommandResponse | Promise<CommandResponse>) => void;
+  let reject!: (error: unknown) => void;
+  const result = new Promise<CommandResponse>((accept, refuse) => {
+    resolve = accept;
+    reject = refuse;
+  });
+  return { result, resolve, reject };
 }
 
 export interface SubscriptionLedgerDeps {
-  /** Only `execute` is needed — the weakest sufficient view of the connection. */
-  readonly client: Pick<TmuxConnection, "execute">;
+  readonly client: Pick<TmuxConnection, "execute" | "connectionState">;
+  readonly assertLive: (peer: Peer) => void;
+  readonly reportReleaseFailure: (name: string, error: unknown) => void;
 }
 
+// [LAW:one-source-of-truth] tmux binds each name on the client, including
+// when two hosts borrow that client or a host is replaced during cleanup.
+// The table owns no host's liveness predicate or reporting callback.
+const clientNames = new WeakMap<
+  SubscriptionLedgerDeps["client"],
+  Map<string, SubscriptionName>
+>();
+
 export class SubscriptionLedger {
-  private readonly subscriptions = new Map<string, SubscriptionRecord>();
-  private readonly ownedByPeer = new Map<Peer, Set<string>>();
+  private readonly names: Map<string, SubscriptionName>;
 
-  constructor(private readonly deps: SubscriptionLedgerDeps) {}
-
-  // Fire-and-forget on the genuinely-moot cleanup seam only: last-owner
-  // unsubscribe during peer teardown. The subscribe/unsubscribe request paths
-  // never swallow — they propagate tmux's rejection to the caller.
-  private readonly swallow = (): void => undefined;
-
-  /** Seed this peer's owned-names slot. Called once by the façade's
-   *  `registerPeer`; presence of the slot is this ledger's registration truth. */
-  register(peer: Peer): void {
-    // [LAW:no-silent-failure] The façade mints a fresh `Peer` per registerPeer,
-    // so a re-register is unreachable — but if it ever happened, a silent
-    // `Map.set` overwrite would drop this peer's owned names without a trace.
-    // Fail loud instead of overwriting.
-    if (this.ownedByPeer.has(peer)) {
-      throw new BridgeError(
-        "BRIDGE_INTERNAL",
-        `peer ${peer.id} is already registered with the subscription ledger`,
-      );
-    }
-    this.ownedByPeer.set(peer, new Set());
+  constructor(private readonly deps: SubscriptionLedgerDeps) {
+    const existing = clientNames.get(deps.client);
+    this.names = existing ?? new Map();
+    if (existing === undefined) clientNames.set(deps.client, this.names);
   }
 
-  private releaseName(name: string, peer: Peer): boolean {
-    const rec = this.subscriptions.get(name);
-    if (rec === undefined) return false;
-    rec.owners.delete(peer);
-    if (rec.owners.size === 0) {
-      this.subscriptions.delete(name);
-      return true;
-    }
-    return false;
-  }
-
-  // [LAW:no-ambient-temporal-coupling] Record every owner before yielding.
-  // A peer may leave while another still awaits their shared command.
   async subscribe(
     peer: Peer,
     name: string,
     what: string,
     format: string,
   ): Promise<CommandResponse> {
-    const owned = this.ownedByPeer.get(peer);
-    if (owned === undefined) {
-      throw new BridgeError(
-        "BRIDGE_INTERNAL",
-        "subscribe called for a peer that is not registered",
-      );
-    }
-    const existing = this.subscriptions.get(name);
-    if (existing) {
-      const matches = existing.what === what && existing.format === format;
-      if (existing.owners.size > 0 && !matches) {
+    this.deps.assertLive(peer);
+    const result = await this.request(peer, name, (slot, state) =>
+      this.acquire(peer, name, slot, state, what, format),
+    );
+    this.deps.assertLive(peer);
+    return result;
+  }
+
+  async unsubscribe(peer: Peer, name: string): Promise<CommandResponse> {
+    this.deps.assertLive(peer);
+    return this.request(peer, name, async (slot, state) => {
+      this.deps.assertLive(peer);
+      if (state.kind === "idle" || !state.binding.peers.has(peer)) {
         throw new BridgeError(
-          "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
-          `subscription "${name}" is already held with a different ` +
-            `(what, format) pair; unsubscribe first if you need to update it`,
+          "BRIDGE_UNKNOWN_SUBSCRIPTION",
+          `peer does not own subscription "${name}"`,
         );
       }
-      if (matches && (existing.owners.size > 0 || existing.inflight)) {
-        owned.add(name);
-        existing.owners.add(peer);
-        return existing.inflight ?? emptyKeysResponse();
+      if (state.binding.peers.size === 1) return this.remove(name, slot, state);
+      state.binding.peers.delete(peer);
+      return emptyKeysResponse();
+    });
+  }
+
+  releasePeer(peer: Peer): void {
+    const releases: (() => Promise<CommandResponse>)[] = [];
+    for (const [name, slot] of this.names) {
+      slot.requests = slot.requests.filter((request) => {
+        if (request.peer !== peer) return true;
+        request.reject(
+          new BridgeError(
+            "BRIDGE_CLOSED",
+            `peer ${peer.id} is no longer registered`,
+          ),
+        );
+        return false;
+      });
+      const { state } = slot;
+      if (state.kind === "idle") continue;
+      const { peers } = state.binding;
+      if (peers.delete(peer) && peers.size === 0 && state.kind !== "removing") {
+        releases.push(this.reserveRemoval(name, slot, state));
       }
     }
+    for (const release of releases) {
+      // The departure has withdrawn all of its claims before the first
+      // write. The operation reports each refusal for an ownerless name.
+      void release().catch(() => undefined);
+    }
+  }
 
-    const inflight = this.deps.client.execute(
-      refreshClientSubscribe(name, what, format),
-    );
-    const record: SubscriptionRecord = {
-      what,
-      format,
-      owners: new Set([peer]),
-      inflight,
-    };
-    this.subscriptions.set(name, record);
-    owned.add(name);
+  private request(
+    peer: Peer,
+    name: string,
+    step: (
+      slot: SubscriptionName,
+      state: Available,
+    ) => Promise<CommandResponse>,
+  ): Promise<CommandResponse> {
+    let slot = this.names.get(name);
+    if (slot === undefined) {
+      slot = { state: IDLE, requests: [], draining: false };
+      this.names.set(name, slot);
+    }
+    const current = slot;
+    const reply = pendingReply();
+    current.requests.push({
+      peer,
+      admit: (state) => reply.resolve(step(current, state)),
+      reject: reply.reject,
+    });
+    this.drain(name, current);
+    return reply.result;
+  }
+
+  // [LAW:no-ambient-temporal-coupling] Matching installs join immediately.
+  // Other work queues behind a pending removal in arrival order, including
+  // requests arriving synchronously from inside a write.
+  private drain(name: string, slot: SubscriptionName): void {
+    if (slot.draining) return;
+    slot.draining = true;
     try {
-      const response = await inflight;
-      record.inflight = undefined;
-      return response;
-    } catch (err) {
-      // Rollback: tmux refused to install the subscription. Drop the
-      // ENTIRE record (and every owner who optimistically joined while
-      // the call was in flight) so the system stays consistent. Any peer
-      // still awaiting `inflight` will see the same rejection re-thrown.
-      if (this.subscriptions.get(name) !== record) throw err;
-      for (const owner of record.owners) {
-        this.ownedByPeer.get(owner)?.delete(name);
+      while (slot.state.kind !== "removing") {
+        const next = slot.requests.shift();
+        if (next === undefined) break;
+        next.admit(slot.state);
       }
-      record.owners.clear();
-      this.subscriptions.delete(name);
+      if (slot.state.kind === "idle" && this.names.get(name) === slot)
+        this.names.delete(name);
+    } finally {
+      slot.draining = false;
+    }
+  }
+
+  private async acquire(
+    peer: Peer,
+    name: string,
+    slot: SubscriptionName,
+    state: Available,
+    what: string,
+    format: string,
+  ): Promise<CommandResponse> {
+    this.deps.assertLive(peer);
+    if (state.kind === "idle")
+      return this.install(name, slot, { what, format, peers: new Set([peer]) });
+    if (state.binding.what === what && state.binding.format === format) {
+      state.binding.peers.add(peer);
+      return state.kind === "installed" ? emptyKeysResponse() : state.result;
+    }
+    if (state.kind === "installed" && state.binding.peers.size === 0) {
+      // A refused departure left an accepted binding without owners. Keep
+      // this replacement ahead of later requests while it retries cleanup.
+      const replacement = pendingReply();
+      const removed = this.remove(name, slot, state, () => {
+        slot.requests.unshift({
+          peer,
+          admit: (available) =>
+            replacement.resolve(
+              this.acquire(peer, name, slot, available, what, format),
+            ),
+          reject: replacement.reject,
+        });
+      });
+      void removed.catch(replacement.reject);
+      return replacement.result;
+    }
+    throw new BridgeError(
+      "BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT",
+      `subscription "${name}" is already held with a different ` +
+        "(what, format) pair; unsubscribe first if you need to update it",
+    );
+  }
+
+  private install(
+    name: string,
+    slot: SubscriptionName,
+    binding: Binding,
+  ): Promise<CommandResponse> {
+    const reply = pendingReply();
+    const installing = {
+      kind: "installing",
+      binding,
+      result: reply.result,
+    } as const;
+    slot.state = installing;
+    // Publish before execute, which may synchronously call back into the bridge.
+    reply.resolve(this.writeInstall(name, slot, installing));
+    return reply.result;
+  }
+
+  private async writeInstall(
+    name: string,
+    slot: SubscriptionName,
+    installing: Extract<NameState, { kind: "installing" }>,
+  ): Promise<CommandResponse> {
+    const { binding } = installing;
+    try {
+      const result = successfulReply(
+        await this.deps.client.execute(
+          refreshClientSubscribe(name, binding.what, binding.format),
+        ),
+      );
+      if (slot.state === installing)
+        slot.state = { kind: "installed", binding };
+      return result;
+    } catch (err) {
+      if (slot.state === installing) {
+        slot.state = IDLE;
+        this.drain(name, slot);
+      }
       throw err;
     }
   }
 
-  /**
-   * Forward an `unsubscribe` RPC through the bridge.
-   *
-   * - A peer that does not own `name` is rejected with
-   *   `BRIDGE_UNKNOWN_SUBSCRIPTION` — preventing one connection from tearing
-   *   down another connection's subscriptions.
-   * - When the LAST owner drops the name, `client.unsubscribe(name)` is
-   *   forwarded to tmux. Otherwise a synthesized success is returned.
-   */
-  async unsubscribe(peer: Peer, name: string): Promise<CommandResponse> {
-    const owned = this.ownedByPeer.get(peer);
-    if (owned === undefined) {
-      throw new BridgeError(
-        "BRIDGE_INTERNAL",
-        "unsubscribe called for a peer that is not registered",
-      );
-    }
-    const record = this.subscriptions.get(name);
-    if (!owned.has(name) || !record) {
-      throw new BridgeError(
-        "BRIDGE_UNKNOWN_SUBSCRIPTION",
-        `peer does not own subscription "${name}" (this prevents one ` +
-          `connection from tearing down another's subscriptions)`,
-      );
-    }
-    // [LAW:no-ambient-temporal-coupling] Commit the release on arrival,
-    // before a new claim by this peer. tmux executes commands in send order.
-    owned.delete(name);
-    record.owners.delete(peer);
-    if (record.owners.size > 0) return emptyKeysResponse();
-    // A failed install has nothing to remove. A matching new owner may
-    // join the pending install before its reply, including this same peer.
-    if (record.inflight) {
-      try {
-        await record.inflight;
-      } catch {
-        return emptyKeysResponse();
-      }
-      if (this.subscriptions.get(name) !== record || record.owners.size > 0)
-        return emptyKeysResponse();
-    }
-    // [LAW:one-source-of-truth] Keep identity until the removal settles.
-    // A new claim replaces an empty record. A refused removal leaves the
-    // original peer able to retry unless its registration was superseded.
+  private remove(
+    name: string,
+    slot: SubscriptionName,
+    current: Removable,
+    onRemoved?: () => void,
+  ): Promise<CommandResponse> {
+    return this.reserveRemoval(name, slot, current, onRemoved)();
+  }
+
+  private reserveRemoval(
+    name: string,
+    slot: SubscriptionName,
+    current: Removable,
+    onRemoved?: () => void,
+  ): () => Promise<CommandResponse> {
+    slot.state = { kind: "removing", binding: current.binding };
+    return () => this.finishRemoval(name, slot, current, onRemoved);
+  }
+
+  private async finishRemoval(
+    name: string,
+    slot: SubscriptionName,
+    current: Removable,
+    onRemoved?: () => void,
+  ): Promise<CommandResponse> {
+    const { binding } = current;
     try {
-      const reply = await this.deps.client.execute(
-        refreshClientUnsubscribe(name),
-      );
-      if (this.subscriptions.get(name) === record)
-        this.subscriptions.delete(name);
-      return reply;
-    } catch (error) {
-      if (this.subscriptions.get(name) === record) {
-        if (this.ownedByPeer.get(peer) === owned) {
-          owned.add(name);
-          record.owners.add(peer);
-        } else {
-          this.subscriptions.delete(name);
+      if (current.kind === "installing") {
+        try {
+          await current.result;
+        } catch {
+          // tmux rejected the install. There is no binding to remove.
+          slot.state = IDLE;
+          return emptyKeysResponse();
         }
       }
-      throw error;
-    }
-  }
-
-  /**
-   * Refcount-decrement every subscription this peer held; last-owner
-   * transitions fire `client.unsubscribe`. Idempotent — a peer with no slot
-   * (never registered, or already released) is a no-op.
-   */
-  releasePeer(peer: Peer): void {
-    const owned = this.ownedByPeer.get(peer);
-    if (owned === undefined) return;
-    this.ownedByPeer.delete(peer);
-    for (const name of owned) {
-      const lastOwner = this.releaseName(name, peer);
-      if (lastOwner) {
-        void this.deps.client
-          .execute(refreshClientUnsubscribe(name))
-          .catch(this.swallow);
+      const response = successfulReply(
+        await this.deps.client.execute(refreshClientUnsubscribe(name)),
+      );
+      slot.state = IDLE;
+      onRemoved?.();
+      return response;
+    } catch (err) {
+      const gone =
+        isConnectionGone(err) &&
+        !isLiveSendRefusal(err, this.deps.client.connectionState);
+      if (gone) {
+        slot.state = IDLE;
+      } else {
+        slot.state = { kind: "installed", binding };
+        if (binding.peers.size === 0) this.deps.reportReleaseFailure(name, err);
       }
+      throw err;
+    } finally {
+      this.drain(name, slot);
     }
-  }
-
-  /**
-   * Tear down every peer this ledger holds (last-owner unsubscribes fire). The
-   * ledger owns its own peer roster, so the composing façade fans `dispose`
-   * out to here rather than tracking a separate peer set. [LAW:one-source-of-truth]
-   */
-  dispose(): void {
-    for (const peer of [...this.ownedByPeer.keys()]) this.releasePeer(peer);
   }
 }

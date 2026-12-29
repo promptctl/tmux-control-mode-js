@@ -46,6 +46,9 @@ export const WindowTerminal = forwardRef<Terminal, WindowTerminalProps>(
   function WindowTerminal(props, ref) {
     const host = useRef<HTMLDivElement>(null);
     const terminal = useRef<Terminal | null>(null);
+    const activeError = useRef<{
+      callback: WindowTerminalProps["onError"];
+    } | null>(null);
     const latest = useRef(props);
     latest.current = props;
     const { connection, window, history, sizing, xterm } = props;
@@ -63,14 +66,25 @@ export const WindowTerminal = forwardRef<Terminal, WindowTerminalProps>(
       });
       terminal.current = t;
       const offState = t.onState((s) => latest.current.onState?.(s));
-      const offError = t.onError((e) => latest.current.onError?.(e));
+      const error: { callback: WindowTerminalProps["onError"] } = {
+        callback: undefined,
+      };
+      activeError.current = error;
+      t.onError((e) => error.callback?.(e));
       return () => {
         offState();
-        offError();
+        // The terminal detaches error listeners after reporting size cleanup.
+        // This mount keeps its own callback through that final outcome.
+        activeError.current = null;
         t.dispose();
         terminal.current = null;
       };
     }, [connection, window, history]);
+
+    const { onError } = props;
+    useEffect(() => {
+      if (activeError.current !== null) activeError.current.callback = onError;
+    }, [onError, connection, window, history]);
 
     // The ref has its own lifetime: a new ref gets the terminal and the old
     // one is cleared, as React does for a DOM ref, without remounting. React

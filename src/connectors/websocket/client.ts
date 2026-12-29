@@ -1,3 +1,4 @@
+import { ProxySizeClaims } from "../proxy-size-claims.js";
 import type { OutputChange } from "../../emitter.js";
 import { paneTarget } from "../../protocol/targets.js";
 import { wireSplit } from "../rpc.js";
@@ -62,6 +63,7 @@ import {
   type WindowRecord,
 } from "../../protocol/types.js";
 import type {
+  ClientSizeClaim,
   ClientSizeSurface,
   SplitOptions,
   SubscriptionSurface,
@@ -426,6 +428,15 @@ export class WebSocketTmuxClient
     return this.call("splitWindow", [wireSplit(options)]);
   }
 
+  private readonly sizeClaims = new ProxySizeClaims(
+    () => this.currentConnectionState.status !== "closed",
+    (id, operation) => this.call("sizeClaim", [id, ...operation]),
+  );
+
+  claimSize(): ClientSizeClaim {
+    return this.sizeClaims.claim();
+  }
+
   setSize(width: number, height: number): Promise<CommandResponse> {
     return this.call("setSize", [width, height]);
   }
@@ -491,22 +502,14 @@ export class WebSocketTmuxClient
     this.crossSessionLayoutEnables += 1;
   }
 
-  // [LAW:one-source-of-truth] The count is what the current peer holds: an
-  //   enable counts once the peer took it, a disable once the peer saw it.
-  //   A call queued during an outage is in neither yet, so the welcome's
-  //   replay rebuilds the old peer's coverage and the queue then lands on it
-  //   in the order the consumer made the calls.
+  // Both count changes follow the server's accepted outcome. A refusal
+  // before dispatch or from tmux leaves this reference available to replay.
   async disableCrossSessionLayoutChange(): Promise<void> {
-    try {
-      await this.call("disableCrossSessionLayoutChange", []);
-    } finally {
-      // The server drops the peer's enable whatever tmux says about cleanup,
-      // so the local count follows the call, not its outcome.
-      this.crossSessionLayoutEnables = Math.max(
-        0,
-        this.crossSessionLayoutEnables - 1,
-      );
-    }
+    await this.call("disableCrossSessionLayoutChange", []);
+    this.crossSessionLayoutEnables = Math.max(
+      0,
+      this.crossSessionLayoutEnables - 1,
+    );
   }
 
   // [LAW:no-silent-failure] A replay the new server refuses leaves coverage
@@ -915,6 +918,7 @@ export class WebSocketTmuxClient
     // a connection that has ended.
     const conn = this.connection;
     this.connection = null;
+    this.sizeClaims.retire();
     if (conn !== null) this.release(conn);
 
     // [LAW:one-source-of-truth] The outbox is the only structure holding

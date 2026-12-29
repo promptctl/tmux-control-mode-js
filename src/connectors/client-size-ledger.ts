@@ -1,65 +1,122 @@
-// src/connectors/client-size-ledger.ts
-// [LAW:decomposition] Each peer's share of the bridge client's size. This
-// ledger's ONE invariant is: a peer's sizes go through a claim of its own on
-// the tmux client, and the peer's departure releases it.
-//
-// [LAW:one-source-of-truth] The claims themselves live on the TmuxClient
-// (src/client-size.ts), not here: the WebSocket server builds one bridge per
-// socket, and every socket may share one client, so only the client sees
-// every page's claim. This ledger only maps a peer to the claim it holds.
-
+// [LAW:one-source-of-truth] The client owns all sizing decisions. This
+// peer's entry only tracks the claim handles it must eventually release.
 import type { TmuxClient } from "../client.js";
 import type { ClientSizeClaim, ClientSizeSurface } from "../client-size.js";
-
+import { isConnectionGone, isLiveSendRefusal } from "../errors.js";
+import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
 import { BridgeError } from "./errors.js";
-import type { Peer } from "./bridge-peer.js";
+import type { SizeClaimOperation } from "./rpc.js";
 
-export interface ClientSizeLedgerDeps {
-  readonly client: Pick<TmuxClient, "claimSize">;
-}
+export class PeerSizes implements ClientSizeSurface {
+  private readonly defaultClaim: ClientSizeClaim;
+  private readonly scoped = new Map<number, ClientSizeClaim>();
+  private disposal: Promise<void> | undefined;
 
-export class ClientSizeLedger {
-  private readonly claims = new Map<Peer, ClientSizeClaim>();
+  constructor(
+    private readonly client: Pick<TmuxClient, "claimSize" | "connectionState">,
+  ) {
+    this.defaultClaim = client.claimSize();
+  }
 
-  constructor(private readonly deps: ClientSizeLedgerDeps) {}
+  async setSize(width: number, height: number): Promise<CommandResponse> {
+    this.assertLive();
+    return this.defaultClaim.setSize(width, height);
+  }
 
-  // [LAW:no-silent-failure] exception: a departed peer has no one to answer.
-  // A release sends only commands tmux accepts (src/client-size.ts), so what
-  // it can reject with is a connection already gone, or, on tmux 3.2, the
-  // refusal of a window clear whose declaration was refused and reported.
-  private readonly swallow = (): void => undefined;
+  async setWindowSize(
+    windowId: number,
+    width: number,
+    height: number,
+  ): Promise<CommandResponse> {
+    this.assertLive();
+    return this.defaultClaim.setWindowSize(windowId, width, height);
+  }
 
-  register(peer: Peer): void {
-    if (this.claims.has(peer)) {
-      throw new BridgeError(
-        "BRIDGE_INTERNAL",
-        `peer ${peer.id} is already registered with the client-size ledger`,
-      );
+  async clearWindowSize(windowId: number): Promise<CommandResponse> {
+    this.assertLive();
+    return this.defaultClaim.clearWindowSize(windowId);
+  }
+
+  async dispatch(
+    id: number,
+    operation: SizeClaimOperation,
+  ): Promise<CommandResponse> {
+    this.assertLive();
+    const claim = this.scoped.get(id);
+    if (operation[0] === "release") {
+      if (claim === undefined) return emptyKeysResponse();
+      const response = await claim.release();
+      this.scoped.delete(id);
+      return response;
     }
-    this.claims.set(peer, this.deps.client.claimSize());
-  }
 
-  /** The claim `peer` declares its sizes through. */
-  sizeOf(peer: Peer): ClientSizeSurface {
-    const claim = this.claims.get(peer);
-    if (claim === undefined) {
-      throw new BridgeError(
-        "BRIDGE_INTERNAL",
-        `a size was declared for peer ${peer.id}, which is not registered`,
-      );
+    const scoped = claim ?? this.client.claimSize();
+    if (claim === undefined) this.scoped.set(id, scoped);
+    switch (operation[0]) {
+      case "setSize":
+        return scoped.setSize(operation[1], operation[2]);
+      case "setWindowSize":
+        return scoped.setWindowSize(operation[1], operation[2], operation[3]);
+      case "setTerminalSize":
+        return scoped.setTerminalSize(operation[1], operation[2], operation[3]);
+      case "clearWindowSize":
+        return scoped.clearWindowSize(operation[1]);
     }
-    return claim;
   }
 
-  /** Withdraw every size this peer declared. Idempotent. */
-  releasePeer(peer: Peer): void {
-    const claim = this.claims.get(peer);
-    if (claim === undefined) return;
-    this.claims.delete(peer);
-    void claim.release().catch(this.swallow);
+  /** End participation immediately, then reconcile the surviving effects. */
+  dispose(): Promise<void> {
+    if (this.disposal !== undefined) return this.disposal;
+    const claims = [this.defaultClaim, ...this.scoped.values()];
+    this.scoped.clear();
+    // [LAW:no-ambient-temporal-coupling] Calling every release before an
+    // await withdraws the whole peer. No cleanup can select its other claim.
+    this.disposal = Promise.allSettled(
+      claims.map((claim) => this.releaseOnDeparture(claim)),
+    ).then((results) => {
+      const failures = results.flatMap((result) =>
+        result.status === "rejected" ? [result.reason as unknown] : [],
+      );
+      if (failures.length > 0) {
+        throw new AggregateError(
+          failures,
+          `peer size cleanup failed: ${failures.map(String).join("; ")}`,
+        );
+      }
+    });
+    return this.disposal;
   }
 
-  dispose(): void {
-    for (const peer of [...this.claims.keys()]) this.releasePeer(peer);
+  private assertLive(): void {
+    if (this.disposal !== undefined) {
+      throw new BridgeError("BRIDGE_CLOSED", "peer's size claims are closed");
+    }
+  }
+
+  private async releaseOnDeparture(claim: ClientSizeClaim): Promise<void> {
+    try {
+      await claim.release();
+    } catch (error) {
+      if (this.gone(error)) return;
+      try {
+        await claim.release();
+      } catch (retry) {
+        if (!this.gone(retry)) {
+          throw new AggregateError(
+            [error, retry],
+            `${String(error)}; retry failed: ${String(retry)}`,
+            { cause: retry },
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  private gone(error: unknown): boolean {
+    return (
+      isConnectionGone(error) &&
+      !isLiveSendRefusal(error, this.client.connectionState)
+    );
   }
 }

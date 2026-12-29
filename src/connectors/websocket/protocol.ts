@@ -869,6 +869,7 @@ const RESPONSE_PARSERS: {
   setSize: commandResponse,
   setWindowSize: commandResponse,
   clearWindowSize: commandResponse,
+  sizeClaim: commandResponse,
   setPaneAction: commandResponse,
   subscribeRaw: commandResponse,
   unsubscribe: commandResponse,

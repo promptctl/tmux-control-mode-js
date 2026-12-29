@@ -14,6 +14,7 @@
 
 import type {
   ChunkPayload,
+  ClientSizeClaim,
   ClientSizeSurface,
   ConnectionState,
   SubscriptionSurface,
@@ -147,6 +148,7 @@ export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
  */
 export interface TmuxBridge extends ClientSizeSurface, SubscriptionSurface {
   execute(command: string): Promise<CommandResponse>;
+  claimSize(): ClientSizeClaim;
   sendKeys(target: string, keys: string): Promise<CommandResponse>;
 
   connect(): void;

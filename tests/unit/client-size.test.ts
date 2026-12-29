@@ -4,6 +4,7 @@
 // each command, so these assert which sizes were sent, not their spelling.
 
 import { describe, expect, it } from "vitest";
+import { deferred } from "../helpers/deferred.js";
 
 import { ClientSizeClaims } from "../../src/client-size.js";
 import { TmuxInvalidCommandError } from "../../src/errors.js";
@@ -23,11 +24,17 @@ const ok: CommandResponse = {
   success: true,
 };
 
-function setup({ ignoreSize = false } = {}) {
+function setup({
+  ignoreSize = false,
+  answer = () => Promise.resolve(ok),
+}: {
+  ignoreSize?: boolean;
+  answer?: (command: string) => Promise<CommandResponse>;
+} = {}) {
   const sent: string[] = [];
   const claims = new ClientSizeClaims((command) => {
     sent.push(command);
-    return Promise.resolve(ok);
+    return answer(command);
   }, ignoreSize);
   return { claims, take: () => sent.splice(0) };
 }
@@ -193,4 +200,222 @@ describe("ClientSizeClaims", () => {
       refreshClientSize(90, 20),
     ]);
   });
+});
+
+describe("ClientSizeClaims refusals", () => {
+  it("sends an identical declaration again after tmux refused it", async () => {
+    const refusal = new Error("could not resize");
+    const size = refreshClientSize(100, 30);
+    let rejected = false;
+    const { claims, take } = setup({
+      answer: (command) => {
+        if (command === size && !rejected) {
+          rejected = true;
+          return Promise.reject(refusal);
+        }
+        return Promise.resolve(ok);
+      },
+    });
+    const claim = claims.claim();
+
+    await expect(claim.setSize(100, 30)).rejects.toBe(refusal);
+    expect(take()).toContain(size);
+
+    await claim.setSize(100, 30);
+    expect(take()).toContain(size);
+    await claim.setSize(100, 30);
+    expect(take()).toEqual([]);
+  });
+
+  it("a refused clear preserves a live declaration and can be retried", async () => {
+    const refusal = new Error("could not clear");
+    const clear = refreshClientClearWindowSize(3);
+    let refused = true;
+    const { claims, take } = setup({
+      answer: (command) =>
+        refused && command === clear
+          ? Promise.reject(refusal)
+          : Promise.resolve(ok),
+    });
+    const claim = claims.claim();
+    await claim.setTerminalSize(3, 100, 30);
+    take();
+
+    await expect(claim.clearWindowSize(3)).rejects.toBe(refusal);
+    expect(take()).toEqual([clear]);
+
+    await claim.setWindowSize(3, 100, 30);
+    expect(take()).toEqual([]);
+    refused = false;
+    await claim.clearWindowSize(3);
+    expect(take()).toEqual([clear]);
+  });
+
+  it("restores the prior overall size after accepting only half of a new terminal declaration", async () => {
+    const entered = deferred<undefined>();
+    const verdict = deferred<CommandResponse>();
+    const oldOverall = refreshClientSize(120, 40);
+    const newOverall = refreshClientSize(80, 24);
+    const newWindow = refreshClientWindowSize(3, 80, 24);
+    const refusal = new Error("could not set the window size");
+    const { claims, take } = setup({
+      answer: (command) => {
+        if (command !== newWindow) return Promise.resolve(ok);
+        entered.resolve(undefined);
+        return verdict.promise;
+      },
+    });
+    await claims.claim().setTerminalSize(3, 120, 40);
+    take();
+    const newcomer = claims.claim();
+
+    const declared = newcomer.setTerminalSize(3, 80, 24);
+    await entered.promise;
+    expect(take()).toEqual([newOverall, newWindow]);
+    verdict.reject(refusal);
+    await expect(declared).rejects.toBe(refusal);
+    expect(take()).toEqual([oldOverall]);
+    await newcomer.release();
+    expect(take()).toEqual([]);
+  });
+
+  it("retries the outstanding recomputation after tmux accepted ignore-size", async () => {
+    const refusal = new Error("could not recompute");
+    const size = refreshClientSize(80, 24);
+    let refused = false;
+    const { claims, take } = setup({
+      answer: (command) =>
+        refused && command === size
+          ? Promise.reject(refusal)
+          : Promise.resolve(ok),
+    });
+    const claim = claims.claim();
+    await claim.setTerminalSize(3, 80, 24);
+    take();
+    refused = true;
+
+    await expect(claim.release()).rejects.toBe(refusal);
+    expect(take()).toEqual([
+      OUT_OF_SIZING,
+      refreshClientClearWindowSize(3),
+      size,
+    ]);
+
+    await expect(claim.setSize(80, 24)).rejects.toThrow("was released");
+    refused = false;
+    await claim.release();
+    expect(take()).toEqual([size]);
+  });
+
+  it("withdraws a pending declaration and restores the surviving owner's size", async () => {
+    const entered = deferred<undefined>();
+    const verdict = deferred<CommandResponse>();
+    const pendingOverall = refreshClientSize(90, 28);
+    const retainedOverall = refreshClientSize(120, 40);
+    const { claims, take } = setup({
+      answer: (command) => {
+        if (command !== pendingOverall) return Promise.resolve(ok);
+        entered.resolve(undefined);
+        return verdict.promise;
+      },
+    });
+    await claims.claim().setTerminalSize(3, 120, 40);
+    take();
+    const departing = claims.claim();
+
+    const declared = departing.setTerminalSize(3, 90, 28);
+    const refused = expect(declared).rejects.toThrow("was released");
+    await entered.promise;
+    const released = departing.release();
+    verdict.resolve(ok);
+
+    await refused;
+    await released;
+    expect(take()).toEqual([pendingOverall, retainedOverall]);
+  });
+});
+
+it("a refused departure cannot fail a different window's pending or later resize", async () => {
+  const entered = deferred<undefined>();
+  const verdict = deferred<CommandResponse>();
+  const resize = refreshClientWindowSize(1, 90, 30);
+  const clear = refreshClientClearWindowSize(2);
+  const refusal = new Error("cannot clear @2");
+  let allowClear = false;
+  const { claims, take } = setup({
+    answer: (command) => {
+      if (command === resize) {
+        entered.resolve(undefined);
+        return verdict.promise;
+      }
+      if (!allowClear && command === clear) return Promise.reject(refusal);
+      return Promise.resolve(ok);
+    },
+  });
+  const surviving = claims.claim();
+  const departing = claims.claim();
+  await surviving.setWindowSize(1, 120, 30);
+  await departing.setWindowSize(2, 120, 30);
+  take();
+
+  const resized = surviving.setWindowSize(1, 90, 30);
+  await entered.promise;
+  const refused = expect(departing.release()).rejects.toBe(refusal);
+  verdict.resolve(ok);
+  await expect(resized).resolves.toBe(ok);
+  await refused;
+  expect(take()).toEqual([resize, clear]);
+
+  await surviving.setWindowSize(1, 80, 30);
+  expect(take()).toEqual([refreshClientWindowSize(1, 80, 30)]);
+  allowClear = true;
+  await departing.release();
+  expect(take()).toEqual([clear]);
+});
+
+it.each(["earlier", "latest"] as const)(
+  "sets ignore-size before clearing a shared window when releasing the %s claim first",
+  async (first) => {
+    const { claims, take } = setup();
+    const earlier = claims.claim();
+    const latest = claims.claim();
+    await earlier.setWindowSize(3, 120, 30);
+    await latest.setWindowSize(3, 90, 30);
+    take();
+
+    const ordered = first === "earlier" ? [earlier, latest] : [latest, earlier];
+    await Promise.all(ordered.map((claim) => claim.release()));
+
+    expect(take()).toEqual([OUT_OF_SIZING, refreshClientClearWindowSize(3)]);
+  },
+);
+
+it("omits all departing windows from client sizing before the first clear and lets each retry its own refusal", async () => {
+  const clear = refreshClientClearWindowSize(3);
+  const refusal = new Error("cannot clear @3");
+  let allowed = false;
+  const { claims, take } = setup({
+    answer: (command) =>
+      !allowed && command === clear
+        ? Promise.reject(refusal)
+        : Promise.resolve(ok),
+  });
+  const first = claims.claim();
+  const second = claims.claim();
+  await first.setWindowSize(3, 120, 30);
+  await second.setWindowSize(4, 90, 30);
+  take();
+
+  const refused = expect(first.release()).rejects.toBe(refusal);
+  await second.release();
+  await refused;
+  expect(take()).toEqual([
+    OUT_OF_SIZING,
+    clear,
+    refreshClientClearWindowSize(4),
+  ]);
+
+  allowed = true;
+  await first.release();
+  expect(take()).toEqual([clear]);
 });

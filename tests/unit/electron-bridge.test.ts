@@ -24,10 +24,7 @@ import {
   TmuxInvalidCommandError,
 } from "../../src/errors.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
-import type {
-  BridgeConnection,
-  Peer,
-} from "../../src/connectors/bridge-connection.js";
+import { createBridgeConnection } from "../../src/connectors/bridge-connection.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import type { TmuxMessage } from "../../src/protocol/types.js";
 import { paneScope, sessionScope } from "../../src/pane-output.js";
@@ -365,7 +362,7 @@ describe("Electron IPC bridge — C4 backpressure", () => {
     expect(pauseCmds).toHaveLength(1);
   });
 
-  it("emits setPaneAction(Continue) once tmux:ack drops outstanding below the low watermark", async () => {
+  it("waits for Pause acceptance when an IPC ack drains the pane", async () => {
     const hub = createIpcHub();
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -388,8 +385,12 @@ describe("Electron IPC bridge — C4 backpressure", () => {
     expect(t.sent.filter((c) => c.includes("%3:pause"))).toHaveLength(1);
     expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(0);
 
-    // Ack 130 bytes → outstanding = 20 < low=25 → exactly one continue.
+    // The ack drains the pane to 20 bytes while Pause is still unanswered.
     renderer.ipcRenderer.send(IPC.ack, RAW_PROXY, { paneId: 3, bytes: 130 });
+    await hub.settled();
+    expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(0);
+
+    t.feed(replyTo(t.sent[0], [], "end", 1));
     await hub.settled();
     expect(t.sent.filter((c) => c.includes("%3:continue"))).toHaveLength(1);
   });
@@ -442,6 +443,8 @@ describe("Electron IPC bridge — C4 backpressure", () => {
     t.feed(`%output %9 ${"x".repeat(30)}\n`);
     expect(t.sent.filter((c) => c.includes("%9:pause"))).toHaveLength(1);
 
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await hub.settled();
     // Drop r2 → its 120 bytes evaporate → r1's 30 > low=25 → no resume.
     r2.destroy();
     expect(t.sent.filter((c) => c.includes("%9:continue"))).toHaveLength(0);
@@ -473,7 +476,9 @@ describe("Electron IPC bridge — C4 backpressure", () => {
     expect(t.sent.filter((c) => c.includes("%4:pause"))).toHaveLength(1);
 
     renderer.destroy();
-    // Destroy → drop subscriber → outstanding for pane %4 drops to 0 → resume.
+    expect(t.sent.filter((c) => c.includes("%4:continue"))).toHaveLength(0);
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await hub.settled();
     expect(t.sent.filter((c) => c.includes("%4:continue"))).toHaveLength(1);
   });
 
@@ -495,8 +500,54 @@ describe("Electron IPC bridge — C4 backpressure", () => {
       t.feed(`%output %5 ${"x".repeat(30)}\n`);
     }
     handle.dispose();
-
+    expect(t.sent.filter((c) => c.includes("%5:continue"))).toHaveLength(0);
+    t.feed(replyTo(t.sent[0], [], "end", 1));
+    await hub.settled();
     expect(t.sent.filter((c) => c.includes("%5:continue"))).toHaveLength(1);
+  });
+
+  it("keeps an accepted Pause for a replacement bridge until its peer reaches its own low watermark", async () => {
+    const hub = createIpcHub();
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const oldBridge = createMainBridge(client, hub.ipcMain, {
+      outputHighWatermark: 100,
+      outputLowWatermark: 25,
+    });
+    const oldRenderer = hub.createRenderer();
+    oldRenderer.ipcRenderer.send(IPC.register, RAW_PROXY);
+    await hub.settled();
+    t.feed(`%output %7 ${"x".repeat(100)}\n`);
+    expect(t.commands()).toEqual(["refresh-client -A '%7:pause'"]);
+    oldBridge.dispose();
+
+    const replacement = createMainBridge(client, hub.ipcMain, {
+      outputHighWatermark: 200,
+      outputLowWatermark: 75,
+    });
+    const renderer = hub.createRenderer();
+    renderer.ipcRenderer.send(IPC.register, RAW_PROXY);
+    await hub.settled();
+    t.feed(`%output %8 ${"x".repeat(199)}\n`);
+    t.feed(`%output %7 ${"x".repeat(200)}\n`);
+    t.answer();
+    await hub.settled();
+    const initial = ["refresh-client -A '%7:pause'"];
+    expect(t.commands()).toEqual(initial);
+
+    renderer.ipcRenderer.send(IPC.ack, RAW_PROXY, { paneId: 7, bytes: 124 });
+    await hub.settled();
+    expect(t.commands()).toEqual(initial);
+    renderer.ipcRenderer.send(IPC.ack, RAW_PROXY, { paneId: 7, bytes: 1 });
+    await hub.settled();
+    expect(t.commands()).toEqual([
+      ...initial,
+      "refresh-client -A '%7:continue'",
+    ]);
+    t.answer();
+    await hub.settled();
+    replacement.dispose();
   });
 
   it("rejects invalid watermark configuration", () => {
@@ -510,6 +561,34 @@ describe("Electron IPC bridge — C4 backpressure", () => {
         outputLowWatermark: 50,
       }),
     ).toThrow(/INVALID_ARG/);
+  });
+
+  it("reports a refused Pause to the main process and retries on new output", async () => {
+    const hub = createIpcHub();
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const errors: BridgeError[] = [];
+    createMainBridge(client, hub.ipcMain, {
+      outputHighWatermark: 100,
+      outputLowWatermark: 25,
+      onResourceError: (error) => errors.push(error),
+    });
+    const renderer = hub.createRenderer();
+    renderer.ipcRenderer.send(IPC.register, RAW_PROXY);
+    await hub.settled();
+
+    t.feed(`%output %5 ${"x".repeat(100)}\n`);
+    t.answer(["pause refused"], "error");
+    await hub.settled();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        code: "TMUX_ERROR",
+        message: expect.stringContaining("pause refused"),
+      }),
+    ]);
+    t.feed("%output %5 x\n");
+    expect(t.sent.filter((c) => c.includes("%5:pause"))).toHaveLength(2);
   });
 });
 
@@ -1107,11 +1186,16 @@ describe("Electron IPC bridge — method dispatch", () => {
       const client = new TmuxClient(t.transport);
       t.feed(STARTUP_GREETING);
 
-      // execute is not bridge-stateful, so dispatch never touches the bridge.
-      const outcome = await dispatchBridgeRequest(
-        {} as BridgeConnection,
+      const bridge = createBridgeConnection({
         client,
-        {} as Peer,
+        forwardsLifecycle: true,
+        reportResumeFailure: () => {},
+        reportCoverageReleaseFailure: () => {},
+      });
+      const outcome = await dispatchBridgeRequest(
+        bridge,
+        client,
+        bridge.registerPeer(),
         { method: "execute", args: [bad] },
       );
       expect(outcome).toMatchObject({
@@ -1415,10 +1499,11 @@ describe("Electron IPC bridge — proxy parity (M6)", () => {
     const r = hub.createRenderer();
     const proxy = createRendererBridge(r.ipcRenderer);
     for (const name of RPC_METHOD_NAMES) {
-      const fn = (proxy as unknown as Record<string, unknown>)[name];
+      const publicName = name === "sizeClaim" ? "claimSize" : name;
+      const fn = (proxy as unknown as Record<string, unknown>)[publicName];
       expect(
         typeof fn,
-        `proxy is missing method "${name}" — RPC_METHOD_NAMES diverged from TmuxClientProxy`,
+        `proxy is missing method "${publicName}" for the wire method "${name}"`,
       ).toBe("function");
       // Smoke-call: every method should accept its declared argument count.
       // We don't assert the result here (the dispatcher needs a live client)
@@ -2956,6 +3041,25 @@ describe("Electron IPC bridge — each proxy on a page is its own peer", () => {
       expect(t.commands()).toContain(refreshClientClearWindowSize(3)),
     );
     expect(b.connectionState.status).toBe("ready");
+  });
+
+  it("restores a surviving terminal's size when another claim on the same proxy releases", async () => {
+    const { hub, t, r } = rig();
+    const proxy = createRendererBridge(r.ipcRenderer);
+    await hub.settled();
+    const first = proxy.claimSize();
+    const second = proxy.claimSize();
+
+    await first.setTerminalSize(3, 90, 20);
+    await second.setTerminalSize(3, 100, 30);
+    expect(t.commands()).toContain(refreshClientWindowSize(3, 100, 30));
+    t.sent.length = 0;
+
+    await second.release();
+    expect(t.commands()).toContain(refreshClientWindowSize(3, 90, 20));
+    expect(t.commands()).not.toContain(refreshClientClearWindowSize(3));
+    await first.release();
+    expect(t.commands()).toContain(refreshClientClearWindowSize(3));
   });
 
   it("a proxy joining the page tells the proxies already there nothing", async () => {
