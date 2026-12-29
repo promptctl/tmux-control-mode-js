@@ -17,6 +17,11 @@ import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
 import type { EmitterMessage } from "../../src/emitter.js";
 import type { TmuxRequest } from "../../src/command-line.js";
 import type { TmuxCommand } from "../../src/protocol/encoder.js";
+import type {
+  SendResult,
+  TransportClose,
+} from "../../src/protocol/transport.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 // Collect every emitted event off the wildcard channel.
 function collectEvents(client: TmuxClient): EmitterMessage[] {
@@ -252,4 +257,82 @@ describe("MockTmuxServer splits a line into commands where tmux does", () => {
       expect(server.sentCommands).toEqual([]);
     },
   );
+});
+
+describe("MockTmuxServer transport", () => {
+  it("gives buffered startup and final data to the first reader before reporting close", () => {
+    const server = new MockTmuxServer();
+    const chunks: string[] = [];
+    const closes: { end: TransportClose; wire: string }[] = [];
+    const recordClose = (end: TransportClose) =>
+      closes.push({ end, wire: chunks.join("") });
+
+    server.onClose(recordClose);
+    server.start();
+    server.emit({ type: "window-add", windowId: 7 });
+    expect(server.send("\n")).toEqual({ ok: true });
+    server.onClose(recordClose);
+    expect(closes).toEqual([]);
+
+    server.onData((chunk) => chunks.push(chunk));
+    server.onData(() => chunks.push("unexpected replay"));
+    server.close();
+    server.emit({ type: "window-add", windowId: 8 });
+    expect(server.send("list-windows")).toMatchObject({
+      ok: false,
+      closing: true,
+    });
+    expect(server.sentCommands).toEqual([]);
+    expect(chunks.join("")).toBe("%begin 0 1 0\n%end 0 1 0\n%window-add @7\n");
+    expect(closes).toEqual([
+      { end: { kind: "closed" }, wire: chunks.join("") },
+      { end: { kind: "closed" }, wire: chunks.join("") },
+    ]);
+  });
+
+  it("notifies a close-only subscriber and replays the outcome to a late subscriber", async () => {
+    const server = new MockTmuxServer();
+    const closes: TransportClose[] = [];
+    const lateChunks: string[] = [];
+    server.start();
+    server.onClose((end) => closes.push(end));
+    server.close();
+
+    await Promise.resolve();
+    expect(closes).toEqual([{ kind: "closed" }]);
+    server.onClose((end) => closes.push(end));
+    server.onData((chunk) => lateChunks.push(chunk));
+    expect(closes).toEqual([{ kind: "closed" }, { kind: "closed" }]);
+    expect(lateChunks).toEqual([]);
+  });
+
+  it("keeps the reply and correlation marker ahead of a reentrant write even when the reader throws", () => {
+    const server = new MockTmuxServer({
+      respond: (command) => ({ kind: "ok", output: [command] }),
+    });
+    server.start();
+    const chunks: string[] = [];
+    const fault = new Error("reader");
+    const marker = "tmux-control-mode-js-sentinel-fixture-1";
+    let nested: SendResult | undefined;
+    server.onData((chunk) => {
+      if (chunk !== "list-windows\n") return;
+      nested = server.send("list-sessions");
+      throw fault;
+    });
+    server.onData((chunk) => chunks.push(chunk));
+
+    const errors = captureHostErrors(() => {
+      expect(server.send(`list-windows\n${marker}\n`)).toEqual({ ok: true });
+    });
+
+    expect(nested).toEqual({ ok: true });
+    expect(errors).toEqual([fault]);
+    expect(chunks.join("")).toBe(
+      "%begin 0 2 1\nlist-windows\n%end 0 2 1\n" +
+        `%begin 0 3 1\nparse error: unknown command: ${marker}\n%error 0 3 1\n` +
+        "%begin 0 4 1\nlist-sessions\n%end 0 4 1\n",
+    );
+    expect(server.sentCommands).toEqual(["list-windows", "list-sessions"]);
+  });
 });

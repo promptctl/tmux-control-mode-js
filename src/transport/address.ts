@@ -9,10 +9,14 @@ export function spawnEnvironment({
   if (env === null || typeof env !== "object" || Array.isArray(env)) {
     throw new TypeError("env must be an object");
   }
-  // [LAW:effects-at-boundaries] Node's spawn includes inherited enumerable keys.
-  // Losing an inherited TMUX_TMPDIR can direct -L to another server.
+  // [LAW:effects-at-boundaries] Discovery reads TMUX_TMPDIR by name. Preserve
+  // that value for tmux even when it is not enumerable, and read it only once.
+  // Other keys follow Node's inherited enumerable environment handling.
   const copy: Record<string, string | undefined> = Object.create(null);
-  for (const name in env) copy[name] = env[name];
+  copy.TMUX_TMPDIR = env.TMUX_TMPDIR;
+  for (const name in env) {
+    if (name !== "TMUX_TMPDIR") copy[name] = env[name];
+  }
   return copy;
 }
 

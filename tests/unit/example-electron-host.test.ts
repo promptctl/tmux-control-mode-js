@@ -265,6 +265,25 @@ describe("DemoHost: the first attach", () => {
 });
 
 describe("DemoHost.switchTo", () => {
+  it("offers a healthy neighbor when probing another socket fails", async () => {
+    const r = await connectedRig({
+      isAlive: (socket) => {
+        if (socket === "b") throw new Error("probe timed out");
+        return socket === "c";
+      },
+    });
+
+    expect(r.handlers.listSockets()).toEqual(["c"]);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("probe timed out"),
+    );
+    const switched = r.handlers.switchSocket("c");
+    attach(r, 1).server.start();
+    await switched;
+    expect(r.host.view()).toEqual({ kind: "connected", socket: "c" });
+    r.host.shutdown();
+  });
+
   it("fails visibly when the new client ends, and a later switch connects", async () => {
     const r = await connectedRig();
 

@@ -66,7 +66,11 @@ describe("toReadableStream", () => {
     const reader = stream.getReader();
 
     NOTIFICATIONS.forEach((line) => transport.feed(line));
-    transport.triggerClose();
+    transport.triggerClose({
+      kind: "websocket",
+      code: 1000,
+      reason: "test-shutdown",
+    });
 
     const collected: TmuxMessage[] = [];
     while (true) {

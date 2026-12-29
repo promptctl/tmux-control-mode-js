@@ -1,25 +1,29 @@
 // Behavioral tests for the per-run tmux namespaces and their reaper.
 //
-// No real tmux needed: run directories are seeded under a temp root, with a
-// liveness seam deciding which runs are dead and a spy recording which
-// servers would be killed. The hard constraint: a live run's servers are
-// never touched, whatever their sockets are called.
+// No real tmux needed: the reaper sees seeded run directories and, for the
+// unlink checks, a private Unix socket and a failing executable.
 
+import { once } from "node:events";
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { uniqueSocket } from "../../helpers/integration.js";
 import {
   killTmuxServer,
   reapDeadRuns,
   reapRun,
+  requireTestRunDirectory,
   RUNS_ROOT,
   socketDirIn,
 } from "../../helpers/reap-test-sockets.js";
@@ -86,6 +90,37 @@ describe("killTmuxServer", () => {
     expect(() => killTmuxServer("any", { ...process.env, PATH: root })).toThrow(
       /ENOENT/,
     );
+  });
+
+  it("preserves a socket when tmux reports permission denied and leaves regular files alone", async () => {
+    const dir = socketDirIn(requireTestRunDirectory(process.env));
+    mkdirSync(dir, { mode: 0o700, recursive: true });
+    const name = uniqueSocket("reap");
+    const path = join(dir, name);
+    const callerFile = join(dir, `${name}-file`);
+    const env = { ...process.env, PATH: root };
+    writeFileSync(
+      join(root, "tmux"),
+      '#!/bin/sh\nprintf "error connecting to %s (Permission denied)\\n" "$3" >&2\nexit 1\n',
+      { mode: 0o700 },
+    );
+    const listener = createServer();
+    try {
+      await once(listener.listen(path), "listening");
+      const inode = lstatSync(path).ino;
+      writeFileSync(callerFile, "keep me");
+
+      expect(() => killTmuxServer(name, env)).toThrow("Permission denied");
+      expect(lstatSync(path).ino).toBe(inode);
+      expect(killTmuxServer(`${name}-file`, env)).toBe(false);
+      expect(readFileSync(callerFile, "utf8")).toBe("keep me");
+    } finally {
+      rmSync(callerFile, { force: true });
+      if (listener.listening) {
+        listener.close();
+        await once(listener, "close");
+      }
+    }
   });
 });
 
