@@ -21,6 +21,7 @@ import type {
   ChunkPayload,
 } from "../../src/pane-output.js";
 import type { ConnectionState } from "../../src/connection-state.js";
+import { readOutputFlow } from "../../src/topology-router.js";
 import {
   IPC,
   type AddressedEvent,
@@ -119,7 +120,10 @@ type BridgeSurface = Pick<
   | "routeEvent"
   | "deliversTo"
 >;
-type ClientSurface = Pick<TmuxClient, "attachBytesSink" | "connectionState">;
+type ClientSurface = Pick<
+  TmuxClient,
+  "attachBytesSink" | "connectionState" | typeof readOutputFlow
+>;
 
 function makeBridge(): BridgeSurface & {
   peers: Peer[];
@@ -165,6 +169,7 @@ function makeClient(): FakeClient {
     get connectionState(): ConnectionState {
       return fake.state;
     },
+    [readOutputFlow]: () => undefined,
     attachBytesSink: vi.fn(
       (sink: BytesSink, options?: AttachOptions): (() => void) => {
         fake.lastSink = sink;

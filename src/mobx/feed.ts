@@ -40,6 +40,15 @@ export interface FeedSpec<V, Id extends number = number> {
   complete?(value: V): boolean;
   /** When a new value is the one held, so nothing observing it re-runs. */
   readonly equals?: IEqualsComparer<V | undefined>;
+  /** Ignore samples still in transit after demand for this ID ends. */
+  readonly observedOnly?: boolean;
+}
+
+/** A value changed by an accepted sample, after all of its IDs are written. */
+export interface SampleChange<V, Id extends number = number> {
+  readonly id: Id;
+  readonly previous: V | undefined;
+  readonly value: V | undefined;
 }
 
 /** One subscription a feed opened on the server, and the ids it reads. */
@@ -195,13 +204,14 @@ export class Feed<V, Id extends number = number> {
   }
 
   /**
-   * @param written Called after each report is written, with the feed.
+   * @param written Called after an accepted sample, with the values it changed.
    */
   constructor(
     readonly spec: FeedSpec<V, Id>,
     private readonly hub: FeedHub,
-    // eslint-disable-next-line @typescript-eslint/no-empty-function -- most feeds have nothing to do once a report is written
-    private readonly written: (feed: Feed<V, Id>) => void = () => {},
+    private readonly written?: (
+      changes: readonly SampleChange<V, Id>[],
+    ) => void,
   ) {
     this.label = spec.stem.startsWith("variable-")
       ? hub.trace.variable()
@@ -306,6 +316,7 @@ export class Feed<V, Id extends number = number> {
 
   /** The selected source can no longer supply this value. */
   recover(ids: readonly Id[]): void {
+    if (ids.length === 0) return;
     // Outstanding reads still answer unaffected IDs. Only the values
     // contradicted by this notification need new measurements.
     for (const id of ids) {
@@ -524,13 +535,15 @@ export class Feed<V, Id extends number = number> {
     const held = next?.name === name ? next : subscription.held;
     if (held?.name !== name) return false;
     const before = this.hub.trace.enabled && this.state();
+    // The report answers earlier demand. Writing it may uncover another
+    // ID whose next value we still need, including elsewhere in this feed.
+    this.readWanted = false;
     this.write(held, value, { seam: "report", command: held.command });
     // A complete report incorporates the preceding partial notices. Do
     // not replay those edits over a subsequent read of the same connection.
     for (const id of held.ids) {
       if (typeof this.readSent?.get(id) === "object") this.readSent.delete(id);
     }
-    this.readWanted = false;
     if (before) {
       const after = this.state();
       this.hub.trace.emit({
@@ -560,14 +573,27 @@ export class Feed<V, Id extends number = number> {
     const subscription = this.subscription.get();
     this.clearUnread(subscription.held, held);
     const values = this.spec.read(value);
+    const changes: SampleChange<V, Id>[] | undefined = this.written
+      ? []
+      : undefined;
     let wrote = false;
     for (const id of held.ids) {
       const pending = from.superseded?.get(id);
-      if (typeof pending === "string" || this.helperSources.get(id)?.())
+      if (
+        typeof pending === "string" ||
+        this.helperSources.get(id)?.() ||
+        (this.spec.observedOnly && !this.observed.has(id))
+      )
         continue;
       if (values === undefined && from.seam === "read") continue;
       this.helperSources.delete(id);
-      if (values !== undefined) this.invalidated.set(false);
+      if (values !== undefined) {
+        this.invalidated.set(false);
+        // A fresh report may answer the recovery before a read sent
+        // before the contradiction comes back.
+        if (from.seam === "report" && this.readSent?.get(id) === "missing")
+          this.readSent.set(id, "reported");
+      }
       let next = values?.get(id);
       if (pending) {
         // A malformed answer cannot retract a fact just delivered.
@@ -585,7 +611,11 @@ export class Feed<V, Id extends number = number> {
         }
         this.checkComplete(id, next);
       }
-      this.boxes.get(id)?.set(next);
+      const box = this.boxes.get(id);
+      const previous = changes && box?.get();
+      box?.set(next);
+      if (changes && previous !== box?.get())
+        changes.push({ id, previous, value: next });
       wrote = true;
     }
     this.subscription.set({
@@ -600,7 +630,7 @@ export class Feed<V, Id extends number = number> {
             }
           : undefined,
     });
-    if (wrote) this.written(this);
+    if (wrote && changes) this.written?.(changes);
   }
 
   private fault(fault: Fault): void {

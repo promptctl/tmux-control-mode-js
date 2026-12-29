@@ -31,6 +31,7 @@ import type {
 } from "../../src/connectors/websocket/types.js";
 import {
   BridgeError,
+  decodePaneOutput,
   encodeClientFrame,
   parseClientFrame,
   parseServerFrame,
@@ -722,6 +723,57 @@ describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — qz5.5 C3 backpressure", () => {
+  it("negotiates extended frames while billing each peer for pane bytes alone", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      heartbeatIntervalMs: 0,
+      outputHighWatermark: 3,
+      outputLowWatermark: 0,
+    });
+    const legacy = createFakeWs();
+    const current = createFakeWs();
+    const closed = [
+      bridge.handleConnection(legacy),
+      bridge.handleConnection(current),
+    ];
+    try {
+      legacy.feedClient({ k: "hello" });
+      current.feedClient({ k: "hello", extendedOutput: true });
+      await nextTurn();
+      legacy.setBuffered(20);
+      current.setBuffered(20);
+
+      t.feed("%extended-output %7 0 : xx\n");
+      const legacyBytes = legacy.outbound.find(
+        (frame) => frame instanceof Uint8Array,
+      );
+      const currentBytes = current.outbound.find(
+        (frame) => frame instanceof Uint8Array,
+      );
+      expect(legacyBytes).toEqual(
+        new Uint8Array([0x7f, 0, 0, 0, 0, 7, 120, 120]),
+      );
+      expect(currentBytes && decodePaneOutput(currentBytes)).toEqual({
+        type: "extended-output",
+        paneId: 7,
+        age: 0,
+        data: new Uint8Array([120, 120]),
+      });
+      expect(t.sent).toEqual([]);
+
+      t.feed("%output %7 y\n");
+      expect(t.sent.map(commandOf)).toEqual(["refresh-client -A '%7:pause'"]);
+      t.feed(replyTo(t.sent[0]));
+    } finally {
+      legacy.fireClose();
+      current.fireClose();
+      await Promise.all(closed);
+    }
+  });
+
   it("emits setPaneAction(Pause) once per-pane outstanding crosses the high watermark", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);

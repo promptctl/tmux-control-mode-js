@@ -179,6 +179,9 @@ The primary watcher receives layout notices for windows linked to its
 session. A helper already watching another session's content can deliver
 its layouts too. Observing bounds alone opens no extra attachment. Other
 windows rely on format samples, which can miss short-lived changes.
+A sample can identify a pane and supply its bounds before the next
+listing supplies its position in the pane list. If the pane moves, its
+old window stops reporting it as zoomed while awaiting a new layout.
 Each connection has its own order. The model cannot reconstruct changes
 tmux never reported. See [notification coverage](#notifications-and-output)
 and the [design rationale](DIRECTION.md#observe-tmux-with-mobx).
@@ -266,9 +269,13 @@ open through the action. A saved target needs no cleanup of its own.
 For a shortcut, read `server.focus` and save `focus.location` when
 `focus.kind === "client"`.
 This `PaneTarget` is available only when the model can identify the
-exact link. It supports the same actions, launch and preview as a
-listed pane, without the listing's process fields. Save it before
-opening a prompt so that `await saved.sendOnly(answer, { enter: true })`
+exact link. A pane switch within that window updates the target even
+while the terminal's new scroll offset is unknown. If a link changes,
+the watcher waits for confirmation of that window's slots before
+issuing another target for it. A saved target supports the same actions,
+launch and preview as a listed pane, without the listing's process fields.
+Save it before opening a prompt so that
+`await saved.sendOnly(answer, { enter: true })`
 still addresses the chosen pane after focus moves.
 
 ### Run a test and share the result
@@ -753,6 +760,14 @@ the interrupted fragment, calls `onGap` and starts the next line with the
 first new bytes. A session switch breaks continuity even if the same pane
 is still visible. Disposing the view delivers any remaining partial line.
 
+Two text viewers of the same pane on one borrowed connection share the
+screen capture and pane subscription. Each viewer still verifies its own
+location and receives only its own line history. If output has changed,
+a new viewer waits for the updated picture. For a pane outside the
+attached session, `watchPaneText` reports `snapshot-only`. A later viewer
+requests a fresh picture because this connection receives no output
+from that pane.
+
 ## Compatibility
 
 The [tmux version requirements](src/tmux-compat.ts) apply to the running
@@ -1020,6 +1035,13 @@ With `idlePaneSuppression: true`, a control client pauses panes without
 readers. A slow bridge can also pause a pane. Automatic delivery resumes
 when a reader wants output and the bridge has drained. Listen for
 `topology-error` on the client to catch a refused idle action.
+
+When joining an existing connection, Electron and WebSocket viewers
+inherit any output pauses or disabled output. A live preview waits for
+coverage to resume and a fresh capture. A byte sink receives `chunk.age`
+in milliseconds when tmux supplies it, including zero. Upgrade both
+ends for these features. Older WebSocket peers still exchange ordinary
+output frames without age.
 
 Upgrade both sides of the bridge together for scoped sizes. Hosts that
 authorize RPCs individually should account for `sizeClaim`. To observe

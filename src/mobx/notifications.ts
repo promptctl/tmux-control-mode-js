@@ -33,20 +33,25 @@ export interface Writes {
   readonly clients: Feed<ListedClients, 0>;
   readonly windowNames: Feed<string>;
   readonly modes: Feed<string | null>;
-  movedPane(paneId: number): void;
+  movedPane(paneId: number, previousWindowId: number, windowId: number): void;
   /** tmux laid a window's panes out again: each pane's cell, or why not. */
   layout(windowId: number, laid: LaidOut): void;
 }
 
 type Terminal = Extract<ListedClient, { kind: "terminal" }>;
 
-// [LAW:one-source-of-truth] A view's offset can change even on switching
-// between sessions sharing a window. Keep the terminal's dimensions, but
-// no longer attribute its old offset to any window.
-function moved(client: ListedClient): ListedClient {
-  if (client.kind !== "terminal" || client.view?.windowId === undefined)
+// [LAW:one-source-of-truth] An active pane change can move the offset within
+// a confirmed window. Changing sessions or windows invalidates both facts.
+function moved(client: ListedClient, windowId?: number): ListedClient {
+  if (
+    client.kind !== "terminal" ||
+    !client.view ||
+    (client.view.window?.id === windowId && !client.view.window?.offset)
+  )
     return client;
-  return { ...client, view: { ...client.view, windowId: undefined } };
+  const window =
+    windowId === undefined ? undefined : { id: windowId, offset: undefined };
+  return { ...client, view: { ...client.view, window } };
 }
 
 function namedClient(clients: ListedClients | undefined, name: string) {
@@ -109,15 +114,18 @@ export function listen(
   };
   // tmux moves the view of each client showing a changed window, offset
   // and all (3.8 `window_set_active_pane`, `tty_update_window_offset`).
-  const viewsMoved = (affected: (client: Terminal) => boolean): void => {
+  const viewsMoved = (
+    affected: (client: Terminal) => boolean,
+    windowId?: number,
+  ): void => {
     writes.clients.edit(0, (clients) => {
       if (!clients) return undefined;
       let next: Map<string, ListedClient> | undefined;
       for (const [key, client] of clients) {
-        if (client.kind === "terminal" && affected(client)) {
-          next ??= new Map(clients);
-          next.set(key, moved(client));
-        }
+        if (client.kind !== "terminal" || !affected(client)) continue;
+        const updated = moved(client, windowId);
+        if (updated === client) continue;
+        (next ??= new Map(clients)).set(key, updated);
       }
       return next ?? clients;
     });
@@ -137,26 +145,47 @@ export function listen(
       };
     });
   };
-  // The linked variant describes the receiving client. Neither variant
-  // identifies the changed slot, nor does a close prove the last link is gone.
-  const linked = ({
+  // [LAW:one-source-of-truth] A link notice can contradict the addressed
+  // window's slots without changing any other window's known links. Keep
+  // the rows for display until a fresh listing supplies the changed slots.
+  const linksChanged = ({
     windowId,
-  }: TmuxEventMap["window-add" | "unlinked-window-add"]) => {
-    const known = writes.listing.known(0)?.windows.has(windowId);
-    windowNamed(windowId);
-    if (known) writes.listing.want([0]);
+    type,
+  }: TmuxEventMap[
+    | "window-add"
+    | "unlinked-window-add"
+    | "window-close"
+    | "unlinked-window-close"]) => {
+    const known = writes.listing.known(0)?.windows.has(windowId) === true;
+    const added = type === "window-add" || type === "unlinked-window-add";
+    writes.listing.edit(0, (listing) => {
+      const window = listing?.windows.get(windowId);
+      // An older reply can introduce a window that closed before the
+      // model saw it. Withhold its slots without inventing any new rows.
+      if (!window && (known || !added)) return known ? undefined : listing;
+      if (window?.linksUnverified) return listing;
+      const base = listing ?? UNSAMPLED_LISTING;
+      return {
+        ...base,
+        windows: new Map(base.windows).set(windowId, {
+          ...window,
+          linksUnverified: true,
+        }),
+      };
+    });
+    if (known || !added) writes.listing.want([0]);
   };
-  on("window-add", linked);
-  on("unlinked-window-add", linked);
-  on("window-close", () => writes.listing.want([0]));
-  on("unlinked-window-close", () => writes.listing.want([0]));
+  on("window-add", linksChanged);
+  on("unlinked-window-add", linksChanged);
+  on("window-close", linksChanged);
+  on("unlinked-window-close", linksChanged);
   // tmux identifies the pane, but only a format reports the new mode.
   on("pane-mode-changed", ({ paneId }) => writes.modes.recover([paneId]));
   on("subscription-changed", (ev) => writes.report(ev.name, ev.value));
   on("window-pane-changed", ({ windowId, paneId }) => {
     const previous = writes.listing.known(0)?.panes.get(paneId);
     if (previous !== undefined && previous !== windowId)
-      writes.movedPane(paneId);
+      writes.movedPane(paneId, previous, windowId);
     writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
       const window = listing.windows.get(windowId);
       const placed = listing.panes.get(paneId) === windowId;
@@ -170,7 +199,7 @@ export function listen(
         : new Map(listing.panes).set(paneId, windowId);
       return { ...listing, windows, panes };
     });
-    viewsMoved((client) => client.view?.windowId === windowId);
+    viewsMoved((client) => client.view?.window?.id === windowId, windowId);
   });
   on("session-window-changed", ({ sessionId, windowId }) => {
     writes.listing.edit(0, (listing = UNSAMPLED_LISTING) => {

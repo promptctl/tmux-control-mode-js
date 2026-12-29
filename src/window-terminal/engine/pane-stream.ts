@@ -330,6 +330,7 @@ export class PaneStream implements ReseedTarget {
   // Continue or an acknowledged enable can restore coverage. For an
   // unclassified gap, the first new byte is enough to request a picture.
   private blockedUntil: OutputBlock;
+  private readOutputBlock: () => OutputBlock = () => undefined;
   private startingIdle = false;
   private snapshotOnly = false;
   // The size the newest capture was taken at, which its state line states;
@@ -407,11 +408,10 @@ export class PaneStream implements ReseedTarget {
     this.historyLines = opts.historyLines ?? 2000;
     this.activityThrottleMs = opts.activityThrottleMs ?? 100;
 
-    let block: () => OutputBlock = () => undefined;
     this.onReconnected = () => {
       // A pause belonged to the connection that carried it.
       this.startingIdle = false;
-      this.blockedUntil = block();
+      this.blockedUntil = this.readOutputBlock();
       // The pane moved while we were disconnected: the cache and any
       // capture-pane in flight are pre-reconnect pictures, so the
       // ReseedScheduler's upcoming reseed() (or the next attach()) captures
@@ -442,12 +442,13 @@ export class PaneStream implements ReseedTarget {
     const paneSink: PaneFlowSink = {
       [observePaneFlow]: (read, idle = false) => {
         this.startingIdle = idle;
-        block = read;
+        this.readOutputBlock = read;
         this.blockedUntil = read();
       },
       write: (msg) => this.handlePaneBytes(msg.data),
       gap: () => {
-        if (!this.blockedUntil) this.interrupt(block() ?? "write");
+        if (!this.blockedUntil)
+          this.interrupt(this.readOutputBlock() ?? "write");
       },
       // [LAW:types-are-the-program] end() is required by BytesSink contract.
       // PaneStream.dispose() owns teardown; end() is a no-op here.
@@ -489,7 +490,7 @@ export class PaneStream implements ReseedTarget {
       if (ev.paneId !== undefined && ev.paneId !== this.paneId) return;
       if (ev.paneId === undefined && !this.blockedUntil) return;
       this.startingIdle = false;
-      this.blockedUntil = block();
+      this.blockedUntil = this.readOutputBlock();
       this.resumed();
     };
     this.client.on("pause", this.onPause);
@@ -501,7 +502,7 @@ export class PaneStream implements ReseedTarget {
     // Recheck flow control now, retaining the first-write boundary.
     this.onSessionChanged = () => {
       if (this.blockedUntil !== "write") return;
-      this.blockedUntil = block();
+      this.blockedUntil = this.readOutputBlock();
       this.boundary = "first-write";
       if (!this.snapshotOnly) void this.reseed();
     };
@@ -900,9 +901,14 @@ export class PaneStream implements ReseedTarget {
    *   then, so no capture taken is whole, and `%continue` takes the pane.
    */
   private startSeedCycle(): Promise<void> {
-    if (this.blockedUntil && !this.snapshotOnly) {
-      this.interrupt(this.blockedUntil);
-      return Promise.resolve();
+    if (!this.snapshotOnly) {
+      // A bridge can learn its initial suppression only at readiness, after
+      // this sink attached. Retain any interruption already seen by the sink.
+      const blocked = this.blockedUntil ?? this.readOutputBlock();
+      if (blocked) {
+        this.interrupt(blocked);
+        return Promise.resolve();
+      }
     }
     const cycle: Capturing = {
       phase: "capturing",

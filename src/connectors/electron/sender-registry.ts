@@ -23,6 +23,7 @@ import type { TmuxClient } from "../../client.js";
 import { invoke } from "../../deliver.js";
 import type { EmitterMessage } from "../../emitter.js";
 import { serverScope } from "../../pane-output.js";
+import { readOutputFlow } from "../../topology-router.js";
 import type { BridgeConnection, Peer } from "../bridge-connection.js";
 import { livePage, type LivePage } from "./page-life.js";
 import {
@@ -82,7 +83,10 @@ export interface SenderRegistryDeps {
     | "routeEvent"
     | "deliversTo"
   >;
-  readonly client: Pick<TmuxClient, "attachBytesSink" | "connectionState">;
+  readonly client: Pick<
+    TmuxClient,
+    "attachBytesSink" | "connectionState" | typeof readOutputFlow
+  >;
 }
 
 export class SenderRegistry {
@@ -138,15 +142,17 @@ export class SenderRegistry {
     }
     // [LAW:dataflow-not-control-flow] Late-joining proxies need the current
     // lifecycle state immediately, not just when the next transition happens.
-    // The snapshot rides the same IPC.event channel the live transitions use —
-    // the proxy treats it identically — addressed to this proxy alone, so the
-    // proxies already on the page hear no repeat of a state they have.
+    // The snapshot rides the same IPC.event channel the live transitions use,
+    // addressed to this proxy alone. Current coverage initializes its router;
+    // it is neither a new transition nor an event for other proxies.
+    const outputFlow = this.deps.client[readOutputFlow]();
     wc.send(IPC.event, {
       to: proxy,
       msg: {
         type: "connection-state",
         state: this.deps.client.connectionState,
       },
+      ...(outputFlow && { outputFlow }),
     });
   }
 
@@ -157,21 +163,20 @@ export class SenderRegistry {
     // broadcast loop exists in the bridge.
     const detachBytes = this.deps.client.attachBytesSink(
       {
-        write: (chunk): void => {
+        write: ({ paneId, data, age }): void => {
           // [LAW:no-defensive-null-guards] Trust-boundary guard: never bill
           // or send to a WebContents Electron has already destroyed (a stray
           // account could pause a pane that never acks; a send would throw).
           if (wc.isDestroyed()) return;
           // Account BEFORE the send so a synchronous ack during dispatch
           // subtracts from the right baseline.
-          this.deps.bridge.accountOutput(
-            peer,
-            chunk.paneId,
-            chunk.data.byteLength,
-          );
+          this.deps.bridge.accountOutput(peer, paneId, data.byteLength);
           wc.send(IPC.event, {
             to,
-            msg: { type: "output", paneId: chunk.paneId, data: chunk.data },
+            msg:
+              age === undefined
+                ? { type: "output", paneId, data }
+                : { type: "extended-output", paneId, data, age },
           });
         },
         end: (): void => {

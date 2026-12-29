@@ -146,7 +146,11 @@ describe("the clients report", () => {
       flags: ["attached", "focused", "UTF-8"],
       sessionId: 2,
       focused: true,
-      view: { windowId: 7, width: 120, height: 40, offsetX: 0, offsetY: 5 },
+      view: {
+        window: { id: 7, offset: { offsetX: 0, offsetY: 5 } },
+        width: 120,
+        height: 40,
+      },
     });
   });
 
@@ -156,7 +160,7 @@ describe("the clients report", () => {
     );
     expect(listed?.get("terminal 41 c")).toMatchObject({
       focused: false,
-      view: { offsetX: 0, offsetY: 0 },
+      view: { window: { id: 0, offset: { offsetX: 0, offsetY: 0 } } },
     });
   });
 

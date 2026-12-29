@@ -22,7 +22,12 @@ import { recordFields } from "../protocol/record.js";
 import { parseResourceId } from "../protocol/targets.js";
 import type { PaneGeometry } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
-import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
+import {
+  Feed,
+  type FeedHub,
+  type FeedSpec,
+  type SampleChange,
+} from "./feed.js";
 import {
   everyRecord,
   freeText,
@@ -65,6 +70,8 @@ export interface ListedWindow {
   /** A switch can name a pane before its membership is listed. */
   readonly activePaneId?: number;
   readonly sessionIds?: readonly number[];
+  /** A link change names the window before tmux reports its slots. */
+  readonly linksUnverified?: true;
 }
 
 /** The server's sessions, windows and panes, in tmux's order. */
@@ -121,7 +128,8 @@ export function readListing(value: string): Listing | undefined {
           !compareStructural(prior.paneIds, paneIds)
         )
           return undefined;
-        prior.sessionIds.push(session.id);
+        if (!prior.sessionIds.includes(session.id))
+          prior.sessionIds.push(session.id);
         continue;
       }
       windows.set(window.id, {
@@ -151,8 +159,9 @@ export const LISTING: FeedSpec<Listing, 0> = {
         return false;
     }
     let placed = 0;
-    for (const [id, { activePaneId, paneIds }] of windows) {
+    for (const [id, { activePaneId, paneIds, linksUnverified }] of windows) {
       if (
+        linksUnverified ||
         !paneIds ||
         activePaneId === undefined ||
         panes.get(activePaneId) !== id
@@ -177,7 +186,6 @@ export interface CurrentWindow {
   readonly listed: ListedWindow;
 }
 
-// A terminal needs the window's reported panes before it can show them.
 export function currentWindow(
   listing: Listing | undefined,
   sessionId: number,
@@ -185,10 +193,7 @@ export function currentWindow(
   const id = listing?.sessions.get(sessionId)?.currentWindowId;
   if (id === undefined) return undefined;
   const listed = listing?.windows.get(id);
-  return listed?.activePaneId !== undefined &&
-    listing?.panes.get(listed.activePaneId) === id
-    ? { id, listed }
-    : undefined;
+  return listed && { id, listed };
 }
 
 // ---------------------------------------------------------------------------
@@ -206,13 +211,17 @@ interface ListedClientBase {
 
 /** What a client on a terminal shows of its session's current window. */
 export interface ListedView {
-  /** Undefined once the view moves, until tmux reports its new offset. */
-  readonly windowId: number | undefined;
+  /** A pane switch may move the offset while the viewed window stays known. */
+  readonly window:
+    | {
+        readonly id: number;
+        readonly offset:
+          | { readonly offsetX: number; readonly offsetY: number }
+          | undefined;
+      }
+    | undefined;
   readonly width: number;
   readonly height: number;
-  /** Where the view starts in the window, when the window is larger. */
-  readonly offsetX: number;
-  readonly offsetY: number;
 }
 
 /** A client as listed, in its own session. */
@@ -283,11 +292,12 @@ function readView(
     view.offsetY === undefined
     ? undefined
     : {
-        windowId: view.windowId,
+        window: {
+          id: view.windowId,
+          offset: { offsetX: view.offsetX, offsetY: view.offsetY },
+        },
         width: view.width,
         height: view.height,
-        offsetX: view.offsetX,
-        offsetY: view.offsetY,
       };
 }
 
@@ -563,7 +573,7 @@ export function variableGroup(
 //   here, and the type entities read each through is inferred from it.
 export function fieldFeeds(
   hub: FeedHub,
-  onLayout: (feed: Feed<WindowLayout>) => void,
+  onLayout: (changes: readonly SampleChange<WindowLayout>[]) => void,
 ) {
   const feed = <V>(group: FieldGroup<V>): Feed<V> =>
     new Feed(fieldSpec(group), hub);
@@ -577,7 +587,11 @@ export function fieldFeeds(
     tty: feed(TTY),
     mode: feed(MODE),
     windowName: feed(WINDOW_NAME),
-    layout: new Feed(fieldSpec(WINDOW_LAYOUT), hub, onLayout),
+    layout: new Feed(
+      { ...fieldSpec(WINDOW_LAYOUT), observedOnly: true },
+      hub,
+      onLayout,
+    ),
     status: feed(STATUS_LINES),
     activity: feed(ACTIVITY),
   } as const;

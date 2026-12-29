@@ -17,7 +17,7 @@
 import type { DeliveredRoute } from "../bridge-connection.js";
 import type {
   CommandResponse,
-  OutputMessage,
+  PaneOutputMessage,
   PaneProcessState,
   PaneRecord,
   ProtocolErrorMessage,
@@ -31,6 +31,7 @@ import { windowLayoutFields } from "../../protocol/layout.js";
 import { isResourceId, resourceId } from "../../protocol/targets.js";
 import { isUint } from "../../protocol/uint.js";
 import type { ChunkPayload } from "../../pane-output.js";
+import type { OutputFlowSnapshot } from "../../topology-router.js";
 
 // ---------------------------------------------------------------------------
 // Error taxonomy
@@ -130,6 +131,8 @@ export type SerializedEventMessage = Exclude<
 
 export interface HelloFrame {
   readonly k: "hello";
+  /** Accepts pane frames carrying tmux's output age. */
+  readonly extendedOutput?: true;
 }
 
 export interface CallFrame {
@@ -173,6 +176,8 @@ export interface WelcomeLimits {
 export interface WelcomeFrame {
   readonly k: "welcome";
   readonly limits: WelcomeLimits;
+  /** Current upstream coverage, when some output is suppressed. */
+  readonly outputFlow?: OutputFlowSnapshot;
 }
 
 export interface EventFrame {
@@ -263,8 +268,9 @@ export type ReceivedServerFrame =
 // Layout (network / big-endian byte order):
 //
 //   byte 0:        magic (0x7F)
-//   byte 1:        flags — reserved, must be zero
+//   byte 1:        flags (bit 0 marks an extended output age)
 //   bytes 2-5:     paneId  (uint32 BE)
+//   bytes 6-13:    age if bit 0 is set (uint64 BE, in tmux's safe range)
 //   remaining:     pane bytes verbatim (no encoding, no framing)
 //
 // [LAW:one-source-of-truth] encodePaneOutput and decodePaneOutput are the
@@ -277,25 +283,33 @@ export type ReceivedServerFrame =
 export const PANE_OUTPUT_MAGIC = 0x7f;
 
 const HEADER = 6;
+const EXTENDED_AGE = 0x01;
+const EXTENDED_HEADER = HEADER + 8;
 
 export function isPaneOutputFrame(buf: Uint8Array): boolean {
   return buf.length > 0 && buf[0] === PANE_OUTPUT_MAGIC;
 }
 
-// [LAW:types-are-the-program] ChunkPayload carries no `age` — the substrate
-// strips it before dispatch — so the frame has no field for one, and the
-// decoder yields the `output` shape alone.
-export function encodePaneOutput(msg: ChunkPayload): Uint8Array {
-  const out = new Uint8Array(HEADER + msg.data.byteLength);
+export function encodePaneOutput({
+  paneId,
+  data,
+  age,
+}: ChunkPayload): Uint8Array {
+  const header = age === undefined ? HEADER : EXTENDED_HEADER;
+  const out = new Uint8Array(header + data.byteLength);
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   out[0] = PANE_OUTPUT_MAGIC;
-  out[1] = 0;
-  view.setUint32(2, resourceId("pane", msg.paneId), false);
-  out.set(msg.data, HEADER);
+  out[1] = age === undefined ? 0 : EXTENDED_AGE;
+  view.setUint32(2, resourceId("pane", paneId), false);
+  if (age !== undefined) {
+    if (!isUint(age)) throw new RangeError("Invalid pane-output age");
+    view.setBigUint64(HEADER, BigInt(age), false);
+  }
+  out.set(data, header);
   return out;
 }
 
-export function decodePaneOutput(buf: Uint8Array): OutputMessage {
+export function decodePaneOutput(buf: Uint8Array): PaneOutputMessage {
   if (buf.length < HEADER) {
     throw new BridgeProtocolError(
       `pane-output frame truncated: got ${buf.length} bytes, need >=${HEADER}`,
@@ -308,7 +322,8 @@ export function decodePaneOutput(buf: Uint8Array): OutputMessage {
         .padStart(2, "0")}`,
     );
   }
-  if (buf[1] !== 0) {
+  const flags = buf[1];
+  if (flags !== 0 && flags !== EXTENDED_AGE) {
     throw new BridgeProtocolError(
       `pane-output frame has reserved flag bits set: 0x${buf[1]
         .toString(16)
@@ -316,10 +331,22 @@ export function decodePaneOutput(buf: Uint8Array): OutputMessage {
     );
   }
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const paneId = view.getUint32(2, false);
+  if (flags === 0) return { type: "output", paneId, data: buf.slice(HEADER) };
+  if (buf.length < EXTENDED_HEADER) {
+    throw new BridgeProtocolError(
+      `extended pane-output frame truncated: got ${buf.length} bytes, need >=${EXTENDED_HEADER}`,
+    );
+  }
+  // [LAW:single-enforcer] Both the native and wire readers accept the same
+  // unsigned safe-integer range. Values beyond it cannot become rounded ages.
+  const age = Number(view.getBigUint64(HEADER, false));
+  if (!isUint(age)) throw new BridgeProtocolError("Invalid pane-output age");
   return {
-    type: "output",
-    paneId: view.getUint32(2, false),
-    data: buf.slice(HEADER),
+    type: "extended-output",
+    paneId,
+    age,
+    data: buf.slice(EXTENDED_HEADER),
   };
 }
 
@@ -345,7 +372,7 @@ type FrameParserTable<F extends { readonly k: string }> = {
 };
 
 const CLIENT_FRAME_PARSERS: FrameParserTable<ClientFrame> = {
-  hello: () => ({ k: "hello" }),
+  hello: parseHello,
   call: parseCall,
   ping: parsePing,
   bye: () => ({ k: "bye" }),
@@ -580,8 +607,20 @@ function parsePing(x: unknown): PingFrame {
   };
 }
 
+function parseHello(x: unknown): HelloFrame {
+  const extendedOutput = wireObject<HelloFrame>(x, "hello").optional(
+    "extendedOutput",
+    TRUE,
+  );
+  return extendedOutput ? { k: "hello", extendedOutput } : { k: "hello" };
+}
+
 function parseWelcome(x: unknown): WelcomeFrame {
-  const l = wireObject<WelcomeFrame>(x, "welcome").object("limits");
+  const welcome = wireObject<WelcomeFrame>(x, "welcome");
+  const l = welcome.object("limits");
+  const rawFlow = welcome.value("outputFlow");
+  const outputFlow =
+    rawFlow === undefined ? undefined : parseOutputFlow(rawFlow);
   // [LAW:parse-dont-validate] The wire border stamps the limits the client
   // will run its own timers at; a value outside a field's shape (including a
   // non-number) names the field, the value, and the shape.
@@ -601,6 +640,16 @@ function parseWelcome(x: unknown): WelcomeFrame {
         l.value("maxInflight"),
       ),
     },
+    ...(outputFlow && { outputFlow }),
+  };
+}
+
+function parseOutputFlow(x: unknown): OutputFlowSnapshot {
+  const flow = wireObject<OutputFlowSnapshot>(x, "welcome.outputFlow");
+  return {
+    paused: flow.read("paused", RESOURCE_IDS),
+    off: flow.read("off", RESOURCE_IDS),
+    noOutput: flow.read("noOutput", BOOLEAN),
   };
 }
 

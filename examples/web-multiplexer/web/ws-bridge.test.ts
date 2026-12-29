@@ -41,7 +41,7 @@ function paneOutput(paneId: number, bytes: number[]): ArrayBuffer {
 
 function reservedFlags(): ArrayBuffer {
   const frame = paneOutput(2, []);
-  new Uint8Array(frame)[1] = 1;
+  new Uint8Array(frame)[1] = 0x80;
   return frame;
 }
 

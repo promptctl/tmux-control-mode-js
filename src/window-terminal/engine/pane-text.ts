@@ -85,52 +85,167 @@ function observe(
   selection?: Parameters<typeof preparePaneWatch>[3],
 ): PaneWatch {
   const pane = preparePaneWatch(connection, paneId, 0, selection);
-  interface Interval {
-    status: Coverage;
-    text?: string;
-  }
-  let interval: Interval | undefined;
-  let reading = false;
-  let pending = false;
   const publish = (state: PaneTextState) => deliver([listener], state);
+  const reader = retainPaneSampler(connection, paneId, publish);
+  return pane.track({
+    activate: reader.activate,
+    suspendView: reader.suspend,
+    resized: reader.resized,
+    onAvailability(state) {
+      publish(state);
+      if (state.status === "acquiring") reader.reportSubscription();
+    },
+    report(cause, phase) {
+      publish({ status: "error", phase, cause });
+    },
+    stop: reader.dispose,
+  });
+}
 
-  // [LAW:one-source-of-truth] tmux holds the physical rows even when a
-  // control sequence spans a capture. Bytes invalidate a sample, never
-  // reconstruct it. Keep at most one read and one pending refresh.
-  async function sample() {
-    if (!interval) return;
-    pending = true;
-    if (reading) return;
-    reading = true;
-    while (pending && interval) {
-      pending = false;
-      const current: Interval = interval;
-      try {
-        const text = await readPaneText(connection, paneId, {
-          joinWrapped: false,
-        });
-        if (current !== interval || current.text === text) continue;
-        current.text = text;
-        publish({ status: current.status, rows: text.split("\n") });
-      } catch (cause) {
-        if (current !== interval) continue;
-        current.text = undefined;
-        publish({ status: "error", phase: "seed", cause });
-      }
-    }
-    reading = false;
-  }
+type TextListener = (state: PaneTextState) => void;
+type ReportFailure = Extract<PaneTextState, { status: "error" }>;
+interface Picture {
+  readonly text: string;
+  readonly state: Extract<PaneTextState, { status: Coverage }>;
+}
+interface SampleInterval {
+  readonly status: Coverage;
+  latest?: { readonly capture: number; readonly picture?: Picture };
+}
+interface Reader {
+  readonly publish: TextListener;
+  firstCapture: number;
+  reportedSubscription?: ReportFailure;
+  interval?: {
+    readonly status: Coverage;
+    picture?: Picture;
+  };
+}
 
-  // [LAW:decomposition] Only live coverage requires a stream. A remote
-  // snapshot is readable even while output on this client is disabled.
+// [LAW:no-shared-mutable-globals] Each connection and pane pair has a
+// sampler only while at least one view owns a reader.
+const paneSamplers = new WeakMap<
+  PaneConnection,
+  Map<number, ReturnType<typeof paneSampler>>
+>();
+
+function retainPaneSampler(
+  connection: PaneConnection,
+  paneId: number,
+  publish: TextListener,
+) {
+  let panes = paneSamplers.get(connection);
+  if (!panes) paneSamplers.set(connection, (panes = new Map()));
+  const current = panes.get(paneId);
+  if (current) return current.add(publish);
+  const sampler = paneSampler(connection, paneId, () => {
+    if (panes.get(paneId) === sampler) panes.delete(paneId);
+  });
+  panes.set(paneId, sampler);
+  return sampler.add(publish);
+}
+
+function paneSampler(
+  connection: PaneConnection,
+  paneId: number,
+  evict: () => void,
+) {
+  const readers = new Set<Reader>();
+  let stop: ((publish: TextListener) => void) | undefined;
   let coverage: Coverage | undefined;
+  let interval: SampleInterval | undefined;
+  let reading: SampleInterval | undefined;
+  let pending = false;
+  let capture = 0;
   let block: () => OutputBlock = () => undefined;
   let waiting = false;
+  let subscriptionFailure: ReportFailure | undefined;
+  const layouts = new WeakSet<TmuxEventMap["layout-change"]>();
+
+  function broadcast(state: PaneTextState) {
+    for (const reader of [...readers])
+      if (readers.has(reader)) reader.publish(state);
+  }
+
+  function show(
+    view: NonNullable<Reader["interval"]>,
+    reader: Reader,
+    picture: Picture,
+  ) {
+    if (view.picture === picture) return;
+    view.picture = picture;
+    reader.publish(picture.state);
+  }
+
+  // [LAW:one-source-of-truth] tmux holds the physical rows even when a
+  // control sequence spans a capture. Bytes invalidate a sample. Keep
+  // at most one read and one pending refresh per pane on this connection.
+  async function sample() {
+    pending = true;
+    if (reading) return;
+    while (pending && interval) {
+      const current: SampleInterval = interval;
+      reading = current;
+      pending = false;
+      const serial = ++capture;
+      let text: string;
+      try {
+        text = await readPaneText(connection, paneId, { joinWrapped: false });
+      } catch (cause) {
+        if (interval !== current) continue;
+        current.latest = { capture: serial };
+        for (const reader of [...readers]) {
+          const view = reader.interval;
+          if (interval !== current) break;
+          if (view?.status !== current.status || serial < reader.firstCapture)
+            continue;
+          view.picture = undefined;
+          reader.publish({ status: "error", phase: "seed", cause });
+        }
+        continue;
+      }
+      if (interval !== current) continue;
+      const previous = current.latest?.picture;
+      const picture =
+        previous?.text === text
+          ? previous
+          : {
+              text,
+              state: Object.freeze({
+                status: current.status,
+                rows: Object.freeze(text.split("\n")),
+              }),
+            };
+      current.latest = { capture: serial, picture };
+      for (const reader of [...readers]) {
+        const view = reader.interval;
+        if (interval !== current) break;
+        if (view?.status === current.status && serial >= reader.firstCapture)
+          show(view, reader, picture);
+      }
+    }
+    reading = undefined;
+  }
+
+  function canRead() {
+    return (
+      coverage === "snapshot-only" ||
+      (coverage === "live" && !waiting && !block())
+    );
+  }
   function refresh() {
-    if (!coverage || (coverage === "live" && (waiting || block()))) return;
+    if (!stop || subscriptionFailure || !coverage || !canRead()) return;
     interval ??= { status: coverage };
     void sample();
   }
+
+  function selectCoverage(next: Coverage | undefined) {
+    if (coverage === next) return;
+    coverage = next;
+    interval = undefined;
+    if (!next) waiting = false;
+  }
+
   function resume(event: { paneId?: number }) {
     if (event.paneId !== undefined && event.paneId !== paneId) return;
     waiting = false;
@@ -142,73 +257,182 @@ function observe(
     },
     write: resume,
     gap() {
-      waiting = true;
+      // A gap can retire an active capture. A reader still verifying
+      // membership uses the current stream's block when it is admitted.
       if (interval?.status !== "live") return;
+      waiting = true;
       interval = undefined;
-      publish({ status: "acquiring" });
+      const affected = [...readers].map((reader) => ({
+        reader,
+        view: reader.interval,
+      }));
+      for (const { reader, view } of affected) {
+        if (view?.status === "live" && reader.interval === view) {
+          view.picture = undefined;
+          reader.publish({ status: "acquiring" });
+        }
+      }
     },
     end() {
-      /* The membership watch owns teardown. */
+      /* The reader leases own teardown. */
     },
   };
+
   function refused({ error }: TmuxEventMap["topology-error"]) {
     if (error.kind === "flow" && error.paneId === paneId)
-      publish({ status: "error", phase: "subscribe", cause: error });
+      broadcast({ status: "error", phase: "subscribe", cause: error });
   }
-  // Attaching can trigger a synchronous continue. Register its listener
-  // first and start the subscriptions only once the sink has a disposer.
-  connection.on("topology-error", refused);
-  let detach: () => void;
-  try {
-    detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
-  } catch (error) {
-    connection.off("topology-error", refused);
-    throw error;
+  function reportSubscription(reader: Reader) {
+    if (
+      !subscriptionFailure ||
+      reader.reportedSubscription === subscriptionFailure
+    )
+      return;
+    reader.reportedSubscription = subscriptionFailure;
+    reader.publish(subscriptionFailure);
   }
-  // [LAW:one-source-of-truth] A silent respawn clears the grid and
-  // border status changes the rows inside the same layout cell. tmux
-  // reports both even when the byte stream is quiet.
-  const reports = watchReports(
-    connection,
-    "%" + paneId,
-    PANE_REPORT_FORMAT,
-    (state) => {
-      if (state.status === "value" && state.report.paneId === paneId) refresh();
-      if (state.status === "error")
-        publish({ status: "error", phase: "subscribe", cause: state.cause });
-    },
-  );
-  connection.on("continue", resume);
-  connection.on("output-enabled", resume);
-  return pane.track({
-    activate(status) {
-      coverage = status;
-      refresh();
-    },
-    suspendView() {
-      coverage = undefined;
-      interval = undefined;
-      waiting = false;
-    },
-    resized: refresh,
-    onAvailability: publish,
-    report(cause, phase) {
-      publish({ status: "error", phase, cause });
-    },
-    stop() {
-      interval = undefined;
-      coverage = undefined;
+
+  function start() {
+    // Attaching can trigger a synchronous continue. Install its error
+    // listener first and keep attachment refusal visible to the opening view.
+    connection.on("topology-error", refused);
+    let detach: () => void;
+    try {
+      detach = connection.attachBytesSink(sink, { scope: paneScope(paneId) });
+    } catch (error) {
+      connection.off("topology-error", refused);
+      throw error;
+    }
+    // [LAW:one-source-of-truth] A silent respawn clears the grid and border
+    // status changes rows in the same layout cell, even without output.
+    const reports = watchReports(
+      connection,
+      "%" + paneId,
+      PANE_REPORT_FORMAT,
+      (state) => {
+        if (state.status === "error") {
+          interval = undefined;
+          subscriptionFailure = {
+            status: "error",
+            phase: "subscribe",
+            cause: state.cause,
+          };
+          for (const reader of [...readers])
+            if (readers.has(reader)) reportSubscription(reader);
+          return;
+        }
+        subscriptionFailure = undefined;
+        if (state.status === "value" && state.report.paneId === paneId)
+          refresh();
+      },
+    );
+    connection.on("continue", resume);
+    connection.on("output-enabled", resume);
+    return (publish: TextListener) => {
       connection.off("continue", resume);
       connection.off("output-enabled", resume);
       connection.off("topology-error", refused);
-      void reports
-        .dispose()
-        .catch((cause) =>
-          publish({ status: "error", phase: "cleanup", cause }),
-        );
-      detach();
+      const fail = (cause: unknown) =>
+        publish({ status: "error", phase: "cleanup", cause });
+      void reports.dispose().catch(fail);
+      try {
+        detach();
+      } catch (cause) {
+        fail(cause);
+      }
+    };
+  }
+
+  return {
+    add(publish: TextListener) {
+      const reader: Reader = { publish, firstCapture: 0 };
+      readers.add(reader);
+      if (readers.size === 1) {
+        try {
+          stop = start();
+        } catch (cause) {
+          readers.delete(reader);
+          evict();
+          broadcast({ status: "error", phase: "subscribe", cause });
+          throw cause;
+        }
+        refresh();
+      }
+
+      function suspend() {
+        const previous = reader.interval;
+        reader.interval = undefined;
+        if (!previous) return;
+        reader.firstCapture = capture + 1;
+        if (previous.status !== coverage) return;
+        for (const peer of readers)
+          if (peer.interval?.status === coverage) return;
+        const remaining = [...readers].find((peer) => peer.interval)?.interval;
+        selectCoverage(remaining?.status);
+        refresh();
+      }
+
+      return {
+        reportSubscription: () => reportSubscription(reader),
+        activate(status: Coverage) {
+          // [LAW:no-ambient-temporal-coupling] Only a sample submitted
+          // after this reader's last loss of coverage may admit it again.
+          const view = { status };
+          reader.interval = view;
+          selectCoverage(status);
+          const current = interval;
+          if (current && canRead()) {
+            // A cached picture predates any capture started or queued
+            // since it settled. Join that work without scheduling more.
+            const requireCurrent = () => {
+              reader.firstCapture = Math.max(
+                reader.firstCapture,
+                pending ? capture + 1 : capture,
+              );
+            };
+            requireCurrent();
+            if (
+              status === "live" &&
+              current.latest?.picture &&
+              current.latest.capture >= reader.firstCapture
+            ) {
+              // Preserve the async first picture for late readers too.
+              void Promise.resolve().then(() => {
+                if (reader.interval !== view || interval !== current) return;
+                requireCurrent();
+                const latest = current.latest;
+                if (latest?.picture && latest.capture >= reader.firstCapture)
+                  show(view, reader, latest.picture);
+              });
+              return;
+            }
+            if (
+              pending ||
+              (reading === current &&
+                current.latest?.capture !== capture &&
+                capture >= reader.firstCapture)
+            )
+              return;
+          }
+          refresh();
+        },
+        resized(event: TmuxEventMap["layout-change"]) {
+          // Trackers verify their own membership but see the same report.
+          if (!reader.interval || layouts.has(event)) return;
+          layouts.add(event);
+          refresh();
+        },
+        suspend,
+        dispose() {
+          if (!readers.delete(reader)) return;
+          suspend();
+          if (readers.size) return;
+          evict();
+          stop?.(publish);
+        },
+      };
     },
-  });
+  };
 }
 
 export type { PreviewTarget };
@@ -292,7 +516,7 @@ export async function followPane(
     throw new TypeError("Choose either open or connection");
   if (options.connection) connection = options.connection;
   else {
-    const open = options.open ?? opener;
+    const open: FollowPaneOptions["open"] = options.open ?? opener;
     if (!open)
       throw new TypeError("A plain pane location requires open or connection");
     try {

@@ -26,6 +26,7 @@ import {
   type Fields,
   type ListedClients,
   type Listing,
+  type WindowLayout,
 } from "./feeds.js";
 import { memo } from "./memo.js";
 import type { Owner } from "./records.js";
@@ -100,9 +101,17 @@ export class Reconciler implements FeedHub {
     },
   ) {
     this.trace = new ModelTrace(lifecycle);
-    this.listing = new Feed(LISTING, this, (feed) => {
-      const listing = feed.get(0);
+    this.listing = new Feed(LISTING, this, ([change]) => {
+      const listing = this.listing.known(0);
       if (listing === undefined) return;
+      if (change?.previous) {
+        const geometry = new Set<number>();
+        for (const [id, from] of change.previous.panes) {
+          if (!listing.panes.has(id) || from !== listing.panes.get(id))
+            this.paneLeft(id, from, geometry);
+        }
+        this.fields.geometry.recover([...geometry]);
+      }
       registry.prune(listing);
       // tmux never reuses an id, so a window gone from the listing sends
       // no layout that could be read.
@@ -119,17 +128,16 @@ export class Reconciler implements FeedHub {
         },
       },
       this,
-      (feed) => {
-        const listed = feed.get(0);
+      () => {
+        const listed = this.clients.known(0);
         if (listed !== undefined) {
           registry.pruneClients(listed);
         }
       },
     );
-    this.fields = fieldFeeds(this, (layouts) => {
-      for (const id of this.unreadLayouts.keys()) {
-        if (layouts.held?.ids.includes(id) && layouts.get(id))
-          this.unreadLayouts.delete(id);
+    this.fields = fieldFeeds(this, (changes) => {
+      for (const { id, previous, value } of changes) {
+        if (value !== undefined) this.acceptLayout(id, value, previous, false);
       }
     });
     this.heldValue = computed(() => this.readHeld(), {
@@ -204,8 +212,6 @@ export class Reconciler implements FeedHub {
     this.members.reportChanged();
   }
 
-  // [LAW:single-enforcer] Publish the layout now. Ask only for facts
-  // outside it, such as terminal dimensions inside borders and scrollbars.
   layout(windowId: number, laid: LaidOut, current?: () => boolean): void {
     // tmux moves the view of each client showing the window, offset and
     // all, as it lays the window out (3.8 `tty_update_window_offset`).
@@ -224,34 +230,58 @@ export class Reconciler implements FeedHub {
       this.listing.want([0]);
       return;
     }
-    this.unreadLayouts.delete(windowId);
     const layout = windowLayout(laid);
     this.fields.layout.publish(
       windowId,
       layout,
       layout.cells.size ? current : undefined,
     );
-    const { cells } = layout;
-    // A layout names the tiled panes, including those hidden by zoom.
-    // Apply that evidence to a late listing too. Its other sessions and
-    // any matching positions are still useful.
-    const tiled = new Set(cells.keys());
-    const wasTiled = previous && new Set(previous.cells.keys());
-    const affected = new Set(tiled);
+    if (!compareStructural(previous, layout))
+      this.acceptLayout(windowId, layout, previous, true);
+  }
+
+  // [LAW:single-enforcer] Valid notices and accepted samples publish
+  // placement in the same action as their cells and zoom.
+  private acceptLayout(
+    windowId: number,
+    { cells }: WindowLayout,
+    previous: WindowLayout | undefined,
+    direct: boolean,
+  ): void {
+    this.unreadLayouts.delete(windowId);
+    const known = this.listing.known(0);
+    const geometry = new Set<number>();
+    for (const [id, cell] of cells) {
+      const from = known?.panes.get(id);
+      if (known?.panes.has(id) && from !== windowId)
+        this.paneLeft(id, from, geometry);
+      if (
+        direct ||
+        (previous && !compareStructural(previous.cells.get(id), cell))
+      )
+        geometry.add(id);
+    }
+    // A sample's first tiled tree can identify a pane, but does not tell
+    // which of the other listed panes were tiled before it.
     const prior =
-      wasTiled ?? this.listing.known(0)?.windows.get(windowId)?.paneIds;
-    for (const id of prior ?? []) affected.add(id);
+      previous?.cells.keys() ??
+      (direct && cells.size
+        ? known?.windows.get(windowId)?.paneIds
+        : undefined);
+    const left = [...(prior ?? [])].filter((id) => !cells.has(id));
+    for (const id of left) geometry.add(id);
+    // Preserve unrelated facts and positions from an already outstanding
+    // listing. Only a listing can establish the position of a new pane.
     this.listing.edit(0, (listing = UNSAMPLED_LISTING) => {
-      const listed = listing.windows.get(windowId)?.paneIds ?? [];
       const windows = listing.windows.has(windowId)
         ? listing.windows
         : new Map(listing.windows).set(windowId, {});
       let panes: Map<number, number | undefined> | undefined;
-      for (const id of wasTiled ?? listed) {
-        if (tiled.has(id) || listing.panes.get(id) !== windowId) continue;
+      for (const id of left) {
+        if (listing.panes.get(id) !== windowId) continue;
         (panes ??= new Map(listing.panes)).set(id, undefined);
       }
-      for (const id of tiled) {
+      for (const id of cells.keys()) {
         if (listing.panes.get(id) !== windowId)
           (panes ??= new Map(listing.panes)).set(id, windowId);
       }
@@ -259,13 +289,36 @@ export class Reconciler implements FeedHub {
         ? { ...listing, windows, panes: panes ?? listing.panes }
         : listing;
     });
-    // A terminal measured inside the old cell cannot supply the new
-    // geometry, even if its reply is still in flight.
-    this.fields.geometry.recover([...affected]);
+    // Terminal measurements can differ from the cells around them.
+    this.fields.geometry.recover([...geometry]);
     for (const screen of this.registry.screens()) {
       const cell = cells.get(screen.paneId);
       if (cell !== undefined) screen.laidOut(cell);
     }
+  }
+
+  movedPane(id: number, from: number | undefined, to: number): void {
+    if (from === to) return;
+    const geometry = new Set<number>();
+    this.paneLeft(id, from, geometry);
+    this.fields.geometry.recover([...geometry]);
+  }
+
+  // [LAW:single-enforcer] When a pane leaves a window, a layout which
+  // included it can no longer describe the remaining cells or their zoom.
+  private paneLeft(
+    id: number,
+    windowId: number | undefined,
+    geometry: Set<number>,
+  ): void {
+    geometry.add(id);
+    if (windowId === undefined) return;
+    const layout = this.fields.layout.known(windowId);
+    if (layout && !layout.cells.has(id)) return;
+    // The source's first measurement may still show the pane. Supersede
+    // that reply even when there is no value to clear yet.
+    for (const pane of layout?.cells.keys() ?? []) geometry.add(pane);
+    this.fields.layout.recover([windowId]);
   }
 
   private feeds(): readonly Reconciled[] {

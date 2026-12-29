@@ -1,4 +1,3 @@
-import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { TmuxClient } from "../../src/client.js";
 import type { ClientSizeClaim } from "../../src/client-size.js";
@@ -6,21 +5,12 @@ import { TmuxInvalidCommandError } from "../../src/errors.js";
 import { createMainBridge } from "../../src/connectors/electron/main.js";
 import { createRendererBridge } from "../../src/connectors/electron/renderer.js";
 import { parseRpcRequest } from "../../src/connectors/rpc.js";
-import { WebSocketTmuxClient } from "../../src/connectors/websocket/client.js";
-import {
-  createWebSocketBridge,
-  type WebSocketBridgeOptions,
-} from "../../src/connectors/websocket/server.js";
-import type {
-  BrowserWebSocketLike,
-  ReconnectPolicy,
-  ServerWebSocketLike,
-} from "../../src/connectors/websocket/types.js";
+import type { WebSocketBridgeOptions } from "../../src/connectors/websocket/server.js";
 import { ClientSizeDeclarer } from "../../src/window-terminal/sizing/client-size.js";
 import { deferred } from "../helpers/deferred.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { createIpcHub } from "./_helpers/ipc-hub.js";
-import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
+import { createWebSocketBridgeHub } from "./_helpers/websocket-bridge-hub.js";
 import { replyTo } from "./_helpers/wire.js";
 
 function tmux(
@@ -87,45 +77,6 @@ function electron(upstream: TmuxClient) {
   };
 }
 
-class ServerSocket extends EventEmitter implements ServerWebSocketLike {
-  readonly bufferedAmount = 0;
-
-  constructor(private readonly browser: MockWS) {
-    super();
-    browser.send = (data) => {
-      queueMicrotask(() =>
-        this.emit("message", data, typeof data !== "string"),
-      );
-    };
-    browser.close = (code, reason) => this.close(code, reason);
-  }
-
-  get readyState() {
-    return this.browser.readyState;
-  }
-
-  send(data: string | Uint8Array): void {
-    queueMicrotask(() => this.browser.fire("message", { data }));
-  }
-
-  ping(): void {
-    queueMicrotask(() => this.emit("pong"));
-  }
-
-  close(code = 1000, reason = ""): void {
-    if (this.readyState === 3) return;
-    this.browser.readyState = 3;
-    queueMicrotask(() => {
-      this.browser.fire("close", { code, reason });
-      this.emit("close", code, reason);
-    });
-  }
-
-  terminate(): void {
-    this.close(1006);
-  }
-}
-
 function websocket(
   upstream: TmuxClient,
   {
@@ -135,45 +86,10 @@ function websocket(
     admit?: () => void | Promise<void>;
   } = {},
 ) {
-  const hub = new MockWebSocketHub();
-  const bridge = createWebSocketBridge({
-    async createClient() {
-      await admit();
-      return upstream;
-    },
-    disposeClient: () => undefined,
-    heartbeatIntervalMs: 0,
-    ...options,
-  });
-  return {
-    makeProxy(reconnect?: ReconnectPolicy): WebSocketTmuxClient {
-      return new WebSocketTmuxClient({
-        url: "ws://local",
-        reconnect,
-        autoConnect: false,
-        createWebSocket: (url) => {
-          const browser = hub.factory(url);
-          const server = new ServerSocket(browser);
-          browser.readyState = 1;
-          void bridge.handleConnection(server);
-          queueMicrotask(() => browser.fire("open", {}));
-          // The hub dispatches the browser events below with their real shapes.
-          return Object.assign(browser, {
-            binaryType: "arraybuffer",
-          }) as unknown as BrowserWebSocketLike;
-        },
-      });
-    },
-    async open() {
-      const proxy = this.makeProxy();
-      await proxy.connect();
-      return proxy;
-    },
-    disconnect() {
-      hub.latest().close(1006);
-    },
-    close: () => bridge.shutdown(),
-  };
+  return createWebSocketBridgeHub(async () => {
+    await admit();
+    return upstream;
+  }, options);
 }
 
 describe("scoped size RPC", () => {

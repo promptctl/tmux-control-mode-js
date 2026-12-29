@@ -38,6 +38,7 @@ import type { TmuxClient } from "../../client.js";
 import type { ConnectionState as TmuxConnectionState } from "../../connection-state.js";
 import type { EmitterMessage } from "../../emitter.js";
 import type { BytesSink, ChunkPayload } from "../../pane-output.js";
+import { readOutputFlow } from "../../topology-router.js";
 
 import {
   BridgeError,
@@ -50,6 +51,7 @@ import {
   type CallFrame,
   type ClientFrame,
   type FrameByKind,
+  type HelloFrame,
   type ServerFrame,
 } from "./protocol.js";
 import { thrownMessage } from "../errors.js";
@@ -449,6 +451,7 @@ type ConnectionState<Identity> =
       readonly ctx: ConnectionContext<Identity>;
       readonly bridge: BridgeConnection<false>;
       readonly peer: Peer;
+      readonly extendedOutput?: true;
     }
   /** Drain initiated; existing in-flight calls finish, new calls rejected. */
   | {
@@ -457,6 +460,7 @@ type ConnectionState<Identity> =
       readonly ctx: ConnectionContext<Identity>;
       readonly bridge: BridgeConnection<false>;
       readonly peer: Peer;
+      readonly extendedOutput?: true;
       readonly deadlineMs: number;
     }
   | { readonly kind: "closing"; readonly borrowed?: BorrowedClient<Identity> }
@@ -808,7 +812,7 @@ class Connection<Identity> {
     });
   }
 
-  async onHello(): Promise<void> {
+  async onHello({ extendedOutput }: HelloFrame): Promise<void> {
     if (this.state.kind !== "pending-hello") {
       this.sendFatalAndClose("BRIDGE_PROTOCOL_ERROR", "duplicate hello frame");
       return;
@@ -983,8 +987,12 @@ class Connection<Identity> {
       ctx,
       bridge,
       peer,
+      extendedOutput,
     };
 
+    // [LAW:one-source-of-truth] A late peer starts from the live router's
+    // coverage. Only future transitions need to go through its event stream.
+    const outputFlow = client[readOutputFlow]();
     this.sendFrame({
       k: "welcome",
       limits: {
@@ -992,6 +1000,7 @@ class Connection<Identity> {
         heartbeatIntervalMs: this.defaults.heartbeat.intervalMs,
         maxInflight: this.defaults.maxInflight,
       },
+      ...(outputFlow && { outputFlow }),
     });
     // [LAW:no-ambient-temporal-coupling] A handshake the drain found in
     // flight is welcomed into it: the commit and this read run in one
@@ -1275,9 +1284,14 @@ class Connection<Identity> {
     if (this.state.kind !== "running" && this.state.kind !== "draining") {
       return;
     }
-    const { bridge, peer } = this.state;
-    const bytes = encodePaneOutput(msg);
-    bridge.accountOutput(peer, msg.paneId, bytes.byteLength);
+    const { bridge, peer, extendedOutput } = this.state;
+    // Legacy peers accept only the ordinary, zero-flag frame.
+    const bytes = encodePaneOutput(
+      msg.age === undefined || extendedOutput
+        ? msg
+        : { paneId: msg.paneId, data: msg.data },
+    );
+    bridge.accountOutput(peer, msg.paneId, msg.data.byteLength);
     this.wsSend(bytes);
     this.emit({
       kind: "event-out",
@@ -1334,14 +1348,10 @@ class Connection<Identity> {
   // -------------------------------------------------------------------------
   beginDrain(deadlineMs: number): void {
     if (this.state.kind !== "running") return;
-    // Carry client/ctx/bridge/peer forward into the draining variant —
-    // they're still needed for in-flight calls and final disposal.
+    // Keep this peer's state for in-flight calls, output and final disposal.
     this.state = {
+      ...this.state,
       kind: "draining",
-      client: this.state.client,
-      ctx: this.state.ctx,
-      bridge: this.state.bridge,
-      peer: this.state.peer,
       deadlineMs,
     };
     this.sendFrame({ k: "draining", deadlineMs });
@@ -1571,7 +1581,7 @@ type ClientFrameHandlers = {
 };
 
 const CLIENT_FRAME_HANDLERS: ClientFrameHandlers = {
-  hello: (self) => void self.onHello(),
+  hello: (self, f) => void self.onHello(f),
   call: (self, f) => self.routeCall(f),
   ping: (self, f) => self.replyPong(f.id),
   bye: (self) => self.closeBye(),

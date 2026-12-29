@@ -15,6 +15,7 @@ import type { OutputChange } from "./emitter.js";
 import {
   PaneAction,
   type CommandResponse,
+  type PaneOutputMessage,
   type TmuxMessage,
 } from "./protocol/types.js";
 import {
@@ -159,13 +160,41 @@ type Connection =
 const NO_CONNECTION: Connection = { phase: "none" };
 const READY_REPLAY = Symbol();
 
+/** A bridge's initial view of output coverage on its upstream connection. */
+export interface OutputFlowSnapshot {
+  readonly paused: readonly number[];
+  readonly off: readonly number[];
+  readonly noOutput: boolean;
+}
+
+/** Package-only accessor, shared by hosts and bridges from separate copies. */
+export const readOutputFlow = Symbol.for(
+  "@promptctl/tmux-control-mode-js/readOutputFlow",
+);
+
 // [LAW:one-source-of-truth] A pause, pane Off and the client flag
 // overlap. Undoing one must never grant coverage through another.
 class OutputFlow {
   // Viewers respond to actual tmux notifications while the owner handles requests.
-  readonly pauses = new Set<number>();
-  private readonly off = new Set<number>();
-  private noOutput = false;
+  readonly pauses: Set<number>;
+  private readonly off: Set<number>;
+  private noOutput: boolean;
+
+  constructor(initial?: OutputFlowSnapshot) {
+    this.pauses = new Set(initial?.paused);
+    this.off = new Set(initial?.off);
+    this.noOutput = initial?.noOutput ?? false;
+  }
+
+  snapshot(): OutputFlowSnapshot | undefined {
+    if (this.pauses.size === 0 && this.off.size === 0 && !this.noOutput)
+      return undefined;
+    return Object.freeze({
+      paused: Object.freeze([...this.pauses]),
+      off: Object.freeze([...this.off]),
+      noOutput: this.noOutput,
+    });
+  }
 
   change({ type, paneId }: OutputChange) {
     const disabled = type === "output-disabled";
@@ -350,11 +379,21 @@ export class TopologyRouter {
    * runner starts a new stream. Queued sends in `beforeBootstrap` run
    * after that boundary.
    */
-  onTransportReady(runCommand: RunCommand, beforeBootstrap?: () => void): void {
-    this.delivery.step(() => this.ready(runCommand, beforeBootstrap));
+  onTransportReady(
+    runCommand: RunCommand,
+    beforeBootstrap?: () => void,
+    outputFlow?: OutputFlowSnapshot,
+  ): void {
+    this.delivery.step(() =>
+      this.ready(runCommand, beforeBootstrap, outputFlow),
+    );
   }
 
-  private ready(runCommand: RunCommand, beforeBootstrap?: () => void): void {
+  private ready(
+    runCommand: RunCommand,
+    beforeBootstrap?: () => void,
+    outputFlow?: OutputFlowSnapshot,
+  ): void {
     // [LAW:no-ambient-temporal-coupling] Only a replacement proves a gap.
     // A loss followed by close still owes consumers their final flush.
     const previous = this.connection;
@@ -374,7 +413,9 @@ export class TopologyRouter {
         phase: "live",
         topology: new PaneTopologyManager(),
         epoch: new TopologyEpochTracker(),
-        flow: new OutputFlow(),
+        // [LAW:no-ambient-temporal-coupling] Stream coverage exists before
+        // ready listeners, replayed work, or the topology bootstrap can read it.
+        flow: new OutputFlow(outputFlow),
         automatic: automaticPaneFlow(this.stream ?? {}),
         flowPort: {
           get connectionState() {
@@ -428,6 +469,11 @@ export class TopologyRouter {
     if (this.connection !== conn) return;
     if (previous !== conn) this.bootstrap();
     this.releaseHeld(conn);
+  }
+
+  [readOutputFlow](): OutputFlowSnapshot | undefined {
+    if (this.connection.phase === "live")
+      return this.connection.flow.snapshot();
   }
 
   /**
@@ -769,6 +815,16 @@ export class TopologyRouter {
    */
   dispatchBytes(payload: ChunkPayload): void {
     this.delivery.step(this.route, payload);
+  }
+
+  /** [LAW:single-enforcer] Convert pane notifications once for all adapters. */
+  dispatchOutput(message: PaneOutputMessage): void {
+    const { paneId, data } = message;
+    this.dispatchBytes(
+      message.type === "extended-output"
+        ? { paneId, data, age: message.age }
+        : { paneId, data },
+    );
   }
 
   // Bound once, as is every per-message transition: a step allocates no closure.

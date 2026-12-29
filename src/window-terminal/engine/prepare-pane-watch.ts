@@ -185,7 +185,7 @@ export function preparePaneWatch(
   }: {
     report: PaneWatchOptions["onError"];
     onAvailability: ((state: PaneUnavailable) => void) | undefined;
-    resized(): void;
+    resized(event: TmuxEventMap["layout-change"]): void;
     suspendView(): void;
     activate(coverage: "live" | "snapshot-only"): void;
     stop(): void;
@@ -220,7 +220,7 @@ export function preparePaneWatch(
       if (membership) membership.tiled = true;
       const changed = !previous || cellResized(previous, rect);
       previous = rect;
-      if (changed) resized();
+      if (changed) resized(event);
     };
     connection.on("layout-change", layout);
     let observer: ReturnType<typeof watchTree> | undefined;
