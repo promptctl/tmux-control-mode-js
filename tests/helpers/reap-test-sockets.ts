@@ -16,11 +16,7 @@
 import { lstatSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { requireSocketName } from "../../src/transport/address.js";
-import {
-  isTmuxServerAlive,
-  runExistingTmux,
-  tmuxSocketDir,
-} from "../../src/transport/sockets.js";
+import { runExistingTmux, tmuxSocketDir } from "../../src/transport/sockets.js";
 
 function uid(): number {
   if (process.getuid === undefined) {
@@ -121,9 +117,8 @@ function stopSocket(
   // fall back to a different namespace when its base directory is missing.
   const options = { socketPath, env };
   const wasRunning = runExistingTmux(options, ["kill-server"], KILL_TIMEOUT_MS);
-  if (before === undefined || (wasRunning && isTmuxServerAlive(options))) {
-    return wasRunning;
-  }
+  // tmux may still be exiting after acknowledging shutdown.
+  if (wasRunning || before === undefined) return wasRunning;
 
   // Unlink only the socket we examined. A replacement, including a file
   // created after the shutdown, has no established liveness result.
@@ -135,7 +130,7 @@ function stopSocket(
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
-  return wasRunning;
+  return false;
 }
 
 /** Whether process `pid` is running. A reused pid reads as alive: a leak, never a kill. */
