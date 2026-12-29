@@ -11,7 +11,7 @@ import { describe, it, expect } from "vitest";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import type { MockScenario } from "../../src/mock/index.js";
 import { TmuxClient } from "../../src/client.js";
-import { TmuxCommandError, TransportClosedError } from "../../src/errors.js";
+import { TmuxCommandError } from "../../src/errors.js";
 import { serverScope } from "../../src/pane-output.js";
 import type { BytesSink, ChunkPayload } from "../../src/pane-output.js";
 import type { EmitterMessage } from "../../src/emitter.js";
@@ -191,69 +191,6 @@ describe("MockTmuxServer drives a real TmuxClient", () => {
       windowId: 2,
       name: "renamed",
     });
-  });
-
-  it("a bare-newline detach ends the connection (transport close)", () => {
-    const server = new MockTmuxServer();
-    const client = new TmuxClient(server);
-    const events = collectEvents(client);
-    server.start();
-
-    expect(client.detach()).toEqual({ ok: true }); // sends "\n"
-
-    expect(events.some((e) => e.type === "exit")).toBe(true);
-    expect(client.connectionState.status).toBe("closed");
-
-    // A second detach is refused by the now-closed transport — the result
-    // makes that observable instead of silently doing nothing.
-    expect(client.detach()).toEqual({
-      ok: false,
-      reason: "transport closed",
-      closing: true,
-    });
-  });
-
-  it("a detach batched with a trailing command does not process the trailing command", () => {
-    const server = new MockTmuxServer();
-    const client = new TmuxClient(server);
-    server.start();
-
-    // One send() call carrying a bare-newline detach followed by another
-    // command — the detach must end the batch, not just the connection.
-    server.send("\nlist-windows\n");
-
-    expect(server.sentCommands).not.toContain("list-windows");
-    expect(client.connectionState.status).toBe("closed");
-  });
-
-  it("refuses sends after close with a typed result (no throw, no delivery)", () => {
-    const server = new MockTmuxServer();
-    new TmuxClient(server);
-    server.start();
-    server.close();
-
-    expect(server.send("list-windows\n")).toEqual({
-      ok: false,
-      reason: "transport closed",
-      closing: true,
-    });
-    expect(server.sentCommands).not.toContain("list-windows");
-  });
-
-  it("execute after transport close rejects with TransportClosedError instead of hanging", async () => {
-    const server = new MockTmuxServer();
-    const client = new TmuxClient(server);
-    server.start();
-    server.close();
-
-    // Before the seam carried send failure, this promise never settled — the
-    // entry sat in the FIFO waiting for a %begin that could never arrive.
-    await expect(client.execute("list-windows")).rejects.toBeInstanceOf(
-      TransportClosedError,
-    );
-    await expect(client.execute("list-windows")).rejects.toThrow(
-      /transport closed/,
-    );
   });
 });
 

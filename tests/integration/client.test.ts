@@ -165,7 +165,7 @@ describe.skipIf(!RUN_INTEGRATION)("Command Correlation", () => {
     sessionName = uniqueName("test-corr");
     tmux(socketName, ["new-session", "-d", "-s", sessionName]);
     const transport = spawnTmux(["attach-session", "-t", sessionName], {
-      socketPath: socketName,
+      socketName,
     });
     client = new TmuxClient(transport);
 
@@ -188,7 +188,7 @@ describe.skipIf(!RUN_INTEGRATION)("Command Correlation", () => {
       LANG: "C",
     };
     const transport = spawnTmux(["attach-session", "-t", sessionName], {
-      socketPath: socketName,
+      socketName,
       env,
     });
     client = new TmuxClient(transport);

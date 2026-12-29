@@ -41,7 +41,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const sessionName = uniqueName("connstate");
       tmux(socketName, ["new-session", "-d", "-s", sessionName]);
       const transport = spawnTmux(["attach-session", "-t", sessionName], {
-        socketPath: socketName,
+        socketName,
       });
       client = new TmuxClient(transport);
 

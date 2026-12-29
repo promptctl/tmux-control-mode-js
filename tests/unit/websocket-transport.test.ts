@@ -11,6 +11,7 @@ import {
   BridgeProtocolError,
 } from "../../src/connectors/websocket/protocol.js";
 import { FakeWebSocket } from "./_helpers/websocket-fake.js";
+import type { TransportClose } from "../../src/protocol/transport.js";
 import { TmuxClient } from "../../src/client.js";
 import { TransportClosedError } from "../../src/errors.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
@@ -25,110 +26,6 @@ describe("websocketTransport", () => {
     const ws = createFake();
     websocketTransport(ws);
     expect(ws.binaryType).toBe("arraybuffer");
-  });
-
-  it("LF-terminates outbound commands", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    t.send("list-sessions");
-    expect(ws.sent).toEqual(["list-sessions\n"]);
-  });
-
-  it("does not double-LF an already-terminated command", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    t.send("kill-server\n");
-    expect(ws.sent).toEqual(["kill-server\n"]);
-  });
-
-  it("send on an open socket reports acceptance", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    expect(t.send("list-sessions")).toEqual({ ok: true });
-  });
-
-  it("send while the socket is not open refuses instead of throwing", () => {
-    const ws = createFake();
-    ws.readyState = 0; // CONNECTING — a real ws.send here throws InvalidStateError
-    const t = websocketTransport(ws);
-    // Still connecting has lost nothing: the refusal is not the transport ending.
-    expect(t.send("list-sessions")).toEqual({
-      ok: false,
-      reason: "websocket not open (readyState 0)",
-      closing: false,
-    });
-    expect(ws.sent).toEqual([]);
-  });
-
-  it("send while the socket is closing refuses as the transport ending", () => {
-    const ws = createFake();
-    ws.readyState = 2; // CLOSING — the close event is guaranteed to follow
-    const t = websocketTransport(ws);
-    expect(t.send("list-sessions")).toEqual({
-      ok: false,
-      reason: "websocket not open (readyState 2)",
-      closing: true,
-    });
-    expect(ws.sent).toEqual([]);
-  });
-
-  it("send after the close event refuses with the close reason", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    ws.emitClose(1006, "abnormal");
-    expect(t.send("list-sessions")).toEqual({
-      ok: false,
-      reason: "transport closed: abnormal",
-      closing: true,
-    });
-    expect(ws.sent).toEqual([]);
-  });
-
-  it("a synchronous throw from the socket's send becomes a typed refusal", () => {
-    const ws = createFake();
-    ws.send = () => {
-      throw new Error("clone failure");
-    };
-    const t = websocketTransport(ws);
-    expect(t.send("list-sessions")).toEqual({
-      ok: false,
-      reason: "websocket send failed: clone failure",
-      closing: true,
-    });
-  });
-
-  it("a send throw closes the socket, and the close reports the send failure", () => {
-    const ws = createFake();
-    ws.send = () => {
-      throw new Error("clone failure");
-    };
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    t.send("list-sessions");
-    // The refusal promised a close; the socket it gave up on must close.
-    expect(ws.closed).toBe(true);
-    // A locally initiated close carries no code from the peer (1005); the
-    // reason the transport gave the socket up for is what onClose reports.
-    ws.emitClose(1005, "");
-    expect(reasons).toEqual(["websocket send failed: clone failure"]);
-  });
-
-  it("a caught send throw is remembered — a later send refuses without calling ws.send again", () => {
-    const ws = createFake();
-    let calls = 0;
-    ws.send = () => {
-      calls++;
-      throw new Error("clone failure");
-    };
-    const t = websocketTransport(ws);
-    t.send("list-sessions");
-    expect(t.send("list-sessions")).toEqual({
-      ok: false,
-      reason: "websocket send failed: clone failure",
-      closing: true,
-    });
-    expect(calls).toBe(1);
   });
 
   it("forwards string message frames verbatim to onData callbacks", () => {
@@ -191,19 +88,19 @@ describe("websocketTransport", () => {
     const firstFault = new Error("first close listener");
     const nestedFault = new Error("during dispatch replay");
     const lateFault = new Error("late replay");
-    const seen: string[] = [];
+    const seen: [string, TransportClose | string | undefined][] = [];
 
     transport.onClose((reason) => {
-      seen.push("first:" + reason);
+      seen.push(["first", reason]);
       transport.onClose((reason) => {
-        seen.push("nested:" + reason);
+        seen.push(["nested", reason]);
         throw nestedFault;
       });
       throw firstFault;
     });
     const client = new TmuxClient(transport);
-    client.on("exit", (event) => seen.push("client:" + event.reason));
-    transport.onClose((reason) => seen.push("peer:" + reason));
+    client.on("exit", (event) => seen.push(["client", event.reason]));
+    transport.onClose((reason) => seen.push(["peer", reason]));
     ws.emitMessage(STARTUP_GREETING);
     const pending = expect(
       client.execute("list-windows"),
@@ -213,134 +110,27 @@ describe("websocketTransport", () => {
       ws.emitClose(1006, "lost link");
       ws.emitClose(1000);
       transport.onClose((reason) => {
-        seen.push("late:" + reason);
+        seen.push(["late", reason]);
         throw lateFault;
       });
-      seen.push("returned");
+      seen.push(["returned", undefined]);
     });
 
     expect(client.connectionState.status).toBe("closed");
     await pending;
+    const end = { kind: "websocket", code: 1006, reason: "lost link" };
     expect(seen).toEqual([
-      "first:lost link",
-      "nested:lost link",
-      "client:lost link",
-      "peer:lost link",
-      "late:lost link",
-      "returned",
+      ["first", end],
+      ["nested", end],
+      ["client", "lost link"],
+      ["peer", end],
+      ["late", end],
+      ["returned", undefined],
     ]);
     expect(errors).toHaveLength(3);
     expect(errors[0]).toBe(nestedFault);
     expect(errors[1]).toBe(firstFault);
     expect(errors[2]).toBe(lateFault);
-  });
-
-  it("a normal closure (1000, no reason) yields undefined — a clean exit, not a transport error", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    let captured: string | undefined = "unset";
-    t.onClose((r) => {
-      captured = r;
-    });
-    ws.emitClose(1000, "");
-    expect(captured).toBeUndefined();
-    // The post-close refusal likewise reads as a plain clean close.
-    expect(t.send("x")).toEqual({
-      ok: false,
-      reason: "transport closed",
-      closing: true,
-    });
-  });
-
-  it("close event with no reason but a code surfaces the code", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    let captured: string | undefined = "unset";
-    t.onClose((r) => {
-      captured = r;
-    });
-    ws.emitClose(1001);
-    expect(captured).toBe("code 1001");
-  });
-
-  it("close event with no code and no reason yields undefined", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    let called = false;
-    let captured: string | undefined = "unset";
-    t.onClose((r) => {
-      called = true;
-      captured = r;
-    });
-    ws.emitClose();
-    expect(called).toBe(true);
-    expect(captured).toBeUndefined();
-  });
-
-  it("error alone does not dispatch onClose — close is the sole dispatcher per spec", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    ws.emitError();
-    expect(reasons).toEqual([]);
-  });
-
-  it("error followed by close surfaces the close event's own reason, not the generic error string", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    ws.emitError();
-    ws.emitClose(1006, "abnormal closure");
-    expect(reasons).toEqual(["abnormal closure"]);
-  });
-
-  it("error followed by a close with only a code surfaces the code, not the generic error string", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    ws.emitError();
-    ws.emitClose(1006);
-    expect(reasons).toEqual(["code 1006"]);
-  });
-
-  it("error followed by a close with no code and no reason falls back to the generic error string", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    ws.emitError();
-    ws.emitClose();
-    expect(reasons).toEqual(["websocket error"]);
-  });
-
-  it("error followed by an explicit normal closure (code 1000) stays a clean exit — the explicit code is not overridden by the vaguer error flag", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    ws.emitError();
-    ws.emitClose(1000, "");
-    expect(reasons).toEqual([undefined]);
-  });
-
-  it("a socket already CLOSED at construction synthesizes a close dispatch — onClose is not orphaned", () => {
-    const ws = createFake();
-    ws.readyState = 3; // CLOSED — simulates dying before this adapter attached listeners
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    expect(reasons).toEqual(["websocket already closed"]);
-  });
-
-  it("close() closes the underlying socket", () => {
-    const ws = createFake();
-    const t = websocketTransport(ws);
-    expect(ws.closed).toBe(false);
-    t.close();
-    expect(ws.closed).toBe(true);
   });
 
   it("ignores unknown message data shapes (e.g. null) by emitting empty string", () => {

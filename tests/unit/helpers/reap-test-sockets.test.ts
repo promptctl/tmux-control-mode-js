@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,6 +29,7 @@ const killed: string[] = [];
 /** Records each kill; a socket named `live-…` has a server running, any other is a dead file. */
 const spyKill = (dir: string, socket: string): boolean => {
   killed.push(`${dir.slice(root.length + 1)}/${socket}`);
+  unlinkSync(join(socketDirIn(dir), socket));
   return socket.startsWith("live-");
 };
 

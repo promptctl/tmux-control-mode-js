@@ -65,12 +65,12 @@ import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
   "internal workspace operations on a private server",
   () => {
-    let socketPath: string;
+    let socketName: string;
     let client: TmuxClient;
     const canRetain = async () =>
       (await checkTmuxVersion(client, RETAIN_EXIT_MIN_VERSION)).kind ===
       "meets";
-    const run = (...args: string[]) => tmux(socketPath, args);
+    const run = (...args: string[]) => tmux(socketName, args);
     const current = async () =>
       (
         await client.execute(
@@ -78,13 +78,13 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         )
       ).output[0];
     beforeEach(async () => {
-      socketPath = uniqueSocket("public");
+      socketName = uniqueSocket("public");
       run("new-session", "-d", "-s", "work", "sleep 60");
-      client = await connect({ socketPath, targetSession: "work" });
+      client = await connect({ socketName, targetSession: "work" });
     });
     afterEach(() => {
       client?.close();
-      killTmuxServer(socketPath);
+      killTmuxServer(socketName);
     });
 
     it("delivers an answer only to the saved pane and refuses changed targets", async ({
@@ -108,7 +108,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
       }
       run("new-session", "-ds", "review", "sleep 60");
       run("link-window", "-d", "-s", "@1", "-t", "review:2");
-      const observer = await connectNative({ socketPath, session: "work" });
+      const observer = await connectNative({ socketName, session: "work" });
       onTestFinished(() => observer.close());
       const links = (await observer.panes()).filter((p) => p.pane_id === "%1");
       const hit = links.find((p) => p.session_id === "$0")!;
@@ -284,7 +284,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     }) => {
       if (!(await canRetain())) return skip();
       run("new-session", "-ds", "review", "sleep 60");
-      const observer = await connectNative({ socketPath, session: "review" });
+      const observer = await connectNative({ socketName, session: "review" });
       onTestFinished(() => observer.close());
       const focus = () =>
         run("list-sessions", "-F", "#{session_id}:#{window_id}.#{pane_id}");
@@ -535,7 +535,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         mkdtempSync(join(tmpdir(), "a ' $ #{pane_id}-")),
       );
       onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
-      const observer = await connectNative({ socketPath, session: "work" });
+      const observer = await connectNative({ socketName, session: "work" });
       onTestFinished(() => observer.close());
       await observer.exec(["set-environment", "-t", "work", "IFS", "literal"]);
       await observer.exec([
@@ -791,7 +791,7 @@ else process.exitCode=Number(process.env.RESULT)
     it("evaluates linked window and pane queries in the watching session", async () => {
       run("new-session", "-d", "-s", "other", "sleep 60");
       run("link-window", "-s", "@0", "-t", "other:4");
-      const peer = await connect({ socketPath, targetSession: "other" });
+      const peer = await connect({ socketName, targetSession: "other" });
       try {
         await Promise.all(
           ["%0", "@0"].map(async (target) => {
@@ -821,21 +821,21 @@ else process.exitCode=Number(process.env.RESULT)
 
     it("uses an exact destination, never a session prefix, and returns ready", async () => {
       await expect(
-        connectWatcher({ socketPath, targetSession: "wor" }),
+        connectWatcher({ socketName, targetSession: "wor" }),
       ).rejects.toThrow(/session|wor/);
       for (const targetSession of ["work:0", "work.0", "$0"]) {
-        await expect(connect({ socketPath, targetSession })).rejects.toThrow(
+        await expect(connect({ socketName, targetSession })).rejects.toThrow(
           /numeric session ID/,
         );
       }
-      const watcher = await connectWatcher({ socketPath, targetSession: 0 });
+      const watcher = await connectWatcher({ socketName, targetSession: 0 });
       try {
         expect((await listPanes(watcher))[0].sessionId).toBe(0);
       } finally {
         watcher.close();
       }
       await expect(
-        connect({ socketPath: uniqueSocket("missing") }),
+        connect({ socketName: uniqueSocket("missing") }),
       ).rejects.toThrow(/server|connect/);
     });
 
@@ -874,7 +874,7 @@ else process.exitCode=Number(process.env.RESULT)
       }
       try {
         await check(0, ["work"]);
-        const peer = await connectWatcher({ socketPath, targetSession: 0 });
+        const peer = await connectWatcher({ socketName, targetSession: 0 });
         try {
           await check(0, ["work", "work"]);
           await selectSession(peer, 1);
@@ -892,8 +892,8 @@ else process.exitCode=Number(process.env.RESULT)
 
     const attachments = () =>
       run("list-clients", "-F", "#{session_name}").split("\n").sort();
-    const open = (options: WatcherOptions) =>
-      connectWatcher({ socketPath, ...options });
+    const open = (options: Pick<WatcherOptions, "targetSession">) =>
+      connectWatcher({ socketName, ...options });
 
     it("follows a discovered pane through a session rename until its chosen link goes away", async () => {
       run("new-session", "-ds", "other", "printf REMOTE; exec sleep 60");
@@ -901,12 +901,12 @@ else process.exitCode=Number(process.env.RESULT)
       // Node's spawn inherits enumerable environment keys, including the
       // TMUX_TMPDIR that separates this worker's servers from the user's.
       const options = {
-        socketPath,
+        socketName,
         session: "work",
         env: Object.create({ ...process.env }) as NodeJS.ProcessEnv,
       };
       const observer = await connectNative(options);
-      options.socketPath = uniqueSocket("unreachable");
+      options.socketName = uniqueSocket("unreachable");
       options.env.PATH = "/missing";
       const states: PaneTextState[] = [];
       const onText = (state: PaneTextState) => states.push(state);
@@ -1194,15 +1194,15 @@ else process.exitCode=Number(process.env.RESULT)
 
     it("unlinks only on the client that issued the selection without attaching", async () => {
       const second = uniqueSocket("second");
-      const a = await connectNative({ socketPath, session: "work" });
+      const a = await connectNative({ socketName, session: "work" });
       try {
         tmux(second, ["new-session", "-ds", "work", "sleep 60"]);
-        for (const socket of [socketPath, second]) {
+        for (const socket of [socketName, second]) {
           tmux(socket, ["new-session", "-ds", "review", "sleep 60"]);
           tmux(socket, ["link-window", "-d", "-s", "@0", "-t", "review:2"]);
         }
         const [chosen] = await a.panes(["-t", "review:2"]);
-        const b = await connectNative({ socketPath: second, session: "work" });
+        const b = await connectNative({ socketName: second, session: "work" });
         try {
           const [other] = await b.panes(["-t", "review:2"]);
           const address = {
@@ -1341,7 +1341,7 @@ else process.exitCode=Number(process.env.RESULT)
       run("new-window", "-d", "-t", "work", "sleep 60");
       run("split-window", "-d", "-t", "@2", "sleep 60");
       run("link-window", "-d", "-s", "@2", "-t", "other:4");
-      const observer = await connectNative({ socketPath, session: "work" });
+      const observer = await connectNative({ socketName, session: "work" });
       onTestFinished(() => observer.close());
       const focus = () =>
         observer.exec([

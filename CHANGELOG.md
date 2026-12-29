@@ -6,6 +6,28 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Move named servers to `socketName` before upgrading.** `socketName`
+  selects `tmux -L`. `socketPath` always selects `tmux -S`, even for a
+  relative filename such as `cell.sock`. Omit both for tmux's own choice.
+- Pass connection options to `isTmuxServerAlive`. For example, replace
+  `isTmuxServerAlive("work")` with `isTmuxServerAlive({ socketName: "work" })`.
+  An inconclusive probe throws. Only an absent server returns `false`.
+- Custom transports now report a `TransportClose` object to `onClose`.
+  Switch on `kind` for process exit, signal, WebSocket close, error or
+  clean close. Send a single command per call or a bare LF to detach.
+
+### Fixed
+
+- A broken write pipe settles outstanding commands even if the process
+  keeps running. A child that exits while another process holds its
+  output pipes no longer leaves the connection open indefinitely.
+- A reader registered after startup receives the buffered input. A
+  transport that stops accepting writes can still deliver final replies.
+- A normal WebSocket close can include a reason without turning into a
+  transport failure.
+
 ## [0.15.0] - 2026-12-29
 
 ### Changed

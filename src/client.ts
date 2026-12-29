@@ -20,6 +20,7 @@ import {
   type WrittenLine,
 } from "./command-line.js";
 import { TmuxParser, type ReplyBlock } from "./protocol/parser.js";
+import { describeTransportClose } from "./protocol/transport.js";
 import { stripTransportCR } from "./protocol/record.js";
 import { parseCommandLine } from "./protocol/command-input.js";
 import {
@@ -57,7 +58,11 @@ import {
 import { latin1ToText } from "./protocol/byte-codec.js";
 import { isControlGuard, isPaneOutput } from "./protocol/types.js";
 import { uniqueToken } from "./token.js";
-import type { TmuxTransport, SendResult } from "./transport/types.js";
+import type {
+  TmuxTransport,
+  SendResult,
+  TransportClose,
+} from "./transport/types.js";
 import {
   TmuxCommandError,
   TmuxInvalidCommandError,
@@ -380,25 +385,21 @@ export class TmuxClient
       }
     });
 
-    const closed = (reason?: string) => {
-      this.delivery.step(() =>
-        this.endConnection(
-          reason === undefined ? "exit" : "transport-error",
-          reason,
-        ),
-      );
+    const closed = (end: TransportClose): void => {
+      const { reason, detail } = describeTransportClose(end);
+      this.delivery.step(() => this.endConnection(reason, detail));
     };
     // [LAW:no-ambient-temporal-coupling] Finish parsing this input before
     //   taking more bytes or a close from a listener's synchronous send.
     //   Each parsed message retains its own delivery step.
-    type Input = string | { readonly reason: string | undefined };
+    type Input = string | { readonly end: TransportClose };
     const pending: Input[] = [];
     let busy = false;
     const flush = (): void => {
       busy = true;
       try {
         for (const next of pending) {
-          if (typeof next !== "string") closed(next.reason);
+          if (typeof next !== "string") closed(next.end);
           else if (this.phase.status !== "closed") this.parser.feed(next);
         }
       } finally {
@@ -432,7 +433,7 @@ export class TmuxClient
         );
     }, TmuxStartupTimeoutError.timeoutMs);
     transport.onData(accept);
-    transport.onClose((reason) => accept({ reason }));
+    transport.onClose((end) => accept({ end }));
   }
 
   // ---------------------------------------------------------------------------
@@ -722,10 +723,7 @@ export class TmuxClient
       if (reason !== "protocol-error") detail = state.detail;
       if (reason === "disposed") reason = "exit";
     } else {
-      if (
-        state.status === "closing" &&
-        (reason === "exit" || reason === "disposed")
-      ) {
+      if (state.status === "closing" && reason === "disposed") {
         detail ??= state.detail;
         reason = "transport-error";
       }

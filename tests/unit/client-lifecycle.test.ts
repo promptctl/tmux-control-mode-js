@@ -18,7 +18,10 @@ import {
 } from "../../src/commands/index.js";
 import { attachLineSink } from "../../src/line-sink.js";
 import { TmuxClient } from "../../src/client.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { bytesToLatin1 } from "../../src/protocol/byte-codec.js";
 import { listPaneTopology } from "../../src/protocol/encoder.js";
@@ -43,7 +46,7 @@ interface FakeTransport extends TmuxTransport {
   // What execute() wrote, one entry per command line.
   readonly sent: string[];
   feed(chunk: string): void;
-  triggerClose(reason?: string): void;
+  triggerClose(end?: TransportClose): void;
 }
 
 // The line the client wrote last.
@@ -55,7 +58,7 @@ function lastSent(t: { readonly sent: readonly string[] }): string {
 
 function createFakeTransport(): FakeTransport {
   const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
+  const closeCallbacks: ((end: TransportClose) => void)[] = [];
   const sent: string[] = [];
   return {
     sent,
@@ -73,8 +76,8 @@ function createFakeTransport(): FakeTransport {
     feed(chunk): void {
       dataCallbacks.forEach((cb) => cb(chunk));
     },
-    triggerClose(reason): void {
-      closeCallbacks.forEach((cb) => cb(reason));
+    triggerClose(end: TransportClose = { kind: "closed" }): void {
+      closeCallbacks.forEach((cb) => cb(end));
     },
   };
 }
@@ -257,7 +260,7 @@ describe("TmuxClient.waitForStartup", () => {
     const waiting = client.waitForStartup();
     t.feed(wire);
     await expect(waiting).rejects.toThrow(reason);
-    t.triggerClose("child exited");
+    t.triggerClose({ kind: "exit", code: 1 });
     await expect(client.waitForStartup()).rejects.toThrow(reason);
   });
 
@@ -294,10 +297,16 @@ describe("TmuxClient — settles every pending promise on transport close", () =
     const client = new TmuxClient(t);
 
     const call = client.execute("list-windows");
-    t.triggerClose("ENOENT");
+    t.triggerClose({
+      kind: "error",
+      operation: "spawn",
+      cause: new Error("ENOENT"),
+    });
 
     await expect(call).rejects.toBeInstanceOf(TransportClosedError);
-    await expect(call).rejects.toMatchObject({ reason: "ENOENT" });
+    await expect(call).rejects.toMatchObject({
+      reason: "transport spawn failed: ENOENT",
+    });
   });
 
   it("rejects an inflight command (%begin arrived, %end/%error never did)", async () => {
@@ -307,7 +316,11 @@ describe("TmuxClient — settles every pending promise on transport close", () =
 
     const call = client.execute("list-windows");
     t.feed("%begin 1 1 1\n");
-    t.triggerClose("ENOENT");
+    t.triggerClose({
+      kind: "error",
+      operation: "spawn",
+      cause: new Error("ENOENT"),
+    });
 
     await expect(call).rejects.toBeInstanceOf(TransportClosedError);
   });
@@ -399,10 +412,17 @@ describe("TmuxClient — exactly one 'exit' event", () => {
     const exits = vi.fn();
     client.on("exit", exits);
 
-    t.triggerClose("ENOENT");
+    t.triggerClose({
+      kind: "error",
+      operation: "spawn",
+      cause: new Error("ENOENT"),
+    });
 
     expect(exits).toHaveBeenCalledTimes(1);
-    expect(exits).toHaveBeenCalledWith({ type: "exit", reason: "ENOENT" });
+    expect(exits).toHaveBeenCalledWith({
+      type: "exit",
+      reason: "transport spawn failed: ENOENT",
+    });
   });
 
   it("fires with reason=undefined on a clean close with no %exit", () => {
@@ -441,7 +461,7 @@ describe("TmuxClient — startup output", () => {
     client.on("exit", exits);
     const pending = client.execute("list-sessions");
     t.feed("first line\n\nsecond line\n%exit\n");
-    t.triggerClose("exit 1");
+    t.triggerClose({ kind: "exit", code: 1 });
     const reason = "first line\nsecond line";
     expect(exits).toHaveBeenCalledWith({ type: "exit", reason });
     await expect(pending).rejects.toMatchObject({ reason });
@@ -560,7 +580,7 @@ describe("TmuxClient — a reply to a command no caller wrote is an 'unsolicited
     ]);
 
     t.feed("%exit\n");
-    t.triggerClose("exit 1");
+    t.triggerClose({ kind: "exit", code: 1 });
     expect(exits).toHaveBeenCalledWith({ type: "exit", reason: undefined });
   });
 
@@ -638,13 +658,20 @@ describe("TmuxClient — 'closed' is terminal", () => {
     client.on("exit", exits);
 
     // Close arrives first (tmux never got to send %exit) and synthesizes one.
-    t.triggerClose("ENOENT");
+    t.triggerClose({
+      kind: "error",
+      operation: "spawn",
+      cause: new Error("ENOENT"),
+    });
     // A late chunk containing %exit — a delayed/chaotic-delivery race — must
     // not dispatch through handleMessage at all once closed is terminal.
     t.feed("%exit lost tty\n");
 
     expect(exits).toHaveBeenCalledTimes(1);
-    expect(exits).toHaveBeenCalledWith({ type: "exit", reason: "ENOENT" });
+    expect(exits).toHaveBeenCalledWith({
+      type: "exit",
+      reason: "transport spawn failed: ENOENT",
+    });
   });
 });
 
@@ -878,7 +905,7 @@ describe("TmuxClient — consumer code runs between messages", () => {
       ),
     );
 
-    t.triggerClose("killed");
+    t.triggerClose({ kind: "signal", signal: "SIGTERM" });
 
     expect(heard).toEqual(["exit", "state:closed"]);
   });
@@ -1075,7 +1102,7 @@ describe("TmuxClient — a transport refusing a send", () => {
     await new Promise((r) => setTimeout(r, 0));
     const afterWindowAdd = t.sent.length;
 
-    t.triggerClose("exit 1");
+    t.triggerClose({ kind: "exit", code: 1 });
     await new Promise((r) => setTimeout(r, 0));
 
     expect(topologyErrors).not.toHaveBeenCalled();
@@ -1395,7 +1422,11 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
         else {
           if (version === "3.6") t.feed(block(3, "end", []));
           t.feed(block(4, "end", ["diagnostic", "@8\t%3\t\r"]));
-          t.triggerClose("EOF");
+          t.triggerClose({
+            kind: "error",
+            operation: "read",
+            cause: new Error("EOF"),
+          });
         }
         return { ok: true };
       };
@@ -1420,7 +1451,11 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
         t.feed(replyTo(line, ["@8\t%2\t"], "end", 3));
       else {
         t.feed(block(5, "end", ["@8\t%3\t"]));
-        t.triggerClose("EOF");
+        t.triggerClose({
+          kind: "error",
+          operation: "read",
+          cause: new Error("EOF"),
+        });
       }
       return { ok: true };
     };
@@ -1435,7 +1470,10 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
       cause: expect.any(TransportClosedError),
     });
     await expect(attempt).rejects.toMatchObject({
-      cause: { reason: "EOF", completed: [{ output: ["@8\t%3\t"] }] },
+      cause: {
+        reason: "transport read failed: EOF",
+        completed: [{ output: ["@8\t%3\t"] }],
+      },
     });
   });
 
@@ -1443,7 +1481,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const { t, client } = ready();
     const call = client.execute("display -p a ; display -p b");
     t.feed(block(1, "end", ["a"]));
-    t.triggerClose("killed");
+    t.triggerClose({ kind: "signal", signal: "SIGTERM" });
 
     await expect(call).rejects.toBeInstanceOf(TransportClosedError);
   });
@@ -1453,7 +1491,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const call = client.execute("display -p a ; kill-session -t nope");
     t.feed(block(1, "end", ["a"]));
     t.feed(block(2, "error", ["can't find session: nope"]));
-    t.triggerClose("killed");
+    t.triggerClose({ kind: "signal", signal: "SIGTERM" });
 
     await expect(call).rejects.toBeInstanceOf(TmuxCommandError);
     await expect(call).rejects.toMatchObject({
@@ -1593,7 +1631,11 @@ describe("native attach and shutdown", () => {
     expect(t.sent).toEqual([line]);
     t.feed(replyTo(line, ["work"]));
     await expect(accepted).resolves.toMatchObject({ output: ["work"] });
-    t.triggerClose("EPIPE");
+    t.triggerClose({
+      kind: "error",
+      operation: "write",
+      cause: new Error("EPIPE"),
+    });
     client.close();
     expect(client.connectionState).toEqual({
       status: "closed",
@@ -1621,7 +1663,7 @@ describe("native attach and shutdown", () => {
     );
     expect(t.sent).toHaveLength(2);
     expect(close).toHaveBeenCalledOnce();
-    t.triggerClose("late");
+    t.triggerClose({ kind: "exit", code: 1, stderr: "late" });
     expect(client.connectionState).toEqual({
       status: "closed",
       reason: "disposed",
@@ -1780,7 +1822,7 @@ describe("control stream with a closed write side", () => {
         reason: "EPIPE",
       });
       t.feed(wire);
-      t.triggerClose("exit 1");
+      t.triggerClose({ kind: "exit", code: 1 });
       await expect(client.waitForStartup()).rejects.toThrow("unknown flag -Z");
       expect(client.connectionState).toMatchObject({
         status: "closed",

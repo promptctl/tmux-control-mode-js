@@ -4,8 +4,7 @@ export function demoSocket(): string {
   return process.env.TMUX_DEMO_SOCKET || "default";
 }
 
-// Pin the socket even when launched inside another tmux server. -N forbids
-// starting a server and -E keeps the app's environment out of the session.
-export function demoAttachArgs(socket = demoSocket()): string[] {
-  return ["-N", "-L", socket, "attach-session", "-E"];
+// -N forbids starting a server and -E keeps the app's environment out of the session.
+export function demoAttachArgs(): string[] {
+  return ["-N", "attach-session", "-E"];
 }

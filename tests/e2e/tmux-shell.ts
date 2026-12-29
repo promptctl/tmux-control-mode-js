@@ -22,9 +22,9 @@ export const E2E_SHELL = "/bin/sh";
 
 /**
  * tmux args (after `-L <socket>`) that seed a detached session whose single
- * pane runs {@link E2E_SHELL}, with the developer's `~/.tmux.conf` discarded.
+ * pane runs {@link E2E_SHELL}. The fixture's CLI wrapper discards `~/.tmux.conf`.
  * Launch the demo after seeding. It requires an existing session.
  */
 export function cleanSessionArgs(session: string): readonly string[] {
-  return ["-f", "/dev/null", "new-session", "-d", "-s", session, E2E_SHELL];
+  return ["new-session", "-d", "-s", session, E2E_SHELL];
 }

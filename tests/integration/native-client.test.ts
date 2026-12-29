@@ -20,28 +20,28 @@ function server(
   { onTestFinished }: TestContext,
   command: readonly string[] = ["sleep", "60"],
 ) {
-  const socketPath = uniqueSocket("native");
-  const run = (...args: string[]) => tmux(socketPath, args);
+  const socketName = uniqueSocket("native");
+  const run = (...args: string[]) => tmux(socketName, args);
   onTestFinished(() => {
-    killTmuxServer(socketPath);
+    killTmuxServer(socketName);
   });
   run("new-session", "-ds", "work", "-n", "seed", ...command);
   async function attach(session?: string, env?: NodeJS.ProcessEnv) {
-    const client = await connect({ socketPath, session, env });
+    const client = await connect({ socketName, session, env });
     onTestFinished(() => client.close());
     return client;
   }
-  return { socketPath, run, attach };
+  return { socketName, run, attach };
 }
 
 describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
   "native client on a private tmux server",
   () => {
     it("attaches by native ID without resizing other clients or updating the session environment", async (context) => {
-      const { socketPath, run, attach } = server(context);
+      const { socketName, run, attach } = server(context);
       run("set-option", "-g", "window-size", "smallest");
       run("new-session", "-ds", "other", "sleep 60");
-      await withSecondClient(socketPath, "work", async (user) => {
+      await withSecondClient(socketName, "work", async (user) => {
         await user.setSize(120, 40);
         run("set-environment", "-t", "work", "SSH_AUTH_SOCK", "/original");
         const client = await attach("$0", {
@@ -78,13 +78,13 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
     });
 
     it("refuses a missing server and reports tmux's Unicode diagnostic for a missing session", async (context) => {
-      const socketPath = uniqueSocket("absent");
+      const socketName = uniqueSocket("absent");
       context.onTestFinished(() => {
-        killTmuxServer(socketPath);
+        killTmuxServer(socketName);
       });
       const home = process.env.TMUX_TMPDIR;
       const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: home };
-      await expect(connect({ socketPath, env })).rejects.toThrow(
+      await expect(connect({ socketName, env })).rejects.toThrow(
         /error connecting to|no server running/,
       );
 

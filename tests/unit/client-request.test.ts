@@ -19,7 +19,11 @@ import type {
   TmuxCommand,
 } from "../../src/protocol/encoder.js";
 import { serializeMessage } from "../../src/protocol/serializer.js";
-import type { SendResult, TmuxTransport } from "../../src/transport/types.js";
+import type {
+  SendResult,
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import {
   block,
@@ -36,12 +40,12 @@ interface FakeTransport extends TmuxTransport {
   // What `send` does with a line: accept it unless this says otherwise.
   answer: (line: string) => SendResult;
   feed(...chunks: string[]): void;
-  triggerClose(reason?: string): void;
+  triggerClose(end?: TransportClose): void;
 }
 
 function createFakeTransport(): FakeTransport {
   const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
+  const closeCallbacks: ((end: TransportClose) => void)[] = [];
   const transport: FakeTransport = {
     sent: [],
     answer: () => ({ ok: true }),
@@ -59,8 +63,8 @@ function createFakeTransport(): FakeTransport {
     feed(...chunks): void {
       for (const chunk of chunks) dataCallbacks.forEach((cb) => cb(chunk));
     },
-    triggerClose(reason): void {
-      closeCallbacks.forEach((cb) => cb(reason));
+    triggerClose(end: TransportClose = { kind: "closed" }): void {
+      closeCallbacks.forEach((cb) => cb(end));
     },
   };
   return transport;
@@ -116,7 +120,11 @@ describe("TmuxClient.request", () => {
       },
     ]);
     transport.feed(block(1, "end", ["A"]), sentinelBlock(2, accepted));
-    transport.triggerClose("pipe ended");
+    transport.triggerClose({
+      kind: "error",
+      operation: "write",
+      cause: new Error("pipe ended"),
+    });
     expect(outcomes.get("first")).toMatchObject([
       { kind: "answered", replies: [{ output: ["A"] }] },
     ]);

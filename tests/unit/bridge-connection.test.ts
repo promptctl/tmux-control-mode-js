@@ -7,7 +7,10 @@
 import { describe, it, expect } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import {
   createBridgeConnection,
   type ResumeFailure,
@@ -36,7 +39,7 @@ interface FakeTransport {
 
 function createFakeTransport(): FakeTransport {
   let dataCb: ((chunk: string) => void) | null = null;
-  let closeCb: ((reason?: string) => void) | null = null;
+  let closeCb: ((end: TransportClose) => void) | null = null;
   const sent: string[] = [];
   const transport: TmuxTransport = {
     send(cmd) {
@@ -50,7 +53,7 @@ function createFakeTransport(): FakeTransport {
       closeCb = cb;
     },
     close() {
-      closeCb?.("closed");
+      closeCb?.({ kind: "closed" });
     },
   };
   return {

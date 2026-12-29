@@ -9,7 +9,10 @@
 // emerging from the public API surface.
 
 import { TmuxClient } from "../../src/client.js";
-import type { TmuxTransport } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  TransportClose,
+} from "../../src/transport/types.js";
 import type { TmuxMessage } from "../../src/protocol/types.js";
 
 import { toReadableStream } from "../../src/connectors/streams/web.js";
@@ -21,12 +24,12 @@ import {
 interface FakeTransport extends TmuxTransport {
   readonly sent: string[];
   feed(chunk: string): void;
-  triggerClose(reason?: string): void;
+  triggerClose(end?: TransportClose): void;
 }
 
 function createFakeTransport(): FakeTransport {
   const dataCallbacks: ((chunk: string) => void)[] = [];
-  const closeCallbacks: ((reason?: string) => void)[] = [];
+  const closeCallbacks: ((end: TransportClose) => void)[] = [];
   const sent: string[] = [];
   return {
     sent,
@@ -44,8 +47,8 @@ function createFakeTransport(): FakeTransport {
     feed(chunk: string): void {
       dataCallbacks.forEach((cb) => cb(chunk));
     },
-    triggerClose(reason?: string): void {
-      closeCallbacks.forEach((cb) => cb(reason));
+    triggerClose(end: TransportClose = { kind: "closed" }): void {
+      closeCallbacks.forEach((cb) => cb(end));
     },
   };
 }
@@ -63,7 +66,7 @@ describe("toReadableStream", () => {
     const reader = stream.getReader();
 
     NOTIFICATIONS.forEach((line) => transport.feed(line));
-    transport.triggerClose("test-shutdown");
+    transport.triggerClose();
 
     const collected: TmuxMessage[] = [];
     while (true) {
@@ -111,7 +114,7 @@ describe("toNodeStream", () => {
     const ended = new Promise<void>((resolve) => stream.on("end", resolve));
 
     NOTIFICATIONS.forEach((line) => transport.feed(line));
-    transport.triggerClose("done");
+    transport.triggerClose();
     await ended;
 
     expect(collected.map((m) => m.type)).toEqual([
@@ -216,7 +219,7 @@ describe("toEventEmitter", () => {
     const exits: TmuxMessage[] = [];
     ee.on("exit", (m: TmuxMessage) => exits.push(m));
 
-    transport.triggerClose("bye");
+    transport.triggerClose({ kind: "exit", code: 0, stderr: "bye" });
     expect(exits).toHaveLength(1);
     expect(exits[0].type === "exit" && exits[0].reason).toBe("bye");
   });

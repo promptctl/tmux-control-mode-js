@@ -120,7 +120,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       receive = (deliver: () => void) => deliver(),
     ): ServerModel => {
       const transport = recordingTransport(
-        spawnTmux(watchServerArgs(session), { socketPath: inner, env: ENV }),
+        spawnTmux(watchServerArgs(session), { socketName: inner, env: ENV }),
         sent,
       );
       const hearing = {
@@ -132,7 +132,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           }),
       };
       server = new ServerModel(new TmuxClient(hearing, watchServerOptions), {
-        socketPath: inner,
+        socketName: inner,
         env: ENV,
       });
       return server;
@@ -369,7 +369,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       start("work", "printf REMOTE; exec sleep 60");
       await attachTerminal("work");
       const model = observeServer({
-        socketPath: inner,
+        socketName: inner,
         session: "$0",
         env: ENV,
       });
@@ -406,7 +406,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         return;
       start("work", "sleep 60");
       start("other", "sleep 60");
-      const options = { socketPath: inner, session: "=other", env: ENV };
+      const options = { socketName: inner, session: "=other", env: ENV };
       const workspace = observeServer(options);
       const peer = observeServer(options);
       try {
@@ -468,7 +468,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("link-window", "-s", "@0", "-t", "work:4");
       const terminal = await attachTerminal("work");
       const model = observeServer({
-        socketPath: inner,
+        socketName: inner,
         session: "$0",
         env: ENV,
       });
@@ -688,7 +688,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       const a = uniqueName("a");
       start(a);
       const model = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + a,
         env: ENV,
       });
@@ -1479,7 +1479,7 @@ describe.skipIf(!RUN_INTEGRATION)(
 
     function watchWhole(session: string): ServerModel {
       server = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + session,
         env: ENV,
       });
@@ -1707,7 +1707,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       run("link-window", "-d", "-s", a, "-t", b + ":8");
       const model = watchWhole(a);
       const peer = watchServer({
-        socketPath: inner,
+        socketName: inner,
         session: "=" + a,
         env: ENV,
       });

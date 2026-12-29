@@ -67,7 +67,7 @@ describe.skipIf(!RUN_INTEGRATION)(
     const spawnWatcher = (targetSession?: string) =>
       connectWatcher({
         targetSession,
-        socketPath: socketName,
+        socketName,
         env: WATCHER_ENV,
       });
 
@@ -160,7 +160,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       writeFileSync(config, "new-session -d -s from-config\n");
       const lone = new TmuxClient(
         spawnTmux(["-f", config, ...watchServerArgs()], {
-          socketPath: idleSocket,
+          socketName: idleSocket,
         }),
       );
       const exit = waitForEvent(lone, "exit");

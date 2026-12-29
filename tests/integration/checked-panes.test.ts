@@ -30,14 +30,14 @@ const version = process.env.TMUX_INTEGRATION === "1" && runningTmuxVersion();
 const canRetain = version && meetsTmuxVersion(version, RETAIN_EXIT_MIN_VERSION);
 
 async function workspace({ onTestFinished }: TestContext) {
-  const socketPath = uniqueSocket("checked");
-  const run = (...args: string[]) => tmux(socketPath, args);
+  const socketName = uniqueSocket("checked");
+  const run = (...args: string[]) => tmux(socketName, args);
   onTestFinished(() => {
-    killTmuxServer(socketPath);
+    killTmuxServer(socketName);
   });
   run("new-session", "-ds", "work", "sleep", "60");
   const attach = async () => {
-    const client = await connect({ socketPath, session: "work" });
+    const client = await connect({ socketName, session: "work" });
     onTestFinished(() => client.close());
     return client;
   };

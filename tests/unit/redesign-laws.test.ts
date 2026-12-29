@@ -15,7 +15,11 @@ import {
 import { TmuxParser } from "../../src/protocol/parser.js";
 import { TmuxClient } from "../../src/client.js";
 import type { TmuxConnection } from "../../src/client.js";
-import type { TmuxTransport, SendResult } from "../../src/transport/types.js";
+import type {
+  TmuxTransport,
+  SendResult,
+  TransportClose,
+} from "../../src/transport/types.js";
 import {
   encodePaneOutput,
   PANE_OUTPUT_MAGIC,
@@ -36,7 +40,7 @@ import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 class FakeTransport implements TmuxTransport {
   readonly sent: string[] = [];
   private dataCb: ((chunk: string) => void) | null = null;
-  private closeCb: ((reason?: string) => void) | null = null;
+  private closeCb: ((end: TransportClose) => void) | null = null;
 
   send(cmd: string): SendResult {
     this.sent.push(cmd);
@@ -45,11 +49,11 @@ class FakeTransport implements TmuxTransport {
   onData(cb: (chunk: string) => void): void {
     this.dataCb = cb;
   }
-  onClose(cb: (reason?: string) => void): void {
+  onClose(cb: (end: TransportClose) => void): void {
     this.closeCb = cb;
   }
   close(): void {
-    this.closeCb?.();
+    this.closeCb?.({ kind: "closed" });
   }
   inject(chunk: string): void {
     this.dataCb?.(chunk);
