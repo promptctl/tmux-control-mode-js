@@ -19,6 +19,7 @@ import {
   detachClient,
 } from "../../src/protocol/encoder.js";
 import { PaneAction } from "../../src/protocol/types.js";
+import { TmuxInvalidCommandError } from "../../src/errors.js";
 
 describe("tmuxEscape", () => {
   it("simple string wraps in single quotes", () => {
@@ -145,9 +146,11 @@ describe("refreshClientSubscribe", () => {
     "refuses the name %j, which tmux would read as another subscription",
     (name) => {
       expect(() => refreshClientSubscribe(name, "%1", "#{pane_width}")).toThrow(
-        RangeError,
+        TmuxInvalidCommandError,
       );
-      expect(() => refreshClientUnsubscribe(name)).toThrow(RangeError);
+      expect(() => refreshClientUnsubscribe(name)).toThrow(
+        TmuxInvalidCommandError,
+      );
     },
   );
 });

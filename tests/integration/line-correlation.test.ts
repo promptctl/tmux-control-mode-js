@@ -18,7 +18,7 @@ import { spawnTmux } from "../../src/transport/spawn.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { uniqueSocket, waitReady, tmux } from "../helpers/integration.js";
 import { TmuxClient } from "../../src/client.js";
-import { TmuxCommandError, TransportClosedError } from "../../src/errors.js";
+import { TmuxCommandError } from "../../src/errors.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
 
@@ -101,7 +101,18 @@ describe.skipIf(!RUN_INTEGRATION)(
     });
 
     it("the sentinel runs nothing in tmux and reaches no listener", async () => {
-      tmux(socketName, ["set-hook", "-g", "command-error", "set -g @fired 1"]);
+      // Stock 3.2 does not define command-error. Guard delivery still applies.
+      if (
+        tmux(socketName, ["show-hooks", "-g"])
+          .split("\n")
+          .includes("command-error")
+      )
+        tmux(socketName, [
+          "set-hook",
+          "-g",
+          "command-error",
+          "set -g @fired 1",
+        ]);
       const guards: string[] = [];
       client.on("*", (ev) => {
         if (ev.type === "begin" || ev.type === "end" || ev.type === "error") {
@@ -117,24 +128,22 @@ describe.skipIf(!RUN_INTEGRATION)(
       );
     });
 
-    it("retains the protocol cause when tmux names a sentinel the client never issued", async () => {
-      const confused = client.execute(
-        "display-message -p before ; tmux-control-mode-js-sentinel-999999",
-      );
-      const other = client.execute("display-message -p other");
-      const failures = await Promise.allSettled([confused, other]);
-      for (const result of failures) {
-        expect(result).toMatchObject({
-          status: "rejected",
-          reason: expect.any(TransportClosedError),
+    it.each([
+      "tmux-control-mode-js-sentinel-1",
+      'tmux-control-mode-js-sentin"el-1"',
+      "display-message -p before ; tmux-control-mode-js-sentinel-999999",
+    ])(
+      "returns tmux’s own failure for %s and keeps the next reply",
+      async (command) => {
+        const failure = client.execute(command);
+        const following = client.execute("display-message -p INDEPENDENT");
+        await expect(failure).rejects.toBeInstanceOf(TmuxCommandError);
+        await expect(failure).rejects.toThrow("tmux-control-mode-js-sentinel-");
+        await expect(following).resolves.toMatchObject({
+          output: ["INDEPENDENT"],
         });
-      }
-      expect(client.connectionState).toMatchObject({
-        status: "closed",
-        reason: "protocol-error",
-        detail: expect.stringContaining("999999"),
-      });
-      await expect(client.execute("list-windows")).rejects.toThrow("999999");
-    });
+        expect(client.connectionState.status).toBe("ready");
+      },
+    );
   },
 );

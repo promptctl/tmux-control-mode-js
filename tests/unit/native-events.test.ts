@@ -6,12 +6,7 @@ import { bytesToLatin1 } from "../../src/protocol/byte-codec.js";
 import { attachLineSink } from "../../src/line-sink.js";
 import { paneScope } from "../../src/pane-output.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import {
-  block,
-  lineNumberOf,
-  replyTo,
-  sentinelBlock,
-} from "./_helpers/wire.js";
+import { block, replyTo, sentinelBlock } from "./_helpers/wire.js";
 
 // [LAW:behavior-not-structure] Drive the real parser and connection. Holding
 // replies at this boundary lets one read contain notifications between blocks.
@@ -163,7 +158,7 @@ it("keeps bytes, interruption and rename notifications separate from command tex
       "%output %2 \\000\\377\\342\n%pause %2\n%window-renamed @2 雪\n%continue %2\n" +
       "%extended-output %2 42 : \\202\\254\\012\n" +
       block(2, "end", ["second"]) +
-      sentinelBlock(3, lineNumberOf(sent[0])),
+      sentinelBlock(3, sent[0]),
   );
   expect((await pending).output).toEqual(["%output %2 text", "second"]);
   expect(seen).toStrictEqual([
@@ -218,15 +213,11 @@ it("breaks a stream across session changes and output disabled in a simple comma
   feed(
     block(1, "end", ["literal ; text"]) +
       block(2, "end", []) +
-      sentinelBlock(3, lineNumberOf(sent[0])),
+      sentinelBlock(3, sent[0]),
   );
   await result;
   const second = client.execute("select-pane -t %0 ; refresh-client -A%0:off");
-  feed(
-    block(4, "end", []) +
-      block(5, "end", []) +
-      sentinelBlock(6, lineNumberOf(sent[1])),
-  );
+  feed(block(4, "end", []) + block(5, "end", []) + sentinelBlock(6, sent[1]));
   await second;
   stop();
   feed("%session-changed $0 work\n");

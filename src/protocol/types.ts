@@ -31,6 +31,11 @@ export interface BeginMessage {
   readonly flags: GuardFlags;
 }
 
+/** Whether the guard identifies a command received on this client's stdin. */
+export function isControlGuard(guard: Pick<BeginMessage, "flags">): boolean {
+  return guard.flags === CONTROL_FLAGS;
+}
+
 export interface EndMessage {
   readonly type: "end";
   readonly timestamp: number;

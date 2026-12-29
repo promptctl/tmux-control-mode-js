@@ -16,6 +16,12 @@ import {
 } from "./targets.js";
 import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
+import { latin1ToText } from "./byte-codec.js";
+import {
+  type CommandLine,
+  invalidSubscription,
+  invalidSubscriptionName,
+} from "./command-input.js";
 import {
   PaneAction,
   type NewWindowResult,
@@ -297,28 +303,18 @@ function flowReply(args: string): FlowReply | undefined {
   return { notices, changes };
 }
 
-// [LAW:one-source-of-truth] tmux reads a command line up to its first newline
-// or NUL. It takes what follows a newline as a second command, and drops what
-// follows a NUL while replying success: `-e 'A=x<NUL>y' -- cmd` opens the
-// window without cmd (verified on 3.7b and 3.8). execute() refuses a line
-// holding either; `tmuxEscape` carries a newline inside an argument, and no
-// quoting carries a NUL, so the per-field refusal below names only that.
-const COMMAND_LINE_TERMINATOR = /[\n\0]/;
-const NUL = "\0";
-
 // [LAW:one-source-of-truth] The end of a command line execute() writes
 // (SPEC §5.6). tmux writes one reply block per command it runs for a line —
 // none for `%hidden X=1`, two for `a ; b` or `if-shell -F 1 x` — and nothing
 // on the wire says which line a block answers. So each command line is
 // followed by a sentinel line naming no tmux command and carrying the line's
-// number: tmux answers it with exactly one block, its parse error, runs
-// nothing and fires no hook. That block ends the line, and its number says
-// which. tmux runs the command whose name the typed word uniquely prefixes,
-// so no command's name may start with the sentinel's.
-export const SENTINEL_PREFIX = "tmux-control-mode-js-sentinel-";
+// identity and number. tmux answers it with exactly one block, its parse
+// error, runs nothing and fires no hook. A client only accepts the echoed
+// word for a line it has issued and is still awaiting.
+const SENTINEL_PREFIX = "tmux-control-mode-js-sentinel-";
 const UNKNOWN_COMMAND = "parse error: unknown command: ";
-const SENTINEL_REPLY = new RegExp(
-  `^${UNKNOWN_COMMAND}${SENTINEL_PREFIX}([1-9][0-9]*)\\r*$`,
+const SENTINEL_WORD = new RegExp(
+  `^${SENTINEL_PREFIX}([a-z0-9_]+)-([1-9][0-9]*)$`,
 );
 
 /** tmux's reply to a line naming no command it knows, `name` (SPEC §5.3). */
@@ -326,36 +322,57 @@ export function unknownCommandReply(name: string): string {
   return `${UNKNOWN_COMMAND}${name}`;
 }
 
-/** What execute() writes for `command`: the line, then its sentinel line. */
-export function commandLine(command: string, lineNumber: number): string {
-  return `${command}\n${SENTINEL_PREFIX}${lineNumber}\n`;
+export function sentinelWord(identity: string, lineNumber: number): string {
+  return `${SENTINEL_PREFIX}${identity}-${lineNumber}`;
+}
+
+interface Sentinel {
+  readonly identity: string;
+  readonly lineNumber: number;
+}
+
+/** The identity and line number carried by one complete sentinel word. */
+export function parseSentinelWord(word: string): Sentinel | null {
+  const match = SENTINEL_WORD.exec(word);
+  if (!match || match[0] !== word) return null;
+  const lineNumber = parseUint(match[2]);
+  return lineNumber === undefined ? null : { identity: match[1], lineNumber };
+}
+
+/** What execute() writes: the validated command line, then its sentinel. */
+export function commandLine(
+  command: CommandLine,
+  lineNumber: number,
+  identity: string,
+): string {
+  return `${command}\n${sentinelWord(identity, lineNumber)}\n`;
 }
 
 /**
- * The number of the command line a block's output ends — the reply to its
- * sentinel line — or `null` when the output is not a sentinel's reply. A CRLF
- * transport leaves a trailing `\r` run on a response line (see
- * `CommandResponse.output`).
+ * A single diagnostic row can echo a whole sentinel word. The diagnostic
+ * text can vary, and CRLF transports can leave trailing CR on the row.
+ * Only the caller knows whether the block and identity can end a line.
  */
-export function sentinelLineNumber(output: readonly string[]): number | null {
-  const reply = output.length === 1 ? SENTINEL_REPLY.exec(output[0]) : null;
-  return reply === null ? null : Number(reply[1]);
-}
-
-/**
- * Why execute() must not send `command`, or `null` when it may. A newline
- * makes tmux read two lines; a NUL ends the line early; an empty line
- * detaches the control client (SPEC §4.1).
- */
-export function commandLineFault(command: string): string | null {
-  if (COMMAND_LINE_TERMINATOR.test(command)) return "it holds a newline or NUL";
-  return command === "" ? "it is empty" : null;
+export function sentinelOfReply(
+  output: readonly string[],
+  acceptsIdentity: (identity: string) => boolean,
+): Sentinel | null {
+  if (output.length !== 1 || !output[0].includes(SENTINEL_PREFIX)) return null;
+  // [LAW:parse-dont-validate] Diagnostic punctuation delimits words. Keep
+  // hyphens and underscores with the alphanumerics they can extend.
+  const row = output[0];
+  const text = /\P{ASCII}/u.test(row) ? latin1ToText(row) : row;
+  for (const word of text.split(/[^\p{L}\p{M}\p{N}_-]+/u)) {
+    const sentinel = parseSentinelWord(word);
+    if (sentinel && acceptsIdentity(sentinel.identity)) return sentinel;
+  }
+  return null;
 }
 
 // The refusal names the field and leaves the value out: an environment value
 // is often a credential.
 function noNul(field: string, value: string): string {
-  if (value.includes(NUL)) throw new RangeError(`${field} must hold no NUL`);
+  if (value.includes("\0")) throw new RangeError(`${field} must hold no NUL`);
   return value;
 }
 
@@ -514,33 +531,22 @@ export function respawnPane(
   return command(respawn(paneIdOf(paneId), paneProcessArgs(paneProcess)));
 }
 
-// [LAW:parse-dont-validate] tmux splits `-B name:what:format` at the first two
-// colons. The subscription helpers and bridge RPCs also require one nonempty
-// word. Raw commands can use spaces, which the notification parser preserves.
-export function subscriptionNameFault(name: string): string | null {
-  return /^[^:\s]+$/.test(name)
-    ? null
-    : `subscription name must be non-empty with no ':' or whitespace: ${JSON.stringify(name)}`;
-}
-
-function subscriptionName(name: string): string {
-  const fault = subscriptionNameFault(name);
-  if (fault !== null) throw new RangeError(fault);
-  return tmuxEscape(name);
-}
-
 export function refreshClientSubscribe(
   name: string,
   what: string,
   format: string,
 ): TmuxCommand {
+  const error = invalidSubscription(name, what, format);
+  if (error) throw error;
   return command(
-    `refresh-client -B ${subscriptionName(name)}:${tmuxEscape(what)}:${tmuxEscape(format)}`,
+    `refresh-client -B ${tmuxEscape(name)}:${tmuxEscape(what)}:${tmuxEscape(format)}`,
   );
 }
 
 export function refreshClientUnsubscribe(name: string): TmuxCommand {
-  return command(`refresh-client -B ${subscriptionName(name)}`);
+  const error = invalidSubscriptionName(name);
+  if (error) throw error;
+  return command(`refresh-client -B ${tmuxEscape(name)}`);
 }
 
 const utf8Encoder = new TextEncoder();

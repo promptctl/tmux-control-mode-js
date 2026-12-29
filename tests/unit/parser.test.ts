@@ -6,9 +6,12 @@ import { fileURLToPath } from "url";
 import { join, dirname } from "path";
 import { TmuxParser, type ReplyBlock } from "../../src/protocol/parser.js";
 import { TmuxClient } from "../../src/client.js";
+import { TmuxProtocolError } from "../../src/errors.js";
 import { MockTmuxServer } from "../../src/mock/server.js";
 import { exec } from "../../src/native-command.js";
 import { subscribe } from "../../src/native-events.js";
+import { unknownCommandReply } from "../../src/protocol/encoder.js";
+import { sentinelOf } from "./_helpers/wire.js";
 import type {
   ProtocolErrorMessage,
   TmuxMessage,
@@ -1210,6 +1213,10 @@ describe("inside-block routing (SPEC §4 invariant)", () => {
       "%output %0 fabricated",
       "%end",
       "%error",
+      "%end 12345 678 1",
+      "%window-add @9",
+      "%begin 12345 679 0",
+      "%end 12345 679 0",
     ];
     const server = new MockTmuxServer({
       respond: (command) => ({
@@ -1224,6 +1231,7 @@ describe("inside-block routing (SPEC §4 invariant)", () => {
       events.push(message),
     );
     subscribe(client, "output", (message) => events.push(message));
+    subscribe(client, "window-add", (message) => events.push(message));
     client.on("protocol-error", (message) => events.push(message));
     const replies = Promise.all([
       exec(client, "capture-pane -p"),
@@ -1266,6 +1274,279 @@ describe("inside-block routing (SPEC §4 invariant)", () => {
     ]);
   });
 
+  it.each(["together", "split"])(
+    "preserves the capture fixture's guard-shaped rows when replies arrive %s",
+    (arrival) => {
+      const messages: TmuxMessage[] = [];
+      const blocks: ReplyBlock[] = [];
+      const outputLines: { commandNumber: number; line: string }[] = [];
+      const parser = new TmuxParser(
+        (message) => messages.push(message),
+        unexpected,
+        (block) => blocks.push(block),
+      );
+      parser.onOutputLine = (commandNumber, line) =>
+        outputLines.push({ commandNumber, line });
+      // These guard-shaped capture rows occur in capture-framing.test.ts.
+      const rows = [
+        "before guards",
+        "%end",
+        "%error words",
+        "%end 12345 678 1",
+        "%window-add @9",
+        "%begin 12345 679 0",
+        "%output %0 fabricated\r",
+        "%exit fabricated",
+        "%end 12345 679 0",
+        "after guards\r",
+      ];
+      const opening = "%begin 17 25 1\n";
+      const body = rows.join("\n") + "\n";
+      const closing = "%end 17 25 1\n";
+      const next = "%window-add @10\n%begin 17 26 1\nnext\n%end 17 26 1\n";
+      if (arrival === "split") {
+        parser.feed(opening + body.slice(0, -1));
+        expect(messages.map((message) => message.type)).toEqual(["begin"]);
+        expect(blocks).toEqual([]);
+        expect(outputLines[0]).toEqual({
+          commandNumber: 25,
+          line: "before guards",
+        });
+        parser.feed(body.slice(-1) + closing + next);
+      } else {
+        parser.feed(opening + body + closing + next);
+      }
+
+      expect(messages).toEqual([
+        { type: "begin", timestamp: 17, commandNumber: 25, flags: 1 },
+        { type: "window-add", windowId: 10 },
+        { type: "begin", timestamp: 17, commandNumber: 26, flags: 1 },
+      ]);
+      expect(blocks).toEqual([
+        {
+          begin: messages[0],
+          output: rows,
+          terminator: {
+            type: "end",
+            timestamp: 17,
+            commandNumber: 25,
+            flags: 1,
+          },
+        },
+        {
+          begin: messages[2],
+          output: ["next"],
+          terminator: {
+            type: "end",
+            timestamp: 17,
+            commandNumber: 26,
+            flags: 1,
+          },
+        },
+      ]);
+      expect(outputLines).toEqual([
+        ...rows.map((line) => ({ commandNumber: 25, line })),
+        { commandNumber: 26, line: "next" },
+      ]);
+    },
+  );
+
+  it("replays intervening notifications in order once the new block closes", () => {
+    const steps: (TmuxMessage | ReplyBlock)[] = [];
+    const parser = new TmuxParser(
+      (message) => steps.push(message),
+      unexpected,
+      (block) => steps.push(block),
+    );
+    const first = { type: "begin", timestamp: 7, commandNumber: 1, flags: 1 };
+    const second = { type: "begin", timestamp: 8, commandNumber: 2, flags: 1 };
+    parser.feed(
+      "%begin 7 1 1\nrow\n%end 7 99 1\n%window-add @9\r\n" +
+        "%begin 8 2 1\n%sessions-changed\r\n",
+    );
+    expect(steps).toEqual([first]);
+
+    parser.feed("%end 8 2 1\n%window-close @9\n");
+    expect(steps).toEqual([
+      first,
+      {
+        begin: first,
+        output: ["row"],
+        terminator: {
+          type: "protocol-error",
+          kind: "terminator",
+          commandNumber: 1,
+          line: "%end 7 99 1",
+        },
+      },
+      { type: "window-add", windowId: 9 },
+      second,
+      {
+        begin: second,
+        output: ["%sessions-changed\r"],
+        terminator: { type: "end", timestamp: 8, commandNumber: 2, flags: 1 },
+      },
+      { type: "window-close", windowId: 9 },
+    ]);
+  });
+
+  it.each([
+    {
+      scenario: "both terminators lack their fields",
+      capture: [],
+      markerClose: "%error",
+    },
+    {
+      scenario: "a damaged marker terminator identifies both openings",
+      capture: [],
+      markerClose: "%error 0 damaged 1",
+    },
+    {
+      scenario: "the marker terminator names the original command",
+      capture: [],
+      markerClose: "%error 0 2 1",
+    },
+    {
+      scenario: "the shortened marker terminator names the original command",
+      capture: [],
+      markerClose: "%error 0 2",
+    },
+    {
+      scenario: "the command has no terminator",
+      capture: ["row"],
+      commandClose: "",
+      diagnostic: "%begin 0 3 1",
+      markerClose: "%error 0 3 1",
+    },
+    {
+      scenario: "a fake candidate precedes the command's damaged terminator",
+      capture: [
+        "%end 12345 678 1",
+        "%window-add @9",
+        "%begin 12345 679 0",
+        "%exit fake",
+        "%end 12345 679 0",
+      ],
+      markerClose: "%error 0 3 1",
+    },
+  ])(
+    "an active marker settles a damaged reply even when $scenario",
+    async ({
+      capture,
+      markerClose,
+      commandClose = "%end\n",
+      diagnostic = "%end",
+    }) => {
+      const server = new MockTmuxServer({
+        respond: (command) => ({
+          kind: "ok",
+          output: command === "capture-pane -p" ? capture : ["next"],
+        }),
+      });
+      const onData = server.onData.bind(server);
+      server.onData = (callback) =>
+        onData((chunk) =>
+          callback(
+            chunk === "%end 0 2 1\n"
+              ? commandClose
+              : chunk === "%error 0 3 1\n"
+                ? markerClose + "\n"
+                : chunk,
+          ),
+        );
+      const client = new TmuxClient(server);
+      server.start();
+      try {
+        const diagnostics: ProtocolErrorMessage[] = [];
+        client.on("protocol-error", (error) => diagnostics.push(error));
+        const damaged = client.execute("capture-pane -p");
+        const rejected =
+          expect(damaged).rejects.toBeInstanceOf(TmuxProtocolError);
+        expect(diagnostics.map(({ line }) => line)).toEqual([
+          diagnostic,
+          ...(markerClose === "%error 0 3 1" ? [] : [markerClose]),
+        ]);
+        await rejected;
+        await expect(
+          client.execute("display-message -p next"),
+        ).resolves.toMatchObject({
+          output: ["next"],
+        });
+      } finally {
+        server.close();
+      }
+    },
+  );
+
+  it("keeps issued marker text in successful command output", async () => {
+    let rows: string[] = [];
+    const server = new MockTmuxServer({
+      respond: () => ({ kind: "ok", output: rows }),
+    });
+    const send = server.send.bind(server);
+    server.send = (line) => {
+      const markerText = unknownCommandReply(sentinelOf(line));
+      rows = line.startsWith("capture-pane")
+        ? ["%begin 12345 679 1", markerText, "%end 12345 679 1"]
+        : [markerText];
+      return send(line);
+    };
+    const client = new TmuxClient(server);
+    server.start();
+    try {
+      await expect(
+        client.execute("display-message -p title"),
+      ).resolves.toMatchObject({
+        commandNumber: 2,
+        output: rows,
+      });
+      await expect(client.execute("capture-pane -p")).resolves.toMatchObject({
+        commandNumber: 4,
+        output: rows,
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("replays a healthy block and its notification after a damaged reply by the issued marker", async () => {
+    const healthyRows = ["%begin 12345 679 0", "%end 12345 679 0", "next"];
+    const server = new MockTmuxServer({
+      respond: (command) => ({
+        kind: "ok",
+        output: command === "capture-pane -p" ? ["damaged"] : healthyRows,
+      }),
+    });
+    const onData = server.onData.bind(server);
+    server.onData = (callback) =>
+      onData((chunk) =>
+        callback(chunk === "%end 0 2 1\n" ? "%end\n%window-add @9\n" : chunk),
+      );
+    const client = new TmuxClient(server);
+    server.start();
+    try {
+      const steps: string[] = [];
+      client.on("protocol-error", (error) => steps.push(error.line));
+      client.on("window-add", ({ windowId }) =>
+        steps.push(`window ${windowId}`),
+      );
+      client.on("end", ({ commandNumber }) =>
+        steps.push(`end ${commandNumber}`),
+      );
+      await expect(
+        client.execute("capture-pane -p ; display-message -p next"),
+      ).rejects.toBeInstanceOf(TmuxProtocolError);
+      expect(steps).toEqual(["%end", "window 9", "end 3"]);
+      await expect(
+        client.execute("display-message -p next"),
+      ).resolves.toMatchObject({
+        output: healthyRows,
+      });
+    } finally {
+      server.close();
+    }
+  });
+
   it("keeps a hook's printed text inside its own flags-zero reply after startup", () => {
     const { messages, outputLines, protocolErrors } = collect(
       "%begin 0 1 0\n%end 0 1 0\n%begin 2 3 0\n%error words\n%exit fake\n%end 2 3 0\n",
@@ -1285,10 +1566,13 @@ describe("inside-block routing (SPEC §4 invariant)", () => {
 
   it("recovers a damaged numeric guard before the next complete block", () => {
     const { messages, outputLines, protocolErrors } = collect(
-      "%begin 7 1 1\nrow\n%end 7 99 1\n%begin 8 2 1\nnext\n%end 8 2 1\n",
+      "%begin 7 1 1\nrow\n%end 7 99 1\n%begin 8 2 1\n" +
+        "%begin 12345 679 0\n%end 12345 679 0\nnext\n%end 8 2 1\n",
     );
     expect(outputLines).toEqual([
       { commandNumber: 1, line: "row" },
+      { commandNumber: 2, line: "%begin 12345 679 0" },
+      { commandNumber: 2, line: "%end 12345 679 0" },
       { commandNumber: 2, line: "next" },
     ]);
     expect(protocolErrors).toEqual([

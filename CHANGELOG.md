@@ -6,6 +6,22 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-29
+
+### Fixed
+
+- An unknown command resembling an internal reply marker now returns
+  tmux’s own error. The next caller keeps its reply and connection.
+- Raw replies and pane captures on tmux 3.2 through 3.6 preserve unrelated
+  guard-shaped rows, including a literal `%end` followed by `%begin`.
+  If the same boundary between a command and the following block appears
+  twice, `execute()` reports the ambiguity instead of returning a truncated
+  capture. An orphan guard ends the connection with a diagnostic.
+- Direct, Electron and WebSocket clients reject invalid named subscriptions
+  with `TmuxInvalidCommandError` before sending. Callers that previously
+  caught `RangeError` or a bridge error for these inputs should catch
+  `TmuxInvalidCommandError`.
+
 ## [0.8.0] - 2026-12-28
 
 ### Changed — breaking
@@ -1396,7 +1412,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.5.1...v0.6.0

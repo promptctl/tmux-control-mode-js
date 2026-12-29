@@ -18,9 +18,10 @@
 import { latin1ToText } from "./protocol/byte-codec.js";
 import { BridgeError } from "./bridge-error.js";
 import type { ConnectionState } from "./connection-state.js";
-import { commandLineFault } from "./protocol/encoder.js";
 import type { CommandResponse } from "./protocol/types.js";
 import type { TmuxVersion } from "./tmux-compat.js";
+
+export { TmuxInvalidCommandError } from "./protocol/command-input.js";
 
 /**
  * Thrown via Promise rejection when a command tmux ran for the line receives
@@ -211,29 +212,18 @@ export class UnrecognizedTmuxVersionError extends Error {
 }
 
 /**
- * Thrown via Promise rejection when a dispatched tmux command's `%end`/
- * `%error` guard terminator was malformed on the wire (fewer than the three
- * required fields — SPEC.md §5 — or a number field that is not an unsigned
- * decimal integer) while its response block was open. Distinct
- * from {@link TmuxCommandError} (a well-formed `%error` reply): here tmux's
- * own response framing was unparseable, not merely negative, so whether the
- * command actually applied is unknown — only that the connection is corrupted
- * at exactly the moment this command's block should have closed.
+ * Thrown via Promise rejection when a dispatched tmux command's reply boundary
+ * cannot be read. Its guard terminator may be malformed (SPEC.md §5), or the
+ * same pair of guards can plausibly separate two replies in two places. Distinct
+ * from {@link TmuxCommandError}, which reports a well-formed `%error` reply.
  *
- * The parser still recovers (`TmuxParser`'s malformed-guard-terminator
- * tolerance): the block force-closes so subsequent traffic routes normally,
- * and this rejection is the caller's only signal that this command's true
- * outcome was never learned. `output` carries whatever lines the command
- * produced before the corrupted terminator — the same diagnostic value
- * {@link TmuxCommandError} preserves on a real `%error`, just without a
- * `timestamp`/`success` to pair it with (there is no well-formed
- * `CommandResponse` here; the terminator that would have carried it is
- * exactly what was corrupted).
+ * Later replies can still be correlated when the line's marker arrives.
+ * `line` carries the guard that exposed the failure. `output` carries the
+ * rows observed up to a malformed terminator or the rows from both sides of
+ * the disputed boundary, for diagnosis.
  *
- * [LAW:types-are-the-program] "The terminator itself was corrupted" is its
- * own domain category, not a command failure wearing a fake `%error` shape —
- * it carries the raw malformed line and partial output, not a fabricated
- * `CommandResponse`.
+ * [LAW:types-are-the-program] A framing failure carries diagnostic wire
+ * data in place of a `CommandResponse`.
  */
 export class TmuxProtocolError extends Error {
   readonly commandNumber: number;
@@ -255,6 +245,17 @@ export class TmuxProtocolError extends Error {
   }
 }
 
+/** Build the same reply error with a diagnostic for a repeated guard pair. */
+export function ambiguousGuardBoundary(
+  commandNumber: number,
+  line: string,
+  output: readonly string[],
+): TmuxProtocolError {
+  const error = new TmuxProtocolError(commandNumber, line, output);
+  error.message = `ambiguous guard boundary for command ${commandNumber}: ${JSON.stringify(line)}`;
+  return error;
+}
+
 /**
  * tmux ended a command line `request()` wrote before replying to each of its
  * commands: it ran fewer than the line holds, so a command left without a
@@ -272,34 +273,6 @@ export class TmuxUnansweredError extends Error {
     );
     this.name = "TmuxUnansweredError";
   }
-}
-
-/**
- * `execute()` refused a command it cannot send as one line; the message says
- * why (see `commandLineFault`). A newline makes tmux read two lines, an empty
- * line detaches the client, and a NUL makes tmux run only what precedes it
- * and reply success. Nothing was sent.
- */
-export class TmuxInvalidCommandError extends Error {
-  readonly command: string;
-
-  // The message leaves the command out: an -e value in it is often a
-  // credential, and a bridge forwards this message to its peer.
-  constructor(command: string, fault: string) {
-    super(`command refused: ${fault}`);
-    this.name = "TmuxInvalidCommandError";
-    this.command = command;
-  }
-}
-
-// [LAW:single-enforcer] The one predicate every TmuxConnection.execute
-// (TmuxClient, the WebSocket client, the Electron renderer) applies before
-// sending, so a caller sees the same typed error locally and over a bridge.
-export function invalidCommand(
-  command: string,
-): TmuxInvalidCommandError | null {
-  const fault = commandLineFault(command);
-  return fault === null ? null : new TmuxInvalidCommandError(command, fault);
 }
 
 /**

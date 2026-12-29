@@ -4,7 +4,10 @@
 
 import { describe, expect, it } from "vitest";
 import type { LineRequests, TmuxRequest } from "../../../src/command-line.js";
-import { TmuxCommandError } from "../../../src/errors.js";
+import {
+  TmuxCommandError,
+  TmuxInvalidCommandError,
+} from "../../../src/errors.js";
 import { Seam, type SeamClient } from "../../../src/mobx/seam.js";
 import {
   paneScope,
@@ -83,13 +86,22 @@ describe("Seam", () => {
     await expect(subscribed).rejects.toBe(error);
   });
 
-  it("rejects, sending nothing, a subscription name tmux would read as another", async () => {
+  it("rejects unencodable subscription input and changes no held subscriptions", async () => {
     const { client, sent } = fakeClient();
     const seam = new Seam(client);
-    await expect(
+    const attempts = [
       seam.subscribeRaw("a:b", "%4", "#{pane_width}"),
-    ).rejects.toThrow(RangeError);
+      seam.subscribeRaw("width", "%4\0", "#{pane_width}"),
+      seam.subscribeRaw("width", "%4", "secret\0suffix"),
+      seam.unsubscribe("a\0b"),
+    ];
     expect(sent).toEqual([]);
+    expect(seam.subscriptions).toEqual([]);
+    await Promise.all(
+      attempts.map((attempt) =>
+        expect(attempt).rejects.toBeInstanceOf(TmuxInvalidCommandError),
+      ),
+    );
   });
 
   it("keeps the held names unchanged when a command receipt says it failed", async () => {

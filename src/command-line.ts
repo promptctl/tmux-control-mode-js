@@ -15,9 +15,16 @@ import {
   TmuxUnansweredError,
   type TmuxProtocolError,
   type TransportSendError,
+  ambiguousGuardBoundary,
 } from "./errors.js";
 import { flowReplies, type CommandSequence } from "./protocol/encoder.js";
-import type { BeginMessage, CommandResponse } from "./protocol/types.js";
+import type { ReplyBlock } from "./protocol/parser.js";
+import { serializeMessage } from "./protocol/serializer.js";
+import {
+  CONTROL_FLAGS,
+  type BeginMessage,
+  type CommandResponse,
+} from "./protocol/types.js";
 
 /** tmux's reply to each command of `C`, in order. */
 export type Replies<C extends CommandSequence = CommandSequence> = {
@@ -84,6 +91,7 @@ export interface WrittenLine {
   readonly flow: ReturnType<typeof flowReplies>;
   /** The number its sentinel carries. */
   readonly lineNumber: number;
+  readonly sentinelIdentity: string;
   /** One of its command blocks closed: false when it holds no command left,
    *  so no caller sent the command the block answers. */
   take(reply: BlockReply): boolean;
@@ -100,12 +108,14 @@ export interface WrittenLine {
  *  says tmux ran all it would. */
 export class OpaqueLine implements WrittenLine {
   private readonly responses: CommandResponse[] = [];
+  private precedingReply: CommandResponse | undefined;
   // tmux runs nothing after the first command that fails, so it is the
   // line's outcome.
   private failure: TmuxCommandError | TmuxProtocolError | null = null;
 
   constructor(
     readonly lineNumber: number,
+    readonly sentinelIdentity: string,
     private readonly resolve: (response: CommandResponse) => void,
     private readonly reject: (error: unknown) => void,
     readonly flow: ReturnType<typeof flowReplies>,
@@ -113,8 +123,45 @@ export class OpaqueLine implements WrittenLine {
 
   take(reply: BlockReply): boolean {
     if (reply instanceof Error) this.failure ??= reply;
-    else this.responses.push(reply);
+    else {
+      this.responses.push(reply);
+      this.precedingReply = reply;
+    }
     return true;
+  }
+
+  // [LAW:no-silent-failure] If the next block's body repeats both guards in
+  // order, either occurrence can bound the same pair of replies. An opaque
+  // answer cannot claim that the first split preserves all of its output.
+  checkNextBlock(block: ReplyBlock): TmuxProtocolError | undefined {
+    const previous = this.precedingReply;
+    this.precedingReply = undefined;
+    if (
+      previous === undefined ||
+      block.output.length < 2 ||
+      block.terminator.type === "protocol-error"
+    )
+      return;
+
+    const end = serializeMessage({
+      ...previous,
+      type: "end",
+      flags: CONTROL_FLAGS,
+    });
+    const begin = serializeMessage(block.begin);
+    const repeatedEnd = block.output.find(
+      (row, index) =>
+        row.replace(/\r+$/, "") === end &&
+        block.output[index + 1]?.replace(/\r+$/, "") === begin,
+    );
+    if (repeatedEnd === undefined) return;
+
+    const error = ambiguousGuardBoundary(previous.commandNumber, repeatedEnd, [
+      ...previous.output,
+      ...block.output,
+    ]);
+    this.failure ??= error;
+    return error;
   }
 
   // Every command's output, numbered by its first block — by the sentinel's
@@ -177,6 +224,7 @@ export class CountedLine implements WrittenLine {
 
   constructor(
     readonly lineNumber: number,
+    readonly sentinelIdentity: string,
     private readonly requests: readonly TmuxRequest[],
     private readonly delivery: DeliveryQueue,
   ) {

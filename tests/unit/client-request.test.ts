@@ -21,7 +21,12 @@ import type {
 import { serializeMessage } from "../../src/protocol/serializer.js";
 import type { SendResult, TmuxTransport } from "../../src/transport/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import { block, lineNumberOf, sentinelBlock } from "./_helpers/wire.js";
+import {
+  block,
+  lineNumberOf,
+  sentinelBlock,
+  sentinelOf,
+} from "./_helpers/wire.js";
 
 const command = (text: string): TmuxCommand => text as TmuxCommand;
 
@@ -86,7 +91,7 @@ function connected() {
       outcomes.set(name, [...(outcomes.get(name) ?? []), outcome]);
     },
   });
-  const line = () => lineNumberOf(transport.sent.at(-1) ?? "");
+  const line = () => transport.sent.at(-1) ?? "";
   return { transport, client, log, batches, outcomes, request, line };
 }
 
@@ -121,8 +126,9 @@ describe("TmuxClient.request", () => {
     const { transport, client, request, line } = connected();
     client.request([request("a", "cmd-a"), request("b", "cmd-b", "cmd-c")]);
     expect(transport.sent).toEqual([
-      `cmd-a ; cmd-b ; cmd-c\ntmux-control-mode-js-sentinel-${line()}\n`,
+      `cmd-a ; cmd-b ; cmd-c\n${sentinelOf(line())}\n`,
     ]);
+    expect(lineNumberOf(line())).toBe(1);
   });
 
   it("answers a line's requests together at its last block, however its blocks were chunked", () => {
@@ -169,7 +175,7 @@ describe("TmuxClient.request", () => {
         block(1, "end") +
           "diagnostic\n" +
           block(2, "end") +
-          sentinelBlock(3, lineNumberOf(sent)),
+          sentinelBlock(3, sent),
       );
       return { ok: true };
     };
@@ -195,9 +201,7 @@ describe("TmuxClient.request", () => {
     const { client, transport, log } = connected();
     transport.answer = (sent) => {
       transport.feed(
-        block(1, "end") +
-          "%output %1 hello\n" +
-          sentinelBlock(2, lineNumberOf(sent)),
+        block(1, "end") + "%output %1 hello\n" + sentinelBlock(2, sent),
       );
       transport.triggerClose();
       return { ok: true };
@@ -349,7 +353,7 @@ describe("TmuxClient.request", () => {
     expect(b?.kind).toBe("failed");
     expect(b?.kind === "failed" && b.error).toMatchObject({
       constructor: TmuxUnansweredError,
-      lineNumber: short,
+      lineNumber: lineNumberOf(short),
       replies: 1,
       commands: 3,
     });
@@ -410,7 +414,7 @@ describe("TmuxClient.request", () => {
   it("answers each request once when a transport answers the line and then refuses it", () => {
     const { transport, client, outcomes, request } = connected();
     transport.answer = (sent) => {
-      transport.feed(block(1, "end"), sentinelBlock(2, lineNumberOf(sent)));
+      transport.feed(block(1, "end"), sentinelBlock(2, sent));
       return { ok: false, reason: "busy", closing: false };
     };
     client.request([request("a", "cmd-a")]);

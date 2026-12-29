@@ -386,11 +386,11 @@ switch separately from the initial attach.
 
 | Outcome | What you know |
 | --- | --- |
-| `TmuxInvalidCommandError` | The client refused an empty command line or a line containing a newline or NUL before sending it. |
+| `TmuxInvalidCommandError` | The client refused an empty line, a line containing a newline or NUL, or invalid subscription arguments before sending. |
 | `TransportSendError` | The transport refused the command before sending it. |
 | `TmuxCommandError` | tmux reported an error. `error.output` holds the decoded diagnostic lines. `error.response` contains the protocol reply. |
 | `TransportClosedError` | The connection ended. A command already handed to the transport may have run. `error.reason` carries the reason when available. |
-| `TmuxProtocolError` | A malformed reply terminator left the outcome uncertain. |
+| `TmuxProtocolError` | A damaged or ambiguous reply boundary left the outcome uncertain. |
 | `TmuxReplyFormatError` | A successful reply could not be read in the expected format. |
 
 A line such as `set-option -g @result ready ; has-session -t =missing` can
@@ -750,10 +750,13 @@ a version check.
   The program can see a smaller initial height. A hook that already set
   window-local `remain-on-exit` can prevent setup. A pane created by a hook
   during setup can also be retained if it exits during that interval.
-- **3.7+** supports framed pane captures. On 3.2 through 3.6, a captured
-  line resembling a control-mode `%end` or `%error` guard can interfere
-  with reply parsing. Before 3.7 an early `pane_current_path` read can
-  show the server's directory while the child is still starting.
+- **3.7+** supports framed pane captures. On 3.2 through 3.6, tmux writes
+  pane text directly into its reply. The library preserves unrelated
+  guard-shaped rows. Text that reproduces the exact reply boundary can
+  be indistinguishable from the boundary itself. See
+  [raw replies](#raw-protocol-and-transport). Before 3.7 an early
+  `pane_current_path` read can show the server's directory while the child
+  is still starting.
 - **3.8+** lets `tmux.launch` create an empty window, enable retention and
   start the process there. Avoid raw `respawn-pane` on older servers.
   It can crash tmux while a control client is attached. An empty pane can
@@ -833,6 +836,13 @@ try {
 }
 ```
 
+A raw command can print the exact control-mode guards tmux uses to delimit
+its output. If a command and the following block repeat the same boundary,
+`execute()` rejects with `TmuxProtocolError`. The next command can still
+receive its own reply. No parser can recover every possible split from
+unescaped text. Prefer `pane.readText()` for a saved pane. On tmux 3.7+
+the library asks tmux to label the captured rows.
+
 `execute` returns a `CommandResponse` whose output strings carry one byte
 per code unit. `request` accepts groups of protocol commands and reports
 individual replies through each request's `settle` callback. Use
@@ -840,6 +850,12 @@ individual replies through each request's `settle` callback. Use
 With `completeOnly: true` the reader skips the first line after attachment
 or a gap, since the beginning may be missing. See the
 [control mode specification](SPEC.md) for wire details.
+
+For `client.subscribeRaw(name, what, format)`, use a nonempty name without
+whitespace or colons. tmux uses the first two colons to separate the
+fields, so `what` cannot contain a colon and `format` can. None of these
+fields can contain a NUL. The direct, WebSocket and Electron clients all
+reject invalid arguments with `TmuxInvalidCommandError` before sending.
 
 ## Optional integrations
 

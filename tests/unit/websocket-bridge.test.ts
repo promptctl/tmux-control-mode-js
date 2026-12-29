@@ -1545,7 +1545,7 @@ describe("WebSocket bridge — cross-session layout coverage", () => {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — reply-stream reports", () => {
-  it("delivers unsolicited-response, protocol-error and unguarded-line to every connection", async () => {
+  it("delivers reply-stream reports to both peers in order until a malformed unsolicited guard closes the upstream", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
@@ -1559,38 +1559,68 @@ describe("WebSocket bridge — reply-stream reports", () => {
 
     // A hook's reply: tmux wrote it, no caller did (no flag 1).
     t.feed("%begin 7 6 0\nhook ran\n%end 7 6 0\n");
-    // A block whose terminator is malformed.
-    t.feed("%begin 7 9 0\n%end 7 9\n");
     // A notification whose window id is not a number.
     t.feed("%window-add @x\n");
     // What a run-shell hook prints, outside any block.
     t.feed("'false' returned 1\n");
+    // A malformed guard ends the upstream before any later wire messages.
+    t.feed("%begin 7 9 0\n%end 7 9\n%window-add @12\n");
+    t.feed("%begin 7 10 0\nlate hook\n%end 7 10 0\n");
 
     for (const ws of sockets) {
-      // tmux's own %begin/%end messages ride along, as for any block.
-      const reports = readJsonFrames(ws).flatMap((f) =>
-        f.k === "event" && f.msg.type !== "begin" && f.msg.type !== "end"
-          ? [f.msg]
-          : [],
-      );
+      const reports = readJsonFrames(ws).filter((f) => f.k !== "welcome");
       expect(reports).toEqual([
         {
-          type: "unsolicited-response",
-          response: {
-            commandNumber: 6,
-            timestamp: 7,
-            output: ["hook ran"],
-            success: true,
+          k: "event",
+          msg: { type: "begin", timestamp: 7, commandNumber: 6, flags: 0 },
+        },
+        {
+          k: "event",
+          msg: {
+            type: "unsolicited-response",
+            response: {
+              commandNumber: 6,
+              timestamp: 7,
+              output: ["hook ran"],
+              success: true,
+            },
           },
         },
         {
-          type: "protocol-error",
-          kind: "terminator",
-          commandNumber: 9,
-          line: "%end 7 9",
+          k: "event",
+          msg: { type: "end", timestamp: 7, commandNumber: 6, flags: 0 },
         },
-        { type: "protocol-error", kind: "line", line: "%window-add @x" },
-        { type: "unguarded-line", line: "'false' returned 1" },
+        {
+          k: "event",
+          msg: { type: "protocol-error", kind: "line", line: "%window-add @x" },
+        },
+        {
+          k: "event",
+          msg: { type: "unguarded-line", line: "'false' returned 1" },
+        },
+        {
+          k: "event",
+          msg: {
+            type: "protocol-error",
+            kind: "terminator",
+            commandNumber: 9,
+            line: "%end 7 9",
+          },
+        },
+        {
+          k: "event",
+          msg: {
+            type: "exit",
+            reason: 'malformed unsolicited guard terminator: "%end 7 9"',
+          },
+        },
+        expect.objectContaining({
+          k: "error",
+          error: expect.objectContaining({
+            code: "BRIDGE_CLOSED",
+            message: expect.stringContaining("%end 7 9"),
+          }),
+        }),
       ]);
     }
   });
