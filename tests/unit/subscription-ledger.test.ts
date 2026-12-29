@@ -9,10 +9,15 @@ import { createMainBridge } from "../../src/connectors/electron/main.js";
 import { createRendererBridge } from "../../src/connectors/electron/renderer.js";
 import type { BridgeError } from "../../src/connectors/errors.js";
 import {
+  parseFormatSubscription,
+  parseSubscriptionName,
+  TmuxInvalidCommandError,
+} from "../../src/protocol/command-input.js";
+import {
   refreshClientSubscribe,
   refreshClientUnsubscribe,
 } from "../../src/protocol/encoder.js";
-import type { CommandResponse } from "../../src/protocol/types.js";
+import type { CommandResult } from "../../src/protocol/types.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import { deferred } from "../helpers/deferred.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
@@ -89,9 +94,16 @@ function bridgeWithHeldReplies(onWrite?: () => void) {
     ...harness,
     bridge,
     resourceError: harness.resourceError.promise,
-    subscribe: (peer: Peer, format = PANE) =>
-      bridge.subscribeForPeer(peer, NAME, "", format),
-    unsubscribe: (peer: Peer) => bridge.unsubscribeForPeer(peer, NAME),
+    subscribe: (peer: Peer, format = PANE) => {
+      const subscription = parseFormatSubscription(NAME, "", format);
+      if (subscription instanceof TmuxInvalidCommandError) throw subscription;
+      return bridge.subscribeForPeer(peer, subscription);
+    },
+    unsubscribe: (peer: Peer) => {
+      const name = parseSubscriptionName(NAME);
+      if (name instanceof TmuxInvalidCommandError) throw name;
+      return bridge.unsubscribeForPeer(peer, name);
+    },
   };
 }
 
@@ -102,8 +114,8 @@ describe("Bridge subscription ownership", () => {
     const first = h.bridge.registerPeer();
     const second = h.bridge.registerPeer();
     const other = h.bridge.registerPeer();
-    let join!: Promise<CommandResponse>;
-    let conflict!: Promise<CommandResponse>;
+    let join!: Promise<CommandResult>;
+    let conflict!: Promise<CommandResult>;
     reenter = () => {
       reenter = undefined;
       join = h.subscribe(second);
@@ -117,9 +129,17 @@ describe("Bridge subscription ownership", () => {
     });
     expect(h.writes).toEqual([subscribeCommand(PANE)]);
     (await writing).accept();
-    expect(await join).toEqual(await install);
+    const actual = {
+      commandNumber: 2,
+      timestamp: 2,
+      output: [],
+      success: true,
+    };
+    expect(await install).toEqual(actual);
+    expect(await join).toEqual(actual);
 
-    await h.unsubscribe(first);
+    await expect(h.subscribe(second)).resolves.toBeNull();
+    await expect(h.unsubscribe(first)).resolves.toBeNull();
     expect(h.writes).toEqual([subscribeCommand(PANE)]);
     await expect(h.unsubscribe(first)).rejects.toMatchObject({
       code: "BRIDGE_UNKNOWN_SUBSCRIPTION",
@@ -127,7 +147,11 @@ describe("Bridge subscription ownership", () => {
     const removing = h.nextWrite();
     const released = h.unsubscribe(second);
     (await removing).accept();
-    await released;
+    await expect(released).resolves.toEqual({
+      ...actual,
+      commandNumber: 4,
+      timestamp: 4,
+    });
     expect(h.writes).toEqual([subscribeCommand(PANE), removeCommand]);
   });
 
@@ -405,9 +429,7 @@ describe("Electron subscription ownership on a shared tmux client", () => {
       removeCommand,
       subscribeCommand(WINDOW),
     ]);
-    await expect(next.subscribeRaw(NAME, "", WINDOW)).resolves.toMatchObject({
-      success: true,
-    });
+    await expect(next.subscribeRaw(NAME, "", WINDOW)).resolves.toBeNull();
     expect(h.writes).toHaveLength(3);
 
     const delivered = deferred<string>();
@@ -449,9 +471,7 @@ describe("Electron subscription ownership on a shared tmux client", () => {
     });
 
     firstHost.dispose();
-    await expect(second.subscribeRaw(NAME, "", PANE)).resolves.toMatchObject({
-      success: true,
-    });
+    await expect(second.subscribeRaw(NAME, "", PANE)).resolves.toBeNull();
     expect(h.writes).toEqual([subscribeCommand(PANE)]);
 
     const removing = h.nextWrite();

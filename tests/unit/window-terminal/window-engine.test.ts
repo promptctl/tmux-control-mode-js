@@ -98,31 +98,39 @@ function live(state: WindowTerminalState) {
 }
 
 describe("WindowEngine — arrival", () => {
-  it("bootstraps a ready connection into a live view with every pane, and a surface and seed per pane", async () => {
-    const { client, s, engine } = mount();
-    expect(engine.state).toEqual({ phase: "connecting" });
-    await settle();
-    const view = live(engine.state);
-    expect(view.id).toBe("@1");
-    expect(view.name).toBe("editor");
-    expect(view.active).toBe("%1");
-    expect(view.focus).toBe("%1");
-    expect(view.panes.map((p) => [p.id, p.title, p.rect])).toEqual([
-      ["%0", "left", { x: 0, y: 0, cols: 40, rows: 24 }],
-      ["%1", "right", { x: 41, y: 0, cols: 39, rows: 24 }],
-    ]);
-    expect(s.created).toEqual(["%0", "%1"]);
-    const captures = client
-      .commands()
-      .filter((c) => c.includes("capture-pane"));
-    expect(captures).toEqual([
-      expect.stringContaining("capture-pane -peqN -S -50 -t %0"),
-      expect.stringContaining("capture-pane -peqN -S -50 -t %1"),
-    ]);
-    expect(client.subscriptionNamed("@1")).toMatch(/^wt-.*-flags-@1$/);
-    expect(client.subscriptionNamed("%*")).toMatch(/^wt-.*-panes-@1$/);
-    engine.dispose();
-  });
+  it.each(["", "\r"])(
+    "bootstraps a ready connection into a live view with membership suffix %j",
+    async (suffix) => {
+      const { client, s, engine } = mount(
+        world({
+          attached: [`@1${suffix}`],
+          all: [`@1${suffix}`, `@2${suffix}`],
+        }),
+      );
+      expect(engine.state).toEqual({ phase: "connecting" });
+      await settle();
+      const view = live(engine.state);
+      expect(view.id).toBe("@1");
+      expect(view.name).toBe("editor");
+      expect(view.active).toBe("%1");
+      expect(view.focus).toBe("%1");
+      expect(view.panes.map((p) => [p.id, p.title, p.rect])).toEqual([
+        ["%0", "left", { x: 0, y: 0, cols: 40, rows: 24 }],
+        ["%1", "right", { x: 41, y: 0, cols: 39, rows: 24 }],
+      ]);
+      expect(s.created).toEqual(["%0", "%1"]);
+      const captures = client
+        .commands()
+        .filter((c) => c.includes("capture-pane"));
+      expect(captures).toEqual([
+        expect.stringContaining("capture-pane -peqN -S -50 -t %0"),
+        expect.stringContaining("capture-pane -peqN -S -50 -t %1"),
+      ]);
+      expect(client.subscriptionNamed("@1")).toMatch(/^wt-.*-flags-@1$/);
+      expect(client.subscriptionNamed("%*")).toMatch(/^wt-.*-panes-@1$/);
+      engine.dispose();
+    },
+  );
 
   it("waits in connecting for the connection, then bootstraps when it is ready", async () => {
     const { client, engine } = mount(world(), false);
@@ -201,6 +209,86 @@ describe("WindowEngine — arrival", () => {
     const { engine } = mount(world({ attached: ["@2"], all: ["@2"] }));
     await settle();
     expect(engine.state).toEqual({ phase: "gone", reason: "window-closed" });
+  });
+
+  it("reports a fulfilled membership refusal as a bootstrap failure", async () => {
+    const { client, engine, errors } = mount(world(), false);
+    const execute = client.execute.bind(client);
+    const refusal = {
+      commandNumber: 1,
+      timestamp: 0,
+      output: ["@1"],
+      success: false,
+    };
+    client.execute = (command) =>
+      command === "list-windows -F '#{window_id}'"
+        ? Promise.resolve(refusal)
+        : execute(command);
+    client.setConnectionState({ status: "ready" });
+
+    await settle();
+    expect(engine.state).toMatchObject({
+      phase: "gone",
+      reason: "bootstrap-failed",
+    });
+    expect(errors).toEqual([
+      expect.objectContaining({
+        seam: "bootstrap",
+        cause: expect.any(TmuxCommandError),
+      }),
+    ]);
+    engine.dispose();
+  });
+
+  it("reports fulfilled subscription refusals while the connection stays ready", async () => {
+    const { client, engine, errors } = mount(world(), false);
+    const response = {
+      commandNumber: 3,
+      timestamp: 1,
+      output: ["subscription refused"],
+      success: false,
+    };
+    const refusal = new TransportSendError("subscription could not be sent");
+    vi.spyOn(client, "subscribeRaw")
+      .mockResolvedValueOnce(response)
+      .mockRejectedValueOnce(refusal);
+    client.setConnectionState({ status: "ready" });
+
+    await settle();
+    expect(engine.state.phase).toBe("live");
+    expect(errors).toHaveLength(2);
+    expect(errors).toContainEqual({
+      windowId: "@1",
+      seam: "subscribe",
+      cause: expect.any(TmuxCommandError),
+    });
+    expect(errors).toContainEqual({
+      windowId: "@1",
+      seam: "subscribe",
+      cause: refusal,
+    });
+    engine.dispose();
+  });
+
+  it("accepts local results for subscriptions and teardown", async () => {
+    const { client, engine, errors } = mount(world(), false);
+    const subscribe = vi.spyOn(client, "subscribeRaw").mockResolvedValue(null);
+    const unsubscribe = vi.spyOn(client, "unsubscribe").mockResolvedValue(null);
+    client.setConnectionState({ status: "ready" });
+
+    await settle();
+    expect(engine.state.phase).toBe("live");
+    expect(errors).toEqual([]);
+    const registrations = subscribe.mock.calls;
+    expect(registrations.map(([, target]) => target)).toEqual(
+      expect.arrayContaining(["@1", "%*"]),
+    );
+    const registeredNames = new Set(registrations.map(([name]) => name));
+    engine.dispose();
+    await settle();
+    expect(unsubscribe.mock.calls.flat().sort()).toEqual(
+      [...registeredNames].sort(),
+    );
   });
 
   it("a bootstrap tmux refuses is gone(bootstrap-failed), not a wait, and then reaches onError(bootstrap)", async () => {
@@ -406,7 +494,7 @@ describe("WindowEngine — following the window", () => {
     });
     client.injectSubscriptionChanged(
       client.subscriptionNamed("@1"),
-      -1,
+      null,
       "101",
       {
         windowId: 1,
@@ -442,6 +530,21 @@ describe("WindowEngine — following the window", () => {
     client.injectLayoutChange(1, "0000,80x24", "0000,80x24", "*");
     expect(errors.map((e) => e.seam)).toEqual(["layout"]);
     expect(live(engine.state).panes).toHaveLength(2);
+    engine.dispose();
+  });
+
+  it("reports pane metadata without an ID and leaves every pane unchanged", async () => {
+    const { client, engine, errors } = mount();
+    await settle();
+    const previous = live(engine.state);
+    client.injectSubscriptionChanged(
+      client.subscriptionNamed("%*"),
+      null,
+      "unassigned title\tshell\t",
+      { windowId: 1 },
+    );
+    expect(live(engine.state)).toBe(previous);
+    expect(errors.map((error) => error.seam)).toEqual(["subscribe"]);
     engine.dispose();
   });
 

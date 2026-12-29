@@ -287,7 +287,12 @@ describe("field groups", () => {
 
 describe("readRecords", () => {
   it("reads an empty report as no values", () => {
-    expect(readRecords("", 1, (f: readonly string[]) => f[0])?.size).toBe(0);
+    expect(readRecords("pane", "", 1, (f) => f[0])?.size).toBe(0);
+  });
+
+  it("applies the resource ID range to resource records", () => {
+    const value = report(0x100000000, "value");
+    expect(readRecords("pane", value, 1, (f) => f[0])).toBeUndefined();
   });
 });
 

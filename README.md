@@ -688,6 +688,9 @@ a canceled wait or closing the client. This example leaves it for inspection.
 If setup fails after confirmed creation, `PaneLaunchError.created` carries
 `session_id`, `window_id` and `pane_id` on the original server. The window
 may already be gone or the process may be running. Check before cleanup.
+If tmux reports success but its reply identifies no unique window and
+pane pair, inspect the session before retrying. A retry could launch the
+program twice.
 A lost creation reply can leave a window behind without a receipt.
 
 ## Follow a pane in another session
@@ -869,6 +872,20 @@ per code unit. `request` accepts groups of protocol commands and reports
 individual replies through each request's `settle` callback. See the
 [control mode specification](SPEC.md) for wire details.
 
+For a physical screen, pass the pane ID including its `%` to
+`capturePaneScreen` from `/browser`. The same ID works with tmux itself.
+
+```ts
+import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+
+const picture = await capturePaneScreen(client, "%3", { format: "plain" });
+for (const row of picture.lines) console.log(new TextDecoder().decode(row));
+```
+
+The raw `subscription-changed` event uses `null` wherever tmux reports
+`-`. Check `event.paneId !== null` to include pane zero. Unrecognized
+`%` lines outside reply blocks arrive through `unguarded-line`.
+
 Use `attachLineSink` from `/protocol` for UTF-8 lines tagged with their
 `paneId`. Each reader starts with the bytes it receives. If a pane prints
 `abc`, a second reader attaches, and the pane prints `def\n`, the first
@@ -914,10 +931,29 @@ An `output-loss` reports bytes once across affected scopes. Its reason is
 ### Raw subscriptions
 
 For `client.subscribeRaw(name, what, format)`, use a nonempty name without
-whitespace or colons. tmux uses the first two colons to separate the
-fields, so `what` cannot contain a colon and `format` can. None of these
-fields can contain a NUL. The direct, WebSocket and Electron clients all
-reject invalid arguments with `TmuxInvalidCommandError` before sending.
+whitespace or colons. Choose a native scope for `what`.
+
+| Scope | Reports changes for |
+| --- | --- |
+| `""` | The attached session |
+| `"%3"` | Pane %3 |
+| `"@2"` | Window @2 |
+| `"%*"` | All panes in the attached session |
+| `"@*"` | All windows in the attached session |
+
+tmux splits the subscription at the first two colons, so `format` can
+contain colons. None of the fields can contain a NUL. The direct,
+WebSocket and Electron clients reject invalid arguments with
+`TmuxInvalidCommandError` before sending.
+
+### When no command is necessary
+
+A low-level operation that can complete locally returns a
+`CommandResult` (`CommandResponse | null`). For example, sending zero bytes,
+releasing an unused size claim, or joining an already installed shared
+subscription returns `null`. This tells you nothing about the existence
+of a target. Callers waiting on one in-flight command share its outcome.
+`execute()` always requires an actual reply.
 
 ### Sharing one tmux client
 

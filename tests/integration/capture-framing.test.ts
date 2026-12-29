@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { Terminal } from "@xterm/headless";
-import { capturePane, pressKey } from "../../dist/commands/index.js";
+import { pressKey } from "../../dist/commands/index.js";
 import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import { readPaneText } from "../../dist/pane-screen.js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
@@ -19,7 +19,7 @@ import { tmux, tmuxBytes } from "../helpers/tmux-cli.js";
 const integration = process.env.TMUX_INTEGRATION === "1";
 
 it.runIf(integration)(
-  "reads text and ANSI history with one native capture each and no display hook",
+  "reads joined text and physical history with one native capture each and no display hook",
   async () => {
     const socket = uniqueSocket("capture-hooks");
     const client = await attachSession(socket, uniqueName("capture"), {
@@ -50,7 +50,10 @@ it.runIf(integration)(
 
       expect(await readPaneText(client, paneId)).toContain("CAPTURE-TEXT");
       expect(
-        Buffer.from((await capturePane(client, paneId)).bytes).toString(),
+        await readPaneText(client, paneId, {
+          history: "all",
+          joinWrapped: false,
+        }),
       ).toContain("CAPTURE-TEXT");
       expect(tmux(socket, ["show-option", "-gv", "@capture-hooks"])).toBe("cc");
     } finally {
@@ -81,7 +84,7 @@ it.runIf(integration)(
     });
     try {
       const paneId = await getPrimaryPaneId(client);
-      const target = `%${paneId}`;
+      const target = `%${paneId}` as const;
       await client.execute(`resize-window -t ${target} -x 32 -y 10`);
       await waitForPaneText(client, paneId, "START");
       await pressKey(client, paneId, "Enter");
@@ -113,7 +116,7 @@ it.runIf(integration)(
 
       const [raw, screen, following] = await Promise.all([
         client.execute(`capture-pane -p -t ${target}`),
-        capturePaneScreen(client, paneId, { history: 1 }),
+        capturePaneScreen(client, target, { history: 1 }),
         client.execute("display-message -p CAPTURE-FOLLOWING"),
       ]);
       expect(raw.output).toEqual(
@@ -140,12 +143,12 @@ it.runIf(integration)(
         visible,
       );
 
-      const history = await capturePane(client, paneId);
-      const nativeHistory = nativeCapture("-eJ", "-S", "-");
-      expect(Buffer.from(history.bytes)).toEqual(nativeHistory);
-      expect(history.lineCount).toBe(
-        nativeHistory.toString("utf8").split("\n").length,
-      );
+      const history = await capturePaneScreen(client, target, {
+        history: "all",
+      });
+      expect(
+        history.lines.map((row) => Buffer.from(row).toString("latin1")),
+      ).toEqual(nativeCapture("-eN", "-S", "-").toString("latin1").split("\n"));
 
       const terminal = new Terminal({ allowProposedApi: true });
       const errors: unknown[] = [];

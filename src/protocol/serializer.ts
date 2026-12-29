@@ -21,14 +21,9 @@ import { assertNever } from "./assert-never.js";
 // written here once, mirroring the slice(1) parsers.
 // ---------------------------------------------------------------------------
 
-/** `-1` → `-` (the "not applicable" wire token), else `prefix + n`. */
-function optionalId(n: number, prefix: string): string {
-  return n === -1 ? "-" : prefix + n;
-}
-
-/** `-1` → `-`, else the integer's decimal text. */
-function optionalInt(n: number): string {
-  return n === -1 ? "-" : String(n);
+/** `null` → `-`, else the optional sigil and the integer's decimal text. */
+function subscriptionField(n: number | null, sigil = ""): string {
+  return n === null ? "-" : sigil + n;
 }
 
 /**
@@ -103,7 +98,7 @@ export function serializeMessage(msg: TmuxMessage): string {
       return `%paste-buffer-deleted ${msg.name}`;
 
     case "subscription-changed":
-      return `%subscription-changed ${msg.name} ${optionalId(msg.sessionId, "$")} ${optionalId(msg.windowId, "@")} ${optionalInt(msg.windowIndex)} ${optionalId(msg.paneId, "%")} : ${msg.value}`;
+      return `%subscription-changed ${msg.name} ${subscriptionField(msg.sessionId, "$")} ${subscriptionField(msg.windowId, "@")} ${subscriptionField(msg.windowIndex)} ${subscriptionField(msg.paneId, "%")} : ${msg.value}`;
 
     case "message":
       return `%message ${msg.message}`;

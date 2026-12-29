@@ -36,7 +36,7 @@ import { watchServerOptions } from "../../../src/watch-server.js";
 import { seedCaptureFooter } from "../../helpers/seed-state.js";
 
 const OWN_CLIENT =
-  "100 attached,control-mode,ignore-size,no-detach-on-destroy,UTF-8 client-100";
+  "100\tattached,control-mode,ignore-size,no-detach-on-destroy,UTF-8\tclient-100\t";
 
 interface Scenario {
   readonly version?: string;
@@ -188,10 +188,10 @@ function subscriptionReport(name: string, value: string): TmuxMessage {
   return {
     type: "subscription-changed",
     name,
-    sessionId: -1,
-    windowId: -1,
-    windowIndex: -1,
-    paneId: -1,
+    sessionId: null,
+    windowId: null,
+    windowIndex: null,
+    paneId: null,
     value,
   };
 }
@@ -1762,6 +1762,28 @@ describe("the model's values", () => {
     });
     stop();
   });
+
+  it.each([
+    ["session", terminal(0, 24, 0x100000000)],
+    ["window", terminal(0x100000000)],
+  ])(
+    "reports an out-of-range client %s ID as a format error",
+    async (_, client) => {
+      const { server, report } = await model();
+      const stop = autorun(() => void server.clients);
+      await settle();
+      const malformed = fields(...OWN, ...client);
+      report("mobx-clients.1", malformed);
+      expect(server.observation("clients")).toMatchObject({
+        status: "interrupted",
+        error: { name: "TmuxReplyFormatError", output: [malformed] },
+      });
+      report("mobx-clients.1", CLIENTS);
+      expect(server.observation("clients").status).toBe("live");
+      expect(server.clients?.[0]?.pid).toBe(200);
+      stop();
+    },
+  );
 
   it("reads its clients again when tmux moves one to another session, and moves it", async () => {
     const moved = [200, "/dev/ttys1", "/dev/ttys1", "attached,focused,UTF-8"];

@@ -20,6 +20,7 @@ import {
   type WrittenLine,
 } from "./command-line.js";
 import { TmuxParser, type ReplyBlock } from "./protocol/parser.js";
+import { stripTransportCR } from "./protocol/record.js";
 import { parseCommandLine } from "./protocol/command-input.js";
 import {
   commandLine,
@@ -31,6 +32,7 @@ import {
 } from "./protocol/encoder.js";
 import type {
   CommandResponse,
+  CommandResult,
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./protocol/types.js";
@@ -121,7 +123,8 @@ export interface TmuxConnection {
  * a connection that shares one tmux client between many consumers can track
  * each consumer's subscriptions and end them when that consumer goes away.
  * `TmuxClient`, `WebSocketTmuxClient` and the Electron renderer client all
- * implement it.
+ * implement it. A shared connection returns null for changes that only
+ * update this subscriber’s ownership.
  *
  * [LAW:single-enforcer] Through a bridge, the bridge's per-peer subscription
  *   ledger is the one owner of a subscription's lifetime; a `refresh-client -B`
@@ -132,8 +135,8 @@ export interface SubscriptionSurface {
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse>;
-  unsubscribe(name: string): Promise<CommandResponse>;
+  ): Promise<CommandResult>;
+  unsubscribe(name: string): Promise<CommandResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -362,12 +365,11 @@ export class TmuxClient
       },
     );
     this.parser.onOrphanGuard = (line, error) => orphanGuard([line, error]);
-    // [LAW:no-silent-failure] Before the connection is up such lines are why
-    //   tmux refused its start, every one kept in the reason, unless tmux's
-    //   reply to its start says why (see startupReplied); after, each is
-    //   announced.
+    // [LAW:no-silent-failure] Report unknown notifications during startup as
+    //   they arrive. Other startup lines can explain why tmux refused its
+    //   start, unless its reply already says why (see startupReplied).
     this.parser.onUnguardedLine = receive((line: string) => {
-      if (this.phase.status !== "connecting") {
+      if (this.phase.status !== "connecting" || line.startsWith("%")) {
         this.answering?.deliverDue();
         this.announce({ type: "unguarded-line", line });
       } else if (line !== "") {
@@ -544,7 +546,7 @@ export class TmuxClient
     return this.sizes.claim();
   }
 
-  setSize(width: number, height: number): Promise<CommandResponse> {
+  setSize(width: number, height: number): Promise<CommandResult> {
     return this.ownSize.setSize(width, height);
   }
 
@@ -552,11 +554,11 @@ export class TmuxClient
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.ownSize.setWindowSize(windowId, width, height);
   }
 
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
+  clearWindowSize(windowId: number): Promise<CommandResult> {
     return this.ownSize.clearWindowSize(windowId);
   }
 
@@ -920,7 +922,7 @@ export class TmuxClient
         this.announce(change);
       }
       for (const row of reply.output) {
-        const event = flow.notices.get(row.replace(/\r+$/, ""));
+        const event = flow.notices.get(stripTransportCR(row));
         if (event) this.handleMessage(event);
       }
     }

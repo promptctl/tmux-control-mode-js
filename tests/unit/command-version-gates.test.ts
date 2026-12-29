@@ -15,41 +15,49 @@ import {
   queryTmuxVersion,
   checkTmuxVersion,
   getServerPid,
+  getOwnClient,
+  listPanes,
+  listSessions,
   paneCwd,
   newEmptyWindow,
   respawnPane,
+  WindowSetupError,
 } from "../../src/commands/index.js";
 import {
   PaneCwdUnavailableError,
   TmuxReplyFormatError,
+  TmuxCommandError,
   UnrecognizedTmuxVersionError,
   UnsupportedTmuxVersionError,
 } from "../../src/errors.js";
 import type { TmuxConnection } from "../../src/client.js";
 import {
+  displayMessageOwnClient,
   displayMessagePaneCwd,
   displayMessageServerPid,
   displayMessageVersion,
+  listSessionsCommand,
 } from "../../src/protocol/encoder.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 
 // Minimal TmuxConnection fake: records every command string and answers the
 // version probe with a configurable version line. Every other command resolves
-// to a success carrying `otherReply` (empty by default). on/off/attachBytesSink
+// to `otherReply` (a successful empty reply by default). on/off/attachBytesSink
 // are unused by the command free-functions and are inert here.
 function fakeConnection(
   versionReply: string | string[],
   otherReply: string[] = [],
+  { versionOk = true, otherOk = true } = {},
 ): {
   conn: TmuxConnection;
   sent: string[];
 } {
   const sent: string[] = [];
-  const respond = (output: string[]): CommandResponse => ({
+  const respond = (output: string[], success: boolean): CommandResponse => ({
     commandNumber: sent.length,
     timestamp: 0,
     output,
-    success: true,
+    success,
   });
   const conn: TmuxConnection = {
     execute(command: string): Promise<CommandResponse> {
@@ -58,10 +66,11 @@ function fakeConnection(
         return Promise.resolve(
           respond(
             typeof versionReply === "string" ? [versionReply] : versionReply,
+            versionOk,
           ),
         );
       }
-      return Promise.resolve(respond(otherReply));
+      return Promise.resolve(respond(otherReply, otherOk));
     },
     on() {},
     off() {},
@@ -182,11 +191,14 @@ describe("checkTmuxVersion", () => {
 });
 
 describe("getServerPid", () => {
-  it("reads the server's pid from one probe", async () => {
-    const { conn, sent } = fakeConnection("3.8", ["4000"]);
-    await expect(getServerPid(conn)).resolves.toBe(4000);
-    expect(sent).toEqual([displayMessageServerPid()]);
-  });
+  it.each(["4000", "4000\r"])(
+    "reads the server's pid from %j in one probe",
+    async (line) => {
+      const { conn, sent } = fakeConnection("3.8", [line]);
+      await expect(getServerPid(conn)).resolves.toBe(4000);
+      expect(sent).toEqual([displayMessageServerPid()]);
+    },
+  );
 
   it.each([[[]], [["40x"]], [["4000", "4001"]]])(
     "treats a reply of %j as a reply-shape error, not a pid",
@@ -247,11 +259,31 @@ describe("newEmptyWindow version gate", () => {
     ]);
   });
 
-  it("rejects a reply that is not one id pair as TmuxReplyFormatError", async () => {
-    const { conn } = fakeConnection("3.8", []);
-    await expect(newEmptyWindow(conn, { sessionId: 4 })).rejects.toThrow(
-      TmuxReplyFormatError,
-    );
+  it("reports possible creation when the empty window reply contains no receipt", async () => {
+    const { conn, sent } = fakeConnection("3.8");
+    const attempt = newEmptyWindow(conn, { sessionId: 4 });
+    await expect(attempt).rejects.toBeInstanceOf(TmuxReplyFormatError);
+    await expect(attempt).rejects.toMatchObject({
+      command: "new-window",
+      message: expect.stringContaining("no reliable creation IDs"),
+    });
+    expect(sent).toHaveLength(2);
+  });
+
+  it("reports the empty window address when extra rows invalidate its reply", async () => {
+    const output = ["@3\t%7\t", "diagnostic"];
+    const { conn, sent } = fakeConnection("3.8", output);
+    const attempt = newEmptyWindow(conn, { sessionId: 4 });
+    await expect(attempt).rejects.toBeInstanceOf(WindowSetupError);
+    await expect(attempt).rejects.toMatchObject({
+      created: { windowId: 3, paneId: 7 },
+      cause: expect.objectContaining({
+        name: "TmuxReplyFormatError",
+        command: "new-window",
+        output,
+      }),
+    });
+    expect(sent).toHaveLength(2);
   });
 });
 
@@ -310,7 +342,7 @@ describe("paneCwd version gate", () => {
   });
 
   it("reads a path ending in a carriage return whole", async () => {
-    const { conn } = fakeConnection("3.7", ["/srv\r\t"]);
+    const { conn } = fakeConnection("3.7\r", ["/srv\r\t\r"]);
     await expect(paneCwd(conn, 4)).resolves.toBe("/srv\r");
   });
 
@@ -331,4 +363,91 @@ describe("paneCwd version gate", () => {
       await expect(paneCwd(conn, 1)).rejects.toThrow(TmuxReplyFormatError);
     },
   );
+});
+
+describe("typed tmux replies", () => {
+  it.each(["", "\r"])(
+    "reads a complete own-client name with reply suffix %j",
+    async (suffix) => {
+      const line = `4242\tattached,control-mode,UTF-8\t/dev/caf\xc3\xa9 path\\t\\n\\\\\r\t${suffix}`;
+      const { conn } = fakeConnection("3.6", [line]);
+      await expect(getOwnClient(conn)).resolves.toEqual({
+        pid: 4242,
+        flags: ["attached", "control-mode", "UTF-8"],
+        name: "/dev/café path\t\n\\\r",
+      });
+    },
+  );
+
+  it.each([
+    "4242\tattached\tclient-4242",
+    "4242\tattached\tclient-4242\textra\t",
+    "4x\tattached\tclient-4242\t",
+    "4242\tattached\tclient-\xff\t",
+  ])(
+    "rejects an unreadable own-client record %j with its command",
+    async (line) => {
+      const { conn } = fakeConnection("3.6", [line]);
+      await expect(getOwnClient(conn)).rejects.toMatchObject({
+        name: "TmuxReplyFormatError",
+        command: displayMessageOwnClient(),
+      });
+    },
+  );
+
+  it("returns an empty list and rejects a bad row instead of returning a partial list", async () => {
+    const empty = fakeConnection("3.6");
+    await expect(listSessions(empty.conn)).resolves.toEqual([]);
+
+    const { conn } = fakeConnection("3.6", [
+      "$0\tmain\t0\t0\t",
+      "$4294967296\tother\t1\t0\t\r",
+    ]);
+    await expect(listSessions(conn)).rejects.toMatchObject({
+      name: "TmuxReplyFormatError",
+      command: listSessionsCommand(),
+    });
+  });
+
+  it("retains zero IDs, empty text, and the title tmux rendered", async () => {
+    const line = "$0\tmain\t@0\twin\t%0\t0\t/tmp\t12\t\t\t80\t24\ttitle\\t\t\r";
+    const { conn } = fakeConnection("3.6", [line]);
+    await expect(listPanes(conn)).resolves.toEqual([
+      expect.objectContaining({
+        sessionId: 0,
+        windowId: 0,
+        paneId: 0,
+        startCommand: "",
+        process: { state: "running", pid: 12, cwd: "/tmp", currentCommand: "" },
+        title: "title\\t",
+      }),
+    ]);
+  });
+
+  it("reports invalid UTF-8 in a path as a format failure for the pane cwd command", async () => {
+    const { conn } = fakeConnection("3.7", ["/srv/\xc3x\t"]);
+    await expect(paneCwd(conn, 4)).rejects.toMatchObject({
+      name: "TmuxReplyFormatError",
+      command: displayMessagePaneCwd(4),
+    });
+  });
+
+  it("preserves fulfilled refusals even when their output looks like data", async () => {
+    const version = fakeConnection("3.7\r", [], { versionOk: false });
+    await expect(queryTmuxVersion(version.conn)).rejects.toBeInstanceOf(
+      TmuxCommandError,
+    );
+
+    const list = fakeConnection("3.7", [], { otherOk: false });
+    await expect(listSessions(list.conn)).rejects.toBeInstanceOf(
+      TmuxCommandError,
+    );
+
+    const path = fakeConnection("3.7", ["/srv/\xff\t\r"], { otherOk: false });
+    const refusal = paneCwd(path.conn, 4);
+    await expect(refusal).rejects.toBeInstanceOf(TmuxCommandError);
+    await expect(refusal).rejects.toMatchObject({
+      response: { output: ["/srv/\xff\t\r"], success: false },
+    });
+  });
 });

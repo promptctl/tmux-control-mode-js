@@ -105,7 +105,10 @@ export function summarizeEvent(
   }
   if (ev.type === "client-detached") return ev.clientName;
   if (ev.type === "subscription-changed") {
-    return `"${ev.name}" $${ev.sessionId}:@${ev.windowId}.${paneLabel(ev.paneId, labels)}`;
+    const session = ev.sessionId === null ? "-" : `$${ev.sessionId}`;
+    const window = ev.windowId === null ? "-" : `@${ev.windowId}`;
+    const pane = ev.paneId === null ? "-" : paneLabel(ev.paneId, labels);
+    return `"${ev.name}" ${session}:${window}.${pane}`;
   }
   if (ev.type === "begin" || ev.type === "end" || ev.type === "error") {
     return `cmd #${ev.commandNumber}`;

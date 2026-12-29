@@ -10,11 +10,12 @@
 //   `TmuxReplyFormatError` carrying the command and the reply; nothing returns
 //   a guessed or partial snapshot.
 
-import type { PaneRecord } from "../../protocol/types.js";
-import { TmuxReplyFormatError } from "../../errors.js";
-import { latin1ToText } from "../../protocol/byte-codec.js";
+import type { CommandResponse, PaneRecord } from "../../protocol/types.js";
+import { successfulReply } from "../../errors.js";
+import { readUtf8Field } from "../../protocol/byte-codec.js";
 import { escapeFreeTextField, readFreeText } from "../../protocol/free-text.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
+import { readListReply, readSingleReply } from "../../reply.js";
 import { windowLayoutFields } from "../../protocol/index.js";
 import { displayMessageFormat } from "../../protocol/encoder.js";
 import {
@@ -39,39 +40,30 @@ export const ALL_WINDOWS_COMMAND = "list-windows -a -F '#{window_id}'";
  */
 export type Membership = "attached" | "window-unreachable" | "window-closed";
 
-// [LAW:one-source-of-truth] ids.ts owns the id grammar; a reply line that is
-//   not an id is a reply tmux should not have sent.
-function replyId<T>(
-  parse: (raw: string) => T,
-  raw: string,
-  command: string,
-  output: readonly string[],
-): T {
+// ids.ts owns canonical terminal IDs and throws at its public boundary.
+function readId<T>(parse: (raw: string) => T, raw: string): T | undefined {
   try {
     return parse(raw);
   } catch {
-    throw new TmuxReplyFormatError(command, output);
+    return undefined;
   }
-}
-
-function parseWindowIds(
-  command: string,
-  output: readonly string[],
-): ReadonlySet<WindowId> {
-  return new Set(
-    output.map((line) => replyId(parseWindowId, line, command, output)),
-  );
 }
 
 export function parseMembership(
   id: WindowId,
-  attached: readonly string[],
-  all: readonly string[],
+  attached: CommandResponse,
+  all: CommandResponse,
 ): Membership {
-  if (parseWindowIds(ATTACHED_WINDOWS_COMMAND, attached).has(id)) {
+  const readWindow = (line: string) => readId(parseWindowId, line);
+  if (
+    readListReply(ATTACHED_WINDOWS_COMMAND, attached, readWindow).includes(id)
+  ) {
+    // The full server listing is only needed when the target is elsewhere,
+    // but an actual refusal still belongs to the outcome of bootstrap.
+    successfulReply(all);
     return "attached";
   }
-  return parseWindowIds(ALL_WINDOWS_COMMAND, all).has(id)
+  return readListReply(ALL_WINDOWS_COMMAND, all, readWindow).includes(id)
     ? "window-unreachable"
     : "window-closed";
 }
@@ -106,14 +98,13 @@ export const PANE_META_FORMAT = recordFormat([
 ]);
 
 export function parsePaneMeta(value: string): PaneMeta | null {
-  const fields = recordFields(value);
-  const command = fields?.length === 2 ? readFreeText(fields[1]) : undefined;
-  return fields === undefined || command === undefined
+  const fields = recordFields(value, 2);
+  if (!fields) return null;
+  const title = readUtf8Field(fields[0]);
+  const command = readFreeText(fields[1]);
+  return title === undefined || command === undefined
     ? null
-    : {
-        title: latin1ToText(fields[0]),
-        command: printableCommand(command),
-      };
+    : { title, command: printableCommand(command) };
 }
 
 const SNAPSHOT_FIELDS = [
@@ -146,30 +137,30 @@ function metaOf(p: PaneRecord): PaneMeta {
  */
 export function parseSnapshot(
   id: WindowId,
-  output: readonly string[],
+  reply: CommandResponse,
   panes: readonly PaneRecord[],
 ): WindowSnapshot {
-  const fail = (): never => {
-    throw new TmuxReplyFormatError(snapshotCommand(id), output);
-  };
-  const fields = output.length === 1 ? recordFields(output[0]) : undefined;
-  if (fields?.length !== SNAPSHOT_FIELDS.length) return fail();
-  const [layout, visible, rawFlags, name, pane, flagBits] = fields;
-  const active = replyId(parsePaneId, pane, snapshotCommand(id), output);
-  const flags = parseFlags(flagBits);
-  if (flags === null) return fail();
+  const snapshot = readSingleReply(snapshotCommand(id), reply, (line) => {
+    const fields = recordFields(line, SNAPSHOT_FIELDS.length);
+    if (!fields) return undefined;
+    const [layout, visible, rawFlags, rawName, pane, flagBits] = fields;
+    const active = readId(parsePaneId, pane);
+    const name = readUtf8Field(rawName);
+    const flags = parseFlags(flagBits);
+    if (active === undefined || name === undefined || flags === null)
+      return undefined;
+    return {
+      name,
+      active,
+      flags,
+      layout: windowLayoutFields(layout, visible, rawFlags),
+    };
+  });
   const n = windowNumber(id);
   const meta = new Map<PaneId, PaneMeta>(
     panes
       .filter((p) => p.windowId === n)
       .map((p) => [paneIdOf(p.paneId), metaOf(p)]),
   );
-  return {
-    id,
-    name: latin1ToText(name),
-    active,
-    flags,
-    layout: windowLayoutFields(layout, visible, rawFlags),
-    meta,
-  };
+  return { id, ...snapshot, meta };
 }

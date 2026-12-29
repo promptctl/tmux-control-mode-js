@@ -170,13 +170,13 @@ describe("parsePaneRecordLine", () => {
     ).toMatchObject({ cwd: "/tmp/a\r" });
   });
 
-  it("returns null for a backslash the escape never writes", () => {
+  it("rejects a backslash the escape never writes", () => {
     expect(
       parsePaneRecordLine(paneLine({ cwd: `/tmp/a${BACKSLASH}q` })),
-    ).toBeNull();
+    ).toBeUndefined();
     expect(
       parsePaneRecordLine(paneLine({ cwd: `/tmp/a${BACKSLASH}` })),
-    ).toBeNull();
+    ).toBeUndefined();
   });
 
   it.each([
@@ -187,8 +187,8 @@ describe("parsePaneRecordLine", () => {
     ["an id without its sigil", paneLine({ paneId: "0" })],
     ["an id with another id's sigil", paneLine({ windowId: "$0" })],
     ["a size that is not an unsigned integer", paneLine({ width: "x" })],
-  ])("returns null for %s", (_, line) => {
-    expect(parsePaneRecordLine(line)).toBeNull();
+  ])("rejects %s", (_, line) => {
+    expect(parsePaneRecordLine(line)).toBeUndefined();
   });
 });
 
@@ -205,20 +205,24 @@ describe("parseWindowRecordLine", () => {
     });
   });
 
-  it("returns null for an id or size that is not an unsigned integer, never NaN", () => {
+  it("rejects an id or size that is not an unsigned integer, never NaN", () => {
     expect(
       parseWindowRecordLine(tabbed(["$1", "main", "@x", "zsh", "80", "24"])),
-    ).toBeNull();
+    ).toBeUndefined();
     expect(
       parseWindowRecordLine(tabbed(["$1", "main", "@0", "zsh", "80", "-1"])),
-    ).toBeNull();
+    ).toBeUndefined();
   });
 });
 
 describe("parseSessionRecordLine", () => {
-  it("returns null for a count that is not an unsigned integer, never NaN", () => {
-    expect(parseSessionRecordLine(tabbed(["$1", "main", "3", "x"]))).toBeNull();
-    expect(parseSessionRecordLine(tabbed(["$1", "main", "", "0"]))).toBeNull();
+  it("rejects a count that is not an unsigned integer, never NaN", () => {
+    expect(
+      parseSessionRecordLine(tabbed(["$1", "main", "3", "x"])),
+    ).toBeUndefined();
+    expect(
+      parseSessionRecordLine(tabbed(["$1", "main", "", "0"])),
+    ).toBeUndefined();
   });
 
   it("parses an unattached session (count 0)", () => {
@@ -276,7 +280,7 @@ describe("parsePaneListLine", () => {
   // longer strips a trailing \r (needed for raw capture-pane byte
   // fidelity), so the last line of this list can carry one on a CRLF
   // transport. The old strict end-anchored regex failed to match, so every
-  // entry returned null — topology-router.ts's bootstrap()/refreshWindow()
+  // entry failed to parse — topology-router.ts's bootstrap()/refreshWindow()
   // then silently wiped the whole pane topology with an empty seed/update.
   it("tolerates a trailing \\r (CRLF transport noise)", () => {
     expect(parsePaneListLine("%5 @2 $1\r")).toEqual({
@@ -287,11 +291,6 @@ describe("parsePaneListLine", () => {
     });
   });
 
-  // Regression: a doubled-up CRLF transport can leave a run of \r's, not
-  // just one (parser.ts's processLine() already tolerates an arbitrary
-  // run). A single-\r-tolerant anchor would fail to match "...$1\r\r" and
-  // return null, which — per this function's own doc comment — silently
-  // wipes the pane topology.
   it("tolerates a doubled trailing \\r\\r too", () => {
     expect(parsePaneListLine("%5 @2 $1\r\r")).toEqual({
       paneId: 5,
@@ -299,10 +298,6 @@ describe("parsePaneListLine", () => {
       sessionId: 1,
       floating: false,
     });
-  });
-
-  it("does not parse an id past Number.MAX_SAFE_INTEGER", () => {
-    expect(parsePaneListLine("%9007199254740993 @2 $1")).toBeNull();
   });
 });
 

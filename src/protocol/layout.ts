@@ -17,7 +17,8 @@ import type {
   WindowLayout,
   WindowLayoutFields,
 } from "./types.js";
-import { parseUint } from "./uint.js";
+import { parseResourceId, parseSigilId } from "./targets.js";
+import { isUint, parseUint } from "./uint.js";
 
 /** Thrown inside the parser only; `parseWindowLayout` turns it into the failure arm. */
 class LayoutSyntaxError extends Error {}
@@ -53,7 +54,7 @@ class LayoutReader {
     this.pos++;
   }
 
-  uint(): number {
+  uint(parse = parseUint): number {
     const start = this.pos;
     while (this.pos < this.src.length && isDigit(this.src.charAt(this.pos))) {
       this.pos++;
@@ -63,7 +64,7 @@ class LayoutReader {
         `expected a number at offset ${start}, found ${this.describeHere()}`,
       );
     }
-    const value = parseUint(this.src.slice(start, this.pos));
+    const value = parse(this.src.slice(start, this.pos));
     if (value === undefined) {
       throw new LayoutSyntaxError(`number at offset ${start} is too large`);
     }
@@ -106,7 +107,7 @@ function readCell(r: LayoutReader, out: PaneGeometry[], depth = 0): void {
   const close = SPLIT_CLOSE[next];
   if (close === undefined) {
     r.expect(",");
-    out.push({ paneId: r.uint(), width, height, x, y });
+    out.push({ paneId: r.uint(parseResourceId), width, height, x, y });
     return;
   }
   r.expect(next);
@@ -123,7 +124,7 @@ function jsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 function jsonUint(value: unknown): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+  if (!isUint(value))
     throw new LayoutSyntaxError("expected an unsigned integer in layout");
   return value;
 }
@@ -147,9 +148,7 @@ function readJsonCell(cell: unknown, out: PaneGeometry[], depth = 0): void {
   // another pane moves. A z-order marks a floating pane, omitted from the
   // tiled layout that %layout-change reports.
   const paneId =
-    typeof cell.I === "string" && cell.I.startsWith("%")
-      ? parseUint(cell.I.slice(1))
-      : undefined;
+    typeof cell.I === "string" ? parseSigilId("%", cell.I) : undefined;
   if (paneId === undefined) throw new LayoutSyntaxError("expected a pane ID");
   if ("z" in cell) jsonUint(cell.z);
   else out.push({ paneId, width, height, x, y });

@@ -796,7 +796,7 @@ describe.skipIf(!RUN_INTEGRATION)(
 
       // A subscribes "qz5-focus".
       const aSub = await a.client.subscribeRaw("qz5-focus", "", "#{pane_id}");
-      expect(aSub.success).toBe(true);
+      expect(aSub).toMatchObject({ success: true });
 
       // B's unsubscribe must be rejected — B never claimed "qz5-focus"
       // through its own helper, so the bridge raises
@@ -812,7 +812,7 @@ describe.skipIf(!RUN_INTEGRATION)(
       // A's subscription is preserved: A can still unsubscribe its
       // OWN name without surprises.
       const aUnsub = await a.client.unsubscribe("qz5-focus");
-      expect(aUnsub.success).toBe(true);
+      expect(aUnsub).toMatchObject({ success: true });
 
       a.client.close();
       b.client.close();
@@ -851,7 +851,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — bytes sink scope", () =>
     const paneIds = listResp.output
       .flatMap((line) => {
         const p = parsePaneListLine(line);
-        return p !== null ? [p.paneId] : [];
+        return p ? [p.paneId] : [];
       })
       .slice(0, 2);
     expect(paneIds.length).toBeGreaterThanOrEqual(2);
@@ -913,7 +913,7 @@ describe.skipIf(!RUN_INTEGRATION)("WebSocket bridge — bytes sink scope", () =>
     );
     const panes = listResp.output
       .map(parsePaneListLine)
-      .filter((p) => p !== null);
+      .filter((p) => p !== undefined);
     const paneA = panes.find((p) => p.sessionId === sessionAId)?.paneId;
     const paneB = panes.find((p) => p.sessionId !== sessionAId)?.paneId;
     expect(paneA).toBeDefined();

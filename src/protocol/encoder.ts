@@ -18,9 +18,16 @@ import { escapeFreeTextField } from "./free-text.js";
 import { recordFormat } from "./record.js";
 import { latin1ToText } from "./byte-codec.js";
 import {
+  type ClientSize,
   type CommandLine,
-  invalidSubscription,
-  invalidSubscriptionName,
+  type FormatSubscription,
+  type SizeWindowId,
+  type SubscriptionName,
+  TmuxInvalidCommandError,
+  parseClientSize,
+  parseFormatSubscription,
+  parseSizeWindowId,
+  parseSubscriptionName,
 } from "./command-input.js";
 import {
   PaneAction,
@@ -116,7 +123,9 @@ export function tmuxFormatLiteral(arg: string): string {
 }
 
 export function refreshClientSize(width: number, height: number): TmuxCommand {
-  return command(`refresh-client -C ${width}x${height}`);
+  const size = parseClientSize(width, height);
+  if (size instanceof TmuxInvalidCommandError) throw size;
+  return encodeClientSize(size);
 }
 
 // [LAW:one-source-of-truth] The per-window forms of `refresh-client -C`
@@ -127,11 +136,29 @@ export function refreshClientWindowSize(
   width: number,
   height: number,
 ): TmuxCommand {
-  return command(`refresh-client -C @${windowId}:${width}x${height}`);
+  const window = parseSizeWindowId(windowId);
+  if (window instanceof TmuxInvalidCommandError) throw window;
+  const size = parseClientSize(width, height);
+  if (size instanceof TmuxInvalidCommandError) throw size;
+  return encodeClientWindowSize(window, size);
 }
 
 export function refreshClientClearWindowSize(windowId: number): TmuxCommand {
-  return command(`refresh-client -C @${windowId}:`);
+  const window = parseSizeWindowId(windowId);
+  if (window instanceof TmuxInvalidCommandError) throw window;
+  return encodeClientWindowSize(window);
+}
+
+export function encodeClientSize({ width, height }: ClientSize): TmuxCommand {
+  return command(`refresh-client -C ${width}x${height}`);
+}
+
+export function encodeClientWindowSize(
+  windowId: SizeWindowId,
+  size?: ClientSize,
+): TmuxCommand {
+  const dimensions = size === undefined ? "" : `${size.width}x${size.height}`;
+  return command(`refresh-client -C @${windowId}:${dimensions}`);
 }
 
 // [LAW:one-source-of-truth] The fixed `-F` record formats behind the public
@@ -197,8 +224,8 @@ export function listPaneTopology(
   const flags = !target
     ? "-a"
     : "windowId" in target
-      ? `-a -f '#{==:#{window_id},@${target.windowId}}'`
-      : `-a -f '#{==:#{pane_id},%${target.paneId}}'`;
+      ? `-a -f '#{==:#{window_id},${windowIdOf(target.windowId)}}'`
+      : `-a -f '#{==:#{pane_id},${paneIdOf(target.paneId)}}'`;
   return command(`list-panes ${flags} -F '${PANE_LIST_FORMAT}'`);
 }
 
@@ -371,25 +398,27 @@ export function sentinelOfReply(
 
 // The refusal names the field and leaves the value out: an environment value
 // is often a credential.
-function noNul(field: string, value: string): string {
+function processString(field: string, value: unknown): string {
+  if (typeof value !== "string")
+    throw new RangeError(`${field} must be a string`);
   if (value.includes("\0")) throw new RangeError(`${field} must hold no NUL`);
+  requireUnicode(field, value);
   return value;
 }
 
-function nonEmpty(field: string, value: string): string {
-  if (value === "") throw new RangeError(`${field} must not be empty`);
-  return noNul(field, value);
+function nonEmpty(field: string, value: unknown): string {
+  const text = processString(field, value);
+  if (text === "") throw new RangeError(`${field} must not be empty`);
+  return text;
 }
 
 // tmux resolves a relative directory against its own cwds, not the caller's,
 // and never expands '~' in a quoted argument.
 function absoluteDir(field: string, value: string): string {
-  if (!value.startsWith("/")) {
-    throw new RangeError(
-      `${field} must be an absolute path: ${JSON.stringify(value)}`,
-    );
-  }
-  return noNul(field, value);
+  const path = processString(field, value);
+  if (!path.startsWith("/"))
+    throw new RangeError(`${field} must be an absolute path`);
+  return path;
 }
 
 // tmux splits a -e argument at its first '=' and silently drops one that has
@@ -402,8 +431,8 @@ function environmentEntry(name: string, value: string): string {
       "PaneProcess.environment name must be non-empty and hold no '='",
     );
   }
-  noNul("PaneProcess.environment name", name);
-  return `${name}=${noNul(`PaneProcess.environment value of ${name}`, value)}`;
+  processString("PaneProcess.environment name", name);
+  return `${name}=${processString(`PaneProcess.environment value of ${name}`, value)}`;
 }
 
 // [LAW:no-silent-failure] UTF-8 replaces an unpaired surrogate, which
@@ -415,20 +444,26 @@ export function requireUnicode(field: string, value: string) {
 
 // [LAW:types-are-the-program] A string asks tmux for shell evaluation.
 // A vector always names one executable, even when it takes no arguments.
+const commandField = "PaneProcess.command";
+
+function programWords(command: unknown): [string, ...string[]] {
+  if (!Array.isArray(command) || !command.length)
+    throw new RangeError(
+      `${commandField} needs a program and optional arguments`,
+    );
+  const program = nonEmpty(`${commandField} program`, command[0]);
+  // [LAW:parse-dont-validate] Array.from also visits holes in JavaScript arrays.
+  const args = Array.from(command.slice(1), (word: unknown) =>
+    processString(`${commandField} argument`, word),
+  );
+  return [program, ...args];
+}
+
 function commandWords(command: PaneProcess["command"]): string[] {
   if (command === undefined) return [];
-  const field = "PaneProcess.command";
   if (typeof command === "string")
-    return ["--", tmuxEscape(nonEmpty(field, command))];
-  if (!Array.isArray(command) || !command.length)
-    throw new RangeError("PaneProcess.command needs a program");
-  // [LAW:parse-dont-validate] Array.from visits holes as well as empty words.
-  const words = Array.from(command, (word: unknown, index) => {
-    if (typeof word !== "string")
-      throw new RangeError("PaneProcess.command words must be strings");
-    requireUnicode("PaneProcess.command words", word);
-    return index === 0 ? nonEmpty(field, word) : noNul(field, word);
-  });
+    return ["--", tmuxEscape(nonEmpty(commandField, command))];
+  const words = programWords(command);
   if (words.length > 1) return ["--", ...words.map(tmuxEscape)];
   // tmux runs a single word through default-shell. env preserves argv.
   return ["--", "/usr/bin/env", "--", tmuxEscape(envProgram(words[0]))];
@@ -436,11 +471,11 @@ function commandWords(command: PaneProcess["command"]): string[] {
 
 // [LAW:no-silent-failure] Even after --, env consumes assignments.
 function envProgram(program: string): string {
-  if (typeof program !== "string" || program.includes("=") || program === "-")
+  if (program.includes("=") || program === "-")
     throw new RangeError(
       "A program launched with env cannot be '-' or contain '='",
     );
-  return nonEmpty("PaneProcess.command", program);
+  return program;
 }
 
 // [LAW:no-ambient-temporal-coupling] tmux silently falls back to HOME
@@ -450,8 +485,7 @@ export function inDirectory(
   command: readonly string[],
 ): readonly [string, ...string[]] {
   const path = absoluteDir("directory", directory);
-  if (!Array.isArray(command))
-    throw new TypeError("Expected a program and its arguments");
+  const [program, ...args] = programWords(command);
   // No shell processes application arguments. The same child changes
   // directory and execs the program so a failed chdir prevents execution.
   return [
@@ -460,8 +494,8 @@ export function inDirectory(
     path,
     "--",
     `PWD=${path}`,
-    envProgram(command[0]),
-    ...command.slice(1),
+    envProgram(program),
+    ...args,
   ];
 }
 
@@ -479,6 +513,14 @@ function paneProcessArgs({
   environment = {},
   cwd,
 }: PaneProcess): string {
+  if (
+    typeof environment !== "object" ||
+    environment === null ||
+    Array.isArray(environment)
+  )
+    throw new RangeError(
+      "PaneProcess.environment must be an object of string values",
+    );
   const args = [
     ...(cwd === undefined
       ? []
@@ -505,9 +547,14 @@ export const NEW_WINDOW_REPLY_FIELDS: readonly string[] = [
 
 const createdIds = `-P -F ${tmuxEscape(recordFormat(NEW_WINDOW_REPLY_FIELDS))}`;
 
+function detachedFlag(select: boolean | undefined): string {
+  if (select !== undefined && typeof select !== "boolean")
+    throw new RangeError("select must be a boolean");
+  return select ? "" : " -d";
+}
+
 function newWindowIn({ sessionId, select }: NewWindowPlacement): string {
-  const detached = select === true ? "" : " -d";
-  return `new-window${detached} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ${createdIds}`;
+  return `new-window${detachedFlag(select)} -t ${tmuxEscape(`${sessionIdOf(sessionId)}:`)} ${createdIds}`;
 }
 
 export function newWindow(
@@ -536,16 +583,28 @@ export function refreshClientSubscribe(
   what: string,
   format: string,
 ): TmuxCommand {
-  const error = invalidSubscription(name, what, format);
-  if (error) throw error;
+  const subscription = parseFormatSubscription(name, what, format);
+  if (subscription instanceof TmuxInvalidCommandError) throw subscription;
+  return encodeFormatSubscription(subscription);
+}
+
+export function encodeFormatSubscription([
+  name,
+  what,
+  format,
+]: FormatSubscription): TmuxCommand {
   return command(
     `refresh-client -B ${tmuxEscape(name)}:${tmuxEscape(what)}:${tmuxEscape(format)}`,
   );
 }
 
 export function refreshClientUnsubscribe(name: string): TmuxCommand {
-  const error = invalidSubscriptionName(name);
-  if (error) throw error;
+  const parsedName = parseSubscriptionName(name);
+  if (parsedName instanceof TmuxInvalidCommandError) throw parsedName;
+  return encodeFormatUnsubscribe(parsedName);
+}
+
+export function encodeFormatUnsubscribe(name: SubscriptionName): TmuxCommand {
   return command(`refresh-client -B ${tmuxEscape(name)}`);
 }
 
@@ -655,7 +714,7 @@ export function displayMessageServerPid(): TmuxCommand {
 }
 
 // [LAW:one-source-of-truth] The pane-cwd read wire format lives here only;
-// its reply grammar is parsePaneCwdReply (pane-output.ts). A newline in the
+// its reply grammar is parsePaneCwdLine (pane-output.ts). A newline in the
 // path would end the reply line, so the reply is a one-field record.
 export const PANE_CWD_REPLY_FIELDS: readonly string[] = [
   escapeFreeTextField("#{pane_current_path}"),
@@ -700,12 +759,16 @@ export function listFormat(format: string, target?: string): string {
   );
 }
 
-// [LAW:one-source-of-truth] The own-client probe wire format lives here only;
-// its line grammar lives in commands/index.ts (parseOwnClientLine). Name goes
-// last because it is the only field that is not a single space-free token: a
-// control client is `client-<pid>`, a terminal client is its tty path.
+// [LAW:one-source-of-truth] A TTY path is a name too, and need not fit in a
+// space-delimited token or a single unescaped tab field.
+export const OWN_CLIENT_REPLY_FIELDS = [
+  "#{client_pid}",
+  "#{client_flags}",
+  escapeFreeTextField("#{client_name}"),
+] as const;
+
 export function displayMessageOwnClient(): TmuxCommand {
-  return displayMessageFormat("#{client_pid} #{client_flags} #{client_name}");
+  return displayMessageFormat(recordFormat(OWN_CLIENT_REPLY_FIELDS));
 }
 
 // [LAW:one-source-of-truth] Detach byte sequence lives here only.
@@ -762,13 +825,13 @@ export function prepareRetainedWindow(
   mode: keyof typeof exitRetention,
 ) {
   const { sessionId, select } = options;
-  const placement = { sessionId, select };
+  const create = newWindowIn({ sessionId, select });
   const args = paneProcessArgs(options);
   const option = `remain-on-exit ${exitRetention[mode]}`;
   const retain = (id: number, quiet = false) =>
     `set-option -p${quiet ? "q" : ""} -t ${paneIdOf(id)} ${option}`;
   return {
-    empty: newEmptyWindow(placement),
+    empty: command(`${create} -E`),
     retain,
     start: ({ windowId, paneId }: NewWindowResult) =>
       respawn(paneAddress(sessionId, windowId, paneId), args),
@@ -776,7 +839,7 @@ export function prepareRetainedWindow(
     // and respawn can crash the server. Install the window default before
     // forking: a hook can yield while the child exits. -o refuses to
     // overwrite an explicit option installed by an after-new-window hook.
-    temporary: `${newWindowIn(placement)} -- /bin/cat -u`,
+    temporary: `${create} -- /bin/cat -u`,
     split({ windowId, paneId }: NewWindowResult) {
       const split = splitWindow({
         target: paneAddress(sessionId, windowId, paneId),
@@ -808,7 +871,7 @@ export function splitPane(options: SplitPaneOptions): string {
     target: paneIdOf(paneId),
     vertical: orientation === "vertical",
   });
-  return `${split}${select ? "" : " -d"} ${createdIds}${paneProcessArgs(options)}`;
+  return `${split}${detachedFlag(select)} ${createdIds}${paneProcessArgs(options)}`;
 }
 
 export function closeResource(kind: "pane" | "window", id: number): string {

@@ -45,7 +45,7 @@ const OUT_OF_SIZING = refreshClientSetFlags(["ignore-size"]);
 describe("ClientSizeClaims", () => {
   it("the first declaration puts the client into window sizing", async () => {
     const { claims, take } = setup();
-    await claims.claim().setSize(100, 30);
+    await expect(claims.claim().setSize(100, 30)).resolves.toBe(ok);
     expect(take()).toEqual([INTO_SIZING, refreshClientSize(100, 30)]);
   });
 
@@ -71,7 +71,8 @@ describe("ClientSizeClaims", () => {
     await a.setWindowSize(3, 100, 30);
     await claims.claim().setWindowSize(3, 120, 40);
     take();
-    await a.release();
+    await expect(a.release()).resolves.toBeNull();
+    await expect(a.release()).resolves.toBeNull();
     expect(take()).toEqual([]);
   });
 
@@ -126,7 +127,8 @@ describe("ClientSizeClaims", () => {
     const a = claims.claim();
     await a.setWindowSize(3, 100, 30);
     take();
-    await a.setWindowSize(3, 100, 30);
+    await expect(a.setWindowSize(3, 100, 30)).resolves.toBeNull();
+    await expect(a.clearWindowSize(5)).resolves.toBeNull();
     expect(take()).toEqual([]);
   });
 
@@ -160,13 +162,20 @@ describe("ClientSizeClaims", () => {
     },
   );
 
-  it.each([-1, 1.5, Number.NaN])(
+  it.each([-1, 1.5, Number.NaN, 0x100000000])(
     "a window id tmux would refuse (%s) rejects and sends nothing",
     async (windowId) => {
       const { claims, take } = setup();
-      await expect(
-        claims.claim().setWindowSize(windowId, 100, 30),
-      ).rejects.toThrow(TmuxInvalidCommandError);
+      const claim = claims.claim();
+      await expect(claim.setWindowSize(windowId, 100, 30)).rejects.toThrow(
+        TmuxInvalidCommandError,
+      );
+      await expect(claim.setTerminalSize(windowId, 100, 30)).rejects.toThrow(
+        TmuxInvalidCommandError,
+      );
+      await expect(claim.clearWindowSize(windowId)).rejects.toThrow(
+        TmuxInvalidCommandError,
+      );
       expect(take()).toEqual([]);
     },
   );

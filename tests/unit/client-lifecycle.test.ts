@@ -473,6 +473,49 @@ describe("TmuxClient — a line outside any block once ready is an 'unguarded-li
 
     expect(lines).toEqual(["'false' returned 1", "", "x"]);
   });
+
+  it.each(["whole", "split"] as const)(
+    "delivers unknown and subscription reports while starting and with a pending reply (%s input)",
+    async (chunking) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      const lines: string[] = [];
+      const subjects: (number | null)[][] = [];
+      client.on("unguarded-line", (ev) => lines.push(ev.line));
+      client.on("subscription-changed", (ev) => {
+        subjects.push([ev.sessionId, ev.windowId, ev.windowIndex, ev.paneId]);
+      });
+      const feed = (input: string): void => {
+        for (const chunk of chunking === "whole" ? [input] : input)
+          t.feed(chunk);
+      };
+
+      feed("%future-notice before startup\r\n");
+      expect(lines).toEqual(["%future-notice before startup"]);
+      feed(STARTUP_GREETING);
+      await client.waitForStartup();
+      const call = client.execute("list-panes");
+
+      feed(
+        "%future-notice while waiting\r\n" +
+          "%subscription-changed session $0 - - - : main\r\n" +
+          "%subscription-changed all panes $0 @0 0 %0 : editor\r\n",
+      );
+      expect(lines).toEqual([
+        "%future-notice before startup",
+        "%future-notice while waiting",
+      ]);
+      expect(subjects).toEqual([
+        [0, null, null, null],
+        [0, 0, 0, 0],
+      ]);
+
+      const rawRow = "%future-notice inside the reply\r\r";
+      feed(replyTo(lastSent(t), [rawRow]));
+      await expect(call).resolves.toMatchObject({ output: [rawRow] });
+      expect(lines).toHaveLength(2);
+    },
+  );
 });
 
 describe("TmuxClient — a reply to a command no caller wrote is an 'unsolicited-response'", () => {
@@ -1300,7 +1343,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
   );
 
   it.each(["3.6", "3.8"])(
-    "keeps the confirmed pane when %s drops before the creation sentinel",
+    "keeps the pane from a damaged receipt when %s drops before the creation sentinel",
     async (version) => {
       const { t, client } = ready();
       // Use a synchronous fake at send, so no timers or scheduling assumptions
@@ -1312,7 +1355,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
           t.feed(replyTo(line, ["@8\t%2\t"]));
         else {
           if (version === "3.6") t.feed(block(3, "end", []));
-          t.feed(block(4, "end", ["@8\t%3\t"]));
+          t.feed(block(4, "end", ["diagnostic", "@8\t%3\t\r"]));
           t.triggerClose("EOF");
         }
         return { ok: true };
@@ -1329,6 +1372,33 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
       });
     },
   );
+
+  it("keeps the temporary pane when the transport closes after only the pre-split option", async () => {
+    const { t, client } = ready();
+    t.send = (line) => {
+      if (line.startsWith("display-message")) t.feed(replyTo(line, ["3.6"]));
+      else if (line.startsWith("new-window"))
+        t.feed(replyTo(line, ["@8\t%2\t"], "end", 3));
+      else {
+        t.feed(block(5, "end", ["@8\t%3\t"]));
+        t.triggerClose("EOF");
+      }
+      return { ok: true };
+    };
+    const attempt = newWindow(client, {
+      sessionId: 0,
+      command: ["true"],
+      keepOnExit: "always",
+    });
+    await expect(attempt).rejects.toBeInstanceOf(WindowSetupError);
+    await expect(attempt).rejects.toMatchObject({
+      created: { windowId: 8, paneId: 2 },
+      cause: expect.any(TransportClosedError),
+    });
+    await expect(attempt).rejects.toMatchObject({
+      cause: { reason: "EOF", completed: [{ output: ["@8\t%3\t"] }] },
+    });
+  });
 
   it("a transport that closes before the sentinel's reply rejects the line: tmux may not have run it all", async () => {
     const { t, client } = ready();

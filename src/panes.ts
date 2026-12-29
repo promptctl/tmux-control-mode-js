@@ -35,6 +35,7 @@ import {
   readProcessReport,
   type PaneExit,
 } from "./protocol/pane-process.js";
+import { stripTransportCR } from "./protocol/record.js";
 import { parseUint } from "./protocol/uint.js";
 import {
   parseSigilId,
@@ -220,7 +221,10 @@ export async function linkPaneWindow(
         throw cause;
       }),
   );
-  if (output.length === 1 && output[0] === guardedActionRefusal)
+  if (
+    output.length === 1 &&
+    stripTransportCR(output[0]) === guardedActionRefusal
+  )
     throw new PaneActionError(
       "link-refused",
       `Cannot link ${created.window_id} in ${created.session_id}: missing or ambiguous source, missing destination, duplicate link, or grouped destination`,
@@ -324,7 +328,7 @@ export interface LaunchOptions extends Program {
   readonly session: string;
 }
 
-/** The server confirmed a creation before a later step failed. */
+/** The launch failed after tmux reported the address of a resource it created. */
 export class PaneLaunchError extends Error {
   constructor(
     readonly created: Address,

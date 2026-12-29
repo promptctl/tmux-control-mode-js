@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import { parseWindowLayout } from "../../src/protocol/layout.js";
+import { layoutString } from "../helpers/layout.js";
 
 // Panes %0 and %3 stacked on the left, %1 and %2 stacked on the right.
 const NESTED =
@@ -83,6 +84,7 @@ describe("parseWindowLayout", () => {
     ["missing pane ID", { ...pane, I: undefined }],
     ["wrong ID sigil", { ...pane, I: "@3" }],
     ["partial ID", { ...pane, I: "%3bad" }],
+    ["out-of-range pane ID", { ...pane, I: "%4294967296" }],
     ["fractional width", { ...pane, w: 2.5 }],
     ["negative offset", { ...pane, x: -1 }],
     ["unknown cell type", { ...pane, t: "q" }],
@@ -97,6 +99,14 @@ describe("parseWindowLayout", () => {
   it("accepts an uppercase checksum, as tmux's layout_parse does", () => {
     expect(parseWindowLayout("B260,80x24,0,0,3")).toMatchObject({
       kind: "parsed",
+    });
+  });
+
+  it("rejects a classic layout leaf with an out-of-range pane ID", () => {
+    expect(
+      parseWindowLayout(layoutString("80x24,0,0,4294967296")),
+    ).toMatchObject({
+      kind: "malformed",
     });
   });
 

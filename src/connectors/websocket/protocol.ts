@@ -28,6 +28,8 @@ import type {
 } from "../../protocol/types.js";
 import { isGuardFlags, type GuardFlags } from "../../protocol/types.js";
 import { windowLayoutFields } from "../../protocol/layout.js";
+import { isResourceId, resourceId } from "../../protocol/targets.js";
+import { isUint } from "../../protocol/uint.js";
 import type { ChunkPayload } from "../../pane-output.js";
 
 // ---------------------------------------------------------------------------
@@ -103,8 +105,11 @@ const wirePositiveInt = positiveIntParser(protocolError);
  * up the change automatically.
  */
 export type { RpcMethod } from "../rpc.js";
-
-import type { RpcMethod, RpcResponseMap } from "../rpc.js";
+import {
+  allowsNullResponse,
+  type RpcMethod,
+  type RpcResponseMap,
+} from "../rpc.js";
 
 // ---------------------------------------------------------------------------
 // Event messages (control plane)
@@ -285,7 +290,7 @@ export function encodePaneOutput(msg: ChunkPayload): Uint8Array {
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   out[0] = PANE_OUTPUT_MAGIC;
   out[1] = 0;
-  view.setUint32(2, msg.paneId, false);
+  view.setUint32(2, resourceId("pane", msg.paneId), false);
   out.set(msg.data, HEADER);
   return out;
 }
@@ -414,6 +419,19 @@ interface WireKind<T> {
 
 const GUARD_FLAGS: WireKind<GuardFlags> = { is: isGuardFlags, shape: "0 or 1" };
 const NUMBER: WireKind<number> = { is: isNumber, shape: "a number" };
+const UINT: WireKind<number> = { is: isUint, shape: "an unsigned integer" };
+const RESOURCE_ID: WireKind<number> = {
+  is: (v): v is number => isNumber(v) && isResourceId(v),
+  shape: "an unsigned 32-bit resource ID",
+};
+const RESOURCE_ID_OR_NULL: WireKind<number | null> = {
+  is: (v): v is number | null => v === null || RESOURCE_ID.is(v),
+  shape: `${RESOURCE_ID.shape} or null`,
+};
+const INDEX_OR_NULL: WireKind<number | null> = {
+  is: (v): v is number | null => v === null || isUint(v),
+  shape: `${UINT.shape} or null`,
+};
 const STRING: WireKind<string> = { is: isString, shape: "a string" };
 const STRING_OR_NULL: WireKind<string | null> = {
   is: (v): v is string | null => v === null || isString(v),
@@ -431,9 +449,10 @@ const TRUE: WireKind<true> = {
   is: (v): v is true => v === true,
   shape: "true",
 };
-const NUMBERS: WireKind<readonly number[]> = {
-  is: (v): v is readonly number[] => Array.isArray(v) && v.every(isNumber),
-  shape: "a number[]",
+const RESOURCE_IDS: WireKind<readonly number[]> = {
+  is: (v): v is readonly number[] =>
+    Array.isArray(v) && v.every(RESOURCE_ID.is),
+  shape: "an array of unsigned 32-bit resource IDs",
 };
 const STRINGS: WireKind<readonly string[]> = {
   is: (v): v is readonly string[] => Array.isArray(v) && v.every(isString),
@@ -587,8 +606,8 @@ function parseWelcome(x: unknown): WelcomeFrame {
 
 function parseCommandResponse(m: WireObject<CommandResponse>): CommandResponse {
   return {
-    commandNumber: m.read("commandNumber", NUMBER),
-    timestamp: m.read("timestamp", NUMBER),
+    commandNumber: m.read("commandNumber", UINT),
+    timestamp: m.read("timestamp", UINT),
     output: m.read("output", STRINGS),
     success: m.read("success", BOOLEAN),
   };
@@ -620,7 +639,7 @@ const PROTOCOL_ERROR_BUILDERS: WireUnion<ProtocolErrorMessage, "kind"> = {
   terminator: (m) => ({
     type: "protocol-error",
     kind: "terminator",
-    commandNumber: m.read("commandNumber", NUMBER),
+    commandNumber: m.read("commandNumber", UINT),
     line: m.read("line", STRING),
   }),
   begin: (m) => ({
@@ -642,92 +661,95 @@ const PROTOCOL_ERROR_BUILDERS: WireUnion<ProtocolErrorMessage, "kind"> = {
 const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
   begin: (m) => ({
     type: "begin",
-    timestamp: m.read("timestamp", NUMBER),
-    commandNumber: m.read("commandNumber", NUMBER),
+    timestamp: m.read("timestamp", UINT),
+    commandNumber: m.read("commandNumber", UINT),
     flags: m.read("flags", GUARD_FLAGS),
   }),
   end: (m) => ({
     type: "end",
-    timestamp: m.read("timestamp", NUMBER),
-    commandNumber: m.read("commandNumber", NUMBER),
+    timestamp: m.read("timestamp", UINT),
+    commandNumber: m.read("commandNumber", UINT),
     flags: m.read("flags", GUARD_FLAGS),
   }),
   error: (m) => ({
     type: "error",
-    timestamp: m.read("timestamp", NUMBER),
-    commandNumber: m.read("commandNumber", NUMBER),
+    timestamp: m.read("timestamp", UINT),
+    commandNumber: m.read("commandNumber", UINT),
     flags: m.read("flags", GUARD_FLAGS),
   }),
   "output-disabled": (m) => ({
     type: "output-disabled",
-    paneId: m.optional("paneId", NUMBER),
+    paneId: m.optional("paneId", RESOURCE_ID),
   }),
   "output-enabled": (m) => ({
     type: "output-enabled",
-    paneId: m.optional("paneId", NUMBER),
+    paneId: m.optional("paneId", RESOURCE_ID),
   }),
-  pause: (m) => ({ type: "pause", paneId: m.read("paneId", NUMBER) }),
-  continue: (m) => ({ type: "continue", paneId: m.read("paneId", NUMBER) }),
+  pause: (m) => ({ type: "pause", paneId: m.read("paneId", RESOURCE_ID) }),
+  continue: (m) => ({
+    type: "continue",
+    paneId: m.read("paneId", RESOURCE_ID),
+  }),
   "pane-mode-changed": (m) => ({
     type: "pane-mode-changed",
-    paneId: m.read("paneId", NUMBER),
+    paneId: m.read("paneId", RESOURCE_ID),
   }),
   "window-add": (m) => ({
     type: "window-add",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
   }),
   "window-close": (m) => ({
     type: "window-close",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
   }),
   "window-renamed": (m) => ({
     type: "window-renamed",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     name: m.read("name", STRING),
   }),
   "window-pane-changed": (m) => ({
     type: "window-pane-changed",
-    windowId: m.read("windowId", NUMBER),
-    paneId: m.read("paneId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
+    paneId: m.read("paneId", RESOURCE_ID),
   }),
   "unlinked-window-add": (m) => ({
     type: "unlinked-window-add",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
   }),
   "unlinked-window-close": (m) => ({
     type: "unlinked-window-close",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
   }),
   "unlinked-window-renamed": (m) => ({
     type: "unlinked-window-renamed",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     name: m.read("name", STRING),
   }),
   "layout-change": (m) => ({
     type: "layout-change",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     ...parseLayoutFields(m),
   }),
   "session-changed": (m) => ({
     type: "session-changed",
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     name: m.read("name", STRING),
   }),
   "session-renamed": (m) => ({
     type: "session-renamed",
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     name: m.read("name", STRING),
   }),
   "sessions-changed": () => ({ type: "sessions-changed" }),
   "session-window-changed": (m) => ({
     type: "session-window-changed",
-    sessionId: m.read("sessionId", NUMBER),
-    windowId: m.read("windowId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
+    windowId: m.read("windowId", RESOURCE_ID),
   }),
   "client-session-changed": (m) => ({
     type: "client-session-changed",
     clientName: m.read("clientName", STRING),
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     name: m.read("name", STRING),
   }),
   "client-detached": (m) => ({
@@ -745,10 +767,10 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
   "subscription-changed": (m) => ({
     type: "subscription-changed",
     name: m.read("name", STRING),
-    sessionId: m.read("sessionId", NUMBER),
-    windowId: m.read("windowId", NUMBER),
-    windowIndex: m.read("windowIndex", NUMBER),
-    paneId: m.read("paneId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID_OR_NULL),
+    windowId: m.read("windowId", RESOURCE_ID_OR_NULL),
+    windowIndex: m.read("windowIndex", INDEX_OR_NULL),
+    paneId: m.read("paneId", RESOURCE_ID_OR_NULL),
     value: m.read("value", STRING),
   }),
   message: (m) => ({ type: "message", message: m.read("message", STRING) }),
@@ -768,8 +790,8 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
   }),
   "cross-session-layout-change": (m) => ({
     type: "cross-session-layout-change",
-    sessionId: m.read("sessionId", NUMBER),
-    windowId: m.read("windowId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
+    windowId: m.read("windowId", RESOURCE_ID),
     ...parseLayoutFields(m),
   }),
   "cross-session-layout-decode-error": (m) => ({
@@ -782,7 +804,7 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
   }),
   "cross-session-layout-fetch-failed": (m) => ({
     type: "cross-session-layout-fetch-failed",
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     reason: m.read("reason", STRING),
   }),
   "cross-session-layout-hook-restored": () => ({
@@ -794,7 +816,7 @@ const EVENT_MESSAGE_PARSERS: WireUnion<EventMessage, "type"> = {
   }),
   "cross-session-layout-uncovered": (m) => ({
     type: "cross-session-layout-uncovered",
-    windowIds: m.read("windowIds", NUMBERS),
+    windowIds: m.read("windowIds", RESOURCE_IDS),
   }),
 } satisfies {
   readonly [K in EventMessage["type"]]: (
@@ -839,19 +861,19 @@ const RESPONSE_PARSERS: {
 } = {
   execute: commandResponse,
   listWindows: records<WindowRecord>((m) => ({
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     sessionName: m.read("sessionName", STRING),
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     windowName: m.read("windowName", STRING),
     width: m.read("width", NUMBER),
     height: m.read("height", NUMBER),
   })),
   listPanes: records<PaneRecord>((m) => ({
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     sessionName: m.read("sessionName", STRING),
-    windowId: m.read("windowId", NUMBER),
+    windowId: m.read("windowId", RESOURCE_ID),
     windowName: m.read("windowName", STRING),
-    paneId: m.read("paneId", NUMBER),
+    paneId: m.read("paneId", RESOURCE_ID),
     process: m.object("process").union("state", PANE_PROCESS_STATE_PARSERS),
     startCommand: m.read("startCommand", STRING),
     width: m.read("width", NUMBER),
@@ -859,7 +881,7 @@ const RESPONSE_PARSERS: {
     title: m.read("title", STRING),
   })),
   listSessions: records<SessionRecord>((m) => ({
-    sessionId: m.read("sessionId", NUMBER),
+    sessionId: m.read("sessionId", RESOURCE_ID),
     sessionName: m.read("sessionName", STRING),
     windowCount: m.read("windowCount", NUMBER),
     attached: m.read("attached", BOOLEAN),
@@ -899,14 +921,15 @@ export function parseResultFrame(method: RpcMethod, x: unknown): ResultFrame {
   const m = wireObject<WireResult>(x, path);
   const id = m.read("id", NON_EMPTY_STRING);
   if (m.read("ok", BOOLEAN)) {
+    const response = m.value("response");
     return {
       k: "result",
       id,
       ok: true,
-      response: RESPONSE_PARSERS[method](
-        m.value("response"),
-        `${path}.response`,
-      ),
+      response:
+        response === null && allowsNullResponse(method)
+          ? null
+          : RESPONSE_PARSERS[method](response, `${path}.response`),
     };
   }
   return m.value("tmuxError") === undefined

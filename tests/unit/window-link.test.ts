@@ -1,12 +1,19 @@
 import { expect, it, type TestContext } from "vitest";
 import { TmuxClient } from "../../src/client.js";
+import { PaneActionError } from "../../src/errors.js";
 import { bindOrigin, paneSelection, selection } from "../../src/pane-origin.js";
 import { linkPaneWindow, WindowLinkError } from "../../src/panes.js";
 import { tmuxEscape } from "../../src/protocol/encoder.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { block, replyTo, sentinelBlock } from "./_helpers/wire.js";
 
-function workspace({ onTestFinished }: TestContext, disconnect = false) {
+function workspace(
+  { onTestFinished }: TestContext,
+  {
+    disconnect = false,
+    refusal,
+  }: { disconnect?: boolean; refusal?: string } = {},
+) {
   const reads: string[] = [];
   const sent: string[] = [];
   let destination = new Set([0, 4, 6]);
@@ -24,10 +31,13 @@ function workspace({ onTestFinished }: TestContext, disconnect = false) {
           ),
         );
       } else if (line.startsWith("if-shell")) {
-        feed(block(3, "end") + block(4, "end"));
+        feed(
+          block(3, "end") +
+            block(4, "end", refusal === undefined ? [] : [refusal]),
+        );
         // The acknowledged slot is removed and the same window is linked
         // elsewhere before the caller could read tmux again.
-        destination = new Set([...destination, 9]);
+        if (refusal === undefined) destination = new Set([...destination, 9]);
         if (disconnect) close("review observer disconnected");
         else feed(sentinelBlock(5, line));
       } else {
@@ -68,7 +78,7 @@ it("keeps the lowest free slot above base-index even when the window is relinked
 });
 
 it("preserves the confirmed slot and diagnostic when the connection ends before the sentinel", async (context) => {
-  const { link, reads } = workspace(context, true);
+  const { link, reads } = workspace(context, { disconnect: true });
   const pending = link();
   await expect(pending).rejects.toBeInstanceOf(WindowLinkError);
   await expect(pending).rejects.toMatchObject({
@@ -81,4 +91,11 @@ it("preserves the confirmed slot and diagnostic when the connection ends before 
     cause: { reason: "review observer disconnected" },
   });
   expect(reads).toEqual(["windows"]);
+});
+
+it("recognizes the guarded link refusal over CRLF", async (context) => {
+  const { link } = workspace(context, { refusal: "refused\r" });
+  const pending = link();
+  await expect(pending).rejects.toBeInstanceOf(PaneActionError);
+  await expect(pending).rejects.toMatchObject({ reason: "link-refused" });
 });

@@ -9,7 +9,7 @@ import type {
   SessionRecord,
   WindowRecord,
 } from "./protocol/types.js";
-import { latin1ToText } from "./protocol/byte-codec.js";
+import { readUtf8Field } from "./protocol/byte-codec.js";
 import {
   NEW_WINDOW_REPLY_FIELDS,
   PANE_CWD_REPLY_FIELDS,
@@ -19,19 +19,19 @@ import {
 } from "./protocol/encoder.js";
 import { readFreeText } from "./protocol/free-text.js";
 import { readPaneProcess } from "./protocol/pane-process.js";
-import {
-  recordFields as readRecordFields,
-  stripTransportCR,
-} from "./protocol/record.js";
+import { recordFields, stripTransportCR } from "./protocol/record.js";
 import {
   activePaneIds,
   finishPane,
   writeFinal,
   type Decoder,
 } from "./sinks/decoder.js";
-import { resourceId, parseSigilId } from "./protocol/targets.js";
+import {
+  parseResourceId,
+  resourceId,
+  parseSigilId,
+} from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
-import { TmuxReplyFormatError } from "./errors.js";
 
 // [LAW:types-are-the-program] BytesSink is the byte contract; PaneScope
 //   encodes membership as a value (a discriminated union), not as a method.
@@ -1152,62 +1152,30 @@ export class TopologyEpochTracker {
  * Parse one row of the pane topology listing. The three-field form
  * without the floating flag parses too.
  *
- * Returns null for a line that does not match.
+ * Returns undefined for a line that does not match.
  *
  * Trailing carriage returns belong to the formatted transport record.
  */
-export function parsePaneListLine(line: string): PaneListEntry | null {
+export function parsePaneListLine(line: string): PaneListEntry | undefined {
   const m = stripTransportCR(line).match(
     /^%(\d+) @(\d+) \$(\d+)(?: ([01]?))?$/,
   );
-  if (m === null) return null;
+  if (m === null) return undefined;
   return completeRecord<PaneListEntry>({
-    paneId: parseUint(m[1]),
-    windowId: parseUint(m[2]),
-    sessionId: parseUint(m[3]),
+    paneId: parseResourceId(m[1]),
+    windowId: parseResourceId(m[2]),
+    sessionId: parseResourceId(m[3]),
     floating: m[4] === "1",
   });
 }
 
-// [LAW:no-silent-failure] [LAW:single-enforcer] The one rule for a reply of
-// one item per line: a line the parser cannot read rejects the whole reply,
-// since a skipped line would read as one item fewer, which the caller could
-// not tell from a correct reply.
-export function parseListReply<T>(
-  command: string,
-  output: readonly string[],
-  parseLine: (line: string) => T | null,
-): T[] {
-  return output.map(
-    (line) => parseLine(line) ?? unreadableReply(command, output),
-  );
-}
-
-function unreadableReply(command: string, output: readonly string[]): never {
-  throw new TmuxReplyFormatError(command, output);
-}
-
-// [LAW:one-source-of-truth] Every text field on WindowRecord/PaneRecord is
-// decoded once, at this boundary; no downstream consumer re-decodes.
-const decodeField = latin1ToText;
-
-// The fields of one record line, or null when it does not have one per field
-// of its `-F` format in protocol/encoder.ts.
-function recordFields(
-  line: string,
-  format: readonly string[],
-): string[] | null {
-  const fields = readRecordFields(line);
-  return fields?.length === format.length ? fields : null;
-}
-
-// [LAW:parse-dont-validate] A record whose every field parsed, or null: a
+// [LAW:parse-dont-validate] A record whose every field parsed, or undefined: a
 // field parser answers undefined for a value it cannot read, and one such
 // field makes the whole line unreadable, never a record holding NaN.
 function completeRecord<T extends object>(fields: {
   readonly [K in keyof T]: T[K] | undefined;
-}): T | null {
-  return Object.values(fields).includes(undefined) ? null : (fields as T);
+}): T | undefined {
+  return Object.values(fields).includes(undefined) ? undefined : (fields as T);
 }
 
 /**
@@ -1216,18 +1184,18 @@ function completeRecord<T extends object>(fields: {
  * `#{session_id} #{session_name} #{window_id} #{window_name}
  * #{window_width} #{window_height}`.
  *
- * Returns null for a line it cannot read: a field count other than six, or
+ * Returns undefined for a line it cannot read: a field count other than six, or
  * an id or size that is not an unsigned integer.
  */
-export function parseWindowRecordLine(line: string): WindowRecord | null {
-  const fields = recordFields(line, WINDOW_RECORD_FIELDS);
-  if (fields === null) return null;
+export function parseWindowRecordLine(line: string): WindowRecord | undefined {
+  const fields = recordFields(line, WINDOW_RECORD_FIELDS.length);
+  if (fields === undefined) return undefined;
   const [sessionId, sessionName, windowId, windowName, width, height] = fields;
   return completeRecord<WindowRecord>({
     sessionId: parseSigilId("$", sessionId),
-    sessionName: decodeField(sessionName),
+    sessionName: readUtf8Field(sessionName),
     windowId: parseSigilId("@", windowId),
-    windowName: decodeField(windowName),
+    windowName: readUtf8Field(windowName),
     width: parseUint(width),
     height: parseUint(height),
   });
@@ -1244,7 +1212,7 @@ function parsePaneProcess(
 ): PaneProcessState | undefined {
   const status = readPaneProcess(dead, pid);
   if (status?.state !== "running") return status;
-  const path = cwd === "" ? null : readFreeText(cwd);
+  const path = readPanePath(cwd);
   const command = readFreeText(currentCommand);
   return path === undefined || command === undefined
     ? undefined
@@ -1261,12 +1229,12 @@ function parsePaneProcess(
  * `escapeFreeTextField` (protocol/free-text.ts), so a tab or newline in either
  * can neither split a field nor end the line.
  *
- * Returns null for a line it cannot read, as `parseWindowRecordLine` does,
+ * Returns undefined for a line it cannot read, as `parseWindowRecordLine` does,
  * and for a `#{pane_dead}`/`#{pane_pid}` pair that names no process state.
  */
-export function parsePaneRecordLine(line: string): PaneRecord | null {
-  const fields = recordFields(line, PANE_RECORD_FIELDS);
-  if (fields === null) return null;
+export function parsePaneRecordLine(line: string): PaneRecord | undefined {
+  const fields = recordFields(line, PANE_RECORD_FIELDS.length);
+  if (fields === undefined) return undefined;
   const [
     sessionId,
     sessionName,
@@ -1284,49 +1252,51 @@ export function parsePaneRecordLine(line: string): PaneRecord | null {
   ] = fields;
   return completeRecord<PaneRecord>({
     sessionId: parseSigilId("$", sessionId),
-    sessionName: decodeField(sessionName),
+    sessionName: readUtf8Field(sessionName),
     windowId: parseSigilId("@", windowId),
-    windowName: decodeField(windowName),
+    windowName: readUtf8Field(windowName),
     paneId: parseSigilId("%", paneId),
     process: parsePaneProcess(dead, pid, cwd, currentCommand),
-    startCommand: decodeField(startCommand),
+    startCommand: readUtf8Field(startCommand),
     width: parseUint(width),
     height: parseUint(height),
-    title: decodeField(title),
+    title: readUtf8Field(title),
   });
 }
 
 /**
- * Parse the whole reply to `newWindow()`'s `new-window -P -F` (protocol/
- * encoder.ts): exactly one line, the record `@N\t%N\t`. Returns null for any other
- * reply — a different line count included — same discipline as
- * `parseWindowRecordLine`.
+ * A complete creation reply has exactly one `@N\t%N\t` record. Extra lines
+ * invalidate the reply, but an unambiguous pair still identifies what tmux
+ * created and can accompany the failure.
  */
 export function parseNewWindowReply(
   lines: readonly string[],
-): NewWindowResult | null {
-  const fields =
-    lines.length === 1 ? recordFields(lines[0], NEW_WINDOW_REPLY_FIELDS) : null;
-  if (fields === null) return null;
-  const [windowId, paneId] = fields;
-  return completeRecord<NewWindowResult>({
-    windowId: parseSigilId("@", windowId),
-    paneId: parseSigilId("%", paneId),
-  });
+): { kind: "complete" | "surplus"; created: NewWindowResult } | undefined {
+  let created: NewWindowResult | undefined;
+  for (const line of lines) {
+    const fields = recordFields(line, NEW_WINDOW_REPLY_FIELDS.length);
+    if (fields === undefined) continue;
+    const windowId = parseSigilId("@", fields[0]);
+    const paneId = parseSigilId("%", fields[1]);
+    if (windowId === undefined || paneId === undefined) continue;
+    if (created && (created.windowId !== windowId || created.paneId !== paneId))
+      return undefined;
+    created ??= { windowId, paneId };
+  }
+  if (created)
+    return { kind: lines.length === 1 ? "complete" : "surplus", created };
+  return undefined;
 }
 
-/**
- * Parse the whole reply to `paneCwd()`'s `display-message -p`, which prints
- * `#{pane_current_path}` escaped by `escapeFreeTextField` as a one-field
- * record: exactly one line, unescaped and decoded to Unicode text.
- * "" is tmux's answer when it cannot read the pane's cwd (dead pane, or a
- * child that does not own the pty yet); `paneCwd()` rejects it. Null for any
- * other shape.
- */
-export function parsePaneCwdReply(lines: readonly string[]): string | null {
-  const fields =
-    lines.length === 1 ? recordFields(lines[0], PANE_CWD_REPLY_FIELDS) : null;
-  return (fields && readFreeText(fields[0])) ?? null;
+// tmux writes an empty field when it cannot locate a pane's cwd. A
+// legitimate filesystem path is nonempty, unlike other free-text fields.
+function readPanePath(field: string): string | null | undefined {
+  return field === "" ? null : readFreeText(field);
+}
+
+export function parsePaneCwdLine(line: string): string | null | undefined {
+  const fields = recordFields(line, PANE_CWD_REPLY_FIELDS.length);
+  return fields && readPanePath(fields[0]);
 }
 
 /**
@@ -1334,20 +1304,22 @@ export function parsePaneCwdReply(lines: readonly string[]): string | null {
  * format built by `listSessionsCommand()` (protocol/encoder.ts): tab-separated
  * `#{session_id} #{session_name} #{session_windows} #{session_attached}`.
  *
- * Returns null for a line it cannot read, as `parseWindowRecordLine` does.
+ * Returns undefined for a line it cannot read, as `parseWindowRecordLine` does.
  *
  * `#{session_attached}` is tmux's count of attached clients (0/1/2/...), not
  * a boolean flag, so `attached` is any non-zero count rather than an
  * `=== "1"` check.
  */
-export function parseSessionRecordLine(line: string): SessionRecord | null {
-  const fields = recordFields(line, SESSION_RECORD_FIELDS);
-  if (fields === null) return null;
+export function parseSessionRecordLine(
+  line: string,
+): SessionRecord | undefined {
+  const fields = recordFields(line, SESSION_RECORD_FIELDS.length);
+  if (fields === undefined) return undefined;
   const [sessionId, sessionName, windowCount, attached] = fields;
   const attachedCount = parseUint(attached);
   return completeRecord<SessionRecord>({
     sessionId: parseSigilId("$", sessionId),
-    sessionName: decodeField(sessionName),
+    sessionName: readUtf8Field(sessionName),
     windowCount: parseUint(windowCount),
     attached: attachedCount === undefined ? undefined : attachedCount !== 0,
   });

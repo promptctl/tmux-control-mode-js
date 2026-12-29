@@ -47,7 +47,7 @@ import type { CommandResponse } from "../protocol/types.js";
 import type { BridgeConnection, Peer } from "./bridge-connection.js";
 import { BridgeError } from "./errors.js";
 import { dispatchRpcRequest } from "./rpc-dispatch.js";
-import type { RpcMethod, RpcRequest, RpcResponseMap } from "./rpc.js";
+import type { ParsedRpcRequest, RpcMethod, RpcResponseMap } from "./rpc.js";
 
 // ---------------------------------------------------------------------------
 // BridgeOutcome — the normalized result of dispatching one RpcRequest.
@@ -88,7 +88,7 @@ export async function dispatchBridgeRequest(
   bridge: BridgeConnection,
   client: TmuxConnection,
   peer: Peer,
-  req: RpcRequest,
+  req: ParsedRpcRequest,
 ): Promise<BridgeOutcome> {
   try {
     bridge.assertLive(peer);
@@ -112,11 +112,10 @@ function runBridgeDispatch(
   bridge: BridgeConnection,
   client: TmuxConnection,
   peer: Peer,
-  req: RpcRequest,
+  req: ParsedRpcRequest,
 ): Promise<RpcResponseMap[RpcMethod]> {
   if (req.method === "subscribeRaw") {
-    const [name, what, format] = req.args;
-    return bridge.subscribeForPeer(peer, name, what, format);
+    return bridge.subscribeForPeer(peer, req.args);
   }
   if (req.method === "unsubscribe") {
     const [name] = req.args;

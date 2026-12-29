@@ -72,7 +72,7 @@ async function listAllPanes(
   );
   return response.output.flatMap((line) => {
     const parsed = parsePaneListLine(line);
-    return parsed !== null ? [parsed] : [];
+    return parsed ? [parsed] : [];
   });
 }
 

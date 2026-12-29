@@ -14,6 +14,7 @@ import {
 } from "../../src/connectors/bridge-connection.js";
 import { BridgeError } from "../../src/connectors/errors.js";
 import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
+import { parseRpcRequest } from "../../src/connectors/rpc.js";
 import { paneScope, serverScope } from "../../src/pane-output.js";
 import {
   listPaneTopology,
@@ -95,8 +96,19 @@ describe("BridgeConnection — peer lifecycle", () => {
       code: "BRIDGE_CLOSED",
     });
     await expect(
-      bridge.subscribeForPeer(peer, "focus", "", "#{pane_id}"),
-    ).rejects.toMatchObject({ code: "BRIDGE_CLOSED" });
+      dispatchBridgeRequest(
+        bridge,
+        client,
+        peer,
+        parseRpcRequest({
+          method: "subscribeRaw",
+          args: ["focus", "", "#{pane_id}"],
+        }),
+      ),
+    ).resolves.toMatchObject({
+      kind: "bridge-error",
+      error: { code: "BRIDGE_CLOSED" },
+    });
     expect(
       await dispatchBridgeRequest(bridge, client, other, {
         method: "execute",

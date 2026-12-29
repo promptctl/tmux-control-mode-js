@@ -5,17 +5,17 @@ import {
   successfulReply,
 } from "../errors.js";
 import {
-  refreshClientSubscribe,
-  refreshClientUnsubscribe,
+  encodeFormatSubscription,
+  encodeFormatUnsubscribe,
 } from "../protocol/encoder.js";
-import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
+import type { FormatSubscription } from "../protocol/command-input.js";
+import type { CommandResponse, CommandResult } from "../protocol/types.js";
 
 import type { Peer } from "./bridge-peer.js";
 import { BridgeError } from "./errors.js";
 
 interface Binding {
-  readonly what: string;
-  readonly format: string;
+  readonly subscription: FormatSubscription;
   readonly peers: Set<Peer>;
 }
 
@@ -49,10 +49,10 @@ interface SubscriptionName {
 
 const IDLE = { kind: "idle" } as const;
 
-function pendingReply() {
-  let resolve!: (reply: CommandResponse | Promise<CommandResponse>) => void;
+function pendingReply<T>() {
+  let resolve!: (reply: T | Promise<T>) => void;
   let reject!: (error: unknown) => void;
-  const result = new Promise<CommandResponse>((accept, refuse) => {
+  const result = new Promise<T>((accept, refuse) => {
     resolve = accept;
     reject = refuse;
   });
@@ -84,19 +84,18 @@ export class SubscriptionLedger {
 
   async subscribe(
     peer: Peer,
-    name: string,
-    what: string,
-    format: string,
-  ): Promise<CommandResponse> {
+    subscription: FormatSubscription,
+  ): Promise<CommandResult> {
+    const [name] = subscription;
     this.deps.assertLive(peer);
     const result = await this.request(peer, name, (slot, state) =>
-      this.acquire(peer, name, slot, state, what, format),
+      this.acquire(peer, subscription, slot, state),
     );
     this.deps.assertLive(peer);
     return result;
   }
 
-  async unsubscribe(peer: Peer, name: string): Promise<CommandResponse> {
+  async unsubscribe(peer: Peer, name: string): Promise<CommandResult> {
     this.deps.assertLive(peer);
     return this.request(peer, name, async (slot, state) => {
       this.deps.assertLive(peer);
@@ -108,12 +107,12 @@ export class SubscriptionLedger {
       }
       if (state.binding.peers.size === 1) return this.remove(name, slot, state);
       state.binding.peers.delete(peer);
-      return emptyKeysResponse();
+      return null;
     });
   }
 
   releasePeer(peer: Peer): void {
-    const releases: (() => Promise<CommandResponse>)[] = [];
+    const releases: (() => Promise<CommandResult>)[] = [];
     for (const [name, slot] of this.names) {
       slot.requests = slot.requests.filter((request) => {
         if (request.peer !== peer) return true;
@@ -142,18 +141,15 @@ export class SubscriptionLedger {
   private request(
     peer: Peer,
     name: string,
-    step: (
-      slot: SubscriptionName,
-      state: Available,
-    ) => Promise<CommandResponse>,
-  ): Promise<CommandResponse> {
+    step: (slot: SubscriptionName, state: Available) => Promise<CommandResult>,
+  ): Promise<CommandResult> {
     let slot = this.names.get(name);
     if (slot === undefined) {
       slot = { state: IDLE, requests: [], draining: false };
       this.names.set(name, slot);
     }
     const current = slot;
-    const reply = pendingReply();
+    const reply = pendingReply<CommandResult>();
     current.requests.push({
       peer,
       admit: (state) => reply.resolve(step(current, state)),
@@ -184,29 +180,29 @@ export class SubscriptionLedger {
 
   private async acquire(
     peer: Peer,
-    name: string,
+    subscription: FormatSubscription,
     slot: SubscriptionName,
     state: Available,
-    what: string,
-    format: string,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
+    const [name, what, format] = subscription;
     this.deps.assertLive(peer);
     if (state.kind === "idle")
-      return this.install(name, slot, { what, format, peers: new Set([peer]) });
-    if (state.binding.what === what && state.binding.format === format) {
+      return this.install(name, slot, { subscription, peers: new Set([peer]) });
+    const [, installedWhat, installedFormat] = state.binding.subscription;
+    if (installedWhat === what && installedFormat === format) {
       state.binding.peers.add(peer);
-      return state.kind === "installed" ? emptyKeysResponse() : state.result;
+      return state.kind === "installed" ? null : state.result;
     }
     if (state.kind === "installed" && state.binding.peers.size === 0) {
       // A refused departure left an accepted binding without owners. Keep
       // this replacement ahead of later requests while it retries cleanup.
-      const replacement = pendingReply();
+      const replacement = pendingReply<CommandResult>();
       const removed = this.remove(name, slot, state, () => {
         slot.requests.unshift({
           peer,
           admit: (available) =>
             replacement.resolve(
-              this.acquire(peer, name, slot, available, what, format),
+              this.acquire(peer, subscription, slot, available),
             ),
           reject: replacement.reject,
         });
@@ -226,7 +222,7 @@ export class SubscriptionLedger {
     slot: SubscriptionName,
     binding: Binding,
   ): Promise<CommandResponse> {
-    const reply = pendingReply();
+    const reply = pendingReply<CommandResponse>();
     const installing = {
       kind: "installing",
       binding,
@@ -247,7 +243,7 @@ export class SubscriptionLedger {
     try {
       const result = successfulReply(
         await this.deps.client.execute(
-          refreshClientSubscribe(name, binding.what, binding.format),
+          encodeFormatSubscription(binding.subscription),
         ),
       );
       if (slot.state === installing)
@@ -267,7 +263,7 @@ export class SubscriptionLedger {
     slot: SubscriptionName,
     current: Removable,
     onRemoved?: () => void,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.reserveRemoval(name, slot, current, onRemoved)();
   }
 
@@ -276,7 +272,7 @@ export class SubscriptionLedger {
     slot: SubscriptionName,
     current: Removable,
     onRemoved?: () => void,
-  ): () => Promise<CommandResponse> {
+  ): () => Promise<CommandResult> {
     slot.state = { kind: "removing", binding: current.binding };
     return () => this.finishRemoval(name, slot, current, onRemoved);
   }
@@ -286,7 +282,7 @@ export class SubscriptionLedger {
     slot: SubscriptionName,
     current: Removable,
     onRemoved?: () => void,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     const { binding } = current;
     try {
       if (current.kind === "installing") {
@@ -295,11 +291,13 @@ export class SubscriptionLedger {
         } catch {
           // tmux rejected the install. There is no binding to remove.
           slot.state = IDLE;
-          return emptyKeysResponse();
+          return null;
         }
       }
       const response = successfulReply(
-        await this.deps.client.execute(refreshClientUnsubscribe(name)),
+        await this.deps.client.execute(
+          encodeFormatUnsubscribe(binding.subscription[0]),
+        ),
       );
       slot.state = IDLE;
       onRemoved?.();

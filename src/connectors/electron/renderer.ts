@@ -1,6 +1,5 @@
 import { ProxySizeClaims } from "../proxy-size-claims.js";
-import { paneTarget } from "../../protocol/targets.js";
-import { wireSplit } from "../rpc.js";
+import { allowsNullResponse, wireKeys, wireSplit } from "../rpc.js";
 // src/connectors/electron/renderer.ts
 // Electron renderer-process bridge: exposes a TmuxClient-shaped proxy that
 // forwards method calls and receives events via ipcRenderer.
@@ -30,15 +29,16 @@ import {
 import { TmuxCommandError } from "../../errors.js";
 import { type AttachOptions, type BytesSink } from "../../pane-output.js";
 import {
-  invalidSubscription,
-  invalidSubscriptionName,
   parseCommandLine,
+  parseFormatSubscription,
+  parseSubscriptionName,
   TmuxInvalidCommandError,
 } from "../../protocol/command-input.js";
 import type { SplitOptions } from "../../protocol/encoder.js";
 import {
   isPaneOutput,
   type CommandResponse,
+  type CommandResult,
   type PaneAction,
   type OutputMessage,
   type PaneRecord,
@@ -302,11 +302,11 @@ export class TmuxClientProxy
     return this.invoke({ method: "listSessions", args: [] });
   }
 
-  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
-    return this.invoke({
-      method: "sendKeys",
-      args: [paneTarget(target), keys],
-    });
+  sendKeys(target: string | number, keys: string): Promise<CommandResult> {
+    const args = wireKeys(target, keys);
+    return args === null
+      ? Promise.resolve(null)
+      : this.invoke({ method: "sendKeys", args });
   }
 
   splitWindow(options?: SplitOptions): Promise<CommandResponse> {
@@ -326,7 +326,7 @@ export class TmuxClientProxy
     return this.sizeClaims.claim();
   }
 
-  setSize(width: number, height: number): Promise<CommandResponse> {
+  setSize(width: number, height: number): Promise<CommandResult> {
     return this.invoke({ method: "setSize", args: [width, height] });
   }
 
@@ -334,14 +334,14 @@ export class TmuxClientProxy
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.invoke({
       method: "setWindowSize",
       args: [windowId, width, height],
     });
   }
 
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
+  clearWindowSize(windowId: number): Promise<CommandResult> {
     return this.invoke({ method: "clearWindowSize", args: [windowId] });
   }
 
@@ -357,16 +357,18 @@ export class TmuxClientProxy
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse> {
-    const error = invalidSubscription(name, what, format);
-    if (error) return Promise.reject(error);
-    return this.invoke({ method: "subscribeRaw", args: [name, what, format] });
+  ): Promise<CommandResult> {
+    const subscription = parseFormatSubscription(name, what, format);
+    if (subscription instanceof TmuxInvalidCommandError)
+      return Promise.reject(subscription);
+    return this.invoke({ method: "subscribeRaw", args: subscription });
   }
 
-  unsubscribe(name: string): Promise<CommandResponse> {
-    const error = invalidSubscriptionName(name);
-    if (error) return Promise.reject(error);
-    return this.invoke({ method: "unsubscribe", args: [name] });
+  unsubscribe(name: string): Promise<CommandResult> {
+    const parsedName = parseSubscriptionName(name);
+    if (parsedName instanceof TmuxInvalidCommandError)
+      return Promise.reject(parsedName);
+    return this.invoke({ method: "unsubscribe", args: [parsedName] });
   }
 
   setFlags(flags: readonly string[]): Promise<CommandResponse> {
@@ -478,6 +480,12 @@ export class TmuxClientProxy
       this.invokeTimeoutMs > 0 ? this.withTimeout(reply, req.method) : reply
     ).finally(() => this.awaitingReply.delete(id));
     if (result.status === "ok") {
+      if (result.response === null && !allowsNullResponse(req.method)) {
+        throw new BridgeError(
+          "BRIDGE_PROTOCOL_ERROR",
+          `main answered ${req.method} without its required response`,
+        );
+      }
       return result.response as RpcResponseMap[R["method"]];
     }
     if (result.status === "tmux-error") {

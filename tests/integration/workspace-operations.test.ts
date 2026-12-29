@@ -43,11 +43,7 @@ import {
   RETAIN_EXIT_MIN_VERSION,
   RESPAWN_PANE_MIN_VERSION,
 } from "../../dist/tmux-compat.js";
-import {
-  respawnPane,
-  splitPane,
-  capturePane,
-} from "../../dist/commands/index.js";
+import { respawnPane, splitPane } from "../../dist/commands/index.js";
 import {
   exec,
   readFormat,
@@ -235,8 +231,7 @@ describe.skipIf(process.env.TMUX_INTEGRATION !== "1")(
         [lower.paneId, "lower"],
       ] as const) {
         await readUntil(
-          async () =>
-            new TextDecoder().decode((await capturePane(client, id)).bytes),
+          () => readPaneText(client, id, { history: "all" }),
           (text) => text.includes(marker),
           marker,
         );
@@ -688,9 +683,9 @@ else process.exitCode=Number(process.env.RESULT)
       expect(await listPanes(client)).toContainEqual(
         expect.objectContaining({ paneId, process: { state: "dead" } }),
       );
-      expect(
-        new TextDecoder().decode((await capturePane(client, paneId)).bytes),
-      ).toContain("failed-launch");
+      expect(await readPaneText(client, paneId, { history: "all" })).toContain(
+        "failed-launch",
+      );
       expect(await inspectPane(client, paneId)).toEqual({
         status: { state: "dead" },
         exit: { kind: "status", status: 7 },

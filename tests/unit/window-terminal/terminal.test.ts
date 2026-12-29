@@ -1081,7 +1081,7 @@ describe("public terminal mounts", () => {
     drawn.type("a");
     client.injectSubscriptionChanged(
       client.subscriptionNamed(""),
-      -1,
+      null,
       `2\tS\t2\taway\t1\tW\t3\t0\t1\tname\t0\t${layoutString("80x24,0,0,3")}\t\tP\t3\t1\t0\t80\t24\ttitle\tS\t0\twork\t0\tW\t1\t0\t1\tname\t0\t${layoutString("80x24,0,0,0")}\t\tP\t0\t1\t0\t80\t24\ttitle\tend\t`,
     );
     await vi.runAllTimersAsync();

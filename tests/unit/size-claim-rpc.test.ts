@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { TmuxClient } from "../../src/client.js";
 import type { ClientSizeClaim } from "../../src/client-size.js";
+import { TmuxInvalidCommandError } from "../../src/errors.js";
 import { createMainBridge } from "../../src/connectors/electron/main.js";
 import { createRendererBridge } from "../../src/connectors/electron/renderer.js";
 import { parseRpcRequest } from "../../src/connectors/rpc.js";
@@ -176,6 +177,88 @@ function websocket(
 }
 
 describe("scoped size RPC", () => {
+  it.each([
+    ["Electron", electron],
+    ["WebSocket", websocket],
+  ] as const)(
+    "%s refuses bad size claims and subscription scopes before writing to tmux",
+    async (_name, setup) => {
+      const upstream = tmux();
+      const bridge = setup(upstream.client);
+      const proxy = await bridge.open();
+      try {
+        const claim = proxy.claimSize();
+        for (const reject of [
+          () => proxy.setWindowSize(0, 10001, 24),
+          () => claim.setTerminalSize(0, 80, 0.5),
+          () => claim.clearWindowSize(0x100000000),
+        ]) {
+          await expect(reject()).rejects.toMatchObject({
+            code: "BRIDGE_INVALID_ARG",
+          });
+        }
+        await expect(
+          proxy.subscribeRaw("width", "%4294967296", "#{pane_width}"),
+        ).rejects.toBeInstanceOf(TmuxInvalidCommandError);
+        expect(upstream.take()).toEqual([]);
+
+        await claim.setWindowSize(0, 10000, 1);
+        await proxy.subscribeRaw("width", "@*", "#{?window_active,1:2,3}");
+        expect(upstream.take()).toEqual([
+          "refresh-client -f '!ignore-size'",
+          "refresh-client -C @0:10000x1",
+          "refresh-client -B 'width':'@*':'#{?window_active,1:2,3}'",
+        ]);
+      } finally {
+        await proxy.close();
+        await bridge.close();
+        upstream.client.close();
+      }
+    },
+  );
+
+  it.each([
+    ["Electron", electron],
+    ["WebSocket", websocket],
+  ] as const)(
+    "%s returns null when requests leave recorded tmux sizes unchanged",
+    async (_name, setup) => {
+      const upstream = tmux();
+      const bridge = setup(upstream.client);
+      const proxy = await bridge.open();
+      const reply = {
+        commandNumber: 1,
+        timestamp: 1,
+        output: [],
+        success: true,
+      };
+      try {
+        await expect(proxy.setSize(80, 24)).resolves.toEqual(reply);
+        expect(upstream.take()).toContain("refresh-client -C 80x24");
+        await expect(proxy.setSize(80, 24)).resolves.toBeNull();
+        await expect(proxy.clearWindowSize(3)).resolves.toBeNull();
+        expect(upstream.take()).toEqual([]);
+
+        const first = proxy.claimSize();
+        const sameSize = proxy.claimSize();
+        await expect(first.setWindowSize(3, 80, 24)).resolves.toEqual(reply);
+        expect(upstream.take()).toEqual(["refresh-client -C @3:80x24"]);
+        await expect(sameSize.setWindowSize(3, 80, 24)).resolves.toBeNull();
+        await expect(first.release()).resolves.toBeNull();
+        await expect(first.release()).resolves.toBeNull();
+        await expect(proxy.claimSize().release()).resolves.toBeNull();
+        expect(upstream.take()).toEqual([]);
+
+        await expect(sameSize.release()).resolves.toEqual(reply);
+        expect(upstream.take()).toEqual(["refresh-client -C @3:"]);
+      } finally {
+        await proxy.close();
+        await bridge.close();
+        upstream.client.close();
+      }
+    },
+  );
+
   it.each([
     ["Electron", electron],
     ["WebSocket", websocket],
@@ -424,12 +507,16 @@ describe("scoped size RPC", () => {
   it.each([
     { method: "setSize", args: [0, 24] },
     { method: "setWindowSize", args: [3, 10001, 24] },
+    { method: "setWindowSize", args: ["@0", 80, 24] },
     { method: "clearWindowSize", args: [2 ** 32] },
     { method: "sizeClaim", args: [1, "setSize", 0, 24] },
     { method: "sizeClaim", args: [1, "setTerminalSize", 3, 80, 10001] },
     { method: "sizeClaim", args: [1, "clearWindowSize", -1] },
     { method: "sizeClaim", args: [1, "release", 24] },
     { method: "sizeClaim", args: [0, "release"] },
+    { method: "subscribeRaw", args: ["focus", "@4294967296", "#{window_id}"] },
+    { method: "subscribeRaw", args: ["focus", null, "#{window_id}"] },
+    { method: "subscribeRaw", args: ["focus", "@*", 1] },
   ])("rejects invalid size RPC input %j", (request) => {
     expect(() => parseRpcRequest(request)).toThrow("INVALID_ARG");
   });

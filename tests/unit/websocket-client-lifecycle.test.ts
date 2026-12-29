@@ -98,6 +98,21 @@ function sentFrames(ws: MockWS): { k: string; id?: string; args?: string[] }[] {
 // ---------------------------------------------------------------------------
 
 describe("WebSocketTmuxClient — lifecycle (qz5.4)", () => {
+  it("settles empty input without connecting or sending a call", async () => {
+    const { client, hub } = makeClient();
+    await expect(client.sendKeys(0, "")).resolves.toBeNull();
+    expect(() => client.sendKeys(-1, "")).toThrow(RangeError);
+    expect(hub.sockets).toEqual([]);
+
+    const ready = client.connect();
+    hub.open();
+    hub.welcome();
+    await ready;
+    await expect(client.sendKeys("%0", "")).resolves.toBeNull();
+    expect(sentFrames(hub.latest()).map((frame) => frame.k)).toEqual(["hello"]);
+    await client.close();
+  });
+
   describe("M2: outbox + pending lifecycle is one operation", () => {
     it("queued call rejected on close is NOT re-sent on the next connection", async () => {
       const { client, hub } = makeClient({ reconnect: true });

@@ -48,7 +48,6 @@ import {
   clearFlags,
   queryClipboard,
   requestReport,
-  capturePane,
   newWindow,
   newEmptyWindow,
   respawnPane,
@@ -56,6 +55,7 @@ import {
 } from "../../src/commands/index.js";
 import { tmuxEscape } from "../../src/protocol/encoder.js";
 import { latin1ToText } from "../../src/protocol/byte-codec.js";
+import { readPaneText } from "../../src/pane-screen.js";
 import { paneScope, parsePaneListLine } from "../../src/pane-output.js";
 import type { BytesSink } from "../../src/pane-output.js";
 import {
@@ -268,7 +268,7 @@ describe.skipIf(!RUN_INTEGRATION)("refresh-client surface", () => {
     sessionName = uniqueName("test-size");
     client = await attachSession(socketName, sessionName);
     const r = await client.setSize(120, 40);
-    expect(r.success).toBe(true);
+    expect(r).toMatchObject({ success: true });
   }, 15000);
 
   it("setPaneAction(paneId, 'on') succeeds", async () => {
@@ -295,9 +295,9 @@ describe.skipIf(!RUN_INTEGRATION)("refresh-client surface", () => {
       "",
       "#{pane_current_command}",
     );
-    expect(sub.success).toBe(true);
+    expect(sub).toMatchObject({ success: true });
     const unsub = await unsubscribe(client, "test-sub-1");
-    expect(unsub.success).toBe(true);
+    expect(unsub).toMatchObject({ success: true });
   }, 15000);
 
   it("setFlags(['pause-after=2']) and clearFlags(['pause-after']) both succeed", async () => {
@@ -1368,7 +1368,7 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     );
     const panes = panesResp.output.flatMap((line) => {
       const p = parsePaneListLine(line);
-      return p !== null ? [p] : [];
+      return p ? [p] : [];
     });
     expect(panes.length).toBeGreaterThan(0);
     const paneId = panes[0].paneId;
@@ -1483,7 +1483,7 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     sessionName = uniqueName("screen");
     client = await attachSession(socketName, sessionName);
     const [{ paneId }] = await listPanes(client);
-    const target = "%" + paneId;
+    const target = `%${paneId}` as const;
     await client.execute("resize-window -t " + target + " -x 10 -y 3");
     tmux(socketName, [
       "respawn-pane",
@@ -1495,30 +1495,29 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
       "printf '\\033[2J\\033[Hold\\n\\033[31mabcdefghijk\\033[0m\\ndone'; exec cat",
     ]);
     await waitForPaneText(client, paneId, "done");
-    const screen = await capturePaneScreen(client, paneId, { format: "plain" });
+    const screen = await capturePaneScreen(client, target, { format: "plain" });
     const text = (row: Uint8Array) => new TextDecoder().decode(row).trimEnd();
+    expect(screen.paneId).toBe(target);
     expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
     expect(screen.lines.map(text)).toEqual(["abcdefghij", "k", "done"]);
-    const history = await capturePaneScreen(client, paneId, { history: "all" });
+    const history = await capturePaneScreen(client, target, { history: "all" });
     expect(history.lines.map(text).at(-4)).toContain("old");
     expect(history.lines.map(text).at(-3)).toContain("\x1b[");
     expect(
-      await capturePaneScreen(client, paneId, {
+      await capturePaneScreen(client, screen.paneId, {
         history: Number.MAX_SAFE_INTEGER,
       }),
     ).toEqual(history);
-    expect(text((await capturePane(client, paneId)).bytes)).toContain(
-      "abcdefghijk",
-    );
+    expect(await readPaneText(client, paneId)).toContain("abcdefghijk");
     await client.execute("resize-window -t " + target + " -x 14 -y 4");
-    expect((await capturePaneScreen(client, paneId)).geometry).toEqual({
+    expect((await capturePaneScreen(client, screen.paneId)).geometry).toEqual({
       cols: 14,
       rows: 4,
     });
     expect(screen.geometry).toEqual({ cols: 10, rows: 3 });
   });
 
-  it("CMD-04: capturePane() returns the pane's full history as byte-faithful bytes with a matching line count", async () => {
+  it("CMD-04: captures ANSI attributes in the selected pane's history", async () => {
     sessionName = uniqueName("cmd-cap");
     client = await attachSession(socketName, sessionName);
 
@@ -1527,10 +1526,10 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     );
     const panes = panesResp.output.flatMap((line) => {
       const p = parsePaneListLine(line);
-      return p !== null ? [p] : [];
+      return p ? [p] : [];
     });
     expect(panes.length).toBeGreaterThan(0);
-    const paneId = panes[0].paneId;
+    const target = `%${panes[0].paneId}` as const;
 
     // A marker with an embedded SGR colour escape, so -e's claim (escape
     // sequences, not just plain text) has something real to round-trip:
@@ -1538,7 +1537,7 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     // around the captured text.
     await sendKeys(
       client,
-      `%${paneId}`,
+      target,
       `printf '\\033[31mcapture-test-marker\\033[0m\\n'\r`,
     );
 
@@ -1554,27 +1553,21 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     // eslint-disable-next-line no-control-regex -- the ESC byte is what tmux's -e capture emits
     const redMarker = /\x1b\[[0-9;]*31mcapture-test-marker/;
     const decoder = new TextDecoder();
-    const { text, lineCount } = await readUntil(
+    const marker = await readUntil(
       async () => {
-        const capture = await capturePane(client!, paneId);
-        return {
-          text: decoder.decode(capture.bytes),
-          lineCount: capture.lineCount,
-        };
+        const picture = await capturePaneScreen(client!, target, {
+          history: "all",
+        });
+        return picture.lines
+          .map((row) => decoder.decode(row))
+          .find((row) => redMarker.test(row));
       },
-      (capture) => redMarker.test(capture.text),
+      (line) => line !== undefined,
       "capture-test-marker was never captured in red",
       8000,
     );
 
-    expect(text).toContain("capture-test-marker");
-    // -e: the coloured marker survived capture with its SGR escape
-    // sequence intact, not just the plain text.
-    expect(text).toMatch(redMarker);
-    // The one invariant join("\n") + lineCount must hold regardless of
-    // pane geometry or shell prompt content: lineCount is exactly the
-    // number of "\n"-separated lines actually present in bytes.
-    expect(lineCount).toBe(text.split("\n").length);
+    expect(marker).toMatch(redMarker);
   }, 15000);
 
   it("CMD-05: newWindow() opens a window in the session with the given id, not the client's own, with the given cwd and command", async () => {

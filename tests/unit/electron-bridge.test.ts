@@ -776,6 +776,30 @@ describe("Electron IPC bridge — event forwarding", () => {
     });
   });
 
+  it("settles empty input locally and rejects a null execute reply", async () => {
+    const channels: string[] = [];
+    const ipc: IpcRendererLike = {
+      on: () => undefined,
+      removeListener: () => undefined,
+      send: () => undefined,
+      invoke: (channel) => {
+        channels.push(channel);
+        return Promise.resolve({
+          via: "invoke",
+          result: { status: "ok", response: null },
+        } satisfies InvokeReturn);
+      },
+    };
+    const proxy = createRendererBridge(ipc);
+    await expect(proxy.sendKeys(0, "")).resolves.toBeNull();
+    expect(() => proxy.sendKeys(-1, "")).toThrow(RangeError);
+    expect(channels).toEqual([]);
+    await expect(proxy.execute("list-windows")).rejects.toMatchObject({
+      code: "BRIDGE_PROTOCOL_ERROR",
+    });
+    expect(channels).toEqual([IPC.invoke]);
+  });
+
   it("retries scoped routing after a live send refusal and ends both sinks on main's close", async () => {
     const hub = createIpcHub();
     const t = createFakeTransport();
@@ -1026,8 +1050,15 @@ describe("Electron IPC bridge — method dispatch", () => {
     // Keys are sent as raw UTF-8 hex bytes (`send -H`): "hello".
     expect(t.sent[0]).toContain("68 65 6c 6c 6f");
 
-    t.answer();
-    await pending;
+    t.answer(["accepted"]);
+    await expect(pending).resolves.toEqual({
+      commandNumber: 1,
+      timestamp: 1,
+      output: ["accepted"],
+      success: true,
+    });
+    await expect(proxy.sendKeys(target, "")).resolves.toBeNull();
+    expect(t.sent).toHaveLength(1);
   });
 
   it.each(["%0", 0])(
@@ -1392,9 +1423,9 @@ describe("Electron IPC bridge — L1 structuredClone parity", () => {
       type: "subscription-changed",
       name: "n",
       sessionId: 1,
-      windowId: -1,
-      windowIndex: -1,
-      paneId: -1,
+      windowId: null,
+      windowIndex: null,
+      paneId: null,
       value: "v",
     },
     message: { type: "message", message: "hi" },
@@ -2343,27 +2374,25 @@ describe("Electron IPC bridge — H7 subscription scoping", () => {
     const aSub = pa.subscribeRaw("focus", "", "#{pane_id}");
     await hub.settled();
     t.answer();
-    await aSub;
-    // Same (what, format): the refcount bumps and tmux is not asked.
-    const bSub = pb.subscribeRaw("focus", "", "#{pane_id}");
-    await hub.settled();
-    await bSub;
-
-    // Two senders own "focus" → refcount = 2.
-    // A unsubscribes — bridge synthesizes success without hitting tmux
-    // because B still owns it. (Verify by counting unsubscribe wire traffic.)
+    const actual = {
+      commandNumber: 1,
+      timestamp: 1,
+      output: [],
+      success: true,
+    };
+    await expect(aSub).resolves.toEqual(actual);
     const sentBefore = t.sent.length;
-    const aResp = await pa.unsubscribe("focus");
-    expect(aResp.success).toBe(true);
-    expect(
-      t.sent.slice(sentBefore).filter((c) => isUnsubscribeWire(c, "focus")),
-    ).toEqual([]);
+    await expect(
+      pb.subscribeRaw("focus", "", "#{pane_id}"),
+    ).resolves.toBeNull();
+    await expect(pa.unsubscribe("focus")).resolves.toBeNull();
+    expect(t.sent.slice(sentBefore)).toEqual([]);
 
     // B unsubscribes — refcount hits 0 → tmux call.
     const bUnsub = pb.unsubscribe("focus");
     await hub.settled();
     t.answer();
-    await bUnsub;
+    await expect(bUnsub).resolves.toEqual(actual);
     expect(t.sent.filter((c) => isUnsubscribeWire(c, "focus"))).toHaveLength(1);
   });
 
@@ -2518,13 +2547,9 @@ describe("Electron IPC bridge — H7 subscription scoping", () => {
       t.answer();
       await aSub;
 
-      // B subscribes the SAME (what, format). Helper synthesizes ok and
-      // does NOT issue a second tmux subscribe (refcount bumps to 2). The
-      // synthesized response is observable as success without a wire send.
+      // B takes ownership of the installed binding without writing again.
       const sentBefore = t.sent.length;
-      const bSub = pb.subscribeRaw("foo", "", "#{x}");
-      const resp = await bSub;
-      expect(resp.success).toBe(true);
+      await expect(pb.subscribeRaw("foo", "", "#{x}")).resolves.toBeNull();
       expect(t.sent.slice(sentBefore)).toEqual([]);
     });
 
@@ -2605,7 +2630,7 @@ describe("Electron IPC bridge — H7 subscription scoping", () => {
       await hub.settled();
       t.answer();
       const resp2 = await sub2;
-      expect(resp2.success).toBe(true);
+      expect(resp2).toMatchObject({ success: true });
       const fooSubs = t.sent.filter((c) =>
         c.startsWith("refresh-client -B 'foo':"),
       );

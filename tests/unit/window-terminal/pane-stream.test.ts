@@ -36,7 +36,7 @@ import type {
   PaneStreamState,
 } from "../../../src/window-terminal/engine/pane-stream.js";
 import type { TerminalSink } from "../../../src/window-terminal/engine/terminal-sink.js";
-import { sendKeyBytes } from "../../../src/commands/index.js";
+import { sendKeyBytes, sendKeys } from "../../../src/commands/index.js";
 import {
   TmuxCommandError,
   TmuxProtocolError,
@@ -1517,14 +1517,19 @@ describe("PaneStream — state machine", () => {
   });
 });
 describe("sendKeyBytes", () => {
-  it("sendKeyBytes(no bytes) is a no-op: resolves success without issuing a command", async () => {
-    // Zero keys has no valid wire form (send-keys -H with no bytes errors).
-    // The empty send must short-circuit to the synthetic no-op response
-    // (commandNumber -1) rather than building a malformed command.
+  it("returns null for empty text or bytes without executing a command", async () => {
     const client = readyTmuxClient();
-    const res = await sendKeyBytes(client, PANE_ID, new Uint8Array());
-    expect(res.success).toBe(true);
-    expect(res.commandNumber).toBe(-1);
+    const seen: string[] = [];
+    client.setExecuteResponse((cmd) => {
+      seen.push(cmd);
+      return "";
+    });
+    await expect(sendKeys(client, PANE_ID, "")).resolves.toBeNull();
+    await expect(
+      sendKeyBytes(client, PANE_ID, new Uint8Array()),
+    ).resolves.toBeNull();
+    expect(() => sendKeys(client, -1, "")).toThrow(RangeError);
+    expect(seen).toEqual([]);
   });
 
   it("sendKeys forwards the FULL encoded wire — no trailing-char truncation", async () => {
@@ -1541,7 +1546,9 @@ describe("sendKeyBytes", () => {
       seen.push(cmd);
       return cmd.startsWith("display-message") ? seedCaptureFooter() : "";
     });
-    await sendKeyBytes(client, PANE_ID, new Uint8Array([0x41]));
+    await expect(
+      sendKeyBytes(client, PANE_ID, new Uint8Array([0x41])),
+    ).resolves.toMatchObject({ commandNumber: 1, success: true });
     expect(seen.find((c) => c.startsWith("send-keys"))).toBe(
       `send-keys -H -t '%${PANE_ID}' 41`,
     );

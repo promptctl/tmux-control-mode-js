@@ -19,6 +19,7 @@ import {
 } from "./errors.js";
 import { flowReplies, type CommandSequence } from "./protocol/encoder.js";
 import type { ReplyBlock } from "./protocol/parser.js";
+import { stripTransportCR } from "./protocol/record.js";
 import { serializeMessage } from "./protocol/serializer.js";
 import {
   CONTROL_FLAGS,
@@ -149,11 +150,14 @@ export class OpaqueLine implements WrittenLine {
       flags: CONTROL_FLAGS,
     });
     const begin = serializeMessage(block.begin);
-    const repeatedEnd = block.output.find(
-      (row, index) =>
-        row.replace(/\r+$/, "") === end &&
-        block.output[index + 1]?.replace(/\r+$/, "") === begin,
-    );
+    const repeatedEnd = block.output.find((row, index) => {
+      const next = block.output[index + 1];
+      return (
+        stripTransportCR(row) === end &&
+        next !== undefined &&
+        stripTransportCR(next) === begin
+      );
+    });
     if (repeatedEnd === undefined) return;
 
     const error = ambiguousGuardBoundary(previous.commandNumber, repeatedEnd, [

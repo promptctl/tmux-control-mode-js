@@ -140,7 +140,7 @@ export class MirrorRegistry {
 
     // [LAW:no-ambient-temporal-coupling] Send the size of this capture
     // before painting it, then admit the viewer to the live stream.
-    const screen = await capturePaneScreen(client, paneId);
+    const screen = await capturePaneScreen(client, `%${paneId}`);
     viewer.sendControl({ kind: "size", ...screen.geometry });
     viewer.sendBytes(buildMirrorSeed(screen.lines));
 

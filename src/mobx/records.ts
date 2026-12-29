@@ -5,6 +5,7 @@
 
 import { escapeFreeTextField } from "../protocol/free-text.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
+import { parseResourceId } from "../protocol/targets.js";
 import { parseUint } from "../protocol/uint.js";
 import { numericId } from "../protocol/listing.js";
 import type { VariableName } from "./variable.js";
@@ -82,6 +83,7 @@ export function records(
 // [LAW:parse-dont-validate] A report becomes values for every id it names,
 //   or nothing: no id takes a value from a report that was misread.
 export function readRecords<V>(
+  owner: Owner,
   value: string,
   width: number,
   read: (fields: readonly string[], id: number) => V | undefined,
@@ -91,8 +93,9 @@ export function readRecords<V>(
     return undefined;
   }
   const values = new Map<number, V>();
+  const parseId = owner === "client" ? parseUint : parseResourceId;
   for (let at = 0; at < fields.length; at += width + 1) {
-    const id = parseUint(fields[at]);
+    const id = parseId(fields[at]);
     const v =
       id === undefined
         ? undefined

@@ -1,5 +1,6 @@
 import type { TmuxConnection } from "./client.js";
 import { successfulReply, TmuxReplyFormatError } from "./errors.js";
+import type { PaneId } from "./native-events.js";
 import { latin1ToText, latin1ToBytes } from "./protocol/byte-codec.js";
 import {
   displayMessageFormat,
@@ -9,7 +10,7 @@ import {
 } from "./protocol/encoder.js";
 import { readFlag } from "./protocol/flag.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
-import { paneIdOf } from "./protocol/targets.js";
+import { paneIdOf, paneNumber } from "./protocol/targets.js";
 import { parseUint } from "./protocol/uint.js";
 import { CAPTURE_PANE_FRAMING_FORMAT } from "./tmux-compat.js";
 
@@ -28,7 +29,7 @@ export interface Grid {
 
 /** Physical rows, oldest first. The final geometry.rows lines are visible. */
 export interface PaneScreen {
-  readonly paneId: number;
+  readonly paneId: PaneId;
   readonly geometry: Grid;
   readonly lines: readonly Uint8Array[];
 }
@@ -203,11 +204,11 @@ const SCREEN_FORMAT = recordFormat([
 /** Capture the visible screen, optionally preceded by history, with physical row boundaries intact. */
 export async function capturePaneScreen(
   client: Pick<TmuxConnection, "execute">,
-  paneId: number,
+  paneId: PaneId,
   { history = 0, format = "ansi" }: ScreenCaptureOptions = {},
 ): Promise<PaneScreen> {
   const capture = prepareCapture(
-    paneId,
+    paneNumber(paneId),
     { history, format, layout: "screen" },
     SCREEN_FORMAT,
   );

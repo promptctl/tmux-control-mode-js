@@ -24,12 +24,16 @@ import {
   isConnectionGone,
   isLiveSendRefusal,
   successfulReply,
+  successfulResult,
   TmuxCommandError,
 } from "./errors.js";
 import { displayMessageFormat, tmuxEscape } from "./protocol/encoder.js";
 import { sameIds } from "./protocol/id-list.js";
 import { windowLayoutFields } from "./protocol/layout.js";
 import { recordFields, recordFormat } from "./protocol/record.js";
+import { parseResourceId, parseSigilId } from "./protocol/targets.js";
+import { parseUint } from "./protocol/uint.js";
+import { readSingleReply } from "./reply.js";
 import type { SubscriptionChangedMessage } from "./protocol/types.js";
 import {
   CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME as SUBSCRIPTION_NAME,
@@ -205,9 +209,13 @@ export function decodeEntries(value: string): DecodeResult {
   while (cursor.length > 0) {
     const m = ENTRY_RE.exec(cursor);
     if (m) {
-      entries.push({ seq: Number(m[1]), windowId: Number(m[2]) });
-      cursor = cursor.slice(m[0].length);
-      continue;
+      const seq = parseUint(m[1]);
+      const windowId = parseResourceId(m[2]);
+      if (seq !== undefined && windowId !== undefined) {
+        entries.push({ seq, windowId });
+        cursor = cursor.slice(m[0].length);
+        continue;
+      }
     }
     const commaIdx = cursor.indexOf(",");
     if (commaIdx === -1) break;
@@ -235,20 +243,24 @@ export function decodeDelivery(value: string): {
   readonly buffer: string;
 } {
   const m = /^(\d*)\|([^|]*)\|/.exec(value);
-  if (m === null || !UNCOVERED_RE.test(m[2])) {
-    const lastBar = value.lastIndexOf("|");
-    return {
-      coverage: null,
-      buffer: lastBar === -1 ? "" : value.slice(lastBar + 1),
-    };
+  if (m && UNCOVERED_RE.test(m[2])) {
+    const ids = [...m[2].matchAll(/@(\d+),/g)].map((w) =>
+      parseResourceId(w[1]),
+    );
+    if (ids.every((id) => id !== undefined)) {
+      return {
+        coverage: {
+          epoch: m[1],
+          uncovered: [...new Set(ids)].sort((a, b) => a - b),
+        },
+        buffer: value.slice(m[0].length),
+      };
+    }
   }
-  const ids = [...m[2].matchAll(/@(\d+),/g)].map((w) => Number(w[1]));
+  const lastBar = value.lastIndexOf("|");
   return {
-    coverage: {
-      epoch: m[1],
-      uncovered: [...new Set(ids)].sort((a, b) => a - b),
-    },
-    buffer: value.slice(m[0].length),
+    coverage: null,
+    buffer: lastBar === -1 ? "" : value.slice(lastBar + 1),
   };
 }
 
@@ -419,22 +431,24 @@ export class CrossSessionLayoutRelay {
     // from relays long gone, and none of them are news to this one.
     // Anything appended after this read has a higher seq and arrives in
     // the subscription's first delivery; likewise any later repair's epoch.
-    const response = await this.client.execute(readBaselineCommand());
-    // An unset counter reads as "" (no hook has fired yet); anything else
-    // that isn't an integer would baseline at 0 and replay the backlog.
-    const baseline = response.output[0] ?? "";
-    const m = /^(\d*)\|(\d*)$/.exec(baseline);
-    if (m === null) {
-      throw new Error(
-        `${SEQ_OPTION_NAME}|${EPOCH_OPTION_NAME} is not an integer pair: ${JSON.stringify(baseline)}`,
-      );
-    }
-    this.lastSeq = Number(m[1]);
-    this.epoch = m[2];
+    const command = readBaselineCommand();
+    const baseline = readSingleReply(
+      command,
+      await this.client.execute(command),
+      (line) => {
+        const counters = /^(\d*)\|(\d*)$/.exec(line);
+        if (!counters) return undefined;
+        // An unset sequence represents a hook that has never run.
+        const seq = counters[1] === "" ? 0 : parseUint(counters[1]);
+        return seq === undefined ? undefined : { seq, epoch: counters[2] };
+      },
+    );
+    this.lastSeq = baseline.seq;
+    this.epoch = baseline.epoch;
     this.reportedUncovered = null;
     this.client.on("subscription-changed", this.onSubscriptionChanged);
     try {
-      successfulReply(
+      successfulResult(
         await subscribeRaw(
           this.client,
           SUBSCRIPTION_NAME,
@@ -453,7 +467,7 @@ export class CrossSessionLayoutRelay {
     // If the connection went away it took the subscription with it. A
     // refused send on a live connection still owns the subscription.
     try {
-      successfulReply(await unsubscribe(this.client, SUBSCRIPTION_NAME));
+      successfulResult(await unsubscribe(this.client, SUBSCRIPTION_NAME));
     } catch (err) {
       const alreadyUnsubscribed = isConnectionGone(err)
         ? !isLiveSendRefusal(err, this.client.connectionState)
@@ -561,13 +575,13 @@ export class CrossSessionLayoutRelay {
    * lost change.
    */
   private async ensureHook(mode: "replace" | "if-missing"): Promise<void> {
-    const shown = await this.client.execute(SHOW_HOOK_COMMAND);
+    const shown = successfulReply(await this.client.execute(SHOW_HOOK_COMMAND));
     const line = shown.output[0] ?? "";
     const present =
       line.startsWith(HOOK) && line.slice(HOOK.length).trim() !== "";
-    if (!present) await this.client.execute(installAndBumpCommand());
-    else if (mode === "replace")
-      await this.client.execute(installHookCommand());
+    if (present && mode === "if-missing") return;
+    const command = present ? installHookCommand() : installAndBumpCommand();
+    successfulReply(await this.client.execute(command));
   }
 
   private async fetchAndEmit(
@@ -593,10 +607,25 @@ export class CrossSessionLayoutRelay {
     | CrossSessionLayoutFetchFailedMessage
     | null
   > {
-    let line: string;
     try {
-      const response = await this.client.execute(fetchLayoutCommand(windowId));
-      line = response.output[0] ?? "";
+      const command = fetchLayoutCommand(windowId);
+      return readSingleReply<CrossSessionLayoutChangeMessage>(
+        command,
+        await this.client.execute(command),
+        (line) => {
+          const fields = recordFields(line, FETCH_FIELDS.length);
+          if (!fields) return undefined;
+          const [session, layout, visible, flags] = fields;
+          const sessionId = parseSigilId("$", session);
+          if (sessionId === undefined || !layout) return undefined;
+          return {
+            type: "cross-session-layout-change",
+            sessionId,
+            windowId,
+            ...windowLayoutFields(layout, visible, flags),
+          };
+        },
+      );
     } catch (err) {
       if (isConnectionGone(err)) return null;
       return {
@@ -605,30 +634,5 @@ export class CrossSessionLayoutRelay {
         reason: failureReason(err),
       };
     }
-    // [LAW:no-silent-failure] A reply that doesn't match the requested
-    // format is unexpected from a live window — report it rather than
-    // emitting a half-parsed layout.
-    const fields = recordFields(line);
-    const [session, windowLayout, windowVisibleLayout, windowFlags] =
-      fields?.length === FETCH_FIELDS.length ? fields : [];
-    const sessionMatch = /^\$(\d+)$/.exec(session ?? "");
-    if (
-      sessionMatch === null ||
-      !windowLayout ||
-      windowVisibleLayout === undefined ||
-      windowFlags === undefined
-    ) {
-      return {
-        type: "cross-session-layout-fetch-failed",
-        windowId,
-        reason: `unexpected reply: ${JSON.stringify(line)}`,
-      };
-    }
-    return {
-      type: "cross-session-layout-change",
-      sessionId: Number(sessionMatch[1]),
-      windowId,
-      ...windowLayoutFields(windowLayout, windowVisibleLayout, windowFlags),
-    };
   }
 }

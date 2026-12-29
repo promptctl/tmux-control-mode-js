@@ -23,7 +23,9 @@
 //   pure `session-recording-engine`.
 
 import { makeAutoObservable, observable } from "mobx";
+import type { PaneId } from "@promptctl/tmux-control-mode-js";
 import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
+import { paneNumber } from "@promptctl/tmux-control-mode-js/protocol";
 import { listPaneIds } from "./list-pane-ids.ts";
 import type { FirehoseStatus, TmuxBridge } from "./bridge.ts";
 import {
@@ -131,7 +133,7 @@ const NO_SEEDS: Seeded = { kind: "seeded", seeds: new Map(), unseeded: [] };
  * pane, fails the pass.
  */
 export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
-  let panes: number[];
+  let panes: PaneId[];
   try {
     panes = await listPaneIds(bridge);
   } catch (err: unknown) {
@@ -151,7 +153,7 @@ export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
         return {
           kind: "unseeded",
           pane: {
-            paneId,
+            paneId: paneNumber(paneId),
             reason: `capture-pane failed: ${describeError(err)}`,
           },
         } as const;
@@ -161,12 +163,14 @@ export async function captureSeeds(bridge: TmuxBridge): Promise<SeedCapture> {
   const seeds = new Map<number, ScrollbackSnapshot>();
   const unseeded: UnseededPane[] = [];
   for (const outcome of outcomes) {
-    if (outcome.kind === "seed") seeds.set(outcome.seed.paneId, outcome.seed);
-    else unseeded.push(outcome.pane);
+    if (outcome.kind === "seed") {
+      const paneId = paneNumber(outcome.seed.paneId);
+      seeds.set(paneId, { ...outcome.seed, paneId });
+    } else unseeded.push(outcome.pane);
   }
   for (const paneId of panes.slice(MAX_SEEDED_PANES)) {
     unseeded.push({
-      paneId,
+      paneId: paneNumber(paneId),
       reason: `past the ${MAX_SEEDED_PANES}-pane seeding cap`,
     });
   }

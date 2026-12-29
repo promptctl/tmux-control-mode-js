@@ -2,7 +2,7 @@ import type { SubscriptionSurface, TmuxConnection } from "./client.js";
 import type { TmuxEventMap } from "./emitter.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
 import { windowLayoutFields } from "./protocol/layout.js";
-import { paneNumber, windowIdOf } from "./protocol/targets.js";
+import { paneNumber, parseResourceId, windowIdOf } from "./protocol/targets.js";
 import { layoutPanes, type PaneRect, type LaidOut } from "./window-layout.js";
 import { asError, successfulReply, TmuxReplyFormatError } from "./errors.js";
 import { displayMessageFormat } from "./protocol/encoder.js";
@@ -156,7 +156,7 @@ function visibleCells(layout: Extract<LaidOut, { kind: "laid-out" }>) {
 function tree(value: string): Tree | undefined {
   const fields = recordFields(value);
   if (fields?.pop() !== "end") return undefined;
-  const sessionId = parseUint(fields[0]);
+  const sessionId = parseResourceId(fields[0]);
   const rows = listingRows(fields.slice(1), details);
   if (sessionId === undefined || !rows?.some((s) => s.id === sessionId))
     return undefined;
@@ -404,11 +404,15 @@ async function readSizes(client: Connection, windowId: number) {
   const command = displayMessageFormat(format, windowIdOf(windowId));
   const { output } = successfulReply(await client.execute(command));
   const fields = output.length === 1 ? recordFields(output[0]) : undefined;
-  if (!fields || fields.pop() !== "end" || parseUint(fields[0]) !== windowId)
+  if (
+    !fields ||
+    fields.pop() !== "end" ||
+    parseResourceId(fields[0]) !== windowId
+  )
     throw new TmuxReplyFormatError(command, output);
   const sizes = new Map<number, { width: number; height: number }>();
   for (let i = 1; i < fields.length; i += 3) {
-    const id = parseUint(fields[i]),
+    const id = parseResourceId(fields[i]),
       width = dimension(fields[i + 1]),
       height = dimension(fields[i + 2]);
     if (

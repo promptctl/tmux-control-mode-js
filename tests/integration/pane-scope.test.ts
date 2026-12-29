@@ -40,10 +40,10 @@ import {
   windowScope,
   paneScope,
   PANE_LIST_FORMAT,
-  parseListReply,
   parsePaneListLine,
 } from "../../src/pane-output.js";
 import { listPaneTopology } from "../../src/protocol/encoder.js";
+import { readListReply } from "../../src/reply.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
 
@@ -262,7 +262,7 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
     const paneId = Number(split.slice(1));
     const locate = listPaneTopology({ paneId });
     const live = await client.execute(locate);
-    const placements = parseListReply(locate, live.output, parsePaneListLine);
+    const placements = readListReply(locate, live, parsePaneListLine);
     expect(
       placements.map(({ paneId, windowId }) => [paneId, windowId]),
     ).toEqual([
@@ -318,7 +318,7 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
         PANE_LIST_FORMAT,
       ]).trim(),
     );
-    expect(pane).not.toBeNull();
+    expect(pane).toBeDefined();
     const arrived: ArrivedChunk[] = [];
     client.attachBytesSink(makeRecordingSink(arrived), {
       scope: sessionScope(pane!.sessionId),

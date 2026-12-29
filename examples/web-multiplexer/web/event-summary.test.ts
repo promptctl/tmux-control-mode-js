@@ -89,6 +89,19 @@ describe("summarizeEvent — window / session / client shapes", () => {
     };
     expect(summarizeEvent(ev, labels)).toBe(`"panes" $0:@1.$0:@1.%5`);
   });
+
+  it("shows an absent subscription subject field as a dash", () => {
+    const ev: EmitterTmuxMessage = {
+      type: "subscription-changed",
+      name: "session",
+      sessionId: 0,
+      windowId: null,
+      windowIndex: null,
+      paneId: null,
+      value: "ignored-by-inspector",
+    };
+    expect(summarizeEvent(ev, labels)).toBe(`"session" $0:-.-`);
+  });
 });
 
 describe("summarizeEvent — exit and empty fallthrough", () => {

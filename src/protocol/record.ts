@@ -23,7 +23,13 @@ export function stripTransportCR(text: string): string {
  */
 // [LAW:single-enforcer] Every record a format of `recordFormat` makes is read
 //   here, a reply line and a subscription value alike.
-export function recordFields(text: string): string[] | undefined {
+export function recordFields(
+  text: string,
+  fieldCount?: number,
+): string[] | undefined {
   const fields = stripTransportCR(text).split("\t");
-  return fields.pop() === "" ? fields : undefined;
+  return fields.pop() === "" &&
+    (fieldCount === undefined || fields.length === fieldCount)
+    ? fields
+    : undefined;
 }
