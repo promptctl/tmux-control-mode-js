@@ -6,6 +6,26 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Custom WebSocket clients using `decodePaneOutput` should handle both
+  `output` and `extended-output`. Both carry pane bytes. The latter also
+  carries tmux's `age` in milliseconds. The host sends extended frames
+  only to clients that advertise support.
+
+### Fixed
+
+- MobX publishes new panes and their zoomed bounds together, even when
+  the layout arrives before the listing. Moving a pane retires stale
+  zoom and geometry in its old window.
+- Focus shortcuts keep up with pane switches while the terminal offset
+  refreshes. A change to another window's links no longer interrupts a
+  known selection. A window lists each session once across multiple links.
+- Electron and WebSocket viewers joining a paused connection wait for
+  output coverage. Both bridges preserve the age of extended output.
+- Text viewers of a pane on the same connection share screen captures
+  without sharing their line buffers or selected locations.
+
 ## [0.14.0] - 2026-12-29
 
 ### Changed
