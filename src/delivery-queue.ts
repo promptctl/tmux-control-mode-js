@@ -18,14 +18,15 @@
 // A step's deliveries run in one batch, inside the registered wrappers.
 // An explicit batch can also group several steps.
 
+import { invoke, reportToHost } from "./deliver.js";
+
 /** How an awaited promise ended. */
 export type Outcome<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: unknown };
 
-/** Where a throwing delivery's error goes. An error the reporter itself
- *  throws is raised to the draining step's caller once the drain has
- *  delivered everything the step committed. */
+/** Where a throwing delivery's error goes. If the reporter throws,
+ *  its error reaches the host independently. */
 export type ReportError = (error: unknown) => void;
 
 /**
@@ -33,38 +34,6 @@ export type ReportError = (error: unknown) => void;
  * The batch includes every delivery due at this step.
  */
 export type BatchWrapper = (run: () => void) => void;
-
-// The host's uncaught-error channel, as DOM event dispatch reports a
-// listener's exception: the error surfaces on its own turn (Node's
-// 'uncaughtException', a browser's 'error' event) and never reaches the entry
-// point that drained, whose own caller it has nothing to do with.
-const reportToHost: ReportError = (error) => {
-  queueMicrotask(() => {
-    throw error;
-  });
-};
-
-// [LAW:no-silent-failure] `error`, reported. A reporter that throws is itself
-//   a fault, added to `faults` for `raise` once everything is reported.
-function reported(
-  reportError: ReportError,
-  error: unknown,
-  faults: unknown[] | undefined,
-): unknown[] | undefined {
-  try {
-    reportError(error);
-    return faults;
-  } catch (fault) {
-    return [...(faults ?? []), fault];
-  }
-}
-
-function raise(faults: unknown[] | undefined): void {
-  if (faults === undefined) return;
-  throw faults.length === 1
-    ? faults[0]
-    : new AggregateError(faults, "DeliveryQueue reporter threw");
-}
 
 function captured<A>(run: (arg: A) => void, arg: A): Outcome<void> {
   try {
@@ -181,25 +150,20 @@ export class DeliveryQueue {
       return;
     }
     this.batching = true;
-    let faults: unknown[] | undefined;
     let outcome: Outcome<void>;
     try {
       // [LAW:single-enforcer] An unwrapped batch still includes nested
       //   deliveries. Skip wrapper allocation on each ordinary pane message.
       if (this.wrappers.length === 0) return run(arg);
-      const report = (error: unknown): void => {
-        faults = reported(this.reportError, error, faults);
-      };
       outcome = this.wrappers.reduceRight<() => Outcome<void>>(
         (inner, { wrapper }) =>
           () =>
-            wrapped(wrapper, inner, report),
+            wrapped(wrapper, inner, this.report),
         () => captured(run, arg),
       )();
     } finally {
       this.batching = false;
     }
-    raise(faults);
     if (!outcome.ok) throw outcome.error;
   }
 
@@ -221,11 +185,12 @@ export class DeliveryQueue {
     this.batch(this.drain);
   }
 
+  private readonly report = (error: unknown): void => {
+    invoke(this.reportError, error);
+  };
+
   private readonly drain = (): void => {
     this.draining = true;
-    // A reporter that throws is itself a fault, raised once every delivery
-    // the step committed has run.
-    let reporterFaults: unknown[] | undefined;
     while (this.head < this.tail) {
       const deliver = this.queued[this.head] as (arg: unknown) => void;
       const arg = this.queued[this.head + 1];
@@ -236,7 +201,7 @@ export class DeliveryQueue {
       try {
         deliver(arg);
       } catch (error) {
-        reporterFaults = reported(this.reportError, error, reporterFaults);
+        this.report(error);
       }
       // Caught up: rewind, so a drain kept busy by the steps its deliveries
       // enter reuses its slots rather than growing the array.
@@ -246,6 +211,5 @@ export class DeliveryQueue {
       }
     }
     this.draining = false;
-    raise(reporterFaults);
   };
 }

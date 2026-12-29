@@ -3282,21 +3282,21 @@ describe("TopologyRouter — what a sink hears after a callback ends it", () => 
   // it; `land()` answers the bootstrap so they replay to session $1's sinks.
   function withHeldChunks(sinks: BytesSink[]) {
     const router = newRouter();
-    let answer: (r: CommandResponse) => void = () => {};
-    router.onTransportReady(
-      () =>
-        new Promise<CommandResponse>((resolve) => {
-          answer = resolve;
-        }),
+    let listing = deferred<CommandResponse>();
+    router.onTransportReady(() => {
+      listing = deferred<CommandResponse>();
+      return listing.promise;
+    });
+    const disposers = sinks.map((sink) =>
+      router.attachBytesSink(sink, { scope: sessionScope(1) }),
     );
-    for (const s of sinks)
-      router.attachBytesSink(s, { scope: sessionScope(1) });
     for (let i = 0; i < 3; i++) router.dispatchBytes(makeChunk(1));
     return {
       router,
+      disposers,
       land: async () => {
-        answer(makeOkResponse(["%1 @10 $1"]));
-        await settle();
+        listing.resolve(makeOkResponse(["%1 @10 $1"]));
+        await listing.promise;
       },
     };
   }
@@ -3333,21 +3333,22 @@ describe("TopologyRouter — what a sink hears after a callback ends it", () => 
     expect(late.log).toEqual([]);
   });
 
-  it("a sink disposed by another sink's replayed write hears nothing after its disposer", async () => {
-    let disposeVictim: () => void = () => {};
-    const victim = recording();
-    const killer = recording((n) => {
-      if (n === 1) disposeVictim();
+  it("cancels an eligible reader between replayed chunks while a peer receives all three", async () => {
+    const first = recording((n) => {
+      if (n === 2) disposeCancelled();
     });
-    const held = withHeldChunks([killer.sink]);
-    disposeVictim = held.router.attachBytesSink(victim.sink, {
-      scope: sessionScope(1),
-    });
+    const cancelled = recording();
+    const peer = recording();
+    const held = withHeldChunks([first.sink, cancelled.sink, peer.sink]);
+    const [, disposeCancelled] = held.disposers;
+
     await held.land();
-    expect(killer.log).toEqual(["write", "write", "write"]);
-    // The victim was attached after the chunks arrived, so replay never
-    // reaches it; its disposer ends it exactly once.
-    expect(victim.log).toEqual(["end"]);
+    held.router.onTransportClose();
+    disposeCancelled();
+
+    expect(cancelled.log).toEqual(["write", "end"]);
+    expect(first.log).toEqual(["write", "write", "write", "end"]);
+    expect(peer.log).toEqual(["write", "write", "write", "end"]);
   });
 
   it("a sink disposed by its own live write hears none of the chunks routed after", () => {

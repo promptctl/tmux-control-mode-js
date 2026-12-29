@@ -10,6 +10,10 @@ import {
   BridgeProtocolError,
 } from "../../src/connectors/websocket/protocol.js";
 import { FakeWebSocket } from "./_helpers/websocket-fake.js";
+import { TmuxClient } from "../../src/client.js";
+import { TransportClosedError } from "../../src/errors.js";
+import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 function createFake(): FakeWebSocket {
   return new FakeWebSocket();
@@ -158,26 +162,76 @@ describe("websocketTransport", () => {
     expect(chunks).toEqual(["%session-changed $0 main\n"]);
   });
 
-  it("dispatches to every registered onData listener (multi-subscribe)", () => {
+  it("delivers data to every peer active at frame entry when an earlier peer throws", () => {
     const ws = createFake();
-    const t = websocketTransport(ws);
-    const a: string[] = [];
-    const b: string[] = [];
-    t.onData((c) => a.push(c));
-    t.onData((c) => b.push(c));
-    ws.emitMessage("data\n");
-    expect(a).toEqual(["data\n"]);
-    expect(b).toEqual(["data\n"]);
+    const transport = websocketTransport(ws);
+    const seen: string[] = [];
+    const fault = new Error("raw listener");
+    transport.onData((chunk) => {
+      if (chunk !== "first") return;
+      transport.onData((next) => seen.push("late:" + next));
+      throw fault;
+    });
+    transport.onData((chunk) => seen.push("peer:" + chunk));
+
+    const errors = captureHostErrors(() => {
+      ws.emitMessage("first");
+      ws.emitMessage("second");
+    });
+
+    expect(seen).toEqual(["peer:first", "peer:second", "late:second"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBe(fault);
   });
 
-  it("close event dispatches reason to every onClose listener", () => {
+  it("settles the client and replays the first close reason despite earlier and late faults", async () => {
     const ws = createFake();
-    const t = websocketTransport(ws);
-    const reasons: (string | undefined)[] = [];
-    t.onClose((r) => reasons.push(r));
-    t.onClose((r) => reasons.push(r));
-    ws.emitClose(1006, "abnormal closure");
-    expect(reasons).toEqual(["abnormal closure", "abnormal closure"]);
+    const transport = websocketTransport(ws);
+    const firstFault = new Error("first close listener");
+    const nestedFault = new Error("during dispatch replay");
+    const lateFault = new Error("late replay");
+    const seen: string[] = [];
+
+    transport.onClose((reason) => {
+      seen.push("first:" + reason);
+      transport.onClose((reason) => {
+        seen.push("nested:" + reason);
+        throw nestedFault;
+      });
+      throw firstFault;
+    });
+    const client = new TmuxClient(transport);
+    client.on("exit", (event) => seen.push("client:" + event.reason));
+    transport.onClose((reason) => seen.push("peer:" + reason));
+    ws.emitMessage(STARTUP_GREETING);
+    const pending = expect(
+      client.execute("list-windows"),
+    ).rejects.toBeInstanceOf(TransportClosedError);
+
+    const errors = captureHostErrors(() => {
+      ws.emitClose(1006, "lost link");
+      ws.emitClose(1000);
+      transport.onClose((reason) => {
+        seen.push("late:" + reason);
+        throw lateFault;
+      });
+      seen.push("returned");
+    });
+
+    expect(client.connectionState.status).toBe("closed");
+    await pending;
+    expect(seen).toEqual([
+      "first:lost link",
+      "nested:lost link",
+      "client:lost link",
+      "peer:lost link",
+      "late:lost link",
+      "returned",
+    ]);
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toBe(nestedFault);
+    expect(errors[1]).toBe(firstFault);
+    expect(errors[2]).toBe(lateFault);
   });
 
   it("a normal closure (1000, no reason) yields undefined — a clean exit, not a transport error", () => {

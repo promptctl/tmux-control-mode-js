@@ -72,6 +72,30 @@ afterEach(() => {
 });
 
 describe("VisibilityTracker", () => {
+  it("removes a visibility listener and disconnects intersection after a partial registration", () => {
+    const fault = new Error("visibility listener registration failed");
+    const listen = document.addEventListener.bind(document);
+    const stopListening = vi.spyOn(document, "removeEventListener");
+    const startListening = vi
+      .spyOn(document, "addEventListener")
+      .mockImplementation((type, callback, options) => {
+        listen(type, callback, options);
+        if (type === "visibilitychange") throw fault;
+      });
+    const container = makeContainer();
+    try {
+      expect(() => new VisibilityTracker(container)).toThrow(fault);
+      expect(lastIO?.disconnect).toHaveBeenCalledOnce();
+      expect(stopListening).toHaveBeenCalledWith(
+        "visibilitychange",
+        startListening.mock.calls[0][1],
+      );
+    } finally {
+      startListening.mockRestore();
+      stopListening.mockRestore();
+    }
+  });
+
   it("reports visible by default before any observer fires", () => {
     const tracker = new VisibilityTracker(makeContainer());
     expect(tracker.isVisible()).toBe(true);

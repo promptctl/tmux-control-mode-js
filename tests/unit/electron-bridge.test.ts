@@ -49,6 +49,7 @@ import { RPC_METHOD_NAMES } from "../../src/connectors/rpc.js";
 import { PaneStream } from "../../src/window-terminal/engine/pane-stream.js";
 import { createIpcHub, invokeRaw, RAW_PROXY } from "./_helpers/ipc-hub.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 import { seedCaptureFooter } from "../helpers/seed-state.js";
@@ -654,11 +655,19 @@ describe("Electron IPC bridge — C4 backpressure", () => {
 // ---------------------------------------------------------------------------
 
 describe("Electron IPC bridge — event forwarding", () => {
-  it("forwards tmux events from main to a registered renderer", async () => {
+  it("forwards tmux events in order after earlier main listeners throw", async () => {
     const hub = createIpcHub();
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
+    const namedFault = new Error("main named listener");
+    const wildcardFault = new Error("main wildcard listener");
+    client.on("window-add", () => {
+      throw namedFault;
+    });
+    client.on("*", (event) => {
+      if (event.type === "window-add") throw wildcardFault;
+    });
     createMainBridge(client, hub.ipcMain);
 
     const renderer = hub.createRenderer();
@@ -679,14 +688,18 @@ describe("Electron IPC bridge — event forwarding", () => {
       }
     });
 
-    t.feed("%window-add @5\n");
-    t.feed("%session-renamed $1 my-session\n");
+    const errors = captureHostErrors(() => {
+      t.feed("%window-add @5\n%session-renamed $1 my-session\n");
+    });
     await hub.settled();
 
     expect(typed).toEqual([{ type: "window-add", windowId: 5 }]);
     expect(wildcard).toHaveLength(2);
     expect(wildcard[0]?.type).toBe("window-add");
     expect(wildcard[1]?.type).toBe("session-renamed");
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(namedFault);
+    expect(errors[1]).toBe(wildcardFault);
   });
 
   it("does NOT forward the main client's topology-error to renderers (each client owns its own bootstrap)", async () => {

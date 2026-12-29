@@ -24,6 +24,9 @@
 // @vitest-environment happy-dom
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mountPaneTerminal } from "@promptctl/tmux-control-mode-js/window-terminal";
+import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
+import { captureHostErrors } from "../_helpers/host-errors.js";
 
 // seed() carries raw bytes (same kind as write()). These fixtures are ASCII,
 // so UTF-8 encoding is a 1:1 byte mapping; the helper keeps the assertions
@@ -81,6 +84,7 @@ vi.mock("@xterm/xterm", () => {
     opened = false;
     element: HTMLElement | undefined;
     loaded: { addon: unknown; opened: boolean; cursorStyle: unknown }[] = [];
+    private readonly activeAddons: { dispose(): void }[] = [];
     unicodeProviders = new Map<string, unknown>();
     activeUnicode = "6";
     // As xterm does: the Unicode API is proposed, refused without
@@ -116,18 +120,30 @@ vi.mock("@xterm/xterm", () => {
     write = vi.fn<(d: string | Uint8Array) => void>();
     resize = vi.fn<(c: number, r: number) => void>();
     clear = vi.fn<() => void>();
-    dispose = vi.fn<() => void>();
+    dispose = vi.fn(() => {
+      this.element?.remove();
+      for (const addon of [...this.activeAddons].reverse()) addon.dispose();
+    });
     focus = vi.fn<() => void>();
     onData = mockEvent();
     onBinary = mockEvent();
     // As xterm does: an addon is the terminal's once loading starts, then
     // activates (and may throw).
-    loadAddon(addon: { activate(t: unknown): void }) {
+    loadAddon(addon: { activate(t: unknown): void; dispose(): void }) {
       this.loaded.push({
         addon,
         opened: this.opened,
         cursorStyle: this.options.cursorStyle,
       });
+      this.activeAddons.push(addon);
+      const release = addon.dispose.bind(addon);
+      let disposed = false;
+      addon.dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        release();
+        this.activeAddons.splice(this.activeAddons.indexOf(addon), 1);
+      };
       addon.activate(this);
     }
     // As xterm does: every option has a value, its default where not given.
@@ -191,11 +207,54 @@ function newSink(): {
   return { sink, container, term: lastTerm };
 }
 
+function trackObserver(
+  name: "MutationObserver" | "IntersectionObserver" | "ResizeObserver",
+  faults: { observe?: Error; disconnect?: Error } = {},
+) {
+  const watched = new Set<Node>();
+  const disconnect = vi.fn(() => {
+    watched.clear();
+    if (faults.disconnect) throw faults.disconnect;
+  });
+  let notify: (() => void) | undefined;
+  vi.stubGlobal(
+    name,
+    class {
+      constructor(callback: () => void) {
+        notify = callback;
+      }
+      observe(target: Node) {
+        watched.add(target);
+        if (faults.observe) throw faults.observe;
+      }
+      disconnect = disconnect;
+    },
+  );
+  return { watched, disconnect, emit: () => notify?.() };
+}
+
+function trackEventTarget() {
+  const listeners = new Set<EventListener>();
+  return {
+    listeners,
+    target: {
+      addEventListener(_type: string, cb: EventListener) {
+        listeners.add(cb);
+      },
+      removeEventListener(_type: string, cb: EventListener) {
+        listeners.delete(cb);
+      },
+    },
+  };
+}
+
 beforeEach(() => {
   lastTerm = null;
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   // Pull any container nodes off body so the next test's makeContainer
   // works against a clean tree.
   document.body.innerHTML = "";
@@ -428,7 +487,7 @@ describe("XtermSink: in-place option setters (O10)", () => {
     ).toThrow(refused);
     const term = lastTerm;
     if (term === null) throw new Error("Terminal mock not constructed");
-    // xterm disposes a and b, which it holds, with the terminal.
+    // The loaded addons are released through their xterm-managed wrappers.
     expect(term.dispose).toHaveBeenCalledOnce();
     expect(term.loaded.map((l) => l.addon)).toEqual([a, b]);
     expect(c.activate).not.toHaveBeenCalled();
@@ -465,24 +524,6 @@ describe("XtermSink: in-place option setters (O10)", () => {
     expect((thrown as AggregateError).errors).toEqual([refused, stuck]);
     expect(lastTerm?.dispose).toHaveBeenCalledOnce();
     expect(d.dispose).toHaveBeenCalledOnce();
-  });
-
-  it("a terminal that fails to open after it is constructed is disposed, and the error leaves as thrown", () => {
-    const broken = new Error("no observer");
-    vi.stubGlobal(
-      "IntersectionObserver",
-      vi.fn(function () {
-        throw broken;
-      }),
-    );
-    try {
-      expect(
-        () => new XtermSink({ scrollback: 2000, container: makeContainer() }),
-      ).toThrow(broken);
-      expect(lastTerm?.dispose).toHaveBeenCalledOnce();
-    } finally {
-      vi.unstubAllGlobals();
-    }
   });
 
   it("setOptions writes only what changed: a theme equal in a new object is left alone, a new function is written", () => {
@@ -541,6 +582,115 @@ describe("XtermSink: in-place option setters (O10)", () => {
 });
 
 describe("XtermSink: dispose lifecycle", () => {
+  it("releases all addons, even when one throws and another has already been disposed", () => {
+    const failure = new Error("renderer addon cleanup failed");
+    const earlier = vi.fn();
+    const alreadyDisposed = vi.fn();
+    const throwing = vi.fn(() => {
+      throw failure;
+    });
+    const dropped = { activate: vi.fn(), dispose: alreadyDisposed };
+    const sink = new XtermSink({
+      scrollback: 2000,
+      container: makeContainer(),
+      addons: () => [
+        { activate: vi.fn(), dispose: earlier },
+        dropped,
+        { activate: vi.fn(), dispose: throwing },
+      ],
+    });
+    dropped.dispose();
+
+    expect(() => sink.dispose()).toThrow(failure);
+    sink.dispose();
+    expect(throwing).toHaveBeenCalledOnce();
+    expect(earlier).toHaveBeenCalledOnce();
+    expect(alreadyDisposed).toHaveBeenCalledOnce();
+    expect(lastTerm?.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a failed activation and its cleanup fault while releasing earlier and untaken addons", () => {
+    const activation = new Error("activation failed");
+    const cleanup = new Error("addon cleanup failed");
+    const earlier = vi.fn();
+    const later = vi.fn();
+    const throwing = vi.fn(() => {
+      throw cleanup;
+    });
+    let thrown: unknown;
+    try {
+      new XtermSink({
+        scrollback: 2000,
+        container: makeContainer(),
+        addons: () => [
+          { activate: vi.fn(), dispose: earlier },
+          {
+            activate: () => {
+              throw activation;
+            },
+            dispose: throwing,
+          },
+          { activate: vi.fn(), dispose: later },
+        ],
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(AggregateError);
+    const errors = (thrown as AggregateError).errors;
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(activation);
+    expect(errors[1]).toBe(cleanup);
+    expect(throwing).toHaveBeenCalledOnce();
+    expect(earlier).toHaveBeenCalledOnce();
+    expect(later).toHaveBeenCalledOnce();
+    expect(lastTerm?.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("unwinds both observers and the opened terminal if visibility observation throws", () => {
+    const broken = new Error("intersection observation failed");
+    const renderer = trackObserver("MutationObserver");
+    const visibility = trackObserver("IntersectionObserver", {
+      observe: broken,
+    });
+    const container = makeContainer();
+
+    let thrown: unknown;
+    try {
+      new XtermSink({ scrollback: 2000, container });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(broken);
+    expect(renderer.watched.size).toBe(0);
+    expect(renderer.disconnect).toHaveBeenCalledOnce();
+    expect(visibility.watched.size).toBe(0);
+    expect(visibility.disconnect).toHaveBeenCalledOnce();
+    expect(lastTerm?.dispose).toHaveBeenCalledOnce();
+    expect(container.children).toHaveLength(0);
+  });
+
+  it("releases renderer observation and xterm even if visibility cleanup throws", () => {
+    const broken = new Error("intersection disconnect failed");
+    const renderer = trackObserver("MutationObserver");
+    const visibility = trackObserver("IntersectionObserver", {
+      disconnect: broken,
+    });
+    const { sink, container, term } = newSink();
+    const listener = vi.fn();
+    sink.onRendererChange(listener);
+
+    expect(() => sink.dispose()).toThrow(broken);
+    sink.dispose();
+    renderer.emit();
+    expect(listener).not.toHaveBeenCalled();
+    expect(renderer.watched.size).toBe(0);
+    expect(renderer.disconnect).toHaveBeenCalledOnce();
+    expect(visibility.disconnect).toHaveBeenCalledOnce();
+    expect(term.dispose).toHaveBeenCalledOnce();
+    expect(container.children).toHaveLength(0);
+  });
+
   it("dispose calls terminal.dispose exactly once", () => {
     const { sink, term } = newSink();
     sink.dispose();
@@ -581,6 +731,74 @@ describe("XtermSink: isVisible (IntersectionObserver + document visibility)", ()
     expect(sink.isVisible()).toBe(true);
     sink.dispose();
   });
+});
+
+it("isolates a failed renderer observer and respects cancellation before delivery", () => {
+  const renderer = trackObserver("MutationObserver");
+  const { sink } = newSink();
+  const failed = new Error("renderer listener failed");
+  const retired = vi.fn();
+  const peer = vi.fn();
+  sink.onRendererChange(() => {
+    off();
+    sink.onRendererChange(retired);
+    throw failed;
+  });
+  const off = sink.onRendererChange(retired);
+  sink.onRendererChange(peer);
+
+  expect(captureHostErrors(renderer.emit)).toEqual([failed]);
+  expect(retired).not.toHaveBeenCalled();
+  expect(peer).toHaveBeenCalledOnce();
+  expect(captureHostErrors(renderer.emit)).toEqual([failed]);
+  expect(retired).toHaveBeenCalledOnce();
+  expect(peer).toHaveBeenCalledTimes(2);
+  sink.dispose();
+});
+
+it("mountPaneTerminal undoes sizing listeners and the opened drawing when observing its box fails", () => {
+  const broken = new Error("size observation failed");
+  const renderer = trackObserver("MutationObserver");
+  const visibility = trackObserver("IntersectionObserver");
+  const box = trackObserver("ResizeObserver", { observe: broken });
+  const fonts = trackEventTarget();
+  const resolution = trackEventTarget();
+  const originalFonts = Object.getOwnPropertyDescriptor(document, "fonts");
+  Object.defineProperty(document, "fonts", {
+    configurable: true,
+    value: fonts.target,
+  });
+  vi.spyOn(window, "matchMedia").mockReturnValue(
+    resolution.target as MediaQueryList,
+  );
+  const container = makeContainer();
+  const connection = new FakeTmuxClient();
+  const onError = vi.fn();
+
+  try {
+    expect(() =>
+      mountPaneTerminal(container, { connection, pane: 0, onError }),
+    ).toThrow(broken);
+    expect(box.watched.size).toBe(0);
+    expect(box.disconnect).toHaveBeenCalledOnce();
+    expect(renderer.watched.size).toBe(0);
+    expect(renderer.disconnect).toHaveBeenCalledOnce();
+    expect(visibility.watched.size).toBe(0);
+    expect(visibility.disconnect).toHaveBeenCalledOnce();
+    expect(fonts.listeners.size).toBe(0);
+    expect(resolution.listeners.size).toBe(0);
+    expect(lastTerm?.dispose).toHaveBeenCalledOnce();
+    expect(container.children).toHaveLength(0);
+    expect(connection.held()).toEqual({
+      listeners: [],
+      sinks: 0,
+      subscriptions: [],
+    });
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    if (originalFonts === undefined) Reflect.deleteProperty(document, "fonts");
+    else Object.defineProperty(document, "fonts", originalFonts);
+  }
 });
 
 describe("XtermSink: focus + onInput", () => {

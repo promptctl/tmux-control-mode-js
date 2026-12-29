@@ -5,7 +5,15 @@
 // exercise the same code from a measurement angle; this file asserts the
 // behavioural contract directly.
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { Terminal } from "@xterm/headless";
 import { layoutString, TWO_PANES, ZOOMED_0 } from "../../helpers/layout.js";
 import { watchTree } from "@promptctl/tmux-control-mode-js/browser";
@@ -45,6 +53,7 @@ import {
   TransportSendError,
 } from "../../../src/errors.js";
 import { BridgeError } from "../../../src/connectors/errors.js";
+import { captureHostErrors } from "../_helpers/host-errors.js";
 
 // A live-tmux command failure (tmux replied %error). `reportError` must SURFACE
 // this class — tmux was alive, so the blank pane is a real failure.
@@ -2490,6 +2499,36 @@ describe("PaneStream — event listeners", () => {
     expect(kept).toEqual(["seeding", "live"]);
     expect(dropped).toEqual([]);
     stream.dispose();
+  });
+
+  it("a throwing peer can replace another registration without repeating the current event", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stream } = makeStream();
+    const fault = new Error("pane observer failed");
+    const replaced: PaneStreamState[] = [];
+    const peer: PaneStreamState[] = [];
+    const replaceable = (state: PaneStreamState) => replaced.push(state);
+    stream.on("state-changed", (state) => {
+      if (state !== "seeding") return;
+      off();
+      stream.on("state-changed", replaceable);
+      throw fault;
+    });
+    const off = stream.on("state-changed", replaceable);
+    stream.on("state-changed", (state) => peer.push(state));
+
+    expect(captureHostErrors(() => stream.attach(new RecordingSink()))).toEqual(
+      [fault],
+    );
+    off();
+    await vi.runAllTimersAsync();
+    expect(peer).toEqual(["seeding", "live"]);
+    expect(replaced).toEqual(["live"]);
+    stream.dispose();
+    await vi.runAllTimersAsync();
   });
 });
 

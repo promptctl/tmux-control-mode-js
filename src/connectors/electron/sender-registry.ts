@@ -20,6 +20,7 @@
 // and there is exactly one record per proxy, so nothing can drift.
 
 import type { TmuxClient } from "../../client.js";
+import { invoke } from "../../deliver.js";
 import type { EmitterMessage } from "../../emitter.js";
 import { serverScope } from "../../pane-output.js";
 import type { BridgeConnection, Peer } from "../bridge-connection.js";
@@ -273,12 +274,16 @@ export class SenderRegistry {
   // -------------------------------------------------------------------------
 
   broadcast(msg: EmitterMessage): void {
-    // Snapshot before iterating: teardown below deletes from `pages`.
-    const snapshot = [...this.pages];
+    // A send can synchronously change registrations on any page.
+    const snapshot = [...this.pages.values()].flatMap((page) => [
+      ...page.proxies.values(),
+    ]);
     // [LAW:single-enforcer] The bridge decides which events reach which peer;
     // the message is classified once, then checked per peer.
     const route = this.deps.bridge.routeEvent(msg);
-    for (const [wc, page] of snapshot) {
+    for (const state of snapshot) {
+      const { wc, id } = state;
+      if (this.pages.get(wc)?.proxies.get(id) !== state) continue;
       // [LAW:no-defensive-null-guards] isDestroyed is a trust-boundary check:
       // Electron may fire "destroyed" asynchronously, so a send could race a
       // teardown. Guarding here avoids a native crash inside wc.send.
@@ -286,10 +291,8 @@ export class SenderRegistry {
         this.teardown(wc);
         continue;
       }
-      for (const state of page.proxies.values()) {
-        if (!this.deps.bridge.deliversTo(state.peer, route)) continue;
-        wc.send(IPC.event, { to: state.id, msg });
-      }
+      if (!this.deps.bridge.deliversTo(state.peer, route)) continue;
+      invoke(() => wc.send(IPC.event, { to: id, msg }), undefined);
     }
   }
 }

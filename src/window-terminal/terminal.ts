@@ -18,6 +18,7 @@
 //   nothing.
 
 import { WindowEngine } from "./engine/window-engine.js";
+import { cleanup, rollback } from "./cleanup.js";
 import type { TerminalConnection } from "./engine/pane-stream.js";
 import type {
   WindowTerminalError,
@@ -47,7 +48,8 @@ import {
 import { renderPlan } from "./render/render-plan.js";
 import { WindowRenderer } from "./render/window-renderer.js";
 import type { CellMeasure } from "./sizing/cell-metrics.js";
-import { deliver, type Listener } from "../deliver.js";
+import { invoke, Listeners } from "../deliver.js";
+import { DeliveryQueue } from "../delivery-queue.js";
 import { ClientSizeDeclarer } from "./sizing/client-size.js";
 import { solve, type Box } from "./sizing/solve.js";
 
@@ -108,33 +110,67 @@ export function createWindowTerminal(
   let box: Box = { width: 0, height: 0 };
   let cancelFrame: (() => void) | null = null;
   let disposed = false;
+  let observingErrors = true;
 
-  const errorListeners = new Set<Listener<WindowTerminalError>>();
-  const reportError = (e: WindowTerminalError): void =>
-    deliver(errorListeners, e);
+  const deliveries = new DeliveryQueue();
+  const errorListeners = new Listeners<WindowTerminalError>();
+  const deliverError = (
+    error: WindowTerminalError,
+    duringSizeCleanup = false,
+  ): void => {
+    for (const listener of errorListeners.snapshot()) {
+      if (disposed && !duringSizeCleanup) return;
+      invoke(listener, error);
+    }
+  };
+  const reportErrors = (
+    errors: readonly WindowTerminalError[],
+    duringSizeCleanup = false,
+  ): void => {
+    if (errors.length === 0) return;
+    deliveries.step(() => {
+      for (const error of errors) {
+        deliveries.post(
+          () => deliverError(error, duringSizeCleanup),
+          undefined,
+        );
+      }
+    });
+  };
 
-  const renderer = new WindowRenderer(element, {
-    history,
-    xterm: xterm.given,
-    addons: options.addons,
-    font: sizing.font.max,
-    onBox: (b) => {
-      box = b;
-      schedule();
-    },
-    onFocusPane: (pane) => engine.focus(pane),
-    onRenderer: () => schedule(),
-  });
+  let renderer: WindowRenderer;
+  try {
+    renderer = new WindowRenderer(element, {
+      history,
+      xterm: xterm.given,
+      addons: options.addons,
+      font: sizing.font.max,
+      onBox: (b) => {
+        box = b;
+        schedule();
+      },
+      onFocusPane: (pane) => engine.focus(pane),
+      onRenderer: () => schedule(),
+    });
+  } catch (error) {
+    disposed = true;
+    rollback(error, stopFrame, () => measure.dispose());
+  }
   const declarer = new ClientSizeDeclarer({
     connection,
     windowId,
     onError: (cause, retry) =>
-      reportError({
-        seam: "declare-size",
-        windowId,
-        cause,
-        ...(retry === undefined ? {} : { retry }),
-      }),
+      reportErrors(
+        [
+          {
+            seam: "declare-size",
+            windowId,
+            cause,
+            ...(retry === undefined ? {} : { retry }),
+          },
+        ],
+        disposed,
+      ),
   });
   const engine = new WindowEngine({
     connection,
@@ -142,7 +178,14 @@ export function createWindowTerminal(
     history,
     surfaces: renderer,
     now: ports.now,
+    deliveries,
   });
+
+  function stopFrame(): void {
+    const cancel = cancelFrame;
+    cancelFrame = null;
+    cancel?.();
+  }
 
   function schedule(): void {
     if (disposed || cancelFrame !== null) return;
@@ -153,7 +196,7 @@ export function createWindowTerminal(
       try {
         render();
       } catch (cause) {
-        reportError({ seam: "render", windowId, cause });
+        reportErrors([{ seam: "render", windowId, cause }]);
       }
     });
   }
@@ -169,7 +212,8 @@ export function createWindowTerminal(
     );
   }
 
-  const offEngineError = engine.onError(reportError);
+  // Engine reports are already inside the delivery of their associated state.
+  const offEngineError = engine.onError((error) => deliverError(error));
   const offState = engine.onState(schedule);
   const offMetrics = measure.onChange(() => {
     renderer.remeasure();
@@ -196,36 +240,50 @@ export function createWindowTerminal(
       // `update` again starts from a whole window.
       const failures = renderer.setOptions(xterm.given);
       schedule();
-      for (const { pane, cause } of failures) {
-        reportError({ seam: "render", windowId, paneId: pane, cause });
-      }
+      reportErrors(
+        failures.map(({ pane, cause }) => ({
+          seam: "render",
+          windowId,
+          paneId: pane,
+          cause,
+        })),
+      );
     },
     get state() {
       return engine.state;
     },
     onState: (cb) => engine.onState(cb),
-    onError(cb) {
-      errorListeners.add(cb);
-      return () => errorListeners.delete(cb);
-    },
+    onError: (cb) =>
+      observingErrors ? errorListeners.add(cb) : () => undefined,
     focus(pane) {
-      const id = terminalPane(pane);
-      engine.focus(id);
-      renderer.moveFocus(id);
+      engine.focus(terminalPane(pane), (id) => {
+        try {
+          renderer.moveFocus(id);
+        } catch (cause) {
+          // This effect already runs inside the focus publication.
+          deliverError({ seam: "render", windowId, paneId: id, cause });
+        }
+      });
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      cancelFrame?.();
-      cancelFrame = null;
-      offState();
-      offEngineError();
-      offMetrics();
-      // The terminal's error observers still own the outcome of size cleanup.
-      void declarer.dispose().then(() => errorListeners.clear());
-      engine.dispose();
-      renderer.dispose();
-      measure.dispose();
+      cleanup(
+        stopFrame,
+        offState,
+        offEngineError,
+        offMetrics,
+        () => {
+          // The error observers still own the outcome of size cleanup.
+          void declarer.dispose().finally(() => {
+            observingErrors = false;
+            errorListeners.clear();
+          });
+        },
+        () => engine.dispose(),
+        () => renderer.dispose(),
+        () => measure.dispose(),
+      );
     },
   };
 }

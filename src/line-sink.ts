@@ -4,6 +4,7 @@
 //   Line readers keep only their own delivery history, with one streaming
 //   UTF-8 decoder per pane.
 
+import { invoke } from "./deliver.js";
 import {
   activePaneIds,
   decoderSink,
@@ -95,7 +96,7 @@ export function attachLineReader(
     if (state === undefined) return;
     panes.delete(paneId);
     const line = state.buffer + state.decoder.decode();
-    if (line.length > 0) onLine({ line, paneId });
+    if (line.length > 0) invoke(onLine, { line, paneId });
   }
 
   // [LAW:effects-at-boundaries] The router can discard a deferred interrupted
@@ -122,7 +123,7 @@ export function attachLineReader(
       delivering = paneId;
       try {
         for (let index = 0; index < last; index++) {
-          onLine({ line: stripLineCR(lines[index]), paneId });
+          invoke(onLine, { line: stripLineCR(lines[index]), paneId });
           if (stopped) return;
         }
       } finally {
@@ -147,7 +148,7 @@ export function attachLineReader(
     const discard = sink.gap;
     sink.gap = (paneId) => {
       discard(paneId);
-      onGap(paneId);
+      invoke(onGap, paneId);
     };
   }
   const detach = client.attachBytesSink(sink, options);

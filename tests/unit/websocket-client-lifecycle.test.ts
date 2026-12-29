@@ -44,6 +44,7 @@ import type {
   TopologyError,
 } from "../../src/connection-state.js";
 import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 function makeClient(
   opts: {
@@ -1396,7 +1397,6 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
   });
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllGlobals();
   });
 
   const HEARTBEAT = parseDurationMs("heartbeatIntervalMs", 1_000);
@@ -1680,27 +1680,51 @@ describe("WebSocketTmuxClient — a callback may close() or connect() at any tra
     expect(errors).toEqual([]);
   });
 
-  it("a ready listener that throws leaves the connection fully up, and its error is reported", async () => {
-    const reported: (() => void)[] = [];
-    vi.stubGlobal("queueMicrotask", (fn: () => void) => reported.push(fn));
+  it("delivers ready to later observers and settles queued work after a listener fault", async () => {
     const h = harness();
-    const boom = new Error("listener broke");
+    const fault = new Error("ready listener");
+    const seen: string[] = [];
     onFirst(h.client, "ready", () => {
-      throw boom;
+      throw fault;
     });
-    void h.client.connect();
+    onFirst(h.client, "ready", () => seen.push("named ready"));
+    h.client.on("*", (event) => {
+      if (event.type === "connection-state" && event.state.status === "ready") {
+        seen.push("wildcard ready");
+      }
+    });
+    const opening = h.client.connect();
     const queued = h.client.execute("list-windows");
     void queued.catch(() => undefined);
-    h.hub.open();
-    expect(() => h.hub.welcome(-1, HEARTBEAT)).not.toThrow();
-    expect(h.client.connectionState.status).toBe("ready");
-    // The outbox flushed: the call queued before welcome was transmitted.
-    expect(sentFrames(h.hub.latest()).some((f) => f.k === "call")).toBe(true);
-    // The heartbeat started.
+
+    const errors = captureHostErrors(() => h.ready());
+
+    expect(seen).toEqual(["named ready", "wildcard ready"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBe(fault);
+    expect(h.client.connectionState).toEqual({ status: "ready" });
+    await expect(opening).resolves.toBeUndefined();
+
+    const ws = h.hub.latest();
+    const call = sentFrames(ws).find((frame) => frame.k === "call");
+    expect(call).toMatchObject({
+      id: expect.any(String),
+      method: "execute",
+      args: ["list-windows"],
+    });
+    const output = ["@2 editor"];
+    ws.fire("message", {
+      data: encodeServerFrame({
+        k: "result",
+        id: call!.id!,
+        ok: true,
+        response: { commandNumber: 2, timestamp: 1, success: true, output },
+      }),
+    });
+    await expect(queued).resolves.toMatchObject({ output });
     await vi.advanceTimersByTimeAsync(HEARTBEAT);
     expect(pings(h.hub)).toBeGreaterThan(0);
-    expect(reported).toHaveLength(1);
-    expect(() => reported[0]?.()).toThrow(boom);
+    await h.client.close();
   });
 });
 

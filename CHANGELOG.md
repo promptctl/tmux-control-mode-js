@@ -6,6 +6,33 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+### Changed
+
+- A synchronous exception from a transport, event, sink or line callback
+  reaches the host on a microtask. Other consumers still get their turn.
+  Handle expected errors inside the callback. An uncaught exception can
+  terminate a Node process.
+- If a custom `DeliveryQueue` error reporter throws, its exception follows
+  the same host path. `step()` keeps its return value. Both `step()` and
+  `batch()` propagate the operation's own exception to the caller.
+
+### Fixed
+
+- Named and wildcard listeners share one registration snapshot. Removing
+  and re-adding a listener starts a new registration at the next event.
+- A line handler that throws no longer loses later lines in the same chunk
+  or the unfinished lines of other panes. Disposed readers stop receiving
+  output, and closing a connection ends each attachment once.
+- A nested focus change reaches terminal observers in order and leaves
+  keyboard focus on the last pane selected.
+- A keymap listener can handle the next key immediately. Other listeners
+  see prefix mode turn on and off in order.
+- Failed terminal setup and disposal release observers, sibling panes and
+  owned elements even when a cleanup step throws. Closing a window during
+  addon activation leaves no new pane subscriptions behind.
+
 ## [0.13.0] - 2026-12-29
 
 ### Changed
@@ -1528,7 +1555,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...v0.11.0

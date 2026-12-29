@@ -28,6 +28,8 @@ import {
   serverScope,
 } from "../../src/pane-output.js";
 import type { OutputMessage } from "../../src/protocol/types.js";
+import { finishPane, type Decoder } from "../../src/sinks/decoder.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -80,6 +82,86 @@ it("a gap handler can end another attachment before its gap is delivered", () =>
 });
 
 describe("SinkRegistry.dispatch", () => {
+  it("keeps a second attachment of the same sink live after a peer cancels the first and throws", () => {
+    const registry = new SinkRegistry();
+    const shared = recorder();
+    const writeFailure = new Error("recorder write failed");
+    const endFailure = new Error("recorder end failed");
+    const stopTrigger = registry.attach(
+      {
+        write({ data }) {
+          if (data[0] !== 1) return;
+          stopFirst();
+          registry.attach(shared, serverScope);
+          throw writeFailure;
+        },
+        end() {
+          throw endFailure;
+        },
+      },
+      serverScope,
+    );
+    const stopFirst = registry.attach(shared, serverScope);
+    const stopSecond = registry.attach(shared, serverScope);
+
+    const errors = captureHostErrors(() => {
+      registry.dispatch(paneOutput(1, 1), undefined, liveAdmission);
+      registry.dispatch(paneOutput(1, 2), undefined, liveAdmission);
+      registry.endAll();
+      stopFirst();
+      stopSecond();
+      stopTrigger();
+    });
+
+    expect(shared.messages.map(({ data }) => data[0])).toEqual([1, 2, 2]);
+    expect(shared.endCount.value).toBe(3);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(writeFailure);
+    expect(errors[1]).toBe(endFailure);
+  });
+
+  it("continues a scoped gap and a pane finish after a reader throws", () => {
+    const registry = new SinkRegistry();
+    const scope = windowScope(2);
+    const gapFailure = new Error("recorder gap failed");
+    const finishFailure = new Error("recorder flush failed");
+    const cancelledEvents: string[] = [];
+    const peerEvents: string[] = [];
+    const failing: Decoder = {
+      write() {},
+      gap() {
+        stopCancelled();
+        throw gapFailure;
+      },
+      [finishPane]() {
+        throw finishFailure;
+      },
+      end() {},
+    };
+    const tracking = (events: string[]): Decoder => ({
+      write: () => events.push("write"),
+      gap: (paneId) => events.push(`gap ${paneId}`),
+      [finishPane]: (paneId) => events.push(`finish ${paneId}`),
+      end: () => events.push("end"),
+    });
+    registry.attach(failing, scope);
+    const stopCancelled = registry.attach(tracking(cancelledEvents), scope);
+    registry.attach(tracking(peerEvents), scope);
+    const meta = { windowId: 2 };
+
+    registry.dispatch(paneOutput(5, 1), meta, liveAdmission);
+    const errors = captureHostErrors(() => {
+      registry.scopedGap(5, registry.attachSeq(), meta);
+      registry.finishPaneHistory(5);
+    });
+
+    expect(cancelledEvents).toEqual(["write", "end"]);
+    expect(peerEvents).toEqual(["write", "gap 5", "finish 5"]);
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toBe(gapFailure);
+    expect(errors[1]).toBe(finishFailure);
+  });
+
   it("delivers a chunk only to sinks attached when the chunk arrived (pre-dispatch snapshot)", () => {
     const reg = new SinkRegistry();
     const a = recorder();

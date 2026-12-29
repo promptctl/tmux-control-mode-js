@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   NullSink,
   scriptedTmux,
@@ -26,6 +26,7 @@ import type {
   WindowTerminalState,
 } from "../../../src/window-terminal/engine/window-model.js";
 import type { PaneId } from "../../../src/window-terminal/ids.js";
+import { captureHostErrors } from "../_helpers/host-errors.js";
 
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
 
@@ -63,6 +64,13 @@ function surfaces(
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+}
+
+function useScriptedReplyTimers(): void {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
 }
 
 function mount(w: World = world(), ready = true, s: Surfaces = surfaces()) {
@@ -325,54 +333,26 @@ describe("WindowEngine — arrival", () => {
     engine.dispose();
   });
 
-  it("a listener that throws reaches the page as an uncaught error; the window stays live", async () => {
-    const thrown: unknown[] = [];
-    const microtask = vi
-      .spyOn(globalThis, "queueMicrotask")
-      .mockImplementation((cb) => {
-        try {
-          cb();
-        } catch (err) {
-          thrown.push(err);
-        }
-      });
-    try {
-      const { engine, states } = mount();
-      const bug = new Error("host bug");
-      engine.onState((st) => {
-        if (st.phase === "live") throw bug;
-      });
-      await settle();
-      expect(engine.state.phase).toBe("live");
-      expect(states.at(-1)?.phase).toBe("live");
-      expect(thrown).toContain(bug);
-      engine.dispose();
-    } finally {
-      microtask.mockRestore();
-    }
-  });
-
-  it("a listener that throws on its first state still gets its unsubscribe", async () => {
-    const microtask = vi
-      .spyOn(globalThis, "queueMicrotask")
-      .mockImplementation(() => undefined);
-    try {
-      const { client, engine } = mount(world(), false);
-      let calls = 0;
-      const off = engine.onState(() => {
-        calls++;
-        throw new Error("host bug");
-      });
-      expect(microtask).toHaveBeenCalledTimes(1);
-      off();
-      client.setConnectionState({ status: "ready" });
-      await settle();
-      expect(engine.state.phase).toBe("live");
-      expect(calls).toBe(1);
-      engine.dispose();
-    } finally {
-      microtask.mockRestore();
-    }
+  it("an immediate replay that fails still returns its own cancellation", async () => {
+    useScriptedReplyTimers();
+    const { client, engine } = mount(world(), false);
+    const fault = new Error("state observer failed");
+    const seen: WindowTerminalState[] = [];
+    expect(
+      captureHostErrors(() => {
+        const off = engine.onState((state) => {
+          seen.push(state);
+          throw fault;
+        });
+        off();
+      }),
+    ).toEqual([fault]);
+    client.setConnectionState({ status: "ready" });
+    await vi.runAllTimersAsync();
+    expect(seen.map((state) => state.phase)).toEqual(["connecting"]);
+    expect(engine.state.phase).toBe("live");
+    engine.dispose();
+    await vi.runAllTimersAsync();
   });
 
   it("disposed before any reply, it issues nothing more", async () => {
@@ -407,6 +387,84 @@ describe("WindowEngine — following the window", () => {
     expect(live(engine.state).panes.map((p) => p.id)).toEqual(["%0"]);
     expect(s.disposed).toEqual(["%1", "%2"]);
     engine.dispose();
+  });
+
+  it("a removed surface that fails to dispose leaves the other removals and layout intact", async () => {
+    useScriptedReplyTimers();
+    const all = surfaces();
+    const fault = new Error("renderer did not close pane %1");
+    const throwing: Surfaces = {
+      ...all,
+      create(pane, keys) {
+        const surface = all.create(pane, keys);
+        return {
+          ...surface,
+          dispose() {
+            surface.dispose();
+            if (pane === "%1") throw fault;
+          },
+        };
+      },
+    };
+    const w = world({ layout: THREE_PANES, visible: THREE_PANES });
+    const { client, engine, errors } = mount(w, true, throwing);
+    await vi.runAllTimersAsync();
+
+    const viewsAtError: PaneId[][] = [];
+    engine.onError(() =>
+      viewsAtError.push(live(engine.state).panes.map((p) => p.id)),
+    );
+    w.layout = w.visible = ONE_PANE;
+    client.injectLayoutChange(1, w.layout, w.visible, "*");
+
+    expect(viewsAtError).toEqual([["%0"]]);
+    expect(all.disposed).toEqual(["%1", "%2"]);
+    expect(errors).toEqual([
+      { windowId: "@1", seam: "render", paneId: "%1", cause: fault },
+    ]);
+    expect(client.held().sinks).toBe(1);
+    engine.dispose();
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual(RELEASED);
+  });
+
+  it("reports a removal fault once when the surface ends the engine during cleanup", async () => {
+    useScriptedReplyTimers();
+    const all = surfaces();
+    const fault = new Error("renderer failed after ending the window");
+    const throwing: Surfaces = {
+      ...all,
+      create(pane, keys) {
+        const surface = all.create(pane, keys);
+        return {
+          ...surface,
+          dispose() {
+            surface.dispose();
+            if (pane === "%1") {
+              engine.dispose();
+              throw fault;
+            }
+          },
+        };
+      },
+    };
+    const w = world({ layout: THREE_PANES, visible: THREE_PANES });
+    const { client, engine, errors } = mount(w, true, throwing);
+    await vi.runAllTimersAsync();
+    expect(all.created).toEqual(["%0", "%1", "%2"]);
+
+    w.layout = w.visible = ONE_PANE;
+    const hostErrors = captureHostErrors(() => {
+      client.injectLayoutChange(1, w.layout, w.visible, "*");
+    });
+
+    expect(hostErrors).toHaveLength(1);
+    expect(hostErrors[0]).toBe(fault);
+    expect(errors).toEqual([]);
+    expect([...all.disposed].sort()).toEqual(all.created);
+    expect(all.live.size).toBe(0);
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual(RELEASED);
   });
 
   it("zoom hides without removing; unzoom shows them again", async () => {
@@ -758,6 +816,37 @@ describe("WindowEngine — keys and focus", () => {
     expect(() => engine.focus("%9")).toThrow(RangeError);
     engine.dispose();
   });
+
+  it("a state observer can reverse focus twice before a peer sees even the first change", async () => {
+    useScriptedReplyTimers();
+    const { engine } = mount();
+    await vi.runAllTimersAsync();
+    const observerFault = new Error("state observer failed");
+    let reentered = false;
+    engine.onState((state) => {
+      if (live(state).focus !== "%0" || reentered) return;
+      reentered = true;
+      engine.focus("%1");
+      engine.focus("%0");
+      throw observerFault;
+    });
+    const seen: [PaneId, boolean][] = [];
+    engine.onState((state) =>
+      seen.push([live(state).focus, engine.state === state]),
+    );
+
+    expect(captureHostErrors(() => engine.focus("%0"))).toEqual([
+      observerFault,
+    ]);
+    expect(seen).toEqual([
+      ["%1", true],
+      ["%0", true],
+      ["%1", true],
+      ["%0", true],
+    ]);
+    engine.dispose();
+    await vi.runAllTimersAsync();
+  });
 });
 
 describe("WindowEngine — the connection", () => {
@@ -857,6 +946,24 @@ describe("WindowEngine — the connection", () => {
 const RELEASED = { listeners: [], sinks: 0, subscriptions: [] };
 
 describe("WindowEngine — disposed by a listener it calls", () => {
+  it("a listener disposing the engine retires peers and queued publications immediately", async () => {
+    useScriptedReplyTimers();
+    const { client, engine } = mount();
+    await vi.runAllTimersAsync();
+    engine.onState((state) => {
+      if (live(state).focus !== "%0") return;
+      engine.focus("%1");
+      engine.dispose();
+    });
+    const seen: PaneId[] = [];
+    engine.onState((state) => seen.push(live(state).focus));
+    engine.focus("%0");
+    expect(seen).toEqual(["%1"]);
+    expect(live(engine.state).focus).toBe("%0");
+    await vi.runAllTimersAsync();
+    expect(client.held()).toEqual(RELEASED);
+  });
+
   it("on a layout error while live, it reports it, opens no pane and leaves nothing on the connection", async () => {
     const { client, engine, errors, s } = mount();
     await settle();
@@ -921,19 +1028,39 @@ describe("WindowEngine — disposed by a listener it calls", () => {
 });
 
 describe("WindowEngine — the host hears a unit of work once it is done", () => {
-  it("an error listener reads the state its report belongs to", async () => {
-    const { engine } = mount(
-      world(),
-      true,
-      surfaces((pane) => (pane === "%0" ? [new Error("addon threw")] : [])),
-    );
-    const panes: (readonly PaneId[])[] = [];
+  it("a focus change from an error observer follows its report, state, and immediate replays", async () => {
+    useScriptedReplyTimers();
+    const { client, engine } = mount();
+    await vi.runAllTimersAsync();
+    const seen: [string, PaneId, boolean?][] = [];
     engine.onError(() => {
-      panes.push(live(engine.state).panes.map((p) => p.id));
+      const current = engine.state;
+      engine.focus("%0");
+      seen.push([
+        "first report after requesting focus",
+        live(engine.state).focus,
+        engine.state === current,
+      ]);
+      engine.onState((state) =>
+        seen.push(["late state", live(state).focus, engine.state === state]),
+      );
     });
-    await settle();
-    expect(panes).toEqual([["%0", "%1"]]);
+    engine.onError(() => seen.push(["peer report", live(engine.state).focus]));
+    engine.onState((state) =>
+      seen.push(["state", live(state).focus, engine.state === state]),
+    );
+    seen.length = 0;
+    client.injectLayoutChange(1, "0000,80x24", "0000,80x24", "*");
+    expect(seen).toEqual([
+      ["first report after requesting focus", "%1", true],
+      ["late state", "%1", true],
+      ["peer report", "%1"],
+      ["state", "%1", true],
+      ["state", "%0", true],
+      ["late state", "%0", true],
+    ]);
     engine.dispose();
+    await vi.runAllTimersAsync();
   });
 
   it("a renderer that throws opening a pane leaves nothing on the connection", async () => {

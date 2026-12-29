@@ -15,6 +15,8 @@
 // [LAW:single-enforcer] One IntersectionObserver, one visibilitychange
 //   listener; both torn down in dispose().
 
+import { cleanup, rollback } from "../cleanup.js";
+
 /**
  * Tracks on-screen visibility of a container element. Constructible in
  * environments without `IntersectionObserver` / `document` (e.g. tests, SSR):
@@ -22,31 +24,43 @@
  * reports the terminal as visible.
  */
 export class VisibilityTracker {
-  private io: IntersectionObserver | null = null;
+  private io?: IntersectionObserver;
+  private doc?: Document;
+  private disposed = false;
   // Default true until the observers report otherwise — keeps hosts without
   // IntersectionObserver support (happy-dom) treating the container as visible.
   private intersecting = true;
   private docVisible = true;
 
   private readonly onDocumentVisibility = (): void => {
-    this.docVisible = isDocumentVisible();
+    if (this.disposed) return;
+    // `visibilityState` may be missing in a bare DOM.
+    this.docVisible = this.doc?.visibilityState !== "hidden";
   };
 
   constructor(container: HTMLElement) {
     // [LAW:dataflow-not-control-flow] The observer callbacks always run and
     //   write plain values; isVisible() reads them. There is no branch on
     //   "large enough" or "was visible before".
-    if (typeof IntersectionObserver !== "undefined") {
-      this.io = new IntersectionObserver((entries) => {
-        const e = entries[0];
-        if (e === undefined) return;
-        this.intersecting = e.isIntersecting;
-      });
-      this.io.observe(container);
-    }
-    if (typeof document !== "undefined") {
-      this.docVisible = isDocumentVisible();
-      document.addEventListener("visibilitychange", this.onDocumentVisibility);
+    try {
+      if (typeof IntersectionObserver !== "undefined") {
+        this.io = new IntersectionObserver((entries) => {
+          const e = entries[0];
+          if (this.disposed || e === undefined) return;
+          this.intersecting = e.isIntersecting;
+        });
+        this.io.observe(container);
+      }
+      if (typeof document !== "undefined") {
+        this.doc = document;
+        this.onDocumentVisibility();
+        document.addEventListener(
+          "visibilitychange",
+          this.onDocumentVisibility,
+        );
+      }
+    } catch (error) {
+      rollback(error, () => this.dispose());
     }
   }
 
@@ -56,22 +70,15 @@ export class VisibilityTracker {
   }
 
   dispose(): void {
-    if (this.io !== null) {
-      this.io.disconnect();
-      this.io = null;
-    }
-    if (typeof document !== "undefined") {
-      document.removeEventListener(
-        "visibilitychange",
-        this.onDocumentVisibility,
-      );
-    }
+    if (this.disposed) return;
+    this.disposed = true;
+    cleanup(
+      () => this.io?.disconnect(),
+      () =>
+        this.doc?.removeEventListener(
+          "visibilitychange",
+          this.onDocumentVisibility,
+        ),
+    );
   }
-}
-
-function isDocumentVisible(): boolean {
-  if (typeof document === "undefined") return true;
-  // `visibilityState` may be undefined in tests with bare DOMs; treat
-  // anything-other-than-"hidden" as visible.
-  return document.visibilityState !== "hidden";
 }

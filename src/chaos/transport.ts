@@ -21,6 +21,7 @@
 // parser/state-machine stress this ticket is about. Outbound chaos is a separate
 // concern and deliberately out of scope. [LAW:decomposition]
 
+import { deliver } from "../protocol/deliver.js";
 import type { TmuxTransport } from "../transport/types.js";
 import { mulberry32 } from "./rng.js";
 import {
@@ -258,9 +259,7 @@ export function withChaos(
   const kinds = opts.corruptions ?? ALL_CORRUPTIONS;
 
   const consumers: ((chunk: string) => void)[] = [];
-  const deliver = (payload: string): void => {
-    for (const cb of consumers) cb(payload);
-  };
+  const publish = (payload: string): void => deliver(consumers, payload);
 
   inner.onData((chunk) => {
     const plan = planChunk(chunk, {
@@ -272,8 +271,8 @@ export function withChaos(
     });
     if (plan.kind === "drop") return;
     if (plan.delayMs > 0)
-      clock.schedule(() => deliver(plan.payload), plan.delayMs);
-    else deliver(plan.payload);
+      clock.schedule(() => publish(plan.payload), plan.delayMs);
+    else publish(plan.payload);
   });
 
   return {

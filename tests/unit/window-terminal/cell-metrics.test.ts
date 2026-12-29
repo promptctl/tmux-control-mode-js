@@ -3,6 +3,7 @@
 // pixel ratio, a `document.fonts` and a resolution media query the test fires.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureHostErrors } from "../_helpers/host-errors.js";
 import {
   createCellMeasure,
   type CellFont,
@@ -96,6 +97,27 @@ const font = (
 ): CellFont => ({ fontFamily, lineHeight, letterSpacing });
 
 describe("createCellMeasure", () => {
+  it("delivers the new measurements even if an earlier listener fails", () => {
+    const { win, fonts } = stubWindow(2);
+    const measure = createCellMeasure(win);
+    const cellAt = measure.cellAt(font("Mono", 1), "dom");
+    const failure = new Error("metric listener failed");
+    measure.onChange(() => {
+      throw failure;
+    });
+    const sizes: number[] = [];
+    measure.onChange(() => sizes.push(cellAt(10).width));
+
+    expect(cellAt(10).width).toBe(6);
+    charScale.width = 0.8;
+    const errors = captureHostErrors(() => {
+      fonts.dispatchEvent(new Event("loadingdone"));
+    });
+    expect(errors).toEqual([failure]);
+    expect(sizes).toEqual([8]);
+    measure.dispose();
+  });
+
   it("letter spacing widens the cell by its whole device pixels, as xterm draws it", () => {
     const { win } = stubWindow(2);
     const m = createCellMeasure(win);

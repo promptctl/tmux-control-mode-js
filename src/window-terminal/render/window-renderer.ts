@@ -20,6 +20,7 @@
 //   the declared one: what is drawn is what tmux laid out.
 
 import type { PaneSurface, PaneSurfaces } from "../engine/window-engine.js";
+import { cleanup, rollback } from "../cleanup.js";
 import type { PaneId } from "../ids.js";
 import { parsePaneId } from "../ids.js";
 import type { TerminalSink } from "../engine/terminal-sink.js";
@@ -48,15 +49,9 @@ export interface WindowRendererOptions {
  * failed to open) draws no cell, so its `renderer` is null.
  */
 type PaneDrawing = TerminalSink &
-  Pick<
-    XtermSink,
-    | "onInput"
-    | "setFont"
-    | "setOptions"
-    | "remeasure"
-    | "focus"
-    | "onRendererChange"
-  > & { readonly renderer: CellRenderer | null };
+  Pick<XtermSink, "setFont" | "setOptions" | "remeasure" | "focus"> & {
+    readonly renderer: CellRenderer | null;
+  };
 
 // [LAW:dataflow-not-control-flow] A pane with no xterm takes every call and
 //   draws nothing, so nothing that drives panes asks which kind it has.
@@ -66,16 +61,14 @@ const NOTHING_DRAWN: PaneDrawing = {
   resize: () => undefined,
   isVisible: () => false,
   dispose: () => undefined,
-  onInput: () => () => undefined,
   setFont: () => undefined,
   setOptions: () => undefined,
   remeasure: () => undefined,
   focus: () => undefined,
   renderer: null,
-  onRendererChange: () => () => undefined,
 };
 
-interface PaneEl {
+interface PaneEl extends PaneSurface {
   readonly el: HTMLDivElement;
   readonly sink: PaneDrawing;
 }
@@ -91,12 +84,13 @@ export class WindowRenderer implements PaneSurfaces {
   private readonly addons: XtermAddons | undefined;
   private xterm: XtermOptions;
   private font: number;
+  private disposed = false;
   // Set while this renderer moves DOM focus itself, so the focus it moves is
   // not read back as a person choosing a pane.
   private moving = false;
 
   private readonly onFocusIn = (ev: FocusEvent): void => {
-    if (this.moving) return;
+    if (this.disposed || this.moving) return;
     const target = ev.target as Element | null;
     const pane = target?.closest<HTMLElement>("[data-pane-id]");
     if (pane === null || pane === undefined) return;
@@ -130,14 +124,26 @@ export class WindowRenderer implements PaneSurfaces {
       height: "calc(var(--wt-rows) * var(--wt-cell-h))",
     });
     this.root.appendChild(this.grid);
-    host.appendChild(this.root);
-
-    this.root.addEventListener("focusin", this.onFocusIn);
-    this.observer = new ResizeObserver((entries) => {
-      const r = entries[entries.length - 1].contentRect;
-      opts.onBox({ width: r.width, height: r.height });
-    });
-    this.observer.observe(this.root);
+    let observer: ResizeObserver | undefined;
+    try {
+      host.appendChild(this.root);
+      this.root.addEventListener("focusin", this.onFocusIn);
+      this.observer = observer = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (this.disposed || entry === undefined) return;
+        const r = entry.contentRect;
+        opts.onBox({ width: r.width, height: r.height });
+      });
+      observer.observe(this.root);
+    } catch (error) {
+      this.disposed = true;
+      rollback(
+        error,
+        () => observer?.disconnect(),
+        () => this.root.removeEventListener("focusin", this.onFocusIn),
+        () => this.root.remove(),
+      );
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -153,55 +159,69 @@ export class WindowRenderer implements PaneSurfaces {
       overflow: "hidden",
       outline: "1px solid var(--wt-border-color, #555)",
     });
-    this.grid.appendChild(el);
-    const { sink, failures } = this.open(el);
-    const offInput = sink.onInput(keys);
-    const offRenderer = sink.onRendererChange(this.onRenderer);
-    this.panes.set(pane, { el, sink });
-    return {
+    try {
+      this.grid.appendChild(el);
+    } catch (error) {
+      rollback(error, () => el.remove());
+    }
+    let sink: PaneDrawing = NOTHING_DRAWN;
+    let release: readonly (() => void)[] = [];
+    let failures: readonly unknown[] = [];
+    let active = true;
+    try {
+      ({ sink, release } = this.open(
+        el,
+        (bytes) => {
+          if (active && !this.disposed) keys(bytes);
+        },
+        () => {
+          if (active && !this.disposed) this.onRenderer();
+        },
+      ));
+    } catch (cause) {
+      // A failed drawing leaves the window's pane as an empty box.
+      failures = [cause];
+    }
+    const surface: PaneEl = {
+      el,
       sink,
       failures,
       dispose: () => {
-        offInput();
-        offRenderer();
-        sink.dispose();
-        el.remove();
+        if (!active) return;
+        active = false;
         this.panes.delete(pane);
+        cleanup(...release, () => el.remove());
       },
     };
+    if (!this.disposed) this.panes.set(pane, surface);
+    return surface;
   }
 
-  // A pane's xterm, or nothing drawn where it failed to open (a host addon
-  // threw): the pane is still the window's, an empty box, reported once.
-  private open(el: HTMLDivElement): {
+  private open(
+    el: HTMLDivElement,
+    keys: (bytes: Uint8Array) => void,
+    onRenderer: () => void,
+  ): {
     readonly sink: PaneDrawing;
-    readonly failures: readonly unknown[];
+    readonly release: readonly (() => void)[];
   } {
-    let sink: XtermSink;
+    const release: (() => void)[] = [];
     try {
-      sink = new XtermSink({
+      const sink = new XtermSink({
         container: el,
         fontSize: this.font,
         scrollback: this.history,
         xterm: this.xterm,
         addons: this.addons,
       });
-    } catch (cause) {
-      return { sink: NOTHING_DRAWN, failures: [cause] };
+      release.push(() => sink.dispose());
+      hideScrollbars(el);
+      release.unshift(sink.onInput(keys));
+      release.unshift(sink.onRendererChange(onRenderer));
+      return { sink, release };
+    } catch (error) {
+      rollback(error, ...release, () => el.replaceChildren());
     }
-    // The pane's box is exactly its cells wide, and xterm draws its scrollbar
-    // over the screen's right edge, where it would cover the last column and
-    // take the pointer. xterm has no option for it, but builds the widget
-    // once, as it opens, so hiding it here holds for the pane's life. The
-    // viewport under it keeps a native scrollbar, which shows wherever the
-    // theme's background is transparent. Wheel scrolling still works.
-    el.querySelectorAll<HTMLElement>(
-      ".xterm-scrollable-element > .scrollbar.vertical",
-    ).forEach((bar) => (bar.style.display = "none"));
-    el.querySelectorAll<HTMLElement>(".xterm-viewport").forEach(
-      (viewport) => (viewport.style.scrollbarWidth = "none"),
-    );
-    return { sink, failures: [] };
   }
 
   // -------------------------------------------------------------------------
@@ -305,10 +325,27 @@ export class WindowRenderer implements PaneSurfaces {
   }
 
   dispose(): void {
-    this.observer.disconnect();
-    this.root.removeEventListener("focusin", this.onFocusIn);
-    for (const { sink } of this.panes.values()) sink.dispose();
+    if (this.disposed) return;
+    this.disposed = true;
+    const panes = [...this.panes.values()];
     this.panes.clear();
-    this.root.remove();
+    cleanup(
+      () => this.observer.disconnect(),
+      () => this.root.removeEventListener("focusin", this.onFocusIn),
+      ...panes.map((pane) => pane.dispose),
+      () => this.root.remove(),
+    );
   }
+}
+
+function hideScrollbars(el: HTMLDivElement): void {
+  // The pane's box is exactly its cells wide. xterm's scrollbar overlays
+  // the last column and takes the pointer there. Hide both the widget and
+  // the underlying viewport scrollbar, preserving wheel scrolling.
+  el.querySelectorAll<HTMLElement>(
+    ".xterm-scrollable-element > .scrollbar.vertical",
+  ).forEach((bar) => (bar.style.display = "none"));
+  el.querySelectorAll<HTMLElement>(".xterm-viewport").forEach(
+    (viewport) => (viewport.style.scrollbarWidth = "none"),
+  );
 }

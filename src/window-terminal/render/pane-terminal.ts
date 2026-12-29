@@ -1,9 +1,11 @@
-import { deliver } from "../../deliver.js";
+import { invoke } from "../../deliver.js";
+import { cleanup, rollback } from "../cleanup.js";
 import { terminalInput } from "../engine/terminal-input.js";
 import {
   preparePaneWatch,
   type PaneConnection,
   type PaneAvailability,
+  type PaneWatch,
 } from "../engine/prepare-pane-watch.js";
 import type { PaneId } from "../ids.js";
 import { FittedXtermSink } from "./fitted-xterm-sink.js";
@@ -33,7 +35,7 @@ export function mountPaneTerminal(
   options: PaneTerminalOptions,
 ): PaneTerminal {
   const { connection } = options;
-  const onError = (cause: unknown) => deliver([options.onError], cause);
+  const onError = (cause: unknown) => invoke(options.onError, cause);
   const pane = preparePaneWatch(connection, options.pane, options.history);
   const sink = new FittedXtermSink(
     {
@@ -49,39 +51,54 @@ export function mountPaneTerminal(
   const forward = options.input === "forward";
   let availability: PaneAvailability = "acquiring";
   let disposed = false;
-  const watch = pane.attach({
-    onAvailability: forward
-      ? (state) => {
-          availability = state;
-          options.onAvailability?.(state);
-        }
-      : options.onAvailability,
-    sink,
-    onError(cause, phase) {
-      if (phase === "renderer") dispose();
-      onError(cause);
-    },
-  });
-  // [LAW:effects-at-boundaries] A viewer never sends keystrokes unless
-  // the embedding application explicitly requests forwarding.
-  const offInput = forward
-    ? sink.onInput(
+  let watch: PaneWatch | undefined;
+  let offInput: (() => void) | undefined;
+  try {
+    // [LAW:effects-at-boundaries] A viewer never sends keystrokes unless
+    // the embedding application explicitly requests forwarding.
+    if (forward) {
+      offInput = sink.onInput(
         terminalInput(
           connection,
           pane.paneId,
           () => (!disposed && availability === "live" ? sink : undefined),
           onError,
         ),
-      )
-    : undefined;
+      );
+    }
+    watch = pane.attach({
+      onAvailability: forward
+        ? (state) => {
+            availability = state;
+            options.onAvailability?.(state);
+          }
+        : options.onAvailability,
+      sink,
+      onError(cause, phase) {
+        if (phase === "renderer") {
+          try {
+            dispose();
+          } catch (error) {
+            cause = new AggregateError([cause, error], "Pane terminal failed");
+          }
+        }
+        onError(cause);
+      },
+    });
+    if (disposed) watch.dispose();
+  } catch (error) {
+    rollback(error, dispose);
+  }
   // [LAW:no-ambient-temporal-coupling] Input and display end together,
   // including when the renderer fails before the host unmounts.
   function dispose() {
     if (disposed) return;
     disposed = true;
-    offInput?.();
-    watch.dispose();
-    sink.dispose();
+    cleanup(
+      () => offInput?.(),
+      () => watch?.dispose(),
+      () => sink.dispose(),
+    );
   }
   return { setFont: (px) => sink.setFont(px), dispose };
 }

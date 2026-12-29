@@ -9,6 +9,7 @@ import type {
   SessionRecord,
   WindowRecord,
 } from "./protocol/types.js";
+import { invoke } from "./deliver.js";
 import { readUtf8Field } from "./protocol/byte-codec.js";
 import {
   NEW_WINDOW_REPLY_FIELDS,
@@ -78,7 +79,8 @@ export interface ChunkPayload {
  *
  * ## Contract
  *
- * - `write(msg)` MUST be synchronous and non-throwing.
+ * - `write(msg)` runs synchronously. Exceptions from sink callbacks reach the
+ *   host's uncaught-error channel while delivery to other attachments continues.
  * - `msg.data` is shared across all sinks for the same chunk — read-only.
  * - `gap(paneId)` signals a break in that pane's stream, in write order.
  *   A tmux pause, disabled output or output outside this scope breaks continuity.
@@ -88,7 +90,7 @@ export interface ChunkPayload {
  *   mid-line or mid-character. An omitted ID interrupts all panes on this client.
  *   On connection replacement, deliver the old stream's gap before
  *   `reconnected`. A later gap interrupts the new stream.
- *   Like write(), it must be synchronous and non-throwing.
+ *   Like write(), it runs synchronously.
  * - `end()` is called exactly once after the final `write`, regardless of
  *   cause (disposer called, connection closed). Not optional — stateless
  *   sinks implement it as a no-op. [LAW:types-are-the-program]: optional
@@ -509,12 +511,15 @@ export class PaneTopologyManager {
 // SinkRegistry — scope-bifurcated dispatch
 // ---------------------------------------------------------------------------
 
-// One attachment: the sink plus its attach sequence number. The record object
-// IS the attachment's identity, so the same sink attached twice is two entries.
+// The record is the attachment's identity. Its bucket is also the authority
+// for whether the attachment is still live when a snapshot reaches it.
 interface Attachment {
+  readonly bucket: Bucket;
   readonly seq: number;
-  readonly sink: Decoder;
+  readonly sink: RegisteredSink;
 }
+
+type RegisteredSink = Decoder & { cancel?(): void };
 
 // Internal per-scope bucket of attachments, in attach order.
 type Bucket = Set<Attachment>;
@@ -579,6 +584,12 @@ export class SinkRegistry {
     session: new Map<number, Set<Attachment>>(),
   };
 
+  // Direct registry users isolate consumer code here. TopologyRouter supplies
+  // its own sink adapter, which commits deliveries to the connector queue.
+  constructor(
+    private readonly prepare: (sink: Decoder) => RegisteredSink = isolatedSink,
+  ) {}
+
   /**
    * Attach a sink to the given scope. Returns an idempotent disposer.
    *
@@ -586,15 +597,23 @@ export class SinkRegistry {
    * multiple times; each yields its own entry and disposer. The disposer
    * calls `sink.end()` exactly once on the first invocation.
    */
-  attach(sink: BytesSink, scope: PaneScope): () => void {
-    const attachment: Attachment = { seq: ++this.lastSeq, sink };
+  attach(sink: Decoder, scope: PaneScope): () => void {
+    const prepared = this.prepare(sink);
     const bucket = this.getOrCreateBucket(scope);
+    const attachment: Attachment = {
+      bucket,
+      seq: ++this.lastSeq,
+      sink: prepared,
+    };
     bucket.add(attachment);
 
     // [LAW:dataflow-not-control-flow] Idempotency is structural — delete()
     //   returns true only on the first removal, so end() fires at most once
     //   without a separate `disposed` flag.
     return () => {
+      // A close can already have removed the attachment and posted its final
+      // writes. An explicit disposer still cancels those queued callbacks.
+      prepared.cancel?.();
       const removed = bucket.delete(attachment);
       if (!removed) return;
       if (scope.kind === "window" || scope.kind === "session") {
@@ -605,7 +624,7 @@ export class SinkRegistry {
         }
       }
       if (bucket.size === 0) this.pruneEmptyBucket(scope);
-      sink.end();
+      prepared.end();
     };
   }
 
@@ -648,7 +667,7 @@ export class SinkRegistry {
    *
    * [LAW:dataflow-not-control-flow] Snapshot every matching scope
    *   before the first write so re-entrant attach/detach in a sink's write
-   *   cannot back-fill or skip the current chunk.
+   *   cannot back-fill the current chunk and cancellation still takes effect.
    *
    * `admission` narrows which attachments are written; see DispatchAdmission.
    */
@@ -727,13 +746,20 @@ export class SinkRegistry {
     final?: true,
   ): void => {
     // Freeze all scopes before the first sink can attach or detach.
-    const paneSnap = snapshotBucket(pane);
-    const windows = window?.map(snapshotBucket);
-    const sessions = session?.map(snapshotBucket);
-    const serverSnap = snapshotBucket(server);
-    if (window)
+    const paneSnap = snapshotBucket(pane, by);
+    const windows = window?.map((bucket) =>
+      snapshotBucket(bucket, by, after?.window),
+    );
+    const sessions = session?.map((bucket) =>
+      snapshotBucket(bucket, by, after?.session),
+    );
+    const serverSnap = snapshotBucket(server, by);
+    // Commit both histories before calling any of their departed readers.
+    const leftWindow =
+      window &&
       this.trackReaders("window", msg.paneId, window, by, after?.window ?? 0);
-    if (session)
+    const leftSession =
+      session &&
       this.trackReaders(
         "session",
         msg.paneId,
@@ -741,14 +767,16 @@ export class SinkRegistry {
         by,
         after?.session ?? 0,
       );
-    writeSnapshot(paneSnap, msg, by);
-    if (windows)
-      for (const snap of windows)
-        writeSnapshot(snap, msg, by, after?.window, final);
-    if (sessions)
-      for (const snap of sessions)
-        writeSnapshot(snap, msg, by, after?.session, final);
-    writeSnapshot(serverSnap, msg, by);
+    if (leftWindow)
+      for (const attachment of leftWindow)
+        gapAttachment(attachment, msg.paneId);
+    if (leftSession)
+      for (const attachment of leftSession)
+        gapAttachment(attachment, msg.paneId);
+    writeSnapshot(paneSnap, msg);
+    if (windows) for (const snap of windows) writeSnapshot(snap, msg, final);
+    if (sessions) for (const snap of sessions) writeSnapshot(snap, msg, final);
+    writeSnapshot(serverSnap, msg);
   };
 
   private scopedBuckets(scope: ScopedOutput, meta: PaneRouting): Bucket[] {
@@ -771,9 +799,10 @@ export class SinkRegistry {
     current: Bucket[],
     by: number,
     after: number,
-  ): void {
+  ): Attachment[] | undefined {
     const history = this.lastScoped[scope];
     const prior = history.get(paneId) ?? new Set<Attachment>();
+    let departed: Attachment[] | undefined;
     for (const attachment of prior) {
       if (
         attachment.seq <= after ||
@@ -782,7 +811,7 @@ export class SinkRegistry {
       )
         continue;
       prior.delete(attachment);
-      attachment.sink.gap?.(paneId);
+      (departed ??= []).push(attachment);
     }
     for (const bucket of current)
       for (const attachment of bucket) {
@@ -791,6 +820,7 @@ export class SinkRegistry {
       }
     if (prior.size) history.set(paneId, prior);
     else history.delete(paneId);
+    return departed;
   }
 
   private notifyGap(
@@ -875,10 +905,10 @@ export class SinkRegistry {
     scopes: readonly ScopedOutput[] = ["window", "session"],
     after?: ScopedCutoff,
   ): void {
+    const affected = new Set<Attachment>();
     for (const scope of scopes) {
       const from = after?.[scope] ?? 0;
       const previous = this.lastScoped[scope].get(paneId);
-      const affected = new Set<Attachment>();
       for (const attachment of previous ?? [])
         if (attachment.seq > from && attachment.seq <= by) {
           previous?.delete(attachment);
@@ -890,9 +920,9 @@ export class SinkRegistry {
           for (const attachment of bucket)
             if (attachment.seq > from && attachment.seq <= by)
               affected.add(attachment);
-      for (const { sink } of affected)
-        if (!notified?.has(sink)) sink.gap?.(paneId);
     }
+    for (const attachment of affected)
+      if (!notified?.has(attachment.sink)) gapAttachment(attachment, paneId);
   }
 
   /**
@@ -953,8 +983,12 @@ export class SinkRegistry {
   finishPaneHistory(paneId: number): void {
     this.lastScoped.window.delete(paneId);
     this.lastScoped.session.delete(paneId);
+    const by = this.lastSeq;
     for (const bucket of this.buckets())
-      for (const { sink } of bucket) sink[finishPane]?.(paneId);
+      for (const { sink, seq } of bucket) {
+        if (seq > by) break;
+        sink[finishPane]?.(paneId);
+      }
   }
 
   /** Notify attachments that survived the loss of the previous stream. */
@@ -1013,6 +1047,27 @@ export class SinkRegistry {
   }
 }
 
+// Bind each direct callback once so dispatch adds no per-chunk wrapper.
+function isolatedSink(sink: Decoder): Decoder {
+  const write = (msg: ChunkPayload) => sink.write(msg);
+  const gap = (paneId: number | undefined) => sink.gap?.(paneId);
+  const finish = (paneId: number) => sink[finishPane]?.(paneId);
+  const final = sink[writeFinal]?.bind(sink);
+  const end = () => sink.end();
+  return {
+    write: (msg) => invoke(write, msg),
+    gap: (paneId) => invoke(gap, paneId),
+    [finishPane]: (paneId) => invoke(finish, paneId),
+    [writeFinal]: final && ((msg) => invoke(final, msg)),
+    [activePaneIds]: sink[activePaneIds]?.bind(sink),
+    end: () => invoke(end, undefined),
+  };
+}
+
+function gapAttachment(attachment: Attachment, paneId: number): void {
+  if (attachment.bucket.has(attachment)) attachment.sink.gap?.(paneId);
+}
+
 function hasReader(
   pane: Bucket | undefined,
   window: Bucket[] | undefined,
@@ -1039,47 +1094,52 @@ function hasReader(
 //   module-private, built once by snapshotBucket and only ever iterated.
 type SinkSnapshot = undefined | Attachment | Attachment[];
 
-// [LAW:dataflow-not-control-flow] The size branch selects a *materialization*
-//   strategy, not a behavior: every shape delivers the chunk to exactly the
-//   sinks present at dispatch entry. Capturing the sole reference for size===1
-//   is the allocation-free freeze for the hot path — over a steady %output
-//   stream this is the largest per-chunk allocation eliminated. The `Array.from`
-//   copy remains only for size>=2, where live-iterating a mutating Set is the
-//   real re-entrancy hazard.
-function snapshotBucket(bucket: Bucket | undefined): SinkSnapshot {
-  if (bucket === undefined || bucket.size === 0) return undefined;
-  if (bucket.size === 1) {
-    // The single (only) entry: returning its reference allocates nothing —
-    // V8's escape analysis scalar-replaces the non-escaping Set iterator.
-    for (const attachment of bucket) return attachment;
+// [LAW:dataflow-not-control-flow] Capturing the sole eligible reference keeps
+// the common one-reader route allocation-free. Multiple recipients need a
+// copy since a callback can change the membership during delivery.
+function snapshotBucket(
+  bucket: Bucket | undefined,
+  by: number,
+  after = 0,
+): SinkSnapshot {
+  if (!bucket?.size) return undefined;
+  let first: Attachment | undefined;
+  let many: Attachment[] | undefined;
+  for (const attachment of bucket) {
+    if (attachment.seq > by) break;
+    if (attachment.seq <= after) continue;
+    if (many) many.push(attachment);
+    else if (first) many = [first, attachment];
+    else first = attachment;
   }
-  return Array.from(bucket.values());
+  return many ?? first;
 }
 
 // [LAW:dataflow-not-control-flow] Dispatches on the snapshot's shape, not on
 //   any behavioral condition — the write to each frozen member runs the same
-//   way regardless of how membership was materialized. Live dispatch passes
-//   the current attach sequence, so the comparison admits every snapshot member.
+//   way regardless of how membership was materialized.
 function writeSnapshot(
   snap: SinkSnapshot,
   msg: ChunkPayload,
-  attachedBy: number,
-  after = 0,
   final?: true,
 ): void {
   if (snap === undefined) return;
   if (Array.isArray(snap)) {
-    for (const a of snap)
-      if (a.seq > after && a.seq <= attachedBy) {
-        if (final && a.sink[writeFinal]) a.sink[writeFinal](msg);
-        else a.sink.write(msg);
-      }
-    return;
+    for (const attachment of snap) writeAttachment(attachment, msg, final);
+  } else {
+    writeAttachment(snap, msg, final);
   }
-  if (snap.seq > after && snap.seq <= attachedBy) {
-    if (final && snap.sink[writeFinal]) snap.sink[writeFinal](msg);
-    else snap.sink.write(msg);
-  }
+}
+
+function writeAttachment(
+  attachment: Attachment,
+  msg: ChunkPayload,
+  final?: true,
+): void {
+  if (!attachment.bucket.has(attachment)) return;
+  const { sink } = attachment;
+  if (final && sink[writeFinal]) sink[writeFinal](msg);
+  else sink.write(msg);
 }
 
 // ---------------------------------------------------------------------------

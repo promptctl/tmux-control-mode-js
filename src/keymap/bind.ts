@@ -3,10 +3,11 @@
 // [LAW:single-enforcer] This file is the SOLE place where Action → tmux
 // command translation happens. No dispatcher logic lives elsewhere.
 
-import { deliver } from "../deliver.js";
+import { deliver, Listeners } from "../deliver.js";
+import { DeliveryQueue } from "../delivery-queue.js";
 import type { Action } from "./actions.js";
 import type { KeyEvent } from "./key-event.js";
-import type { Keymap, KeymapState } from "./engine.js";
+import type { HandleResult, Keymap, KeymapState } from "./engine.js";
 import { INITIAL_STATE, handleKey } from "./engine.js";
 
 // [LAW:locality-or-seam] Minimal interface the dispatcher needs. Keeps the
@@ -55,8 +56,8 @@ export interface KeymapBinding<R = unknown, D = unknown> {
   handleKey(event: KeyEvent): boolean;
 
   /**
-   * Current engine state. Read-only snapshot; use `onStateChange` to react
-   * to transitions instead of polling.
+   * Latest published engine state. During `onStateChange`, this is the state
+   * being delivered even if another key has already been handled.
    */
   readonly state: KeymapState;
 
@@ -82,51 +83,54 @@ export interface KeymapBinding<R = unknown, D = unknown> {
  * for MVP; adding explicit targeting (for multi-client or headless-driver
  * scenarios) is a later expansion.
  *
- * [LAW:dataflow-not-control-flow] Every `handleKey` call runs the same
- * pipeline: engine → for-each action → dispatch. No short-circuit path.
+ * [LAW:dataflow-not-control-flow] The engine decides what each key changes
+ * and which actions it commits. The binding publishes those changes in order.
  */
 export function bindKeymap<R, D>(
   client: TmuxCommander<R, D>,
   keymap: Keymap,
 ): KeymapBinding<R, D> {
-  const results = new Set<(result: ActionResult<R, D>) => void>();
-  let state: KeymapState = INITIAL_STATE;
-  const listeners = new Set<(state: KeymapState) => void>();
+  const deliveries = new DeliveryQueue();
+  const results = new Listeners<ActionResult<R, D>>();
+  const listeners = new Listeners<KeymapState>();
+  let latest: KeymapState = INITIAL_STATE;
+  let current: KeymapState = INITIAL_STATE;
+
+  const publish = ({ state, actions }: HandleResult): void => {
+    // The engine returns the shared INITIAL_STATE for a return to root.
+    if (state !== current) {
+      current = state;
+      deliver(listeners.snapshot(), state);
+    }
+    for (const action of actions) {
+      void dispatchAction(client, action).then((outcome) => {
+        deliver(results.snapshot(), outcome);
+      });
+    }
+  };
 
   return {
     get state() {
-      return state;
+      return current;
     },
     handleKey(event) {
-      const prev = state;
-      const result = handleKey(event, prev, keymap);
-      state = result.state;
-      // [LAW:dataflow-not-control-flow] Notify listeners only when the
-      // reference changed — equal-by-reference is enough because the engine
-      // returns the shared INITIAL_STATE singleton for root transitions.
-      if (state !== prev) {
-        deliver(listeners, state);
-      }
-      // [LAW:no-ambient-temporal-coupling] Only the handling decision
-      // belongs to this keystroke. Commands can complete in any order.
-      for (const action of result.actions) {
-        void dispatchAction(client, action).then((outcome) => {
-          deliver(results, outcome);
+      // [LAW:no-ambient-temporal-coupling] A nested key advances the engine
+      // immediately. Its state and actions reach observers after the current
+      // publication, so all peers read the same sequence.
+      const result = handleKey(event, latest, keymap);
+      if (result.state !== latest || result.actions.length > 0) {
+        deliveries.step(() => {
+          latest = result.state;
+          deliveries.post(publish, result);
         });
       }
       return result.handled;
     },
     onResult(listener) {
-      results.add(listener);
-      return () => {
-        results.delete(listener);
-      };
+      return results.add(listener);
     },
     onStateChange(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      return listeners.add(listener);
     },
   };
 }

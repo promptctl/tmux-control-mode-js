@@ -22,6 +22,7 @@
 
 import type { TmuxTransport, SendResult } from "../transport/types.js";
 import { createCloseGate } from "../transport/close-gate.js";
+import { deliver } from "../protocol/deliver.js";
 import { CONTROL_FLAGS, type TmuxMessage } from "../protocol/types.js";
 import { serializeMessage } from "../protocol/serializer.js";
 import { parseSentinelWord, unknownCommandReply } from "../protocol/encoder.js";
@@ -406,10 +407,13 @@ export class MockTmuxServer implements TmuxTransport {
     // client's parser.feed is never called re-entrantly.
     if (this.flushing) return;
     this.flushing = true;
-    while (this.outbound.length > 0) {
-      const chunk = this.outbound.shift() as string;
-      for (const cb of this.dataCallbacks) cb(chunk);
+    try {
+      while (this.outbound.length > 0) {
+        const chunk = this.outbound.shift() as string;
+        deliver(this.dataCallbacks, chunk);
+      }
+    } finally {
+      this.flushing = false;
     }
-    this.flushing = false;
   }
 }

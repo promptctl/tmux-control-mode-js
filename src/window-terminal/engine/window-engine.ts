@@ -22,7 +22,9 @@ import {
   successfulResult,
 } from "../../errors.js";
 import { listPanes } from "../../commands/index.js";
+import { DeliveryQueue } from "../../delivery-queue.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
+import { cleanup } from "../cleanup.js";
 import {
   paneIdOf,
   paneNumber,
@@ -45,7 +47,13 @@ import { PaneStream, type TerminalConnection } from "./pane-stream.js";
 import { terminalInput } from "./terminal-input.js";
 import { rethrowUnlessUnsubscribed } from "./teardown.js";
 import type { TerminalSink } from "./terminal-sink.js";
-import { deliver, type Listener } from "../../deliver.js";
+import {
+  deliver,
+  invoke,
+  Listeners,
+  reportToHost,
+  type Listener,
+} from "../../deliver.js";
 import { uniqueToken } from "../../token.js";
 import {
   deriveView,
@@ -92,12 +100,20 @@ export interface WindowEngineOptions {
   readonly history: number;
   readonly surfaces: PaneSurfaces;
   readonly now: () => number;
+  readonly deliveries?: DeliveryQueue;
 }
 
 interface PaneSlot {
   readonly stream: PaneStream;
   readonly surface: PaneSurface;
   readonly offState: () => void;
+}
+
+interface Publication {
+  readonly state: WindowTerminalState;
+  readonly reports: readonly Report[];
+  readonly moveFocus?: (pane: PaneId) => void;
+  readonly resize?: ReadonlySet<PaneId>;
 }
 
 export class WindowEngine {
@@ -109,8 +125,10 @@ export class WindowEngine {
   private readonly now: () => number;
   private readonly flagsName: string;
   private readonly metaName: string;
+  private readonly deliveries: DeliveryQueue;
 
   private current: WindowTerminalState = { phase: "connecting" };
+  private latest = this.current;
   private sync: Sync = { kind: "unsynced" };
   private facts: WindowFacts | null = null;
   private policy: FocusPolicy = { kind: "follow-active" };
@@ -126,12 +144,13 @@ export class WindowEngine {
   private subscribed = false;
   private ended = false;
 
-  private readonly stateListeners = new Set<Listener<WindowTerminalState>>();
-  private readonly errorListeners = new Set<Listener<WindowTerminalError>>();
+  private readonly stateListeners = new Listeners<WindowTerminalState>();
+  private readonly errorListeners = new Listeners<WindowTerminalError>();
 
   private readonly onConnectionState = (
     ev: TmuxEventMap["connection-state"],
   ): void => {
+    if (this.ended || this.latest.phase === "gone") return;
     if (ev.state.status === "ready") {
       if (this.sync.kind === "unsynced") this.bootstrap();
     } else if (this.sync.kind !== "gone") {
@@ -190,6 +209,7 @@ export class WindowEngine {
     this.history = opts.history;
     this.surfaces = opts.surfaces;
     this.now = opts.now;
+    this.deliveries = opts.deliveries ?? new DeliveryQueue();
     // [LAW:one-source-of-truth] Names unique to this engine: tmux keys
     //   subscriptions by name per control client, and every page behind one
     //   bridge shares that client.
@@ -218,32 +238,34 @@ export class WindowEngine {
 
   /** Calls `cb` with the current state now, then on every change. */
   onState(cb: Listener<WindowTerminalState>): () => void {
-    this.stateListeners.add(cb);
-    deliver([cb], this.current);
-    return () => this.stateListeners.delete(cb);
+    if (this.ended) {
+      invoke(cb, this.current);
+      return () => undefined;
+    }
+    const off = this.stateListeners.add(cb);
+    this.deliveries.step(() => invoke(cb, this.current));
+    return off;
   }
 
   onError(cb: Listener<WindowTerminalError>): () => void {
-    this.errorListeners.add(cb);
-    return () => this.errorListeners.delete(cb);
+    return this.ended ? () => undefined : this.errorListeners.add(cb);
   }
 
   /**
    * Pin this browser's keys to `pane`. Never moves tmux's active pane.
    * Throws `RangeError` for a pane the window does not hold.
    */
-  focus(pane: PaneId): void {
+  focus(pane: PaneId, moveFocus?: (pane: PaneId) => void): void {
+    if (this.ended || this.latest.phase === "gone") return;
     if (this.facts?.panes.some((p) => p.id === pane) !== true) {
       throw new RangeError(`${pane} is not a pane of ${this.windowId}`);
     }
     this.policy = { kind: "pinned", pane };
-    this.publish();
+    this.publish([], { moveFocus });
   }
 
   dispose(): void {
     this.end();
-    this.stateListeners.clear();
-    this.errorListeners.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -251,6 +273,7 @@ export class WindowEngine {
   // -------------------------------------------------------------------------
 
   private rebootstrap(): void {
+    if (this.ended || this.latest.phase === "gone") return;
     if (this.sync.kind === "gone") return;
     if (this.connection.connectionState.status !== "ready") return;
     this.bootstrap();
@@ -341,7 +364,7 @@ export class WindowEngine {
   // -------------------------------------------------------------------------
 
   private apply(ev: WindowEvent): void {
-    if (this.sync.kind === "gone") return;
+    if (this.ended || this.latest.phase === "gone") return;
     this.queue?.push(ev);
     if (this.facts === null || this.sync.kind !== "synced") return;
     this.commit(fold(this.facts, [ev]));
@@ -356,14 +379,9 @@ export class WindowEngine {
    */
   private commit(next: Folded): void {
     this.facts = next.facts;
-    this.publish([...next.reports, ...this.reconcilePanes()]);
-    // [LAW:no-ambient-temporal-coupling] After the publish: a stream taken
-    //   again publishes its own `seeding`, over a layout the host already
-    //   has. A pane has no slot once a listener to that publish ended the
-    //   engine.
-    for (const id of next.resized) {
-      this.panes.get(id)?.stream.resized();
-    }
+    this.publish([...next.reports, ...this.reconcilePanes()], {
+      resize: next.resized,
+    });
   }
 
   private malformedValue(value: string): void {
@@ -388,17 +406,36 @@ export class WindowEngine {
       [...this.panes.keys()],
       facts.panes.map((p) => p.id),
     );
-    for (const id of removed) this.disposePane(id);
-    return added.flatMap((id) => this.createPane(id));
+    const reports: Report[] = [];
+    const retiring = removed.flatMap((id) => {
+      const slot = this.panes.get(id);
+      this.panes.delete(id);
+      return slot === undefined ? [] : [{ id, slot }];
+    });
+    for (const { id, slot } of retiring) {
+      this.releasePane(id, () => this.disposePane(slot), reports);
+    }
+    for (const id of added) {
+      if (this.ended) break;
+      this.createPane(id, reports);
+    }
+    // A surface can end the engine while reconciliation still owns panes
+    // and their failures. The error listeners have already been cleared.
+    if (this.ended) {
+      for (const { cause } of reports) reportToHost(cause);
+      return [];
+    }
+    return reports;
   }
 
-  private createPane(id: PaneId): Report[] {
+  private createPane(id: PaneId, reports: Report[]): void {
     const paneId = paneNumber(id);
     // [LAW:no-ambient-temporal-coupling] A membership check can be in
     // flight with the old layout visible. A pane id can also be reused.
     const live = () => {
       const slot = this.panes.get(id);
-      return this.current.phase === "live" &&
+      return !this.ended &&
+        this.current.phase === "live" &&
         this.queue === null &&
         slot !== undefined &&
         slot.surface === surface &&
@@ -415,6 +452,14 @@ export class WindowEngine {
       }
     });
     const surface = this.surfaces.create(id, keys);
+    for (const cause of surface.failures) {
+      reports.push({ seam: "render", paneId: id, cause });
+    }
+    // A host addon can dispose the terminal while its pane is opening.
+    if (this.ended) {
+      this.releasePane(id, () => surface.dispose(), reports);
+      return;
+    }
     const stream = new PaneStream({
       client: this.connection,
       paneId,
@@ -427,21 +472,32 @@ export class WindowEngine {
     // published once, by whoever is reconciling.
     stream.attach(surface.sink);
     const offState = stream.on("state-changed", () => this.publish());
-    this.panes.set(id, { stream, surface, offState });
-    return surface.failures.map((cause) => ({
-      seam: "render",
-      paneId: id,
-      cause,
-    }));
+    const slot = { stream, surface, offState };
+    if (this.ended) {
+      this.releasePane(id, () => this.disposePane(slot), reports);
+      return;
+    }
+    this.panes.set(id, slot);
   }
 
-  private disposePane(id: PaneId): void {
-    const slot = this.panes.get(id);
-    if (slot === undefined) return;
-    this.panes.delete(id);
-    slot.offState();
-    slot.stream.dispose();
-    slot.surface.dispose();
+  private releasePane(
+    id: PaneId,
+    release: () => void,
+    reports: Report[],
+  ): void {
+    try {
+      release();
+    } catch (cause) {
+      reports.push({ seam: "render", paneId: id, cause });
+    }
+  }
+
+  private disposePane(slot: PaneSlot): void {
+    cleanup(
+      slot.offState,
+      () => slot.stream.dispose(),
+      () => slot.surface.dispose(),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -463,25 +519,58 @@ export class WindowEngine {
   //   listener to the reports it gathered reads the state they came with. A
   //   listener that disposes the terminal ends a whole engine, and nothing is
   //   delivered after that.
-  private publish(reports: readonly Report[] = []): void {
-    if (this.ended) return;
-    this.current = phaseFor(
+  private publish(
+    reports: readonly Report[] = [],
+    effects: Pick<Publication, "moveFocus" | "resize"> = {},
+  ): void {
+    if (this.ended || this.latest.phase === "gone") return;
+    const state = phaseFor(
       this.connection.connectionState,
       this.sync,
       this.view(),
-      this.current,
+      this.latest,
       this.now(),
     );
-    const final = this.current.phase === "gone";
-    for (const r of reports) this.report(r);
-    deliver(this.stateListeners, this.current);
-    if (final) this.end();
+    this.latest = state;
+    this.deliveries.step(() =>
+      this.deliveries.post(this.deliver, { state, reports, ...effects }),
+    );
   }
 
-  private report(e: Report): void {
+  private readonly deliver = ({
+    state,
+    reports,
+    moveFocus,
+    resize,
+  }: Publication): void => {
     if (this.ended) return;
-    deliver(this.errorListeners, { windowId: this.windowId, ...e });
+    this.current = state;
+    // A state subscriber installed by an error observer already replays
+    // this publication. Only the listeners present before the reports need it.
+    const listeners = this.stateListeners.snapshot();
+    if (moveFocus !== undefined && "window" in state) {
+      invoke(moveFocus, state.window.focus);
+    }
+    for (const report of reports) this.deliverReport(report);
+    deliver(listeners, state);
+    if (state.phase === "gone") {
+      this.end();
+      return;
+    }
+    // A stream publishes its own seeding phase over the layout just received.
+    if (resize !== undefined) {
+      for (const id of resize) this.panes.get(id)?.stream.resized();
+    }
+  };
+
+  private report(e: Report): void {
+    if (this.ended || this.latest.phase === "gone") return;
+    this.deliveries.step(() => this.deliveries.post(this.deliverReport, e));
   }
+
+  private readonly deliverReport = (e: Report): void => {
+    deliver(this.errorListeners.snapshot(), { windowId: this.windowId, ...e });
+  };
 
   /**
    * The one teardown: `gone` and `dispose` both end here, once. A state
@@ -492,27 +581,32 @@ export class WindowEngine {
     this.ended = true;
     this.epoch++;
     this.queue = null;
+    this.stateListeners.clear();
+    this.errorListeners.clear();
+    const panes = [...this.panes.values()];
+    this.panes.clear();
     const c = this.connection;
-    c.off("connection-state", this.onConnectionState);
-    c.off("layout-change", this.onLayout);
-    c.off("window-pane-changed", this.onActive);
-    c.off("window-renamed", this.onRenamed);
-    c.off("unlinked-window-renamed", this.onRenamed);
-    c.off("window-close", this.onClosed);
-    c.off("unlinked-window-close", this.onClosed);
-    c.off("session-changed", this.onSessionChanged);
-    c.off("subscription-changed", this.onSubscription);
-    for (const id of [...this.panes.keys()]) this.disposePane(id);
-    if (this.subscribed && c.connectionState.status !== "closed") {
+    const unsubscribe = (name: string): void => {
+      if (!this.subscribed || c.connectionState.status === "closed") return;
       void c
-        .unsubscribe(this.flagsName)
+        .unsubscribe(name)
         .then(successfulResult)
         .catch(rethrowUnlessUnsubscribed);
-      void c
-        .unsubscribe(this.metaName)
-        .then(successfulResult)
-        .catch(rethrowUnlessUnsubscribed);
-    }
+    };
+    cleanup(
+      () => c.off("connection-state", this.onConnectionState),
+      () => c.off("layout-change", this.onLayout),
+      () => c.off("window-pane-changed", this.onActive),
+      () => c.off("window-renamed", this.onRenamed),
+      () => c.off("unlinked-window-renamed", this.onRenamed),
+      () => c.off("window-close", this.onClosed),
+      () => c.off("unlinked-window-close", this.onClosed),
+      () => c.off("session-changed", this.onSessionChanged),
+      () => c.off("subscription-changed", this.onSubscription),
+      ...panes.map((slot) => () => this.disposePane(slot)),
+      () => unsubscribe(this.flagsName),
+      () => unsubscribe(this.metaName),
+    );
   }
 }
 

@@ -57,6 +57,7 @@ import type {
   TmuxConnection,
 } from "../../client.js";
 import type { Outcome } from "../../delivery-queue.js";
+import { deliver, Listeners, type Listener } from "../../deliver.js";
 import type { TmuxEventMap } from "../../emitter.js";
 import { paneScope } from "../../pane-output.js";
 import { isConnectionGone, TmuxReplyFormatError } from "../../errors.js";
@@ -66,6 +67,7 @@ import type { CommandResponse } from "../../protocol/index.js";
 import { readFlag } from "../../protocol/flag.js";
 import { readPanePid } from "../../protocol/pane-process.js";
 import { recordFields, recordFormat } from "../../protocol/record.js";
+import { cleanup } from "../cleanup.js";
 
 /**
  * What a window terminal runs over: a connection whose format subscriptions
@@ -174,29 +176,23 @@ export interface PaneStreamOptions {
 // [LAW:one-source-of-truth] Each event's payload is named here and nowhere
 //   else; the event names, listener types, and listener registry all derive
 //   from this map.
-// `reconnected` listeners take no payload. We model them with `[]` instead
-// of `void` so the listener type stays a plain function with zero params,
-// dodging `@typescript-eslint/no-invalid-void-type` while keeping the
-// per-event payload type checked.
 interface PaneStreamEvents {
-  "state-changed": [PaneStreamState];
-  "activity-changed": [PaneActivity];
-  reconnected: [];
+  "state-changed": PaneStreamState;
+  "activity-changed": PaneActivity;
+  reconnected: undefined;
   /** Output was lost, even if the stream was already taking a picture. */
-  interrupted: [NonNullable<OutputBlock>];
-  error: [PaneStreamError];
+  interrupted: NonNullable<OutputBlock>;
+  error: PaneStreamError;
   /** A seam's outstanding failure is cleared: the seam worked since. */
-  recovered: [PaneStreamErrorPhase];
+  recovered: PaneStreamErrorPhase;
 }
 
 type EventName = keyof PaneStreamEvents;
 
-type Listener<E extends EventName> = (...args: PaneStreamEvents[E]) => void;
-
 // [LAW:types-are-the-program] The event name is the key, so a listener can
 //   only ever be stored under its own event — indexing with a generic `E`
-//   yields `Set<Listener<E>>` with no cast to vouch for the pairing.
-type ListenerRegistry = { [E in EventName]: Set<Listener<E>> };
+//   yields listeners with no cast to vouch for the pairing.
+type ListenerRegistry = { [E in EventName]: Listeners<PaneStreamEvents[E]> };
 
 type Unsubscribe = () => void;
 
@@ -357,14 +353,13 @@ export class PaneStream implements ReseedTarget {
   private currentBytesSinceAttach = 0;
   private flushTimerId: unknown = null;
 
-  // Listener registry. Per-event Sets so add/remove is O(1).
   private readonly listeners: ListenerRegistry = {
-    "state-changed": new Set(),
-    "activity-changed": new Set(),
-    reconnected: new Set(),
-    interrupted: new Set(),
-    error: new Set(),
-    recovered: new Set(),
+    "state-changed": new Listeners(),
+    "activity-changed": new Listeners(),
+    reconnected: new Listeners(),
+    interrupted: new Listeners(),
+    error: new Listeners(),
+    recovered: new Listeners(),
   };
 
   // [LAW:no-silent-failure] Outstanding seam failures, retained for the pull
@@ -428,7 +423,7 @@ export class PaneStream implements ReseedTarget {
       if (this.sink) this.setState("seeding");
       // ReseedScheduler owns dispatch; we just notify our own listeners
       // so consumers (e.g. status badges) can react.
-      for (const h of this.listeners.reconnected) h();
+      deliver(this.listeners.reconnected.snapshot(), undefined);
     };
     this.boundFlushActivity = () => this.flushActivity();
 
@@ -622,7 +617,7 @@ export class PaneStream implements ReseedTarget {
     this.markSeedStale();
     if (!this.sink) return;
     this.setState("seeding");
-    if (changed) for (const h of this.listeners.interrupted) h(until);
+    if (changed) deliver(this.listeners.interrupted.snapshot(), until);
   }
 
   // The newest picture is not the pane's now: see `resized`.
@@ -716,12 +711,12 @@ export class PaneStream implements ReseedTarget {
     }
   }
 
-  on<E extends EventName>(event: E, handler: Listener<E>): Unsubscribe {
-    const set = this.listeners[event];
-    set.add(handler);
-    return () => {
-      set.delete(handler);
-    };
+  on<E extends EventName>(
+    event: E,
+    handler: Listener<PaneStreamEvents[E]>,
+  ): Unsubscribe {
+    if (this.currentState === "disposed") return () => undefined;
+    return this.listeners[event].add(handler);
   }
 
   dispose(
@@ -730,38 +725,35 @@ export class PaneStream implements ReseedTarget {
     },
   ): void {
     if (this.currentState === "disposed") return;
-    this.setState("disposed");
-    this.seedCycle = { phase: "idle" };
-
-    // [LAW:single-enforcer] One disposer per attachment. The library's
-    //   `attachBytesSink` returned function is idempotent and fires
-    //   `sink.end?.()` exactly once — null-out the field so a future call
-    //   path that re-enters dispose() observes "already torn down" via the
-    //   value, not via a separate boolean guard.
-    this.paneSinkDisposer?.();
+    const offSink = this.paneSinkDisposer;
     this.paneSinkDisposer = null;
-    this.client.off("reconnected", this.onReconnected);
-
-    this.client.off("pause", this.onPause);
-    this.client.off("continue", this.onContinue);
-    this.client.off("output-enabled", this.onContinue);
-    this.client.off("session-changed", this.onSessionChanged);
-    this.client.off("begin", this.onBegin);
-    // [LAW:no-silent-failure] A public mount retains its error callback
-    // after the stream's listeners detach.
-    void this.paneReports.dispose().catch(onCleanupError);
-
-    if (this.flushTimerId !== null) {
-      clearTimeout(this.flushTimerId);
-      this.flushTimerId = null;
-    }
+    const timer = this.flushTimerId;
+    this.flushTimerId = null;
     this.sink = null;
+    this.seedCycle = { phase: "idle" };
+    this.setState("disposed");
     for (const set of Object.values(this.listeners)) set.clear();
     // [LAW:single-enforcer] dispose() is the one teardown — drop the retained
     //   error chain too, so a consumer holding a disposed stream can't read a
     //   stale failure and the PaneStreamError.cause chain is free to GC.
     this.seamErrors.clear();
-    getScheduler(this.client).unregister(this);
+    cleanup(
+      () => offSink?.(),
+      () => this.client.off("reconnected", this.onReconnected),
+      () => this.client.off("pause", this.onPause),
+      () => this.client.off("continue", this.onContinue),
+      () => this.client.off("output-enabled", this.onContinue),
+      () => this.client.off("session-changed", this.onSessionChanged),
+      () => this.client.off("begin", this.onBegin),
+      () => {
+        // A public mount retains its cleanup callback after listeners detach.
+        void this.paneReports.dispose().catch(onCleanupError);
+      },
+      () => {
+        if (timer !== null) clearTimeout(timer);
+      },
+      () => getScheduler(this.client).unregister(this),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -889,7 +881,7 @@ export class PaneStream implements ReseedTarget {
       lastByteAt: this.currentLastByteAt,
       bytesSinceLastAttach: this.currentBytesSinceAttach,
     });
-    for (const h of this.listeners["activity-changed"]) h(snap);
+    deliver(this.listeners["activity-changed"].snapshot(), snap);
   }
 
   /**
@@ -1250,7 +1242,7 @@ export class PaneStream implements ReseedTarget {
   private setState(next: PaneStreamState): void {
     if (this.currentState === next) return;
     this.currentState = next;
-    for (const h of this.listeners["state-changed"]) h(next);
+    deliver(this.listeners["state-changed"].snapshot(), next);
   }
 
   // [LAW:effects-at-boundaries] The pure interior kept computing (the stream
@@ -1274,7 +1266,7 @@ export class PaneStream implements ReseedTarget {
     // insertion order — keeps `lastError` recency-correct across both seams.
     this.seamErrors.delete(phase);
     this.seamErrors.set(phase, error);
-    for (const h of this.listeners.error) h(error);
+    deliver(this.listeners.error.snapshot(), error);
   }
 
   // [LAW:one-source-of-truth] `lastError` claims "an outstanding failure at this
@@ -1287,7 +1279,7 @@ export class PaneStream implements ReseedTarget {
   //   the subscription, but only a delivered size vouches for the latter.)
   private clearError(phase: PaneStreamErrorPhase): void {
     if (!this.seamErrors.delete(phase)) return;
-    for (const h of this.listeners.recovered) h(phase);
+    deliver(this.listeners.recovered.snapshot(), phase);
   }
 }
 

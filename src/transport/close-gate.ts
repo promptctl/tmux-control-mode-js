@@ -1,6 +1,7 @@
 // src/transport/close-gate.ts
 // Shared end-of-life state machine for TmuxTransport implementations.
 //
+import { deliver, invoke } from "../protocol/deliver.js";
 import type { SendResult } from "./types.js";
 
 // [LAW:one-source-of-truth] Every transport answers "is it closed, and why"
@@ -44,14 +45,16 @@ const closedSendReason = (reason: string | undefined): string =>
 
 export function createCloseGate(): CloseGate {
   let state: TransportCloseState = { closed: false };
-  const callbacks: ((reason?: string) => void)[] = [];
+  let callbacks: ((reason?: string) => void)[] = [];
 
   return {
     state: () => state,
     dispatch(reason) {
       if (state.closed) return;
       state = { closed: true, reason };
-      callbacks.forEach((cb) => cb(reason));
+      const pending = callbacks;
+      callbacks = [];
+      deliver(pending, reason);
     },
     // [LAW:no-silent-failure] A callback registered after the gate has
     // already closed — whether long after, or synchronously from within
@@ -61,7 +64,7 @@ export function createCloseGate(): CloseGate {
     // never be iterated again.
     onClose(callback) {
       if (state.closed) {
-        callback(state.reason);
+        invoke(callback, state.reason);
         return;
       }
       callbacks.push(callback);

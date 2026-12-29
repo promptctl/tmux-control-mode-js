@@ -13,6 +13,7 @@
   },
   "references": [{ "path": ".." }, { "path": "../protocol" }],
   "include": [
+    "cleanup.ts",
     "engine/**/*.ts",
     "cells/**/*.ts",
     "ids.ts",

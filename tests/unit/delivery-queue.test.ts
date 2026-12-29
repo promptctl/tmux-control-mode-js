@@ -3,9 +3,10 @@
 // committed, in commit order; a missing step is loud; a throwing delivery is
 // reported and costs nothing else.
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { DeliveryQueue } from "../../src/delivery-queue.js";
+import { captureHostErrors } from "./_helpers/host-errors.js";
 
 function collecting() {
   const reported: unknown[] = [];
@@ -78,23 +79,58 @@ describe("DeliveryQueue", () => {
     expect(reported).toEqual([boom]);
   });
 
-  it("a reporter that throws is raised once the step's deliveries have all run", () => {
-    const rethrow = new DeliveryQueue((e) => {
-      throw e;
+  it("preserves transition results through independent wrapper, delivery and reporter faults", () => {
+    const transitionFault = new Error("transition");
+    const wrapperFault = new Error("wrapper");
+    const deliveryFault = new Error("first delivery");
+    const laterFault = new Error("later delivery");
+    const reporting = new Map<unknown, Error>([
+      [wrapperFault, new Error("reporting wrapper")],
+      [deliveryFault, new Error("reporting first delivery")],
+      [laterFault, new Error("reporting later delivery")],
+    ]);
+    const reported: unknown[] = [];
+    const q = new DeliveryQueue((error) => {
+      reported.push(error);
+      throw reporting.get(error);
     });
     const log: string[] = [];
-    const boom = new Error("boom");
-    expect(() =>
-      rethrow.step(() => {
-        rethrow.post(() => {
-          throw boom;
+    const stopWrapper = q.wrapBatches(() => {
+      throw wrapperFault;
+    });
+
+    const hostErrors = captureHostErrors(() => {
+      let thrown: unknown;
+      try {
+        q.step(() => {
+          q.post(() => {
+            throw deliveryFault;
+          }, undefined);
+          q.post((value: string) => log.push(value), "first step");
+          throw transitionFault;
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBe(transitionFault);
+      stopWrapper();
+      const answer = q.step(() => {
+        q.post(() => {
+          throw laterFault;
         }, undefined);
-        rethrow.post((s: string) => log.push(s), "still heard");
-      }),
-    ).toThrow(boom);
-    expect(log).toEqual(["still heard"]);
-    rethrow.step(() => rethrow.post((s: string) => log.push(s), "next"));
-    expect(log).toEqual(["still heard", "next"]);
+        q.post((value: string) => log.push(value), "second step");
+        return 42;
+      });
+      expect(answer).toBe(42);
+    });
+
+    expect(log).toEqual(["first step", "second step"]);
+    expect(reported).toHaveLength(3);
+    expect(hostErrors).toHaveLength(3);
+    [wrapperFault, deliveryFault, laterFault].forEach((fault, index) => {
+      expect(reported[index]).toBe(fault);
+      expect(hostErrors[index]).toBe(reporting.get(fault));
+    });
   });
 
   it("delivers what a throwing transition committed, then propagates its error", () => {
@@ -129,21 +165,17 @@ describe("DeliveryQueue", () => {
   });
 
   it("reports to the host on a microtask by default", () => {
-    const queued: (() => void)[] = [];
-    vi.stubGlobal("queueMicrotask", (fn: () => void) => queued.push(fn));
-    try {
-      const q = new DeliveryQueue();
-      const boom = new Error("boom");
+    const q = new DeliveryQueue();
+    const boom = new Error("boom");
+    const errors = captureHostErrors(() => {
       q.step(() =>
         q.post(() => {
           throw boom;
         }, undefined),
       );
-      expect(queued).toHaveLength(1);
-      expect(() => queued[0]?.()).toThrow(boom);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBe(boom);
   });
 });
 
