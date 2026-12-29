@@ -599,7 +599,7 @@ src/
 | # | Truth | Design enforcement |
 |---|---|---|
 | 1 | Byte fidelity — no text encoding on the pane-byte path | `ChunkPayload.data: Uint8Array`; no string constructor for `BytesSink` |
-| 2 | Stateful UTF-8 decode across chunk boundaries; shared decoder per pane | `attachLineSink` uses one `TextDecoder({ stream: true })` per pane, shared across all line consumers; message-object identity check prevents double-decode |
+| 2 | Stateful UTF-8 decode across chunk boundaries | Each reader decodes its own bytes per pane. Readers at the same scope can attach at different times. |
 | 3 | Notifications never appear inside `%begin`/`%end` blocks | `CommandCorrelator` treats all non-terminator lines inside a block as `response-line` with no defensive branch — the protocol invariant is trusted |
 | 4 | FIFO command correlation; no id field on outbound commands | `CommandCorrelator` is a queue; `execute` has no id parameter |
 | 5 | Topology race: sync notifications can arrive before async full-refresh response | Single `gen` counter in `TopologyRouter`; bootstrap captures gen, applies only if gen unchanged |
@@ -611,7 +611,7 @@ src/
 | 11 | Zero runtime dependencies | `package.json` has no `dependencies`; `scripts/check-no-deps.mjs` gate preserved |
 | 12 | Published package ships `dist/` only | `"files": ["dist"]` preserved |
 | 13 | Out-of-order window-refresh monotonicity | `gen` counter; `replace-window` update no-ops if window no longer in topology |
-| 14 | Line-sink lifecycle: final flush on detach, CRLF strip, decoder drop | `attachLineSink`'s `end()` flushes partial line through `onLine` exactly when last admitting consumer detaches, then drops decoder |
+| 14 | Line-sink lifecycle, CRLF handling and decoder cleanup | Each reader flushes its own partial line on detach or confirmed pane end. A gap drops interrupted text. |
 
 ---
 
@@ -622,8 +622,8 @@ The implementing agent must produce a test file `tests/unit/redesign-laws.test.t
 
 1. `byte-fidelity` — `BytesSink.write` is called with raw bytes; a `string` argument is a
    compile-time error (enforce via `@ts-expect-error`)
-2. `shared-decoder` — two line consumers attached at overlapping scope decode one stream; the
-   decoder is called once per chunk regardless of consumer count
+2. `reader-history` — readers attached at different times to the same pane decode only
+   the bytes delivered to each of them
 3. `block-purity` — a `%output`-shaped line arriving inside a `%begin`/`%end` block is treated as
    `response-line`, not dispatched as a notification
 4. `fifo-correlation` — two commands sent in sequence resolve in send order; no id field on the
@@ -646,8 +646,8 @@ The implementing agent must produce a test file `tests/unit/redesign-laws.test.t
     no `ALREADY_ATTACHED` error is thrown
 13. `end-is-total` — disposing an attachment calls `sink.end()` exactly once; closing the
     connection calls `end()` on all remaining sinks exactly once each
-14. `decoder-drain-on-detach` — disposing the last line consumer for a pane flushes any partial
-    line through `onLine`; no bytes are lost
+14. `decoder-drain-on-detach` — disposing one line reader flushes its partial line and
+    leaves the other reader’s buffer intact
 
 ---
 

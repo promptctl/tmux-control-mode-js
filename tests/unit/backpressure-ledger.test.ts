@@ -7,28 +7,14 @@ import {
 } from "../../src/connectors/backpressure-ledger.js";
 import { BridgeError } from "../../src/connectors/errors.js";
 import { TransportSendError } from "../../src/errors.js";
-import {
-  listPaneTopology,
-  refreshClientPaneAction,
-} from "../../src/protocol/encoder.js";
-import {
-  PaneAction,
-  type CommandResponse,
-  type LayoutChangeMessage,
-} from "../../src/protocol/types.js";
-import { windowLayoutFields } from "../../src/protocol/layout.js";
+import { refreshClientPaneAction } from "../../src/protocol/encoder.js";
+import { PaneAction, type CommandResponse } from "../../src/protocol/types.js";
 
 const first = { id: 1 };
 const second = { id: 2 };
 const pause = (paneId = 7) => refreshClientPaneAction(paneId, PaneAction.Pause);
 const resume = (paneId = 7) =>
   refreshClientPaneAction(paneId, PaneAction.Continue);
-const layout: LayoutChangeMessage = {
-  type: "layout-change",
-  windowId: 2,
-  ...windowLayoutFields("b260,80x24,0,0,3", "b260,80x24,0,0,3", "*"),
-};
-
 // [LAW:behavior-not-structure] The fake exposes tmux's command stream and
 // lets the test hold each response while it drives the other side of a race.
 function harness(high = 1000, low = 400) {
@@ -56,6 +42,7 @@ function harness(high = 1000, low = 400) {
   };
   const ledger = BackpressureLedger.forClient(client);
   const policy = backpressurePolicy({
+    client,
     outputHighWatermark: high,
     outputLowWatermark: low,
     reportResumeFailure: (failure) => resumeFailures.push(failure),
@@ -189,87 +176,5 @@ describe("BackpressureLedger", () => {
     expect(commands).toEqual([pause()]);
     await reply(0);
     expect(commands).toEqual([pause(), resume()]);
-  });
-
-  it("retires flows on upstream exit even if Pause later reports success", async () => {
-    const { ledger, policy, commands, reply, resourceErrors } = harness();
-    ledger.account(first, 7, 1000, policy);
-    ledger.observe({ type: "exit" }, policy);
-    await reply(0);
-    expect(commands).toEqual([pause()]);
-    expect(resourceErrors).toEqual([]);
-  });
-
-  it("coalesces possible pane loss checks and preserves a pane that moved and floated", async () => {
-    const { ledger, policy, commands, reply } = harness();
-    ledger.observe({ type: "window-close", windowId: 2 }, policy);
-    await Promise.resolve();
-    expect(commands).toEqual([]);
-
-    ledger.account(first, 7, 1000, policy);
-    ledger.observe(
-      { type: "window-pane-changed", windowId: 2, paneId: 7 },
-      policy,
-    );
-    await reply(0);
-
-    ledger.observe({ type: "unlinked-window-close", windowId: 2 }, policy);
-    ledger.observe(layout, policy);
-    expect(commands).toEqual([pause()]);
-    await Promise.resolve();
-    expect(commands).toEqual([pause(), listPaneTopology()]);
-
-    ledger.account(second, 8, 1000, policy);
-    expect(commands).toEqual([pause(), listPaneTopology(), pause(8)]);
-    await reply(1, ["%7 @3 $0 1", "%8 @4 $0 0"]);
-    ledger.clearPeers([first], policy);
-    expect(commands).toEqual([pause(), listPaneTopology(), pause(8), resume()]);
-  });
-
-  it("retires a missing pane without releasing a newer flow based on an old listing", async () => {
-    const { ledger, policy, commands, reply } = harness();
-    ledger.account(first, 7, 1000, policy);
-    await reply(0);
-    ledger.observe({ type: "window-close", windowId: 2 }, policy);
-    await Promise.resolve();
-    expect(commands).toEqual([pause(), listPaneTopology()]);
-    ledger.account(second, 8, 1000, policy);
-    await reply(2);
-
-    await reply(1, []);
-    ledger.clearPeers([first], policy);
-    ledger.clearPeers([second], policy);
-    expect(commands).toEqual([
-      pause(),
-      listPaneTopology(),
-      pause(8),
-      resume(8),
-    ]);
-  });
-
-  it("discards an in-flight listing when a newer layout proves the pane still exists", async () => {
-    const { ledger, policy, commands, reply } = harness();
-    ledger.account(first, 3, 1000, policy);
-    await reply(0);
-    ledger.observe({ type: "window-close", windowId: 2 }, policy);
-    await Promise.resolve();
-    ledger.observe(layout, policy);
-    await reply(1, []);
-    ledger.clearPeers([first], policy);
-    expect(commands).toEqual([pause(3), listPaneTopology(), resume(3)]);
-  });
-
-  it("reports an unreadable listing without treating it as pane disappearance", async () => {
-    const { ledger, policy, commands, reply, resourceErrors } = harness();
-    ledger.account(first, 7, 1000, policy);
-    await reply(0);
-    ledger.observe({ type: "sessions-changed" }, policy);
-    await Promise.resolve();
-    await reply(1, ["unreadable"]);
-    expect(resourceErrors).toEqual([
-      expect.objectContaining({ code: "BRIDGE_PROTOCOL_ERROR" }),
-    ]);
-    ledger.clearPeers([first], policy);
-    expect(commands).toEqual([pause(), listPaneTopology(), resume()]);
   });
 });

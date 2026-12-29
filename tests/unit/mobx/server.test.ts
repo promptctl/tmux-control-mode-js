@@ -3640,17 +3640,17 @@ describe("a pane's screen", () => {
     expect(server.held).toEqual({ subscriptions: [], panes: [] });
   });
 
-  it("releases the screen if its pane disappears during attachment", async () => {
-    const { server, tmux, gate, report } = await model();
+  it("releases a preview when its paused pane disappears during attachment", async () => {
+    const { server, tmux, gate, report } = await model(quietPane);
     tmux.emit({ type: "session-changed", sessionId: 0, name: "main" });
     const listing = autorun(() => void server.panes);
     await settle();
     report("mobx-listing.1", LISTING);
     await settle();
     const before = server.held;
+    tmux.emit({ type: "pause", paneId: 0 });
 
-    // [LAW:behavior-not-structure] Deliver the removal inside the command
-    //   that resumes output. Keep the subscription replies on the wire.
+    // Release the removal as the reader requests output from the paused pane.
     gate.hold();
     report("mobx-listing.1", fields("S", 0, "main", "W", 0, 0, 1, "P", 1, 1));
     gate.passOnSend = together;

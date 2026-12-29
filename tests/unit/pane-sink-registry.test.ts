@@ -18,6 +18,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  liveAdmission,
   SinkRegistry,
   PaneTopologyManager,
   type BytesSink,
@@ -95,13 +96,13 @@ describe("SinkRegistry.dispatch", () => {
     reg.attach(trigger, paneScope(1));
     reg.attach(a, paneScope(1));
 
-    reg.dispatch(paneOutput(1, 0x41), undefined);
+    reg.dispatch(paneOutput(1, 0x41), undefined, liveAdmission);
 
     expect(a.messages).toHaveLength(1);
     expect(lateAttached.messages).toHaveLength(0);
 
     // The late-attached sink IS in the registry for any FUTURE chunk.
-    reg.dispatch(paneOutput(1, 0x42), undefined);
+    reg.dispatch(paneOutput(1, 0x42), undefined, liveAdmission);
     expect(lateAttached.messages).toHaveLength(1);
   });
 
@@ -121,11 +122,11 @@ describe("SinkRegistry.dispatch", () => {
     };
     reg.attach(lone, paneScope(1));
 
-    reg.dispatch(paneOutput(1, 0x41), undefined);
+    reg.dispatch(paneOutput(1, 0x41), undefined, liveAdmission);
     expect(lateAttached.messages).toHaveLength(0);
 
     // The sibling joins the membership for the next chunk.
-    reg.dispatch(paneOutput(1, 0x42), undefined);
+    reg.dispatch(paneOutput(1, 0x42), undefined, liveAdmission);
     expect(lateAttached.messages).toHaveLength(1);
   });
 
@@ -143,11 +144,11 @@ describe("SinkRegistry.dispatch", () => {
     };
     reg.attach(paneTrigger, paneScope(1));
 
-    reg.dispatch(paneOutput(1, 0x41), undefined);
+    reg.dispatch(paneOutput(1, 0x41), undefined, liveAdmission);
     expect(lateServer.messages).toHaveLength(0);
 
     // It is in the server bucket for the next chunk (any pane).
-    reg.dispatch(paneOutput(7, 0x42), undefined);
+    reg.dispatch(paneOutput(7, 0x42), undefined, liveAdmission);
     expect(lateServer.messages).toHaveLength(1);
   });
 
@@ -171,7 +172,7 @@ describe("SinkRegistry.dispatch", () => {
     const disposeA = reg.attach(a, paneScope(1));
     reg.attach(b, paneScope(1));
 
-    reg.dispatch(paneOutput(1, 0x41), undefined);
+    reg.dispatch(paneOutput(1, 0x41), undefined, liveAdmission);
 
     expect(observed).toEqual(["a", "b"]);
   });
@@ -184,8 +185,8 @@ describe("SinkRegistry.dispatch", () => {
     reg.attach(onPane1, paneScope(1));
     reg.attach(onPane2, paneScope(2));
 
-    reg.dispatch(paneOutput(1, 0xa1, 0xa2), undefined);
-    reg.dispatch(paneOutput(2, 0xb1), undefined);
+    reg.dispatch(paneOutput(1, 0xa1, 0xa2), undefined, liveAdmission);
+    reg.dispatch(paneOutput(2, 0xb1), undefined, liveAdmission);
 
     expect(onPane1.messages).toHaveLength(1);
     expect(onPane1.messages[0].data).toEqual(new Uint8Array([0xa1, 0xa2]));
@@ -200,7 +201,7 @@ describe("SinkRegistry.dispatch", () => {
     const d1 = reg.attach(sink, paneScope(1));
     const d2 = reg.attach(sink, paneScope(1));
 
-    reg.dispatch(paneOutput(1, 0x41), undefined);
+    reg.dispatch(paneOutput(1, 0x41), undefined, liveAdmission);
     // Same sink attached twice → write fires twice for one chunk.
     expect(sink.messages).toHaveLength(2);
 
@@ -208,14 +209,14 @@ describe("SinkRegistry.dispatch", () => {
     expect(sink.endCount.value).toBe(1);
 
     // Second attachment still active.
-    reg.dispatch(paneOutput(1, 0x42), undefined);
+    reg.dispatch(paneOutput(1, 0x42), undefined, liveAdmission);
     expect(sink.messages).toHaveLength(3);
 
     d2();
     expect(sink.endCount.value).toBe(2);
 
     // Both disposed.
-    reg.dispatch(paneOutput(1, 0x43), undefined);
+    reg.dispatch(paneOutput(1, 0x43), undefined, liveAdmission);
     expect(sink.messages).toHaveLength(3);
   });
 
@@ -237,11 +238,11 @@ describe("SinkRegistry.dispatch", () => {
     reg.attach(sink, paneScope(1));
 
     // Pane with no attachments: no delivery.
-    reg.dispatch(paneOutput(99, 0x41), undefined);
+    reg.dispatch(paneOutput(99, 0x41), undefined, liveAdmission);
     expect(sink.messages).toHaveLength(0);
 
     // The attached pane still works.
-    reg.dispatch(paneOutput(1, 0x42), undefined);
+    reg.dispatch(paneOutput(1, 0x42), undefined, liveAdmission);
     expect(sink.messages).toHaveLength(1);
   });
 
@@ -250,8 +251,8 @@ describe("SinkRegistry.dispatch", () => {
     const server = recorder();
     reg.attach(server, serverScope);
 
-    reg.dispatch(paneOutput(1, 0x11), undefined);
-    reg.dispatch(paneOutput(5, 0x55), undefined);
+    reg.dispatch(paneOutput(1, 0x11), undefined, liveAdmission);
+    reg.dispatch(paneOutput(5, 0x55), undefined, liveAdmission);
 
     expect(server.messages).toHaveLength(2);
     expect(server.messages[0].paneId).toBe(1);
@@ -264,8 +265,16 @@ describe("SinkRegistry.dispatch", () => {
     reg.attach(win2sink, windowScope(2));
 
     // Pane 10 is in window 2, pane 11 is in window 3.
-    reg.dispatch(paneOutput(10, 0xaa), { sessionId: 1, windowId: 2 });
-    reg.dispatch(paneOutput(11, 0xbb), { sessionId: 1, windowId: 3 });
+    reg.dispatch(
+      paneOutput(10, 0xaa),
+      { sessionId: 1, windowId: 2 },
+      liveAdmission,
+    );
+    reg.dispatch(
+      paneOutput(11, 0xbb),
+      { sessionId: 1, windowId: 3 },
+      liveAdmission,
+    );
 
     expect(win2sink.messages).toHaveLength(1);
     expect(win2sink.messages[0].paneId).toBe(10);
@@ -276,8 +285,16 @@ describe("SinkRegistry.dispatch", () => {
     const sess1sink = recorder();
     reg.attach(sess1sink, sessionScope(1));
 
-    reg.dispatch(paneOutput(10, 0xaa), { sessionId: 1, windowId: 2 });
-    reg.dispatch(paneOutput(20, 0xbb), { sessionId: 2, windowId: 4 });
+    reg.dispatch(
+      paneOutput(10, 0xaa),
+      { sessionId: 1, windowId: 2 },
+      liveAdmission,
+    );
+    reg.dispatch(
+      paneOutput(20, 0xbb),
+      { sessionId: 2, windowId: 4 },
+      liveAdmission,
+    );
 
     expect(sess1sink.messages).toHaveLength(1);
     expect(sess1sink.messages[0].paneId).toBe(10);
@@ -324,7 +341,11 @@ describe("SinkRegistry.dispatch", () => {
       serverScope,
     );
 
-    reg.dispatch(paneOutput(5, 0x01), { sessionId: 1, windowId: 2 });
+    reg.dispatch(
+      paneOutput(5, 0x01),
+      { sessionId: 1, windowId: 2 },
+      liveAdmission,
+    );
 
     expect(order).toEqual(["pane", "window", "session", "server"]);
   });
@@ -338,7 +359,7 @@ describe("SinkRegistry.dispatch", () => {
     reg.attach(serverSink, serverScope);
     reg.attach(windowSink, windowScope(99));
 
-    reg.dispatch(paneOutput(5, 0x01), undefined);
+    reg.dispatch(paneOutput(5, 0x01), undefined, liveAdmission);
 
     expect(paneSink.messages).toHaveLength(1);
     expect(serverSink.messages).toHaveLength(1);

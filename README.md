@@ -845,11 +845,22 @@ the library asks tmux to label the captured rows.
 
 `execute` returns a `CommandResponse` whose output strings carry one byte
 per code unit. `request` accepts groups of protocol commands and reports
-individual replies through each request's `settle` callback. Use
-`attachLineSink` from `/protocol` for streaming UTF-8 lines with `onGap`.
-With `completeOnly: true` the reader skips the first line after attachment
-or a gap, since the beginning may be missing. See the
+individual replies through each request's `settle` callback. See the
 [control mode specification](SPEC.md) for wire details.
+
+Use `attachLineSink` from `/protocol` for UTF-8 lines tagged with their
+`paneId`. Each reader starts with the bytes it receives. If a pane prints
+`abc`, a second reader attaches, and the pane prints `def\n`, the first
+reader sees `abcdef` and the second sees `def`. A gap discards the
+interrupted fragment and calls `onGap`. The reader delivers a final
+partial line when tmux confirms the pane is gone, the connection ends,
+or you detach. Other panes and readers keep their own buffers.
+
+For complete records, pass `completeOnly: true`. The reader skips to the
+first newline on each pane after attachment or a gap and delivers only
+subsequent newline-terminated lines. For text chunks, attach a fresh
+`createTextStreamSink(handler)` per reader. It keeps split UTF-8 characters
+separate across panes, even at server scope.
 
 For `client.subscribeRaw(name, what, format)`, use a nonempty name without
 whitespace or colons. tmux uses the first two colons to separate the
@@ -899,6 +910,11 @@ under the same name conflicts. Closing one peer leaves the others
 subscribed. You can reinstall a bridge on that client while earlier
 requests are still settling. A delayed cleanup waits its turn on the
 same subscription or pane.
+
+With `idlePaneSuppression: true`, a control client pauses panes without
+readers. A slow bridge can also pause a pane. Automatic delivery resumes
+when a reader wants output and the bridge has drained. Listen for
+`topology-error` on the client to catch a refused idle action.
 
 Upgrade both sides of the bridge together for scoped sizes. Hosts that
 authorize RPCs individually should account for `sizeClaim`. To observe

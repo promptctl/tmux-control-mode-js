@@ -922,6 +922,7 @@ describe("pane streams across a reconnect", () => {
     hub.open();
     hub.latest().send = () => output(0xa9, ...Buffer.from("leading\nfinal"));
     hub.welcome();
+    expect(lines).toEqual(["é", "�leading"]);
     stopFirst();
     stopSecond();
     stopSecond();
@@ -938,7 +939,6 @@ describe("pane streams across a reconnect", () => {
       "write",
       "end",
     ]);
-    expect(lines).toEqual(["é", "�leading"]);
     expect(second).toEqual(["é", "�leading", "final"]);
     expect(text).toEqual([
       "",

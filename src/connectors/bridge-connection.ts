@@ -154,17 +154,15 @@ export interface BridgeConnection<L extends boolean = boolean> {
 
   /**
    * Account `bytes` of pane output sent to `peer` for `paneId`. The transport
-   * calls this around the actual send. When the pane's slowest peer
-   * reaches `outputHighWatermark`, the helper fires
-   * `client.setPaneAction(paneId, Pause)` exactly once.
+   * calls this around the actual send. Reaching a peer's high watermark
+   * adds backpressure for that pane on this client.
    */
   accountOutput(peer: Peer, paneId: number, bytes: number): void;
 
   /**
    * Apply an ack: peer reports it has consumed `bytes` for `paneId`. The
-   * helper subtracts from the peer's outstanding tally and, when the pane's
-   * slowest peer drops to or below `outputLowWatermark`, fires
-   * `client.setPaneAction(paneId, Continue)` exactly once.
+   * helper subtracts from the peer's outstanding tally. When every peer
+   * reaches its low watermark, the bridge withdraws backpressure.
    *
    * Negative or oversized acks are clamped to the peer's current outstanding
    * — bad acks can only starve the peer that sent them, never confuse the
@@ -357,7 +355,6 @@ export function createBridgeConnection<L extends boolean>(
 
     routeEvent(msg): EventRoute {
       if (disposed) return NO_ROUTE;
-      backpressure.observe(msg, policy);
       if (isCrossSessionLayoutRelayFrame(msg)) return NO_ROUTE;
       // [LAW:types-are-the-program] exception: `eventSubject` is the one
       // classification and `msg` is about the subject it returns, but TS

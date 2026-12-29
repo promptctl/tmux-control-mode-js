@@ -3,18 +3,14 @@
 // design-docs/redesign-z31-type-shape.md §20.
 // Tests are behavioral (what) not structural (how); each slug is the lesson id.
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { attachLineSink } from "../../src/line-sink.js";
 import {
-  type AttachOptions,
   type BytesSink,
   type ChunkPayload,
-  type PaneScope,
-  paneScope,
   serverScope,
   SinkRegistry,
-  TopologyEpochTracker,
+  liveAdmission,
 } from "../../src/pane-output.js";
 import { TmuxParser } from "../../src/protocol/parser.js";
 import { TmuxClient } from "../../src/client.js";
@@ -35,52 +31,6 @@ import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 // ---------------------------------------------------------------------------
 // Shared fakes
 // ---------------------------------------------------------------------------
-
-// FakeClient — minimal attachBytesSink slice used by line-sink tests.
-interface FakeAttachment {
-  readonly sink: BytesSink;
-  readonly scope: PaneScope;
-}
-
-class FakeClient {
-  private readonly attached = new Set<FakeAttachment>();
-
-  attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
-    const entry: FakeAttachment = {
-      sink,
-      scope: options?.scope ?? serverScope,
-    };
-    this.attached.add(entry);
-    let disposed = false;
-    return () => {
-      if (disposed) return;
-      disposed = true;
-      this.attached.delete(entry);
-      entry.sink.end();
-    };
-  }
-
-  deliver(msg: ChunkPayload): void {
-    const snap = Array.from(this.attached);
-    for (const { sink, scope } of snap) {
-      if (admitsPane(scope, msg.paneId)) sink.write(msg);
-    }
-  }
-}
-
-function admitsPane(scope: PaneScope, paneId: number): boolean {
-  return (
-    scope.kind === "server" ||
-    (scope.kind === "pane" && scope.paneId === paneId)
-  );
-}
-
-function out(paneId: number, data: Uint8Array | number[]): ChunkPayload {
-  return {
-    paneId,
-    data: data instanceof Uint8Array ? data : new Uint8Array(data),
-  };
-}
 
 // FakeTransport — minimal TmuxTransport used by the FIFO tests.
 class FakeTransport implements TmuxTransport {
@@ -136,36 +86,6 @@ describe("byte-fidelity", () => {
       void _;
     }
     void _typeCheck;
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 2. shared-decoder
-// ---------------------------------------------------------------------------
-
-describe("shared-decoder", () => {
-  it("N line consumers on the same pane share one TextDecoder; decode runs once per chunk", () => {
-    const client = new FakeClient();
-    const lines: string[][] = [[], []];
-    attachLineSink(client, (e) => lines[0].push(e.line), {
-      scope: paneScope(1),
-    });
-    attachLineSink(client, (e) => lines[1].push(e.line), {
-      scope: paneScope(1),
-    });
-
-    const spy = vi.spyOn(TextDecoder.prototype, "decode");
-    // U+1F4A9 (4 bytes) split across two chunks exercises streaming decode too.
-    const emoji = new TextEncoder().encode("\u{1F4A9}");
-    client.deliver(out(1, emoji.slice(0, 2)));
-    client.deliver(out(1, emoji.slice(2)));
-    client.deliver(out(1, Buffer.from("\n")));
-
-    // 3 chunks × 1 shared decoder = 3 calls, not 6 (3 chunks × 2 consumers).
-    expect(spy.mock.calls.length).toBe(3);
-    spy.mockRestore();
-    expect(lines[0]).toEqual(["\u{1F4A9}"]);
-    expect(lines[1]).toEqual(["\u{1F4A9}"]);
   });
 });
 
@@ -231,70 +151,6 @@ describe("fifo-correlation", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. topology-race
-// ---------------------------------------------------------------------------
-
-describe("topology-race", () => {
-  it("a window-close notification invalidates an in-flight bootstrap; stale results are discarded", () => {
-    const tracker = new TopologyEpochTracker();
-    const gen = tracker.startBootstrap();
-
-    // A synchronous window-close arrives before the async list-panes response.
-    // This supersedes the in-flight bootstrap — its result must not be applied.
-    tracker.invalidateWindow(5);
-
-    // The SUCCESS path is superseded (a stale seed would re-add the closed
-    // window's panes)...
-    expect(tracker.isBootstrapCurrent(gen)).toBe(false);
-    // ...but the FAILURE path is NOT: a window-close starts no replacement
-    // bootstrap, so a genuine failure here is still the authoritative topology
-    // state and must be reported, not silently swallowed. [LAW:no-silent-failure]
-    expect(tracker.isLatestBootstrap(gen)).toBe(true);
-  });
-
-  it("a window's listing is current until the next refresh of that window, whichever query sent it", () => {
-    const tracker = new TopologyEpochTracker();
-    const refresh = tracker.startWindowRefresh(3);
-    const locate = tracker.startLocate();
-    // The locate was sent after @3's refresh: its listing of @3 is newer.
-    expect(tracker.isListingCurrent(3, refresh)).toBe(true);
-    expect(tracker.isListingCurrent(3, locate)).toBe(true);
-
-    // A refresh sent after the locate owns @3, but not any other window.
-    const later = tracker.startWindowRefresh(3);
-    expect(tracker.isListingCurrent(3, refresh)).toBe(false);
-    expect(tracker.isListingCurrent(3, locate)).toBe(false);
-    expect(tracker.isListingCurrent(7, locate)).toBe(true);
-    expect(tracker.isListingCurrent(3, later)).toBe(true);
-  });
-
-  it("a bootstrap supersedes every listing and locate sent before it", () => {
-    const tracker = new TopologyEpochTracker();
-    const refresh = tracker.startWindowRefresh(3);
-    const locate = tracker.startLocate();
-    tracker.startBootstrap();
-    expect(tracker.isListingCurrent(3, refresh)).toBe(false);
-    expect(tracker.isListingCurrent(7, locate)).toBe(false);
-    expect(tracker.isLocateCurrent(locate)).toBe(false);
-    const after = tracker.startLocate();
-    expect(tracker.isListingCurrent(3, after)).toBe(true);
-  });
-
-  it("a newer bootstrap supersedes an older one on BOTH the success and failure paths", () => {
-    const tracker = new TopologyEpochTracker();
-    const genA = tracker.startBootstrap();
-    const genB = tracker.startBootstrap();
-
-    // A newer bootstrap owns the topology outcome: the older attempt's result is
-    // stale for seeding AND its failure must stay silent (B will seed or report).
-    expect(tracker.isBootstrapCurrent(genA)).toBe(false);
-    expect(tracker.isLatestBootstrap(genA)).toBe(false);
-    expect(tracker.isBootstrapCurrent(genB)).toBe(true);
-    expect(tracker.isLatestBootstrap(genB)).toBe(true);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // 7. wire-bytes-not-text
 // ---------------------------------------------------------------------------
 
@@ -310,23 +166,6 @@ describe("wire-bytes-not-text", () => {
     expect(view.getUint32(2, false)).toBe(paneId); // bytes 2-5, big-endian
     // Bytes 6+ are the raw pane data, verbatim — no encoding transformation.
     expect(Array.from(frame.slice(6))).toEqual([0x41, 0x42, 0xff]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 8. bootstrap-idempotent
-// ---------------------------------------------------------------------------
-
-describe("bootstrap-idempotent", () => {
-  it("when multiple bootstraps are in flight, only the latest generation is applied", () => {
-    const tracker = new TopologyEpochTracker();
-    const gen1 = tracker.startBootstrap();
-    // A second bootstrap (from a concurrent attach or sessions-changed)
-    // supersedes the first — gen1's result is silently discarded.
-    const gen2 = tracker.startBootstrap();
-
-    expect(tracker.isBootstrapCurrent(gen1)).toBe(false);
-    expect(tracker.isBootstrapCurrent(gen2)).toBe(true);
   });
 });
 
@@ -407,38 +246,13 @@ describe("no-broadcast-loop", () => {
       serverScope,
     );
 
-    registry.dispatch({ paneId: 3, data: new Uint8Array([0x41]) }, undefined);
+    registry.dispatch(
+      { paneId: 3, data: new Uint8Array([0x41]) },
+      undefined,
+      liveAdmission,
+    );
 
     expect(writes).toEqual(["a", "b"]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 12. non-exclusive-registry
-// ---------------------------------------------------------------------------
-
-describe("non-exclusive-registry", () => {
-  it("two attachBytesSink calls at the same scope both receive output; no ALREADY_ATTACHED error", () => {
-    const client = new FakeClient();
-    const received: number[] = [];
-
-    expect(() => {
-      client.attachBytesSink({
-        write(m) {
-          received.push(m.paneId);
-        },
-        end() {},
-      });
-      client.attachBytesSink({
-        write(m) {
-          received.push(m.paneId);
-        },
-        end() {},
-      });
-    }).not.toThrow();
-
-    client.deliver(out(7, [0x61]));
-    expect(received).toEqual([7, 7]);
   });
 });
 
@@ -498,45 +312,5 @@ describe("end-is-total", () => {
     dispose(); // end() fires here — removes sink from bucket
     registry.endAll(); // sink is no longer in any bucket; end() is NOT called again
     expect(endCount).toBe(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 14. decoder-drain-on-detach
-// ---------------------------------------------------------------------------
-
-describe("decoder-drain-on-detach", () => {
-  it("disposing the last line consumer for a pane flushes any partial buffered line", () => {
-    const client = new FakeClient();
-    const lines: string[] = [];
-    const dispose = attachLineSink(client, (e) => lines.push(e.line), {
-      scope: paneScope(1),
-    });
-
-    client.deliver(out(1, Buffer.from("partial-no-newline")));
-    expect(lines).toEqual([]); // not yet emitted — no newline
-
-    dispose(); // last consumer detaches → partial buffer is flushed
-
-    expect(lines).toEqual(["partial-no-newline"]);
-  });
-
-  it("detaching a non-last consumer does not flush; remaining consumer still receives future bytes", () => {
-    const client = new FakeClient();
-    const a: string[] = [];
-    const b: string[] = [];
-    const disposeA = attachLineSink(client, (e) => a.push(e.line), {
-      scope: paneScope(1),
-    });
-    attachLineSink(client, (e) => b.push(e.line), { scope: paneScope(1) });
-
-    client.deliver(out(1, Buffer.from("part")));
-    disposeA(); // B still admits pane 1 → no flush
-
-    expect(a).toEqual([]);
-    expect(b).toEqual([]);
-
-    client.deliver(out(1, Buffer.from("ial\n")));
-    expect(b).toEqual(["partial"]);
   });
 });

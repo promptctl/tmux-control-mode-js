@@ -1,91 +1,54 @@
-// tests/unit/line-sink.test.ts
-// Unit tests for attachLineSink. Drive a fake client implementing the
-// `attachBytesSink` slice and feed constructed PaneOutputMessage instances
-// directly — this isolates cross-chunk decode/split semantics from tmux
-// chunking behavior. Integration with a real server is exercised in
-// tests/integration/line-sink.test.ts.
-
-import { describe, it, expect, vi } from "vitest";
-import { attachLineSink } from "../../src/line-sink.js";
-import type {
-  BytesSink,
-  AttachOptions,
-  PaneScope,
+import { describe, it, expect } from "vitest";
+import { attachLineSink, type LineEvent } from "../../src/line-sink.js";
+import { DeliveryQueue } from "../../src/delivery-queue.js";
+import {
+  paneScope,
+  windowScope,
+  type ChunkPayload,
 } from "../../src/pane-output.js";
-import { paneScope } from "../../src/pane-output.js";
-import type { PaneOutputMessage } from "../../src/protocol/types.js";
+import type { CommandResponse } from "../../src/protocol/types.js";
+import { TopologyRouter } from "../../src/topology-router.js";
 
-// ---------------------------------------------------------------------------
-// FakeClient — implements the attachBytesSink slice and routes synchronous
-// "writes" to attached sinks whose scope admits the chunk. Scope handling is
-// minimal — only `pane` and `server` (default) are honored, which covers the
-// cross-chunk / shared-decoder concerns this file exercises.
-// ---------------------------------------------------------------------------
-
-interface Attached {
-  readonly sink: BytesSink;
-  readonly scope: PaneScope;
+function newRouter() {
+  return new TopologyRouter(new DeliveryQueue(), () => {});
 }
 
-class FakeClient {
-  private readonly attached = new Set<Attached>();
-
-  attachBytesSink(sink: BytesSink, options?: AttachOptions): () => void {
-    const entry: Attached = {
-      sink,
-      scope: options?.scope ?? ({ kind: "server" } as const),
-    };
-    this.attached.add(entry);
-    let disposed = false;
-    return () => {
-      if (disposed) return;
-      disposed = true;
-      this.attached.delete(entry);
-      entry.sink.end?.();
-    };
-  }
-
-  gap(id?: number) {
-    for (const a of this.attached) a.sink.gap?.(id);
-  }
-  /** Dispatch a chunk to every admitting sink. Mirrors SinkRegistry order. */
-  deliver(msg: PaneOutputMessage): void {
-    const snap = Array.from(this.attached);
-    for (const a of snap) {
-      if (admits(a.scope, msg.paneId)) a.sink.write(msg);
-    }
-  }
-}
-
-function admits(scope: PaneScope, paneId: number): boolean {
-  switch (scope.kind) {
-    case "server":
-      return true;
-    case "pane":
-      return scope.paneId === paneId;
-    // The unit tests don't drive session/window scopes — full routing is
-    // covered by the integration suite against real tmux.
-    case "session":
-    case "window":
-      return false;
-  }
-}
-
-function out(paneId: number, bytes: number[] | Uint8Array): PaneOutputMessage {
+function out(paneId: number, bytes: number[] | Uint8Array): ChunkPayload {
   return {
-    type: "output",
     paneId,
     data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
   };
 }
 
-// ---------------------------------------------------------------------------
-// LINE-10: single-pane lines
-// ---------------------------------------------------------------------------
+// Delay only the command reply. The real router chooses who gets each byte.
+function holdListing() {
+  let answer!: (response: CommandResponse) => void;
+  let requested!: () => void;
+  const sent = new Promise<void>((resolve) => {
+    requested = resolve;
+  });
+  const reply = new Promise<CommandResponse>((resolve) => {
+    answer = resolve;
+  });
+  const commands: string[] = [];
+  return {
+    commands,
+    sent,
+    run(command: string) {
+      commands.push(command);
+      requested();
+      return reply;
+    },
+    async release(...output: string[]) {
+      answer({ output, success: true, commandNumber: 1, timestamp: 0 });
+      await reply;
+    },
+  };
+}
 
 describe("attachLineSink (unit)", () => {
   it("marks every reader's break between lines and within a character", () => {
-    const c = new FakeClient();
+    const c = newRouter();
     function record(completeOnly: boolean) {
       const log: (string | number | undefined)[] = [];
       const stop = attachLineSink(c, (e) => log.push(e.line), {
@@ -96,15 +59,17 @@ describe("attachLineSink (unit)", () => {
     }
     const all = record(false),
       strict = record(true);
-    c.deliver(out(1, Buffer.from("first\nbefore\n")));
-    c.gap(1);
-    c.deliver(out(1, Buffer.from("suffix\nnext\npartial\xc3", "latin1")));
-    c.deliver(out(2, Buffer.from("intact")));
-    c.gap(1);
-    c.deliver(out(1, [0xa9, 10]));
-    c.deliver(out(2, Buffer.from(" line\n")));
+    c.dispatchBytes(out(1, Buffer.from("first\nbefore\n")));
+    c.handleNotification({ type: "output-disabled", paneId: 1 });
+    c.handleNotification({ type: "output-enabled", paneId: 1 });
+    c.dispatchBytes(out(1, Buffer.from("suffix\nnext\npartial\xc3", "latin1")));
+    c.dispatchBytes(out(2, Buffer.from("intact")));
+    c.handleNotification({ type: "output-disabled", paneId: 1 });
+    c.handleNotification({ type: "output-enabled", paneId: 1 });
+    c.dispatchBytes(out(1, [0xa9, 10]));
+    c.dispatchBytes(out(2, Buffer.from(" line\n")));
     strict.stop();
-    c.gap();
+    c.handleNotification({ type: "output-disabled" });
     all.stop();
     expect(all.log).toEqual([
       "first",
@@ -120,10 +85,11 @@ describe("attachLineSink (unit)", () => {
     expect(strict.log).toEqual(["before", 1, "next", 1]);
   });
   it("requires each reader to see both boundaries for this pane", () => {
-    const c = new FakeClient();
+    const c = newRouter();
     const log: string[] = [],
       strict: string[] = [];
-    const write = (id: number, s: string) => c.deliver(out(id, Buffer.from(s)));
+    const write = (id: number, s: string) =>
+      c.dispatchBytes(out(id, Buffer.from(s)));
     const logger = attachLineSink(c, (e) => log.push(e.line));
     write(1, "REA");
     const stop = attachLineSink(c, (e) => strict.push(e.line), {
@@ -132,14 +98,12 @@ describe("attachLineSink (unit)", () => {
     write(1, "DY\nint");
     write(2, "suffix\nother");
     write(1, "act\r\nprefix");
-    c.gap(1);
+    c.handleNotification({ type: "output-disabled", paneId: 1 });
+    c.handleNotification({ type: "output-enabled", paneId: 1 });
     write(1, "READY\nfresh\n");
     write(2, " pane\n");
-    c.gap();
+    c.handleNotification({ type: "output-disabled" });
     write(2, "unknown\nok\ntail");
-    logger();
-    stop();
-    expect(strict).toEqual(["intact", "fresh", "other pane", "ok"]);
     expect(log).toEqual([
       "READY",
       "suffix",
@@ -150,15 +114,18 @@ describe("attachLineSink (unit)", () => {
       "unknown",
       "ok",
     ]);
+    logger();
+    stop();
+    expect(strict).toEqual(["intact", "fresh", "other pane", "ok"]);
   });
   it("LINE-10: emits one event per LF-terminated line, no trailing newline", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: { line: string; paneId: number }[] = [];
     attachLineSink(client, (e) => events.push({ ...e }), {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("line one\nline two\n")));
+    client.dispatchBytes(out(1, Buffer.from("line one\nline two\n")));
 
     expect(events).toEqual([
       { line: "line one", paneId: 1 },
@@ -168,22 +135,22 @@ describe("attachLineSink (unit)", () => {
 
   // LINE-11: cross-chunk line (split mid-line across two %output chunks)
   it("LINE-11: joins a line split across two chunks", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: { line: string; paneId: number }[] = [];
     attachLineSink(client, (e) => events.push({ ...e }), {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("hello, ")));
+    client.dispatchBytes(out(1, Buffer.from("hello, ")));
     expect(events).toEqual([]); // no newline yet
-    client.deliver(out(1, Buffer.from("world\n")));
+    client.dispatchBytes(out(1, Buffer.from("world\n")));
 
     expect(events).toEqual([{ line: "hello, world", paneId: 1 }]);
   });
 
   // LINE-12: cross-chunk UTF-8 (4-byte emoji split across two chunks)
   it("LINE-12: streaming decoder joins a multi-byte UTF-8 sequence across chunks", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: { line: string; paneId: number }[] = [];
     attachLineSink(client, (e) => events.push({ ...e }), {
       scope: paneScope(1),
@@ -193,42 +160,21 @@ describe("attachLineSink (unit)", () => {
     // two chunks; a non-streaming decoder would emit U+FFFD on each side.
     const emoji = new TextEncoder().encode("\u{1F4A9}");
     expect(emoji.length).toBe(4);
-    client.deliver(out(1, emoji.slice(0, 2)));
-    client.deliver(out(1, emoji.slice(2)));
-    client.deliver(out(1, Buffer.from("\n")));
+    client.dispatchBytes(out(1, emoji.slice(0, 2)));
+    client.dispatchBytes(out(1, emoji.slice(2)));
+    client.dispatchBytes(out(1, Buffer.from("\n")));
 
     expect(events).toEqual([{ line: "\u{1F4A9}", paneId: 1 }]);
   });
 
-  // LINE-13: multiple line consumers, one pane — shared decoder
-  it("LINE-13: N consumers on the same pane decode exactly once per chunk", () => {
-    const client = new FakeClient();
-    const a: string[] = [];
-    const b: string[] = [];
-    const c: string[] = [];
-    attachLineSink(client, (e) => a.push(e.line), { scope: paneScope(1) });
-    attachLineSink(client, (e) => b.push(e.line), { scope: paneScope(1) });
-    attachLineSink(client, (e) => c.push(e.line), { scope: paneScope(1) });
-
-    // Spy on the prototype to count decode invocations across all instances.
-    const spy = vi.spyOn(TextDecoder.prototype, "decode");
-    client.deliver(out(1, Buffer.from("only-once\n")));
-
-    expect(a).toEqual(["only-once"]);
-    expect(b).toEqual(["only-once"]);
-    expect(c).toEqual(["only-once"]);
-    expect(spy).toHaveBeenCalledTimes(1);
-    spy.mockRestore();
-  });
-
   // LINE-15: cross-pane scope — paneId carried through dispatch
   it("LINE-15: serverScope receives lines tagged with their paneId", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: { line: string; paneId: number }[] = [];
     attachLineSink(client, (e) => events.push({ ...e }));
 
-    client.deliver(out(1, Buffer.from("from-one\n")));
-    client.deliver(out(2, Buffer.from("from-two\n")));
+    client.dispatchBytes(out(1, Buffer.from("from-one\n")));
+    client.dispatchBytes(out(2, Buffer.from("from-two\n")));
 
     expect(events).toEqual([
       { line: "from-one", paneId: 1 },
@@ -238,28 +184,28 @@ describe("attachLineSink (unit)", () => {
 
   // LINE-15b: separate decoders per pane (no cross-contamination)
   it("LINE-15b: per-pane decoders don't bleed UTF-8 state across panes", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: { line: string; paneId: number }[] = [];
     attachLineSink(client, (e) => events.push({ ...e }));
 
     // Pane 1 receives the first half of an emoji and never the rest. Pane 2
     // is unaffected — its own decoder is independent.
     const emoji = new TextEncoder().encode("\u{1F4A9}");
-    client.deliver(out(1, emoji.slice(0, 2))); // pending in pane 1's decoder
-    client.deliver(out(2, Buffer.from("clean\n"))); // pane 2's own decoder
+    client.dispatchBytes(out(1, emoji.slice(0, 2))); // pending in pane 1's decoder
+    client.dispatchBytes(out(2, Buffer.from("clean\n"))); // pane 2's own decoder
 
     expect(events).toEqual([{ line: "clean", paneId: 2 }]);
   });
 
   // LINE-16: buffered tail flush on detach
   it("LINE-16: flushes a partial trailing line through the detaching consumer", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: string[] = [];
     const dispose = attachLineSink(client, (e) => events.push(e.line), {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("partial")));
+    client.dispatchBytes(out(1, Buffer.from("partial")));
     expect(events).toEqual([]);
     dispose();
 
@@ -268,13 +214,13 @@ describe("attachLineSink (unit)", () => {
 
   // LINE-17: no flush when buffer is empty
   it("LINE-17: no extra event when the buffer is empty on detach", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: string[] = [];
     const dispose = attachLineSink(client, (e) => events.push(e.line), {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("complete\n")));
+    client.dispatchBytes(out(1, Buffer.from("complete\n")));
     expect(events).toEqual(["complete"]);
     dispose();
 
@@ -283,7 +229,7 @@ describe("attachLineSink (unit)", () => {
 
   // LINE-18: detach during dispatch — snapshot protects co-consumers
   it("LINE-18: a consumer disposing inside its handler doesn't starve siblings", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const aLines: string[] = [];
     const bLines: string[] = [];
 
@@ -300,7 +246,7 @@ describe("attachLineSink (unit)", () => {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("shared\n")));
+    client.dispatchBytes(out(1, Buffer.from("shared\n")));
 
     expect(aLines).toEqual(["shared"]);
     expect(bLines).toEqual(["shared"]);
@@ -308,34 +254,156 @@ describe("attachLineSink (unit)", () => {
 
   // CRLF stripping — TTY output is \r\n
   it("strips a trailing CR so CRLF-terminated lines arrive bare", () => {
-    const client = new FakeClient();
+    const client = newRouter();
     const events: string[] = [];
     attachLineSink(client, (e) => events.push(e.line), {
       scope: paneScope(1),
     });
 
-    client.deliver(out(1, Buffer.from("crlf\r\n")));
+    client.dispatchBytes(out(1, Buffer.from("crlf\r\n")));
     expect(events).toEqual(["crlf"]);
   });
+});
 
-  // Shared buffer across consumers: a partial chunk decoded under N consumers
-  // must not be flushed when only one of them detaches.
-  it("partial buffer survives when other consumers still admit the pane", () => {
-    const client = new FakeClient();
-    const a: string[] = [];
-    const b: string[] = [];
-    const disposeA = attachLineSink(client, (e) => a.push(e.line), {
-      scope: paneScope(1),
+describe("independent reader histories", () => {
+  it("starts a late pane reader inside a line and UTF-8 sequence", () => {
+    const client = newRouter();
+    const first: string[] = [];
+    const late: string[] = [];
+    const scope = paneScope(1);
+    const stopFirst = attachLineSink(client, ({ line }) => first.push(line), {
+      scope,
     });
-    attachLineSink(client, (e) => b.push(e.line), { scope: paneScope(1) });
+    client.dispatchBytes(out(1, [...Buffer.from("prefix "), 0xc3]));
 
-    client.deliver(out(1, Buffer.from("part")));
-    disposeA(); // A detaches; B still admits pane 1 → no flush.
+    const stopLate = attachLineSink(client, ({ line }) => late.push(line), {
+      scope,
+    });
+    client.dispatchBytes(out(1, [0xa9, 0x0a, ...Buffer.from("tail")]));
+    expect(first).toEqual(["prefix é"]);
+    expect(late).toEqual(["�"]);
 
-    expect(a).toEqual([]);
-    expect(b).toEqual([]);
+    stopFirst();
+    expect(first).toEqual(["prefix é", "tail"]);
+    expect(late).toEqual(["�"]);
+    client.dispatchBytes(out(1, Buffer.from(" continued\nnext")));
+    stopLate();
+    stopFirst();
+    stopLate();
+    expect(first).toEqual(["prefix é", "tail"]);
+    expect(late).toEqual(["�", "tail continued", "next"]);
+  });
 
-    client.deliver(out(1, Buffer.from("ial\n")));
-    expect(b).toEqual(["partial"]);
+  it("replays only the bytes that arrived after each window reader attached", async () => {
+    const client = newRouter();
+    const listing = holdListing();
+    const early: string[] = [];
+    const late: string[] = [];
+    const live: string[] = [];
+    const scope = windowScope(3);
+    attachLineSink(client, ({ line }) => live.push(line));
+    const stopEarly = attachLineSink(client, ({ line }) => early.push(line), {
+      scope,
+    });
+    client.onTransportReady(listing.run);
+    client.dispatchBytes(out(1, [...Buffer.from("prefix "), 0xc3]));
+
+    const stopLate = attachLineSink(client, ({ line }) => late.push(line), {
+      scope,
+    });
+    client.dispatchBytes(
+      out(1, [0xa9, 0x0d, 0x0d, 0x0a, ...Buffer.from("tail\r")]),
+    );
+    expect(early).toEqual([]);
+    expect(late).toEqual([]);
+    expect(live).toEqual(["prefix é\r"]);
+
+    await listing.release("%1 @3 $2 0\r\r");
+
+    expect(early).toEqual(["prefix é\r"]);
+    expect(late).toEqual(["�\r"]);
+    expect(live).toEqual(["prefix é\r"]);
+    stopEarly();
+    stopLate();
+    client.onTransportClose();
+    expect(early).toEqual(["prefix é\r", "tail\r"]);
+    expect(late).toEqual(["�\r", "tail\r"]);
+    expect(live).toEqual(["prefix é\r", "tail\r"]);
+  });
+
+  it("ends a missing pane after a delayed listing and keeps the other histories", async () => {
+    const client = newRouter();
+    const listing = holdListing();
+    const lines: LineEvent[] = [];
+    const gaps: (number | undefined)[] = [];
+    const write = (paneId: number, line: string) =>
+      client.dispatchBytes(out(paneId, Buffer.from(line)));
+    const stop = attachLineSink(
+      client,
+      (event) => {
+        lines.push(event);
+        if (event.paneId === 1) write(2, " line\n");
+      },
+      { onGap: (paneId) => gaps.push(paneId) },
+    );
+    client.onTransportReady(listing.run);
+    client.dispatchBytes(out(1, [...Buffer.from("last "), 0xc3]));
+    write(3, "move");
+    write(4, "an");
+    expect(listing.commands).toEqual([]);
+
+    client.handleNotification({ type: "window-close", windowId: 2 });
+    await listing.sent;
+    expect(listing.commands).toEqual([
+      expect.stringContaining("list-panes -a "),
+    ]);
+    write(2, "new");
+    write(4, "other");
+    expect(lines).toEqual([]);
+
+    // Pane 3 survives in another window. Pane 4 proved it still exists
+    // after the listing was requested. Pane 2 arrived after that request.
+    await listing.release("%3 @9 $1 0");
+
+    expect(lines).toEqual([
+      { paneId: 1, line: "last �" },
+      { paneId: 2, line: "new line" },
+    ]);
+    write(3, "d\n");
+    write(4, " pane\n");
+    stop();
+    expect(lines).toEqual([
+      { paneId: 1, line: "last �" },
+      { paneId: 2, line: "new line" },
+      { paneId: 3, line: "moved" },
+      { paneId: 4, line: "another pane" },
+    ]);
+    expect(gaps).toEqual([]);
+  });
+
+  it("stops the current chunk on self-disposal and flushes an earlier pane tail", () => {
+    const client = newRouter();
+    const stopped: LineEvent[] = [];
+    const active: LineEvent[] = [];
+    const stop = attachLineSink(client, (event) => {
+      stopped.push(event);
+      if (event.paneId === 1) stop();
+    });
+    const stopActive = attachLineSink(client, (event) => active.push(event));
+    client.dispatchBytes(out(2, Buffer.from("accepted tail")));
+    client.dispatchBytes(out(1, Buffer.from("first\nsecond\nunread tail")));
+    client.dispatchBytes(out(1, Buffer.from(" completed\n")));
+    stopActive();
+
+    expect(stopped).toEqual([
+      { paneId: 1, line: "first" },
+      { paneId: 2, line: "accepted tail" },
+    ]);
+    expect(active).toEqual([
+      { paneId: 1, line: "first" },
+      { paneId: 1, line: "second" },
+      { paneId: 1, line: "unread tail completed" },
+      { paneId: 2, line: "accepted tail" },
+    ]);
   });
 });

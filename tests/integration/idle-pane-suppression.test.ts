@@ -10,6 +10,7 @@
 //   wrapper captures outbound commands; nothing reaches into the suppressor.
 
 import { describe, it, beforeEach, afterEach, expect } from "vitest";
+import { attachLineSink, type LineEvent } from "../../src/line-sink.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import {
   uniqueSocket,
@@ -18,12 +19,13 @@ import {
   attachSession,
   attachClient,
   recordingTransport,
+  waitForPaneText,
 } from "../helpers/integration.js";
 import type { TmuxClient, TmuxClientOptions } from "../../src/client.js";
 import {
   serverScope,
-  windowScope,
   paneScope,
+  windowScope,
   parsePaneListLine,
   type BytesSink,
 } from "../../src/pane-output.js";
@@ -88,27 +90,6 @@ function makeRecordingSink(arrived: number[]): BytesSink {
     write: (msg) => arrived.push(msg.paneId),
     end: () => undefined,
   };
-}
-
-/**
- * Poll `list-panes -a` until a pane not in `knownIds` appears, returning it.
- * A single snapshot can race a freshly-created pane's registration under load;
- * polling removes that race.
- */
-async function waitForNewPane(
-  client: TmuxClient,
-  knownIds: number[],
-  timeoutMs = 8000,
-): Promise<{ paneId: number; windowId: number; sessionId: number }> {
-  const isNew = (p: { paneId: number }) => !knownIds.includes(p.paneId);
-  const panes = await readUntil(
-    () => listAllPanes(client),
-    (listing) => listing.some(isNew),
-    "waitForNewPane: no new pane appeared",
-    timeoutMs,
-  );
-  // readUntil resolved only on a listing holding a new pane.
-  return panes.find(isNew)!;
 }
 
 // Did this pause / continue for this pane reach the wire?
@@ -208,96 +189,74 @@ describe.skipIf(!RUN_INTEGRATION)("Idle pane suppression", () => {
     await waitForAction(sent, paneX, PaneAction.Pause);
   }, 15000);
 
-  // ── #30: Cross-scope interaction (serverScope admits everything) ─────────
-  it("IDLE-30: serverScope keeps new panes unpaused; detach re-pauses them", async () => {
+  it("follows a new pane's output through a move and pauses it when the destination reader detaches", async () => {
     const { client, sent } = await createClient(
       socketName,
-      uniqueName("idle30"),
+      uniqueName("idle-move"),
       { idlePaneSuppression: true },
     );
     clients.push(client);
-
-    const initial = await listAllPanes(client);
-    const serverDispose = client.attachBytesSink(makeRecordingSink([]), {
-      scope: serverScope,
+    const [initial] = await listAllPanes(client);
+    const source: LineEvent[] = [];
+    const stopSource = attachLineSink(client, (line) => source.push(line), {
+      scope: windowScope(initial.windowId),
     });
-
-    // Spawn a new pane %Y while serverScope is attached.
-    sent.length = 0;
-    await client.execute("new-window");
-    const paneY = (
-      await waitForNewPane(
-        client,
-        initial.map((p) => p.paneId),
-      )
-    ).paneId;
-
-    // serverScope admits %Y: it must be continued, never paused.
-    await waitForAction(sent, paneY, PaneAction.Continue);
-    expect(sentAction(sent, paneY, PaneAction.Pause)).toBe(false);
-
-    // Detaching the serverScope sink leaves %Y with no admitting attachment.
-    sent.length = 0;
-    serverDispose();
-    await waitForAction(sent, paneY, PaneAction.Pause);
-  }, 20000);
-
-  // ── #31: Topology-driven transitions ────────────────────────────────────
-  //
-  // The ticket frames this as a session-scope move to another session ($A → $B).
-  // A control-mode client attached to $A does not receive layout notifications
-  // for a foreign session's windows, so a pane moved fully into $B simply leaves
-  // this client's observable topology — it cannot (and should not) be paused, as
-  // its output is no longer delivered here. The scope-counting math for a
-  // session move out of an admitting scope is proven deterministically in the
-  // unit suite (pane-interest-tracker). Here we exercise the SAME mechanic — a
-  // topology move flipping a pane out of an admitting scope → pause — in a form
-  // tmux actually notifies the attached client about: a windowScope sink and an
-  // intra-session move between two observable windows.
-  it("IDLE-31: a new pane in an admitting window is continued; moving it to another window pauses it", async () => {
-    const { client, sent } = await createClient(
-      socketName,
-      uniqueName("idle31"),
-      { idlePaneSuppression: true },
+    const rawCat = 'stty raw -echo && printf "READY\\n" && exec cat';
+    const split = await client.execute(
+      `split-window -d -t %${initial.paneId} -P -F '#{pane_id} #{window_id} #{session_id}' /bin/sh -c '${rawCat}'`,
     );
-    clients.push(client);
+    const pane = parsePaneListLine(split.output[0]);
+    if (!pane) throw new Error("split did not return a pane");
+    await waitForPaneText(client, pane.paneId, "READY");
+    const sendLine = (marker: string) =>
+      client.execute(
+        `send-keys -l -t %${pane.paneId} '${marker}' ; send-keys -t %${pane.paneId} C-j`,
+      );
+    const before = uniqueName("before");
+    const saw = (lines: LineEvent[], marker: string) =>
+      lines.some(
+        ({ paneId, line }) => paneId === pane.paneId && line === marker,
+      );
+    await sendLine(before);
+    await readUntil(
+      () => source,
+      (lines) => saw(lines, before),
+      `source missed %${pane.paneId} line ${before}`,
+    );
+    expect(sentAction(sent, pane.paneId, PaneAction.Continue)).toBe(false);
 
-    const initial = await listAllPanes(client);
-    const windowA = initial[0].windowId;
+    const window = await client.execute("new-window -d -P -F '#{window_id}'");
+    const destinationWindow = window.output[0].trim();
+    await client.execute(
+      `join-pane -d -s %${pane.paneId} -t ${destinationWindow}`,
+    );
+    await waitForAction(sent, pane.paneId, PaneAction.Pause);
 
-    // Subscribe to all of window A.
-    client.attachBytesSink(makeRecordingSink([]), {
-      scope: windowScope(windowA),
-    });
+    const destination: LineEvent[] = [];
+    const stopDestination = attachLineSink(
+      client,
+      (line) => destination.push(line),
+      {
+        scope: windowScope(Number(destinationWindow.slice(1))),
+      },
+    );
+    await waitForAction(sent, pane.paneId, PaneAction.Continue);
+    const after = uniqueName("after");
+    await sendLine(after);
+    await readUntil(
+      () => destination,
+      (lines) => saw(lines, after),
+      `destination missed %${pane.paneId} line ${after}`,
+    );
+    expect(source).not.toContainEqual({ paneId: pane.paneId, line: after });
 
-    // Split the initial pane → a new pane in window A.
     sent.length = 0;
-    await client.execute(`split-window -t %${initial[0].paneId}`);
-    const paneNew = (
-      await waitForNewPane(
-        client,
-        initial.map((p) => p.paneId),
-      )
-    ).paneId;
+    stopDestination();
+    await waitForAction(sent, pane.paneId, PaneAction.Pause);
+    stopSource();
+  }, 15000);
 
-    // The new pane is admitted by windowScope(A): continued immediately,
-    // never paused-then-unpaused.
-    await waitForAction(sent, paneNew, PaneAction.Continue);
-    expect(sentAction(sent, paneNew, PaneAction.Pause)).toBe(false);
-
-    // Create a second window in the same session and move the pane into it.
-    await client.execute("new-window");
-    const knownIds = [...initial.map((p) => p.paneId), paneNew];
-    const windowB = (await waitForNewPane(client, knownIds)).windowId;
-    expect(windowB).not.toBe(windowA);
-
-    sent.length = 0;
-    await client.execute(`move-pane -s %${paneNew} -t @${windowB}`);
-    // Now in window B, no longer admitted by windowScope(A): paused.
-    await waitForAction(sent, paneNew, PaneAction.Pause);
-  }, 25000);
-
-  // ── #32: No effect on the user's other tmux clients ─────────────────────
+  // ── #32: Control-mode client isolation ──────────────────────────────────
   it("IDLE-32: pausing on one control-mode client does not pause output for another", async () => {
     const session = uniqueName("idle32");
     // Client 1: suppression on, no sinks → it pauses every idle pane (for itself).

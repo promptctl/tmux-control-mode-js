@@ -6,6 +6,28 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+### Changed
+
+- Each `attachLineSink` reader now receives its own final partial line
+  when it detaches, even if another reader has the same scope. A confirmed
+  pane closure also delivers that pane’s tail while the reader continues
+  following other panes. Use `completeOnly: true` for terminated lines
+  whose beginning the reader observed.
+- `createTextStreamSink` supports multi-pane scopes. It decodes UTF-8
+  separately for each pane.
+
+### Fixed
+
+- Late readers no longer inherit earlier bytes from another attachment.
+  A gap discards the interrupted text. Moving a pane between windows
+  no longer leaves readers using stale window membership.
+- Idle suppression and bridge backpressure share one pause decision
+  per pane on each control client. Closing a slow peer cannot resume
+  an idle pane. A refused automatic action remains observable and
+  does not count as a successful change.
+
 ## [0.9.0] - 2026-12-29
 
 ### Changed
@@ -1439,7 +1461,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.7.0...v0.8.0
