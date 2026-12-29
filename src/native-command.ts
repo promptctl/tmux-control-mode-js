@@ -1,6 +1,10 @@
 import type { Executor } from "./client.js";
-import { invalidCommand, successfulReply } from "./errors.js";
+import { successfulReply } from "./errors.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
+import {
+  parseCommandLine,
+  TmuxInvalidCommandError,
+} from "./protocol/command-input.js";
 import { requireUnicode, tmuxEscape } from "./protocol/encoder.js";
 
 export type Words = readonly [command: string, ...args: string[]];
@@ -24,9 +28,9 @@ export function commandLine(command: string | Words): string {
 
 // [LAW:effects-at-boundaries] Decode text after its framing has been read.
 export async function executeLine(client: Executor, line: string) {
-  const fault = invalidCommand(line);
-  if (fault) throw fault;
-  return successfulReply(await client.execute(line)).output;
+  const parsed = parseCommandLine(line);
+  if (parsed instanceof TmuxInvalidCommandError) throw parsed;
+  return successfulReply(await client.execute(parsed)).output;
 }
 
 export async function exec(

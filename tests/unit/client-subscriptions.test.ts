@@ -6,8 +6,9 @@
 import { describe, expect, it } from "vitest";
 import { TmuxClient } from "../../src/client.js";
 import { subscribeRaw, unsubscribe } from "../../src/commands/index.js";
-import { commandLine } from "../../src/protocol/encoder.js";
+import { TmuxInvalidCommandError } from "../../src/errors.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
+import { lineNumberOf, sentinelOf } from "./_helpers/wire.js";
 
 function recordingTransport(): TmuxTransport & { readonly sent: string[] } {
   const sent: string[] = [];
@@ -35,25 +36,54 @@ describe("TmuxClient — subscriptions are methods of the connection", () => {
     void subscribeRaw(b, "wt-x", "%3", "#{pane_width}");
     void unsubscribe(b, "wt-x");
 
-    expect(viaMethods.sent).toEqual(viaFunctions.sent);
-    expect(viaMethods.sent).toEqual([
-      commandLine("refresh-client -B 'wt-x':'%3':'#{pane_width}'", 1),
-      commandLine("refresh-client -B 'wt-x'", 2),
-    ]);
+    for (const { sent } of [viaMethods, viaFunctions]) {
+      expect(sent).toEqual([
+        `refresh-client -B 'wt-x':'%3':'#{pane_width}'\n${sentinelOf(sent[0])}\n`,
+        `refresh-client -B 'wt-x'\n${sentinelOf(sent[1])}\n`,
+      ]);
+      expect(sent.map(lineNumberOf)).toEqual([1, 2]);
+    }
   });
 
-  it("a name tmux would split rejects, from the methods and the free functions alike", async () => {
-    const sent = recordingTransport();
-    const c = new TmuxClient(sent);
-    const attempts = [
-      () => c.subscribeRaw("a:b", "%3", "#{pane_width}"),
-      () => c.unsubscribe("a b"),
-      () => subscribeRaw(c, "a:b", "%3", "#{pane_width}"),
-      () => unsubscribe(c, "a b"),
-    ];
-    for (const attempt of attempts) {
-      await expect(attempt()).rejects.toBeInstanceOf(RangeError);
-    }
-    expect(sent.sent).toEqual([]);
-  });
+  it.each(["", "a:b", "a b", "a\0b"])(
+    "refuses the subscription name %j from methods and free functions before writing",
+    async (name) => {
+      const transport = recordingTransport();
+      const client = new TmuxClient(transport);
+      const attempts = [
+        client.subscribeRaw(name, "%3", "#{pane_width}"),
+        client.unsubscribe(name),
+        subscribeRaw(client, name, "%3", "#{pane_width}"),
+        unsubscribe(client, name),
+      ];
+      expect(transport.sent).toEqual([]);
+      await Promise.all(
+        attempts.map((attempt) =>
+          expect(attempt).rejects.toBeInstanceOf(TmuxInvalidCommandError),
+        ),
+      );
+    },
+  );
+
+  it.each([
+    ["%3\0", "#{pane_width}"],
+    ["%3:other", "#{pane_width}"],
+    ["%3", "secret\0suffix"],
+  ])(
+    "refuses invalid subscription fields %j and %j before writing",
+    async (what, format) => {
+      const transport = recordingTransport();
+      const client = new TmuxClient(transport);
+      const attempts = [
+        client.subscribeRaw("width", what, format),
+        subscribeRaw(client, "width", what, format),
+      ];
+      expect(transport.sent).toEqual([]);
+      await Promise.all(
+        attempts.map((attempt) =>
+          expect(attempt).rejects.toBeInstanceOf(TmuxInvalidCommandError),
+        ),
+      );
+    },
+  );
 });

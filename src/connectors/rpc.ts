@@ -26,9 +26,10 @@
 // flow is a straight pipe per request, the variance rides in the union.
 
 import {
-  subscriptionNameFault,
-  type SplitOptions,
-} from "../protocol/encoder.js";
+  invalidSubscription,
+  invalidSubscriptionName,
+} from "../protocol/command-input.js";
+import type { SplitOptions } from "../protocol/encoder.js";
 import {
   PaneAction,
   type CommandResponse,
@@ -339,13 +340,26 @@ const VALIDATORS: Validators = Object.assign(
         requireNonNegativeInteger(args, 0, "paneId"),
         requirePaneAction(args, 1),
       ] as const,
-    subscribeRaw: (args) =>
-      [
-        requireSubscriptionName(args, 0),
+    subscribeRaw: (args) => {
+      const subscription = [
+        requirePeerSubscriptionName(args),
         requireString(args, 1, "what"),
         requireString(args, 2, "format"),
-      ] as const,
-    unsubscribe: (args) => [requireSubscriptionName(args, 0)] as const,
+      ] as const;
+      // [LAW:effects-at-boundaries] The ledger should only compare requests
+      // tmux can receive. A malformed tuple is an invalid argument even if
+      // the peer already holds a valid subscription with the same name.
+      const error = invalidSubscription(...subscription);
+      if (error) throw new RpcError("INVALID_ARG", error.message);
+      return subscription;
+    },
+    unsubscribe: (args) => {
+      const name = requirePeerSubscriptionName(args);
+      const error = invalidSubscriptionName(name);
+      if (error)
+        throw new RpcError("INVALID_ARG", `arg 0 (name): ${error.message}`);
+      return [name] as const;
+    },
     setFlags: (args) => [requireStringArray(args, 0, "flags")] as const,
     clearFlags: (args) => [requireStringArray(args, 0, "flags")] as const,
     requestReport: (args) =>
@@ -483,22 +497,15 @@ function requireNonNegativeInteger(
 // The cross-session layout relay's subscription shares the bridge's one tmux
 // client; a peer binding the same name would replace the relay's binding and
 // silence coverage for every peer, so the name is not a peer's to take.
-function requireSubscriptionName(
-  args: readonly unknown[],
-  index: number,
-): string {
-  const v = requireString(args, index, "name");
-  const fault = subscriptionNameFault(v);
-  if (fault !== null) {
-    throw new RpcError("INVALID_ARG", `arg ${index} (name): ${fault}`);
-  }
-  if (v === CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME) {
+function requirePeerSubscriptionName(args: readonly unknown[]): string {
+  const name = requireString(args, 0, "name");
+  if (name === CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME) {
     throw new RpcError(
       "INVALID_ARG",
-      `arg ${index} (name) "${v}" is reserved for cross-session layout coverage`,
+      `arg 0 (name) "${name}" is reserved for cross-session layout coverage`,
     );
   }
-  return v;
+  return name;
 }
 
 function requireStringArray(

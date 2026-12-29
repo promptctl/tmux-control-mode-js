@@ -26,8 +26,14 @@ import {
   type EmitterMessage,
   type TmuxEventMap,
 } from "../../emitter.js";
-import { TmuxCommandError, invalidCommand } from "../../errors.js";
+import { TmuxCommandError } from "../../errors.js";
 import { type AttachOptions, type BytesSink } from "../../pane-output.js";
+import {
+  invalidSubscription,
+  invalidSubscriptionName,
+  parseCommandLine,
+  TmuxInvalidCommandError,
+} from "../../protocol/command-input.js";
 import type { SplitOptions } from "../../protocol/encoder.js";
 import {
   isPaneOutput,
@@ -287,9 +293,9 @@ export class TmuxClientProxy
   // ---------------------------------------------------------------------------
 
   execute(command: string): Promise<CommandResponse> {
-    const invalid = invalidCommand(command);
-    if (invalid !== null) return Promise.reject(invalid);
-    return this.invoke({ method: "execute", args: [command] });
+    const line = parseCommandLine(command);
+    if (line instanceof TmuxInvalidCommandError) return Promise.reject(line);
+    return this.invoke({ method: "execute", args: [line] });
   }
 
   listWindows(): Promise<readonly WindowRecord[]> {
@@ -350,10 +356,14 @@ export class TmuxClientProxy
     what: string,
     format: string,
   ): Promise<CommandResponse> {
+    const error = invalidSubscription(name, what, format);
+    if (error) return Promise.reject(error);
     return this.invoke({ method: "subscribeRaw", args: [name, what, format] });
   }
 
   unsubscribe(name: string): Promise<CommandResponse> {
+    const error = invalidSubscriptionName(name);
+    if (error) return Promise.reject(error);
     return this.invoke({ method: "unsubscribe", args: [name] });
   }
 

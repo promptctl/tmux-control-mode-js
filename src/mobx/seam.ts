@@ -113,17 +113,19 @@ export class Seam implements TerminalConnection {
     what: string,
     format: string,
   ): Promise<CommandResponse> {
+    let command: TmuxCommand;
+    try {
+      command = refreshClientSubscribe(name, what, format);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const ids = what === "%*" ? [] : [paneNumber(parsePaneId(what))];
-    return this.answered(
-      () => refreshClientSubscribe(name, what, format),
-      () => this.held.set(name, ids),
-    );
+    return this.answered(command, () => this.held.set(name, ids));
   }
 
-  unsubscribe(name: string): Promise<CommandResponse> {
-    return this.answered(
-      () => refreshClientUnsubscribe(name),
-      () => this.held.delete(name),
+  async unsubscribe(name: string): Promise<CommandResponse> {
+    return this.answered(refreshClientUnsubscribe(name), () =>
+      this.held.delete(name),
     );
   }
 
@@ -144,16 +146,15 @@ export class Seam implements TerminalConnection {
   }
 
   // `command` as a line of its own: what tmux answered is recorded by
-  // `record` where tmux wrote it, and the reply then settles the promise. A
-  // command its encoder refuses rejects it.
+  // `record` where tmux wrote it, and the reply then settles the promise.
   private answered(
-    command: () => TmuxCommand,
+    command: TmuxCommand,
     record: () => void,
   ): Promise<CommandResponse> {
     return new Promise((resolve, reject) => {
       this.client.request([
         {
-          commands: [command()],
+          commands: [command],
           settle: (outcome) => {
             if (outcome.kind === "answered") {
               if (!outcome.replies[0].success) {

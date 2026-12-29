@@ -4,7 +4,6 @@ import { capturePane, pressKey } from "../../dist/commands/index.js";
 import { capturePaneScreen } from "@promptctl/tmux-control-mode-js/browser";
 import { readPaneText } from "../../dist/pane-screen.js";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
-import { supportsCapturePaneFraming } from "../../src/tmux-compat.js";
 import {
   attachSession,
   getPrimaryPaneId,
@@ -13,14 +12,11 @@ import {
   uniqueSocket,
   waitForPaneText,
 } from "../helpers/integration.js";
-import { runningTmuxBanner } from "../helpers/running-tmux.js";
 import { rowsOf } from "../helpers/drawn-terminal.js";
 import { killTmuxServer } from "../helpers/reap-test-sockets.js";
 import { tmux, tmuxBytes } from "../helpers/tmux-cli.js";
 
 const integration = process.env.TMUX_INTEGRATION === "1";
-const framedTmux =
-  integration && supportsCapturePaneFraming(runningTmuxBanner());
 
 it.runIf(integration)(
   "reads text and ANSI history with one native capture each and no display hook",
@@ -64,7 +60,7 @@ it.runIf(integration)(
   },
 );
 
-it.runIf(framedTmux)(
+it.runIf(integration)(
   "preserves guard-shaped pane rows in public captures and the rendered watcher",
   async () => {
     const socket = uniqueSocket("framed-capture");
@@ -75,18 +71,18 @@ it.runIf(framedTmux)(
       "read start",
       "printf '\\033[3J\\033[2J\\033[H'",
       "for i in 1 2 3; do printf 'history-%s\\n' \"$i\"; done",
-      "printf '%s\\n' '%end' '%error words' '%end 12345 678 1' '%begin 12345 679 0'",
+      "printf '%s\\n' '%end' '%error words' '%end 12345 678 1' '%window-add @9' '%begin 12345 679 0' '%end 12345 679 0'",
       "printf '\\033[31m%s\\033[0m\\n\\n' 'café 12345678901234567890123456 Étail'",
       "printf CAPTURE-READY",
       "read hold",
     ].join("; ");
     const client = await attachSession(socket, session, {
-      newSessionFlags: ["-x", "32", "-y", "8", "sh", "-c", program],
+      newSessionFlags: ["-x", "32", "-y", "10", "sh", "-c", program],
     });
     try {
       const paneId = await getPrimaryPaneId(client);
       const target = `%${paneId}`;
-      await client.execute(`resize-window -t ${target} -x 32 -y 8`);
+      await client.execute(`resize-window -t ${target} -x 32 -y 10`);
       await waitForPaneText(client, paneId, "START");
       await pressKey(client, paneId, "Enter");
 
@@ -105,28 +101,41 @@ it.runIf(framedTmux)(
         (text) => text.endsWith("CAPTURE-READY"),
         "tmux parsed the fixture output",
       );
-      expect(visible.split("\n").slice(0, 4)).toEqual([
+      const guardRows = [
         "%end",
         "%error words",
         "%end 12345 678 1",
+        "%window-add @9",
         "%begin 12345 679 0",
-      ]);
+        "%end 12345 679 0",
+      ];
+      expect(visible.split("\n").slice(0, guardRows.length)).toEqual(guardRows);
 
-      const [screen, following] = await Promise.all([
+      const [raw, screen, following] = await Promise.all([
+        client.execute(`capture-pane -p -t ${target}`),
         capturePaneScreen(client, paneId, { history: 1 }),
         client.execute("display-message -p CAPTURE-FOLLOWING"),
       ]);
+      expect(raw.output).toEqual(
+        nativeCapture().toString("latin1").split("\n"),
+      );
       expect(following.output).toEqual(["CAPTURE-FOLLOWING"]);
-      expect(screen.geometry).toEqual({ cols: 32, rows: 8 });
+      expect(screen.geometry).toEqual({ cols: 32, rows: 10 });
       expect(
         screen.lines.map((row) => Buffer.from(row).toString("latin1")),
       ).toEqual(
         nativeCapture("-eN", "-S", "-1").toString("latin1").split("\n"),
       );
 
-      const joined = await readPaneText(client, paneId);
-      expect(joined).toBe(nativeCapture("-J").toString("utf8"));
-      expect(joined).toContain("café 12345678901234567890123456 Étail\n\n");
+      // Plain text removes right padding, including spaces 3.2 adds with -J.
+      expect(await readPaneText(client, paneId)).toBe(
+        [
+          ...guardRows,
+          "café 12345678901234567890123456 Étail",
+          "",
+          "CAPTURE-READY",
+        ].join("\n"),
+      );
       expect(await readPaneText(client, paneId, { joinWrapped: false })).toBe(
         visible,
       );

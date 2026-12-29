@@ -14,7 +14,7 @@ import {
 } from "../../src/connectors/bridge-connection.js";
 import { BridgeError } from "../../src/connectors/errors.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import { lineNumberOf, replyTo, sentinelBlock } from "./_helpers/wire.js";
+import { replyTo, sentinelBlock } from "./_helpers/wire.js";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -340,7 +340,7 @@ describe("BridgeConnection — resume (Continue) failure", () => {
     expect(continueCount(t, 2)).toBe(1);
     t.feed("%begin 2 2 1\n");
     t.feed("%end 2 2\n");
-    t.feed(sentinelBlock(3, lineNumberOf(t.sent[1])));
+    t.feed(sentinelBlock(3, t.sent[1]));
     await flush();
 
     expect(failures).toHaveLength(1);

@@ -50,11 +50,10 @@ import { RPC_METHOD_NAMES } from "../../src/connectors/rpc.js";
 import { PaneStream } from "../../src/window-terminal/engine/pane-stream.js";
 import { createIpcHub, invokeRaw, RAW_PROXY } from "./_helpers/ipc-hub.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import { lineNumberOf, replyTo } from "./_helpers/wire.js";
+import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 import { seedCaptureFooter } from "../helpers/seed-state.js";
 import {
-  commandLine,
   refreshClientClearFlags,
   refreshClientClearWindowSize,
   refreshClientSetFlags,
@@ -246,6 +245,58 @@ describe("Electron IPC bridge — C2 input validation", () => {
     // setFlags requires string[].
     await expectInvalidArg({ method: "setFlags", args: [[1, 2, 3]] });
     expect(t.sent).toEqual([]);
+  });
+
+  it("rejects malformed raw subscriptions as invalid arguments and preserves a held subscription", async () => {
+    const hub = createIpcHub();
+    const transport = createFakeTransport();
+    const client = new TmuxClient(transport.transport);
+    transport.feed(STARTUP_GREETING);
+    createMainBridge(client, hub.ipcMain);
+
+    const renderer = hub.createRenderer();
+    renderer.ipcRenderer.send(IPC.register, RAW_PROXY);
+
+    const format = "#{pane_id}:#{pane_width}:#{pane_height}";
+    const subscribe = invokeRaw(renderer.ipcRenderer, {
+      method: "subscribeRaw",
+      args: ["size", "%3", format],
+    });
+    await hub.settled();
+    const wire = `refresh-client -B 'size':'%3':'${format}'`;
+    expect(transport.commands()).toEqual([wire]);
+    transport.answer();
+    await expect(subscribe).resolves.toMatchObject({ status: "ok" });
+
+    const requests = [
+      { method: "unsubscribe", args: ["private-name\0"] },
+      { method: "subscribeRaw", args: ["size", "%3\0", format] },
+      { method: "subscribeRaw", args: ["size", "%3:private-target", format] },
+      { method: "subscribeRaw", args: ["size", "%3", "secret\0suffix"] },
+    ];
+    for (const request of requests) {
+      await expect(
+        invokeRaw(renderer.ipcRenderer, request),
+      ).resolves.toMatchObject({
+        status: "bridge-error",
+        error: {
+          code: "BRIDGE_INVALID_ARG",
+          message: expect.stringMatching(
+            /^(?!.*(?:private-name|private-target|secret)).*subscription/,
+          ),
+        },
+      });
+    }
+    expect(transport.commands()).toEqual([wire]);
+
+    const unsubscribe = invokeRaw(renderer.ipcRenderer, {
+      method: "unsubscribe",
+      args: ["size"],
+    });
+    await hub.settled();
+    expect(transport.commands()).toEqual([wire, "refresh-client -B 'size'"]);
+    transport.answer();
+    await expect(unsubscribe).resolves.toMatchObject({ status: "ok" });
   });
 });
 
@@ -789,7 +840,8 @@ describe("Electron IPC bridge — method dispatch", () => {
 
     const pending = proxy.execute("list-windows");
     await hub.settled();
-    expect(t.sent).toEqual([commandLine("list-windows", 1)]);
+    expect(t.sent).toEqual([`list-windows\n${sentinelOf(t.sent[0])}\n`]);
+    expect(lineNumberOf(t.sent[0])).toBe(1);
 
     t.answer(["@0 zsh 1 -"]);
 
@@ -1018,6 +1070,31 @@ describe("Electron IPC bridge — method dispatch", () => {
       );
     },
   );
+
+  it("rejects invalid named subscriptions before invoking IPC", async () => {
+    const invoke = vi.fn(() => Promise.reject(new Error("unexpected invoke")));
+    const proxy = createRendererBridge({
+      invoke,
+      on: () => undefined,
+      removeListener: () => undefined,
+      send: () => undefined,
+    });
+
+    const attempts = [
+      proxy.subscribeRaw("a:b", "%3", "#{pane_width}"),
+      proxy.subscribeRaw("width", "%3\0", "#{pane_width}"),
+      proxy.subscribeRaw("width", "%3:other", "#{pane_width}"),
+      proxy.subscribeRaw("width", "%3", "secret\0suffix"),
+      proxy.unsubscribe("a\0b"),
+    ];
+    await Promise.all(
+      attempts.map((attempt) =>
+        expect(attempt).rejects.toBeInstanceOf(TmuxInvalidCommandError),
+      ),
+    );
+    expect(invoke).not.toHaveBeenCalled();
+    proxy.close();
+  });
 
   it.each([
     ["", "it is empty"],
@@ -2046,9 +2123,7 @@ describe("Electron IPC bridge — H4 per-sender pending invokes", () => {
 // ---------------------------------------------------------------------------
 
 function isUnsubscribeWire(line: string, name: string): boolean {
-  return (
-    line === commandLine(`refresh-client -B '${name}'`, lineNumberOf(line))
-  );
+  return line === `refresh-client -B '${name}'\n${sentinelOf(line)}\n`;
 }
 
 function isSubscribeWire(line: string, name: string): boolean {

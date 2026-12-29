@@ -4,12 +4,7 @@ import { bindOrigin, paneSelection, selection } from "../../src/pane-origin.js";
 import { linkPaneWindow, WindowLinkError } from "../../src/panes.js";
 import { tmuxEscape } from "../../src/protocol/encoder.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import {
-  block,
-  lineNumberOf,
-  replyTo,
-  sentinelBlock,
-} from "./_helpers/wire.js";
+import { block, replyTo, sentinelBlock } from "./_helpers/wire.js";
 
 function workspace({ onTestFinished }: TestContext, disconnect = false) {
   const reads: string[] = [];
@@ -34,7 +29,7 @@ function workspace({ onTestFinished }: TestContext, disconnect = false) {
         // elsewhere before the caller could read tmux again.
         destination = new Set([...destination, 9]);
         if (disconnect) close("review observer disconnected");
-        else feed(sentinelBlock(5, lineNumberOf(line)));
+        else feed(sentinelBlock(5, line));
       } else {
         reads.push("panes");
         feed(replyTo(line, ["\t$1\t@3\t9\t%7\t"], "end", 6));

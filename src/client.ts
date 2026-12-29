@@ -20,13 +20,14 @@ import {
   type WrittenLine,
 } from "./command-line.js";
 import { TmuxParser, type ReplyBlock } from "./protocol/parser.js";
+import { parseCommandLine } from "./protocol/command-input.js";
 import {
   commandLine,
   flowReplies,
   detachClient,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
-  sentinelLineNumber,
+  sentinelOfReply,
 } from "./protocol/encoder.js";
 import type {
   CommandResponse,
@@ -49,13 +50,14 @@ import {
   type ClientSizeSurface,
 } from "./client-size.js";
 import { latin1ToText } from "./protocol/byte-codec.js";
-import { CONTROL_FLAGS, isPaneOutput } from "./protocol/types.js";
+import { isControlGuard, isPaneOutput } from "./protocol/types.js";
+import { uniqueToken } from "./token.js";
 import type { TmuxTransport, SendResult } from "./transport/types.js";
 import {
   TmuxCommandError,
+  TmuxInvalidCommandError,
   TmuxStartupTimeoutError,
   TmuxProtocolError,
-  invalidCommand,
   TransportClosedError,
   TransportSendError,
   TransportThrewError,
@@ -344,14 +346,19 @@ export class TmuxClient
       },
       receive(this.handleProtocolError.bind(this)),
       receive(this.closeBlock.bind(this)),
+      (row) => sentinelOfReply([row], this.hasSentinelIdentity) !== null,
     );
 
     // [LAW:no-ambient-temporal-coupling] A reply lacking its beginning
-    // cannot let a later hook's reply stand in for the handshake.
-    this.parser.onOrphanGuard = receive((line: string) => {
-      if (this.startupState.status === "pending")
+    // can no longer be matched to the handshake or a written line. Commit
+    // closure in the same step as the diagnostic before listeners can write.
+    const orphanGuard = receive(
+      ([line, error]: [string, ProtocolErrorMessage | undefined]) => {
+        if (error !== undefined) this.announce(error);
         this.lostLine(`missing %begin before ${JSON.stringify(line)}`);
-    });
+      },
+    );
+    this.parser.onOrphanGuard = (line, error) => orphanGuard([line, error]);
     // [LAW:no-silent-failure] Before the connection is up such lines are why
     //   tmux refused its start, every one kept in the reason, unless tmux's
     //   reply to its start says why (see startupReplied); after, each is
@@ -439,8 +446,14 @@ export class TmuxClient
     return new Promise((resolve, reject) => {
       this.writeLine(
         command,
-        (lineNumber) =>
-          new OpaqueLine(lineNumber, resolve, reject, flowReplies(command)),
+        (lineNumber, identity) =>
+          new OpaqueLine(
+            lineNumber,
+            identity,
+            resolve,
+            reject,
+            flowReplies(command),
+          ),
       );
     });
   }
@@ -463,7 +476,8 @@ export class TmuxClient
     }));
     this.writeLine(
       sent.flatMap((request) => request.commands).join(" ; "),
-      (lineNumber) => new CountedLine(lineNumber, sent, this.delivery),
+      (lineNumber, identity) =>
+        new CountedLine(lineNumber, identity, sent, this.delivery),
     );
   }
 
@@ -586,12 +600,15 @@ export class TmuxClient
   // and sends it. A refused line can never receive a reply.
   private writeLine(
     text: string,
-    written: (lineNumber: number) => WrittenLine,
+    written: (lineNumber: number, identity: string) => WrittenLine,
   ): void {
     // [LAW:no-ambient-temporal-coupling] A listener may write again
     // inside send. Resolve the first send's admission before a nested
     // send can synchronously answer and take the first caller's place.
-    const next = { text, line: written(++this.linesNumbered) };
+    // [LAW:no-ambient-temporal-coupling] A later command may contain the
+    // previous line's word. Each new line has its own fresh identity.
+    const identity = `${uniqueToken()}_${Math.random().toString(36).slice(2)}`;
+    const next = { text, line: written(++this.linesNumbered, identity) };
     if (this.writes.push(next) > 1) return;
     try {
       for (const { text, line } of this.writes) {
@@ -608,8 +625,8 @@ export class TmuxClient
     // The line is judged before the connection, as the WebSocket client and
     // the Electron renderer do, so a bad command gets one error type on
     // every TmuxConnection, open or closed.
-    const invalid = invalidCommand(text);
-    if (invalid !== null) return invalid;
+    const command = parseCommandLine(text);
+    if (command instanceof TmuxInvalidCommandError) return command;
     if (this.phase.status === "closed" || this.phase.status === "closing")
       return new TransportClosedError(this.phase.detail);
     if (this.phase.status === "connecting" && this.phase.refusal !== undefined)
@@ -622,7 +639,9 @@ export class TmuxClient
     try {
       // The `.ok` access stays inside this try: a transport returning a
       // non-SendResult value throws here too.
-      const sent = this.transport.send(commandLine(text, line.lineNumber));
+      const sent = this.transport.send(
+        commandLine(command, line.lineNumber, line.sentinelIdentity),
+      );
       if (sent.ok || !this.dropPending(line)) return undefined;
       if (!sent.closing) return new TransportSendError(sent.reason);
       // Before startup, the attach reply may still explain the refusal.
@@ -687,7 +706,7 @@ export class TmuxClient
     )
       detail = state.diagnostic ?? detail ?? state.refusal;
     if (state.status === "closing" && state.reason === "exit") {
-      detail = state.detail;
+      if (reason !== "protocol-error") detail = state.detail;
       if (reason === "disposed") reason = "exit";
     } else {
       if (
@@ -770,13 +789,12 @@ export class TmuxClient
   private handleMessage(msg: TmuxMessage): void {
     if (msg.type === "begin") {
       // The first block of a line this client wrote claims the line.
-      if (msg.flags !== CONTROL_FLAGS) this.answering?.deliverDue();
+      if (!isControlGuard(msg)) this.answering?.deliverDue();
       else this.answering ??= this.pending.shift() ?? null;
       return;
     }
     if (msg.type === "end" || msg.type === "error") {
-      // Orphan guard: the parser routes completed blocks to closeBlock.
-      this.announce(msg);
+      // The parser reports orphan guards separately, with their raw line.
       return;
     }
     this.answering?.deliverDue();
@@ -819,24 +837,52 @@ export class TmuxClient
   // A protocol error is always announced.
   private closeBlock(block: ReplyBlock): void {
     const { terminator } = block;
-    if (block.begin.flags !== CONTROL_FLAGS) {
-      this.announce(block.begin);
+    const line = this.answering;
+    if (line instanceof OpaqueLine) {
+      const ambiguity = line.checkNextBlock(block);
+      if (ambiguity !== undefined) {
+        if (isControlGuard(block.begin)) line.flow?.next();
+        this.announce({
+          type: "protocol-error",
+          kind: "terminator",
+          commandNumber: ambiguity.commandNumber,
+          line: ambiguity.line,
+        });
+        return;
+      }
+    }
+    if (!isControlGuard(block.begin)) {
       const reply = blockReply(block);
+      if (
+        terminator.type === "protocol-error" &&
+        this.phase.status !== "connecting"
+      ) {
+        this.announce(terminator);
+        this.lostLine(
+          `malformed unsolicited guard terminator: ${JSON.stringify(terminator.line)}`,
+        );
+        return;
+      }
+      this.announce(block.begin);
       this.announceUnsolicited(reply);
       this.announce(terminator);
       this.startupReplied(reply);
       return;
     }
-    const line = this.answering;
     // tmux fails a sentinel's line, so a block closed by %end is a command's
     // reply even when its output reads as a sentinel's: a pane title can.
     const ended =
-      terminator.type === "end" ? null : sentinelLineNumber(block.output);
+      terminator.type === "end"
+        ? null
+        : sentinelOfReply(block.output, this.hasSentinelIdentity);
     if (ended !== null) {
       if (terminator.type === "protocol-error") this.announce(terminator);
-      if (line?.lineNumber !== ended) {
+      if (
+        line?.sentinelIdentity !== ended.identity ||
+        line.lineNumber !== ended.lineNumber
+      ) {
         this.lostLine(
-          `tmux ended command line ${ended} ${answeringWhat(line)}`,
+          `tmux ended command line ${ended.lineNumber} ${answeringWhat(line)}`,
         );
         return;
       }
@@ -844,7 +890,8 @@ export class TmuxClient
       this.answering = null;
       return;
     }
-    this.announce(block.begin);
+    if (line !== null || terminator.type !== "protocol-error")
+      this.announce(block.begin);
     this.announce(terminator);
     if (line === null) {
       this.lostLine(
@@ -871,6 +918,10 @@ export class TmuxClient
       }
     }
   }
+
+  private readonly hasSentinelIdentity = (identity: string): boolean =>
+    this.answering?.sentinelIdentity === identity ||
+    this.pending.some((line) => line.sentinelIdentity === identity);
 
   // [LAW:no-silent-failure] tmux's replies no longer follow the lines this
   // client wrote: a sentinel's reply was lost, damaged or forged. No later

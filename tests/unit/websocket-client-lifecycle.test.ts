@@ -1293,6 +1293,31 @@ describe("WebSocketTmuxClient — one command is one non-empty line", () => {
       await client.close();
     },
   );
+
+  it("rejects invalid named subscriptions before sending a call", async () => {
+    const { client, hub } = makeClient();
+    const ready = client.connect();
+    hub.open();
+    hub.welcome();
+    await ready;
+
+    const attempts = [
+      client.subscribeRaw("a:b", "%3", "#{pane_width}"),
+      client.subscribeRaw("width", "%3\0", "#{pane_width}"),
+      client.subscribeRaw("width", "%3:other", "#{pane_width}"),
+      client.subscribeRaw("width", "%3", "secret\0suffix"),
+      client.unsubscribe("a\0b"),
+    ];
+    expect(
+      sentFrames(hub.latest()).filter((frame) => frame.k === "call"),
+    ).toEqual([]);
+    await Promise.all(
+      attempts.map((attempt) =>
+        expect(attempt).rejects.toBeInstanceOf(TmuxInvalidCommandError),
+      ),
+    );
+    await client.close();
+  });
 });
 
 // ---------------------------------------------------------------------------

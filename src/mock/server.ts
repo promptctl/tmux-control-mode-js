@@ -24,7 +24,7 @@ import type { TmuxTransport, SendResult } from "../transport/types.js";
 import { createCloseGate } from "../transport/close-gate.js";
 import { CONTROL_FLAGS, type TmuxMessage } from "../protocol/types.js";
 import { serializeMessage } from "../protocol/serializer.js";
-import { SENTINEL_PREFIX, unknownCommandReply } from "../protocol/encoder.js";
+import { parseSentinelWord, unknownCommandReply } from "../protocol/encoder.js";
 
 // ---------------------------------------------------------------------------
 // Scenario — the policy seam
@@ -176,6 +176,10 @@ export class MockTmuxServer implements TmuxTransport {
   // we split on "\n" and act per complete line.
   private inputBuffer = "";
 
+  // Each TmuxClient write is an application line followed by its sentinel.
+  // A raw application line can also be followed by another command.
+  private sentinelMayFollow = false;
+
   // [LAW:no-ambient-temporal-coupling] Outbound delivery is owned by an explicit
   // trampoline, never event-loop timing. send()/emit()/start() ENQUEUE whole
   // wire lines and call flush(); flush is re-entrancy-guarded, so a notification
@@ -326,7 +330,11 @@ export class MockTmuxServer implements TmuxTransport {
   }
 
   private lineReplies(line: string): CommandReply[] {
-    if (line.startsWith(SENTINEL_PREFIX)) {
+    const sentinel = this.sentinelMayFollow && parseSentinelWord(line) !== null;
+    // [LAW:no-ambient-temporal-coupling] Advance input framing before any
+    // reply can synchronously drive the next send.
+    this.sentinelMayFollow = !sentinel;
+    if (sentinel) {
       return [{ kind: "error", output: [unknownCommandReply(line)] }];
     }
     const commands = commandsOf(line);

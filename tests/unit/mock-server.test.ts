@@ -130,6 +130,34 @@ describe("MockTmuxServer drives a real TmuxClient", () => {
     expect(c.output).toEqual(["echo:gamma"]);
   });
 
+  it("lets the scenario answer an application command shaped like a sentinel", async () => {
+    const command = "tmux-control-mode-js-sentinel-demo-2";
+    const diagnostic = "scenario rejected the application command";
+    const server = new MockTmuxServer({
+      respond: (text) =>
+        text === command
+          ? { kind: "error", output: [diagnostic] }
+          : { kind: "ok", output: [text] },
+    });
+    const client = new TmuxClient(server);
+    server.start();
+
+    await expect(client.execute("first")).resolves.toMatchObject({
+      output: ["first"],
+      success: true,
+    });
+    const rejected = client.execute(command);
+    await expect(rejected).rejects.toBeInstanceOf(TmuxCommandError);
+    await expect(rejected).rejects.toMatchObject({
+      response: { output: [diagnostic], success: false },
+    });
+    await expect(client.execute("last")).resolves.toMatchObject({
+      output: ["last"],
+      success: true,
+    });
+    expect(server.sentCommands).toEqual(["first", command, "last"]);
+  });
+
   it("routes an emitted %output to an attached bytes sink", () => {
     const server = new MockTmuxServer();
     const client = new TmuxClient(server);

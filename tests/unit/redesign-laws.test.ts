@@ -35,8 +35,7 @@ import {
   type ServerWebSocketLike,
 } from "../../src/connectors/websocket/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
-import { replyTo } from "./_helpers/wire.js";
-import { commandLine } from "../../src/protocol/encoder.js";
+import { lineNumberOf, replyTo, sentinelOf } from "./_helpers/wire.js";
 
 // ---------------------------------------------------------------------------
 // Shared fakes
@@ -280,8 +279,13 @@ describe("fifo-correlation", () => {
 
     // Wire format: the raw command line, then the sentinel line that ends
     // it — no id field, no wrapper.
-    expect(transport.sent[0]).toBe(commandLine("cmd-alpha", 1));
-    expect(transport.sent[1]).toBe(commandLine("cmd-beta", 2));
+    expect(transport.sent[0]).toBe(
+      `cmd-alpha\n${sentinelOf(transport.sent[0])}\n`,
+    );
+    expect(transport.sent[1]).toBe(
+      `cmd-beta\n${sentinelOf(transport.sent[1])}\n`,
+    );
+    expect(transport.sent.map(lineNumberOf)).toEqual([1, 2]);
     expect(transport.sent[0]).not.toContain('"id"');
 
     // Inject each line's reply in order; promises resolve FIFO.

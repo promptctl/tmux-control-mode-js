@@ -8,7 +8,8 @@
 // tmux produces. Guard numbers are opaque to the client.
 
 import {
-  SENTINEL_PREFIX,
+  parseSentinelWord,
+  sentinelWord,
   unknownCommandReply,
 } from "../../../src/protocol/encoder.js";
 import { serializeMessage } from "../../../src/protocol/serializer.js";
@@ -34,23 +35,37 @@ export function block(
   ].join("\n");
 }
 
-/** The number execute() gave the line it wrote as `sent`. */
-export function lineNumberOf(sent: string): number {
-  const sentinel = sent.split("\n").at(-2) ?? "";
-  if (!sentinel.startsWith(SENTINEL_PREFIX)) {
+function wireSentinel(sent: string) {
+  const word = sent.split("\n").at(-2) ?? "";
+  const sentinel = parseSentinelWord(word);
+  if (sentinel === null) {
     throw new Error(`not a line execute() wrote: ${JSON.stringify(sent)}`);
   }
-  return Number(sentinel.slice(SENTINEL_PREFIX.length));
+  return { word, ...sentinel };
 }
 
-/** The block that ends command line `lineNumber`: its sentinel's parse error. */
+/** The sentinel execute() appended to `sent`. */
+export function sentinelOf(sent: string): string {
+  return wireSentinel(sent).word;
+}
+
+/** The number execute() gave the line it wrote as `sent`. */
+export function lineNumberOf(sent: string): number {
+  return wireSentinel(sent).lineNumber;
+}
+
+/** The parse error that ends `sent`, optionally carrying a wrong number. */
 export function sentinelBlock(
   commandNumber: number,
-  lineNumber: number,
+  sent: string,
+  lineNumber?: number,
 ): string {
-  return block(commandNumber, "error", [
-    unknownCommandReply(`${SENTINEL_PREFIX}${lineNumber}`),
-  ]);
+  const sentinel = wireSentinel(sent);
+  const word =
+    lineNumber === undefined
+      ? sentinel.word
+      : sentinelWord(sentinel.identity, lineNumber);
+  return block(commandNumber, "error", [unknownCommandReply(word)]);
 }
 
 /** tmux's reply to `sent`, a one-command line that ended with `terminator`:
@@ -63,6 +78,6 @@ export function replyTo(
 ): string {
   return (
     block(commandNumber, terminator, output) +
-    sentinelBlock(commandNumber + 1, lineNumberOf(sent))
+    sentinelBlock(commandNumber + 1, sent)
   );
 }

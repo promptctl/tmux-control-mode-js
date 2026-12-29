@@ -9,8 +9,7 @@ import type {
   ProtocolErrorMessage,
   TmuxMessage,
 } from "./types.js";
-import { CONTROL_FLAGS, isGuardFlags } from "./types.js";
-import { sentinelLineNumber } from "./encoder.js";
+import { isControlGuard, isGuardFlags } from "./types.js";
 import { decodeOctalEscapes } from "./decode.js";
 import { windowLayoutFields } from "./layout.js";
 import { parseUint } from "./uint.js";
@@ -65,7 +64,9 @@ function parseSessionId(raw: string): number {
 // A per-type parser returns its message or throws `MalformedLine`.
 type LineParseFn = (args: string) => TmuxMessage;
 
-function guardFields(args: string): Omit<BeginMessage, "type"> | undefined {
+type GuardFields = Omit<BeginMessage, "type">;
+
+function guardFields(args: string): GuardFields | undefined {
   const parts = args.split(" ", 4);
   // [LAW:parse-dont-validate] SPEC §5.1 defines exactly three fields.
   if (parts.length !== 3) return undefined;
@@ -95,6 +96,19 @@ function damagedGuard(begin: BeginMessage, args: string): boolean {
     timestamp === String(begin.timestamp) &&
     extra === undefined &&
     (number === String(begin.commandNumber) || flags === String(begin.flags))
+  );
+}
+
+function identifiesGuard(
+  begin: BeginMessage,
+  fields: GuardFields | undefined,
+  args: string,
+): boolean {
+  if (!fields) return damagedGuard(begin, args);
+  return (
+    fields.timestamp === begin.timestamp &&
+    fields.commandNumber === begin.commandNumber &&
+    fields.flags === begin.flags
   );
 }
 
@@ -342,13 +356,42 @@ export interface ReplyBlock {
     | Extract<ProtocolErrorMessage, { kind: "terminator" }>;
 }
 
+interface BufferedOpening {
+  readonly begin: BeginMessage;
+  readonly index: number;
+  readonly previousEnd?: number;
+}
+
+interface ClosingGuard {
+  readonly type: "end" | "error";
+  readonly fields: GuardFields | undefined;
+  readonly args: string;
+}
+
+interface BufferedLine {
+  readonly raw: string;
+  readonly guard?: BeginMessage | ClosingGuard;
+}
+
+interface BufferedReply {
+  readonly lines: BufferedLine[];
+  opening?: BufferedOpening;
+  latestEnd?: number;
+}
+
+interface ClosedCandidate {
+  readonly opening: BufferedOpening;
+  readonly closing: ClosingGuard;
+  readonly endIndex: number;
+}
+
 interface OpenBlock {
   readonly at: "in-block";
   readonly begin: BeginMessage;
   readonly startup: boolean;
   body: "empty" | "sentinel" | "data";
-  mismatch?: { line: string; following: string[] };
-  // [LAW:types-are-the-program] Streaming callers retain no copy of the output.
+  buffered?: BufferedReply;
+  // [LAW:types-are-the-program] Streaming callers retain no confirmed output.
   readonly reply?: { output: string[]; onBlock: (block: ReplyBlock) => void };
 }
 
@@ -373,6 +416,22 @@ const LOST_SYNC: StreamPosition = { at: "lost-sync" };
 
 // What `tmux -CC` writes before any protocol output (SPEC.md §12).
 const DCS_INTRODUCER = "\x1bP1000p";
+
+function readWireLine(line: string) {
+  let cleanEnd = line.length;
+  while (cleanEnd > 0 && line.charCodeAt(cleanEnd - 1) === 0x0d) cleanEnd--;
+  const cleanLine = cleanEnd === line.length ? line : line.slice(0, cleanEnd);
+  if (cleanLine.charCodeAt(0) !== 0x25)
+    return { cleanLine, type: undefined, args: "" };
+  const spaceIdx = cleanLine.indexOf(" ", 1);
+  return spaceIdx === -1
+    ? { cleanLine, type: cleanLine.slice(1), args: "" }
+    : {
+        cleanLine,
+        type: cleanLine.slice(1, spaceIdx),
+        args: cleanLine.slice(spaceIdx + 1),
+      };
+}
 
 // ---------------------------------------------------------------------------
 // TmuxParser
@@ -403,9 +462,10 @@ export class TmuxParser {
    */
   onOutputLine: ((commandNumber: number, line: string) => void) | null = null;
 
-  /** A terminator outside a block, even if its fields were unreadable.
-   * The raw text is diagnostic. Only the parser classifies the guard. */
-  onOrphanGuard: ((line: string) => void) | null = null;
+  /** A terminator outside a block, with its raw text and parsing error when
+   * unreadable. Runs before the usual message or protocol error callback. */
+  onOrphanGuard: ((line: string, error?: ProtocolErrorMessage) => void) | null =
+    null;
 
   /**
    * Optional callback for a non-`%` line outside any response block, its
@@ -426,11 +486,13 @@ export class TmuxParser {
    * With `onBlock`, the opening guard still goes to `onMessage` immediately.
    * Only `onBlock` receives the closing guard, including a malformed one.
    * Orphan guards still go to `onMessage` or `onProtocolError`.
+   * `isReplyMarker` recognizes the first row of this client's line marker.
    */
   constructor(
     private readonly onMessage: (msg: TmuxMessage) => void,
     private readonly onProtocolError: (error: ProtocolErrorMessage) => void,
     private readonly onBlock?: (block: ReplyBlock) => void,
+    private readonly isReplyMarker?: (row: string) => boolean,
   ) {}
 
   /**
@@ -529,90 +591,69 @@ export class TmuxParser {
     // [LAW:no-silent-failure] The 'begin' report that lost synchronization
     // already said every later line is unreadable; none is guessed at.
     if (position.at === "lost-sync") return;
-    const inResponseBlock = position.at === "in-block";
-    const line =
-      !inResponseBlock && raw.startsWith(DCS_INTRODUCER)
-        ? raw.slice(DCS_INTRODUCER.length)
-        : raw;
-    let cleanEnd = line.length;
-    while (cleanEnd > 0 && line.charCodeAt(cleanEnd - 1) === 0x0d) cleanEnd--;
-    const cleanLine = cleanEnd === line.length ? line : line.slice(0, cleanEnd);
-
-    const isNotification = cleanLine.charCodeAt(0) === 0x25; // '%'
-
-    // Extract the notification type up front so the response-block routing
-    // decision below can be data-driven rather than a nested branch tree.
-    const spaceIdx = isNotification ? cleanLine.indexOf(" ", 1) : -1;
-    const typeStr = !isNotification
-      ? ""
-      : spaceIdx === -1
-        ? cleanLine.slice(1)
-        : cleanLine.slice(1, spaceIdx);
-    const argsStr =
-      !isNotification || spaceIdx === -1 ? "" : cleanLine.slice(spaceIdx + 1);
-
-    const isBlockTerminator = typeStr === "end" || typeStr === "error";
-    if (position.at === "in-block") {
-      const { begin, mismatch } = position;
-      // [LAW:no-ambient-temporal-coupling] Between guards, both a
-      // notification and unguarded run-shell output can also be captured
-      // text. Only the next guard tells us which side they belong to.
-      if (mismatch) {
-        if (typeStr === "begin" && guardFields(argsStr)) {
-          this.rejectTerminator(position, mismatch.line, deliver);
-          for (const raw of mismatch.following) this.processLine(raw, deliver);
-          // A malformed %begin in the replay may have lost synchronization.
-          this.processLine(line, deliver);
-          return;
-        }
-        if (!isBlockTerminator) {
-          mismatch.following.push(line);
-          return;
-        }
-        position.mismatch = undefined;
-        position.body = "data";
-        this.outputLine(position, mismatch.line, deliver);
-        for (const raw of mismatch.following)
-          this.outputLine(position, raw, deliver);
-      }
-
-      if (isBlockTerminator) {
-        const fields = guardFields(argsStr);
-        if (
-          fields &&
-          fields.timestamp === begin.timestamp &&
-          fields.commandNumber === begin.commandNumber &&
-          fields.flags === begin.flags
-        ) {
-          this.closeBlock(position, { type: typeStr, ...fields }, deliver);
-          return;
-        }
-        // [LAW:no-silent-failure] The handshake and the line's own
-        // sentinel (§5.6) can be the final input on an idle connection.
-        // Neither can rely on another request to settle its caller.
-        if (
-          position.startup ||
-          position.body === "sentinel" ||
-          (!fields && damagedGuard(begin, argsStr))
-        ) {
-          this.rejectTerminator(position, line, deliver);
-          return;
-        }
-        position.mismatch = { line, following: [] };
-        return;
-      }
-      position.body =
-        position.body === "empty" &&
-        begin.flags === CONTROL_FLAGS &&
-        sentinelLineNumber([line]) !== null
-          ? "sentinel"
-          : "data";
-      this.outputLine(position, line, deliver);
+    if (position.at !== "in-block") {
+      this.processOutsideBlock(raw, deliver);
       return;
     }
 
-    // Outside a response block, a non-% line is no protocol message.
-    if (!isNotification) {
+    const { type, args } = readWireLine(raw);
+    if (type === "end" || type === "error") {
+      this.processClosingGuard(
+        position,
+        raw,
+        { type, args, fields: guardFields(args) },
+        deliver,
+      );
+      return;
+    }
+
+    const opening =
+      type === "begin" &&
+      (position.buffered || (this.isReplyMarker && !position.startup))
+        ? guardFields(args)
+        : undefined;
+    if (position.buffered || opening) {
+      const buffered = (position.buffered ??= { lines: [] });
+      if (opening) {
+        const begin = { type: "begin", ...opening } as const;
+        const previousEnd = buffered.latestEnd;
+        const candidate = { begin, index: buffered.lines.length, previousEnd };
+        if (this.isReplyMarker) buffered.opening = candidate;
+        else if (buffered.opening === undefined && previousEnd !== undefined) {
+          const preceding = buffered.lines[previousEnd].guard;
+          const fields =
+            preceding?.type !== "begin" ? preceding?.fields : undefined;
+          // Without an issued marker, require the damaged closer to retain
+          // an identifying field before accepting a complete following block.
+          if (
+            fields &&
+            (fields.timestamp === position.begin.timestamp ||
+              fields.commandNumber === position.begin.commandNumber)
+          )
+            buffered.opening = candidate;
+        }
+        buffered.lines.push({ raw, guard: begin });
+      } else {
+        buffered.lines.push({ raw });
+      }
+      position.body = "data";
+      return;
+    }
+
+    position.body =
+      position.body === "empty" && this.isControlMarker(position.begin, raw)
+        ? "sentinel"
+        : "data";
+    this.outputLine(position, raw, deliver);
+  }
+
+  private processOutsideBlock(raw: string, deliver: Deliver): void {
+    if (this.position.at === "lost-sync") return;
+    const line = raw.startsWith(DCS_INTRODUCER)
+      ? raw.slice(DCS_INTRODUCER.length)
+      : raw;
+    const { cleanLine, type: typeStr, args: argsStr } = readWireLine(line);
+    if (typeStr === undefined) {
       if (this.onUnguardedLine) deliver(this.onUnguardedLine, cleanLine);
       return;
     }
@@ -637,10 +678,12 @@ export class TmuxParser {
       };
     }
 
+    if ((typeStr === "end" || typeStr === "error") && this.onOrphanGuard) {
+      if (msg.type === "protocol-error") deliver(this.onOrphanGuard, line, msg);
+      else deliver(this.onOrphanGuard, line);
+    }
     if (msg.type === "begin") this.openBlock(msg, deliver);
     else this.emit(msg, deliver);
-    if (isBlockTerminator && this.onOrphanGuard)
-      deliver(this.onOrphanGuard, line);
   }
 
   private emit(
@@ -651,18 +694,156 @@ export class TmuxParser {
     else deliver(this.onMessage, msg);
   }
 
-  private openBlock(begin: BeginMessage, deliver: Deliver): void {
+  private isControlMarker(begin: BeginMessage, row: string): boolean {
+    return isControlGuard(begin) && this.isReplyMarker?.(row) === true;
+  }
+
+  private processClosingGuard(
+    block: OpenBlock,
+    raw: string,
+    closing: ClosingGuard,
+    deliver: Deliver,
+  ): void {
+    const { begin, buffered } = block;
+    const identified = identifiesGuard(begin, closing.fields, closing.args);
+    const opening = buffered?.opening;
+    if (buffered && opening) {
+      const { lines } = buffered;
+      const candidate = { opening, closing, endIndex: lines.length };
+      // [LAW:no-ambient-temporal-coupling] Even a complete nested block can
+      // be capture output. Only the issued marker corroborates the split.
+      // A marker answers with %error, including one carrying damaged fields.
+      if (
+        closing.type === "error" &&
+        lines.length === opening.index + 2 &&
+        this.isControlMarker(opening.begin, lines[opening.index + 1].raw)
+      ) {
+        const recovery = this.findInterveningBlocks(lines, candidate);
+        lines.push({ raw, guard: closing });
+        this.recoverBlocks(
+          block,
+          lines,
+          recovery.rejectedAt,
+          recovery.blocks,
+          deliver,
+        );
+        return;
+      }
+
+      if (
+        !this.isReplyMarker &&
+        !identified &&
+        opening.previousEnd !== undefined &&
+        identifiesGuard(opening.begin, closing.fields, closing.args)
+      ) {
+        lines.push({ raw, guard: closing });
+        this.recoverBlocks(
+          block,
+          lines,
+          opening.previousEnd,
+          [candidate],
+          deliver,
+        );
+        return;
+      }
+    }
+
+    if (identified || block.startup || block.body === "sentinel") {
+      if (buffered)
+        for (const { raw } of buffered.lines)
+          this.outputLine(block, raw, deliver);
+      this.finishGuard(block, closing, raw, deliver);
+      return;
+    }
+
+    const pending = (block.buffered ??= { lines: [] });
+    pending.latestEnd = pending.lines.length;
+    pending.lines.push({ raw, guard: closing });
+  }
+
+  private findInterveningBlocks(
+    lines: readonly BufferedLine[],
+    marker: ClosedCandidate,
+  ) {
+    const blocks: [ClosedCandidate, ...ClosedCandidate[]] = [marker];
+    let at = marker.opening.index - 1;
+    // Only a corroborated marker takes this path. Pair preceding guards from
+    // the marker back, so a complete nested block inside an intervening reply
+    // stays in its payload. A closer with no opener is the damaged boundary.
+    while (at >= 0) {
+      const closing = lines[at].guard;
+      if (!closing || closing.type === "begin") {
+        at--;
+        continue;
+      }
+      const endIndex = at--;
+      for (; at >= 0; at--) {
+        const begin = lines[at].guard;
+        if (
+          begin?.type === "begin" &&
+          identifiesGuard(begin, closing.fields, closing.args)
+        ) {
+          blocks.push({ opening: { begin, index: at }, closing, endIndex });
+          break;
+        }
+      }
+      if (at < 0) return { blocks, rejectedAt: endIndex };
+      at--;
+    }
+    return { blocks };
+  }
+
+  private openBlock(begin: BeginMessage, deliver: Deliver): OpenBlock {
     // [LAW:one-source-of-truth] An observer can edit the emitted object.
     // Keep the wire identity private until the matching terminator.
-    this.position = {
+    const block: OpenBlock = {
       at: "in-block",
       begin: { ...begin },
       body: "empty",
       reply: this.onBlock && { output: [], onBlock: this.onBlock },
-      startup:
-        this.position.at === "before-startup" && begin.flags !== CONTROL_FLAGS,
+      startup: this.position.at === "before-startup" && !isControlGuard(begin),
     };
+    this.position = block;
     deliver(this.onMessage, begin);
+    return block;
+  }
+
+  private recoverBlocks(
+    block: OpenBlock,
+    lines: readonly BufferedLine[],
+    rejectedAt: number | undefined,
+    reverseOrder: readonly [ClosedCandidate, ...ClosedCandidate[]],
+    deliver: Deliver,
+  ): void {
+    const firstOpening = reverseOrder[reverseOrder.length - 1].opening.index;
+    const rejectedLine = rejectedAt ?? firstOpening;
+    let at = 0;
+    for (; at < rejectedLine; at++)
+      this.outputLine(block, lines[at].raw, deliver);
+    this.rejectTerminator(block, lines[rejectedLine].raw, deliver);
+    if (rejectedAt !== undefined) at++;
+
+    for (let index = reverseOrder.length - 1; index >= 0; index--) {
+      const { opening, closing, endIndex } = reverseOrder[index];
+      for (; at < opening.index; at++)
+        this.processOutsideBlock(lines[at].raw, deliver);
+      if (this.position.at === "lost-sync") return;
+      const recovered = this.openBlock(opening.begin, deliver);
+      for (at++; at < endIndex; at++)
+        this.outputLine(recovered, lines[at].raw, deliver);
+      this.finishGuard(recovered, closing, lines[at++].raw, deliver);
+    }
+  }
+
+  private finishGuard(
+    block: OpenBlock,
+    { type, fields, args }: ClosingGuard,
+    raw: string,
+    deliver: Deliver,
+  ): void {
+    if (fields && identifiesGuard(block.begin, fields, args))
+      this.closeBlock(block, { type, ...fields }, deliver);
+    else this.rejectTerminator(block, raw, deliver);
   }
 
   private outputLine(block: OpenBlock, line: string, deliver: Deliver): void {

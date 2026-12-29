@@ -256,19 +256,22 @@ NULL)`), none with that flag.
 
 ### 5.6 Where a Line's Reply Ends
 
-Nothing on the wire says which line a block marked 1 answers, and a line's
-block count is tmux's to decide (§5.5). So `execute()` numbers the lines it
-writes, from 1, and follows each with a sentinel line,
-`tmux-control-mode-js-sentinel-<number>`, which names no tmux command (no
-command name starts with it, so tmux's prefix matching finds none). tmux
-answers it with exactly one block (§5.3): runs nothing, fires no hook, logs
-nothing in `show-messages`. A caller owns every block marked 1 from its line's
-first through its sentinel's. A sentinel's reply closes with `%error`; a block
-closed by `%end` answers a command, whatever its output says.
+One command line can produce zero or many blocks marked 1 (§5.5).
+`TmuxClient` follows each line it writes with a second line naming an
+unknown command, `tmux-control-mode-js-sentinel-<identity>-<number>`.
+tmux echoes that word in one parse error (§5.3) without running a
+command or firing a hook. The number increases per client. The client
+issues a fresh identity for each line, so a command assembled from an
+earlier marker and the next number still receives its own error.
+
+The client recognizes the issued word in a single diagnostic row.
+Diagnostic wording can vary. Only a block marked 1 with a failed reply
+can normally end the line. A successful block containing the word
+delivers its text unchanged. Here the example identity is `kd4_9aj`.
 
 ```
 display-message -p a ; display-message -p b
-tmux-control-mode-js-sentinel-7
+tmux-control-mode-js-sentinel-kd4_9aj-7
 ```
 
 ```
@@ -279,15 +282,39 @@ a
 b
 %end 1363006971 8 1
 %begin 1363006971 9 1
-parse error: unknown command: tmux-control-mode-js-sentinel-7
+parse error: unknown command: tmux-control-mode-js-sentinel-kd4_9aj-7
 %error 1363006971 9 1
 ```
 
-A sentinel's reply that names any line but the one being answered, or a
-block marked 1 with no line awaiting a reply, means a sentinel's reply was
-lost, damaged or forged (a command written to name one, a `command-alias`).
-No later reply can be matched to its caller, so the connection ends with a
-reason naming the lines, and every waiting caller rejects.
+An issued marker out of order, an orphan closing guard or a malformed
+unsolicited block breaks correlation. The client ends the connection
+and reports the cause. A malformed terminator of an identifiable command
+can instead fail just that command. A recognizable marker with a damaged
+terminator still bounds its line and emits a protocol error.
+
+### 5.7 Unframed command output
+
+A pane can contain literal `%end`, `%begin` and notification lines. A
+closing guard identifies its opening by timestamp, command number and
+flags. After a mismatch, even a complete pair of unrelated guards can
+be pane text. The client keeps the intervening rows as data if the
+original block closes. If the issued marker arrives while the block
+is still open, the client can diagnose the damaged reply and deliver
+the intervening events in wire order. Healthy replies and notifications
+do not wait for a later query.
+
+A standalone `TmuxParser` does not know which commands the caller wrote.
+Without a marker recognizer, it can recover at a later complete block
+when the preceding numeric terminator shares the original timestamp or
+command number. Pane text can imitate this pattern too.
+
+On stock tmux 3.2 two different captures produced the same complete
+stream. A pane printed the exact end of its capture and the start of a
+hook. In the other capture the hook printed that same pair. A marker
+identifies the end of the line but cannot choose between those two splits.
+For a pending `execute()` the repeated boundary is reported as ambiguous.
+A counted request may already have delivered its reply. The library
+uses tmux’s native row framing for public capture helpers on 3.7 and later.
 
 ---
 

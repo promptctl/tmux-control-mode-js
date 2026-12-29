@@ -20,6 +20,7 @@ import { attachLineSink } from "../../src/line-sink.js";
 import { TmuxClient } from "../../src/client.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
+import { bytesToLatin1 } from "../../src/protocol/byte-codec.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   TmuxCommandError,
@@ -33,12 +34,7 @@ import {
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { paneScope, sessionScope, windowScope } from "../../src/pane-output.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
-import {
-  block,
-  lineNumberOf,
-  replyTo,
-  sentinelBlock,
-} from "./_helpers/wire.js";
+import { block, replyTo, sentinelBlock, sentinelOf } from "./_helpers/wire.js";
 
 interface FakeTransport extends TmuxTransport {
   // What execute() wrote, one entry per command line.
@@ -112,7 +108,7 @@ it("orders output gaps by successful block across multiple panes and flags", asy
     block(1, "end", []) +
       "%output %0 first\\012\n%output %1 second\\012\n" +
       block(2, "error", ["refused"]) +
-      sentinelBlock(3, lineNumberOf(lastSent(t))) +
+      sentinelBlock(3, lastSent(t)) +
       "%output %2 FIX\\012\n",
   );
   await expect(pending).rejects.toThrow();
@@ -138,7 +134,7 @@ it("keeps output gaps aligned with the reply blocks of mixed command lines", asy
     block(1, "end", []) +
       block(2, "end", []) +
       block(3, "end", []) +
-      sentinelBlock(4, lineNumberOf(lastSent(t))),
+      sentinelBlock(4, lastSent(t)),
   );
   await pending;
   expect(gaps).toEqual([1, 2]);
@@ -146,9 +142,7 @@ it("keeps output gaps aligned with the reply blocks of mixed command lines", asy
     `refresh-client -B "sub::x ; refresh-client -A %3:off ; y" ; refresh-client -A %4:off`,
   );
   t.feed(
-    block(5, "end", []) +
-      block(6, "end", []) +
-      sentinelBlock(7, lineNumberOf(lastSent(t))),
+    block(5, "end", []) + block(6, "end", []) + sentinelBlock(7, lastSent(t)),
   );
   await quoted;
   expect(gaps).toEqual([1, 2, 4]);
@@ -206,7 +200,7 @@ it("separates pane output across actions with individual response blocks", async
     t.feed(
       block(1, "end", [rows[0]]) +
         block(2, "end", [rows[1]]) +
-        sentinelBlock(3, lineNumberOf(lastSent(t))),
+        sentinelBlock(3, lastSent(t)),
     );
     expect((await pending).output).toEqual(rows);
   }
@@ -378,7 +372,7 @@ describe("TmuxClient — one command is one non-empty line", () => {
 
       const call = client.execute(quiet);
       expect(lastSent(t).startsWith(`${quiet}\n`)).toBe(true);
-      t.feed(sentinelBlock(1, lineNumberOf(lastSent(t))));
+      t.feed(sentinelBlock(1, lastSent(t)));
 
       await expect(call).resolves.toMatchObject({ output: [], success: true });
     },
@@ -551,7 +545,7 @@ describe("TmuxClient — a reply to a command no caller wrote is an 'unsolicited
     // The hook's block comes after rename-window's and before its sentinel's.
     t.feed("%begin 7 5 1\n%end 7 5 1\n");
     t.feed("%begin 7 6 0\nhook ran\n%end 7 6 0\n");
-    t.feed(sentinelBlock(6, lineNumberOf(renameLine)));
+    t.feed(sentinelBlock(6, renameLine));
     t.feed(replyTo(showLine, ["ok"], "end", 7));
 
     await expect(rename).resolves.toMatchObject({ output: [] });
@@ -638,7 +632,7 @@ describe("TmuxClient — malformed guard terminator settles instead of wedging",
     // notification, not misroute as this command's output.
     t.feed("%window-add @9\n");
     // The line's sentinel settles it with the block's failure.
-    t.feed(sentinelBlock(6, lineNumberOf(callLine)));
+    t.feed(sentinelBlock(6, callLine));
 
     await expect(call).rejects.toBeInstanceOf(TmuxProtocolError);
     await expect(call).rejects.toMatchObject({
@@ -677,7 +671,7 @@ describe("TmuxClient — malformed guard terminator settles instead of wedging",
       const call = client.execute('run-shell "echo unguarded-marker"');
       t.feed("%begin 2 2 1\na\n" + damaged + "\n");
       t.feed("%window-add @7\nunguarded-marker\n");
-      t.feed(sentinelBlock(3, lineNumberOf(lastSent(t))));
+      t.feed(sentinelBlock(3, lastSent(t)));
       t.feed("%window-add @8\n");
       // [LAW:behavior-not-structure] No later request can rescue this one.
       expect(events).toEqual([7, "unguarded-marker", 8]);
@@ -951,6 +945,183 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     return { t, client };
   }
 
+  it("returns a name inferred from an earlier write to the failing caller", async () => {
+    const { t, client } = ready();
+    const first = client.execute("display -p first");
+    const prior = lastSent(t);
+    t.feed(replyTo(prior, ["first"]));
+    await expect(first).resolves.toMatchObject({ output: ["first"] });
+
+    const guess = sentinelOf(prior).replace(/-1$/, "-2");
+    const failure = client.execute(guess);
+    const sent = lastSent(t);
+    const next = client.execute("display -p next");
+    const diagnostic = "parse error: unknown command: " + guess;
+    t.feed(
+      block(3, "error", [diagnostic]) +
+        block(4, "error", ["unknown verb " + sentinelOf(sent)]) +
+        replyTo(lastSent(t), ["next"], "end", 5),
+    );
+    await expect(failure).rejects.toMatchObject({
+      name: "TmuxCommandError",
+      output: [diagnostic],
+    });
+    await expect(next).resolves.toMatchObject({ output: ["next"] });
+    expect(client.connectionState.status).toBe("ready");
+  });
+
+  it.each([
+    "commande inconnue WORD",
+    "Unbekannter Befehl: ‘WORD’.",
+    "unknown:[WORD]!",
+  ])("recognizes the issued word in the diagnostic %j", async (diagnostic) => {
+    const { t, client } = ready();
+    const call = client.execute("# a comment");
+    const word = sentinelOf(lastSent(t));
+    const bytes = new TextEncoder().encode(diagnostic.replace("WORD", word));
+    t.feed(block(1, "error", [bytesToLatin1(bytes)]));
+    await expect(call).resolves.toMatchObject({ output: [], commandNumber: 1 });
+  });
+
+  it.each(["prefixWORD", "WORD-suffix", "WORD_suffix", "éWORD"])(
+    "keeps a failure whose diagnostic contains the issued word inside %j",
+    async (token) => {
+      const { t, client } = ready();
+      const failed = client.execute("nonsense");
+      const sent = lastSent(t);
+      const diagnostic = "unknown: " + token.replace("WORD", sentinelOf(sent));
+      const bytes = new TextEncoder().encode(diagnostic);
+      t.feed(replyTo(sent, [bytesToLatin1(bytes)], "error"));
+      await expect(failed).rejects.toMatchObject({
+        name: "TmuxCommandError",
+        output: [diagnostic],
+      });
+      expect(client.connectionState.status).toBe("ready");
+    },
+  );
+
+  it("keeps another client's pending word as command failure output", async () => {
+    const a = ready();
+    const b = ready();
+    const aReply = a.client.execute("display-message -p a");
+    const aSent = lastSent(a.t);
+    const word = sentinelOf(aSent);
+    const failed = b.client.execute(word);
+    const diagnostic = `unknown: '${word}'`;
+    b.t.feed(replyTo(lastSent(b.t), [diagnostic], "error"));
+
+    await expect(failed).rejects.toMatchObject({
+      name: "TmuxCommandError",
+      output: [diagnostic],
+    });
+    expect(b.client.connectionState.status).toBe("ready");
+    a.t.feed(replyTo(aSent, ["a"]));
+    await expect(aReply).resolves.toMatchObject({ output: ["a"] });
+  });
+
+  it("commits a malformed orphan guard before notifying a listener that writes", async () => {
+    const { t, client } = ready();
+    const pending = client.execute("list-sessions").catch((error) => error);
+    const before = [...t.sent];
+    const attempts: Promise<unknown>[] = [];
+    const states: ConnectionState[] = [];
+    const protocolError = vi.fn(() => {
+      states.push(client.connectionState);
+      attempts.push(client.execute("list-windows").catch((error) => error));
+    });
+    client.on("protocol-error", protocolError);
+
+    t.feed("%error broken\n");
+
+    const closed = {
+      status: "closed",
+      reason: "protocol-error",
+      detail: 'missing %begin before "%error broken"',
+    };
+    expect(client.connectionState).toEqual(closed);
+    expect(states).toEqual([closed]);
+    expect(t.sent).toEqual(before);
+    expect(protocolError).toHaveBeenCalledExactlyOnceWith({
+      type: "protocol-error",
+      kind: "line",
+      line: "%error broken",
+    });
+    expect(await pending).toBeInstanceOf(TransportClosedError);
+    expect(await attempts[0]).toBeInstanceOf(TransportClosedError);
+  });
+
+  it.each([
+    ["%end 2 2 1", "%end 2 2 1"],
+    ["%error broken", "%error broken"],
+    ["%begin 1 2 0\nhook\n%end 1 2", "%end 1 2"],
+  ])(
+    "ends outstanding calls on lost framing in %s",
+    async (input, diagnostic) => {
+      const { t, client } = ready();
+      const first = client.execute("list-sessions");
+      const second = client.execute("list-clients");
+      const lost = Promise.allSettled([first, second]);
+      t.feed(input + "\n" + replyTo(lastSent(t), ["unowned"]));
+      for (const outcome of await lost) {
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: expect.objectContaining({
+            name: "TransportClosedError",
+            reason: expect.stringContaining(diagnostic),
+          }),
+        });
+      }
+      expect(client.connectionState).toMatchObject({
+        status: "closed",
+        reason: "protocol-error",
+        detail: expect.stringContaining(diagnostic),
+      });
+    },
+  );
+
+  it.each(["", "\r"])(
+    "rejects an ambiguous capture and keeps the next caller's reply with %j before LF",
+    async (cr) => {
+      const { t, client } = ready();
+      const unsolicited = vi.fn();
+      const protocolError = vi.fn();
+      client.on("unsolicited-response", unsolicited);
+      client.on("protocol-error", protocolError);
+
+      const capture = client.execute("capture-pane -p").catch((error) => error);
+      const captureLine = lastSent(t);
+      const next = client.execute("display-message -p next");
+      const transcript =
+        "%begin 10 1 1\nHEAD\n%end 10 1 1\n%begin 10 2 0\nMIDDLE\n" +
+        "%end 10 1 1\n%begin 10 2 0\nTAIL\n%end 10 2 0\n" +
+        sentinelBlock(3, captureLine) +
+        replyTo(lastSent(t), ["next"], "end", 4);
+      t.feed(transcript.replaceAll("\n", cr + "\n"));
+
+      const error = await capture;
+      expect(error).toBeInstanceOf(TmuxProtocolError);
+      expect(error).toMatchObject({
+        commandNumber: 1,
+        message: expect.stringContaining(
+          "ambiguous guard boundary for command 1",
+        ),
+        line: "%end 10 1 1" + cr,
+        output: ["HEAD", "MIDDLE", "%end 10 1 1", "%begin 10 2 0", "TAIL"].map(
+          (row) => row + cr,
+        ),
+      });
+      expect(protocolError).toHaveBeenCalledExactlyOnceWith({
+        type: "protocol-error",
+        kind: "terminator",
+        commandNumber: 1,
+        line: "%end 10 1 1" + cr,
+      });
+      expect(unsolicited).not.toHaveBeenCalled();
+      await expect(next).resolves.toMatchObject({ output: ["next" + cr] });
+      expect(client.connectionState.status).toBe("ready");
+    },
+  );
+
   it("a line of two commands resolves with both outputs; the next caller gets its own", async () => {
     const { t, client } = ready();
     const list = client.execute("display -p a ; display -p b");
@@ -959,7 +1130,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     t.feed(
       block(1, "end", ["a"]) +
         block(2, "end", ["b"]) +
-        sentinelBlock(3, lineNumberOf(listLine)),
+        sentinelBlock(3, listLine),
     );
     t.feed(replyTo(lastSent(t), ["c"], "end", 4));
 
@@ -977,7 +1148,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const hidden = client.execute("%hidden X=1");
     const hiddenLine = lastSent(t);
     const next = client.execute("display -p c");
-    t.feed(sentinelBlock(5, lineNumberOf(hiddenLine)));
+    t.feed(sentinelBlock(5, hiddenLine));
     t.feed(replyTo(lastSent(t), ["c"], "end", 6));
 
     await expect(hidden).resolves.toEqual({
@@ -996,7 +1167,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const next = client.execute("display -p c");
     t.feed(block(1, "end", ["a"]));
     t.feed(block(2, "error", ["can't find session: nope"]));
-    t.feed(sentinelBlock(3, lineNumberOf(listLine)));
+    t.feed(sentinelBlock(3, listLine));
     t.feed(replyTo(lastSent(t), ["c"], "end", 4));
 
     await expect(list).rejects.toBeInstanceOf(TmuxCommandError);
@@ -1030,7 +1201,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const call = client.execute("display -p a");
     t.feed(
       block(1, "end", ["a"]) +
-        sentinelBlock(2, lineNumberOf(lastSent(t))).replaceAll("\n", "\r\n"),
+        sentinelBlock(2, lastSent(t)).replaceAll("\n", "\r\n"),
     );
 
     await expect(call).resolves.toMatchObject({ output: ["a"] });
@@ -1045,12 +1216,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
       const call = client.execute("display -p a");
       const callLine = lastSent(t);
       t.feed(block(1, "end", ["a"]));
-      t.feed(
-        sentinelBlock(2, lineNumberOf(callLine)).replace(
-          "%error 2 2 1",
-          damaged,
-        ),
-      );
+      t.feed(sentinelBlock(2, callLine).replace("%error 2 2 1", damaged));
 
       await expect(call).resolves.toMatchObject({ output: ["a"] });
       const next = client.execute("display -p c");
@@ -1143,7 +1309,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const forgery =
       "parse error: unknown command: tmux-control-mode-js-sentinel";
     t.feed(block(1, "error", [forgery]));
-    t.feed(sentinelBlock(2, lineNumberOf(forgedLine)));
+    t.feed(sentinelBlock(2, forgedLine));
     t.feed(replyTo(lastSent(t), ["c"], "end", 3));
 
     await expect(forged).rejects.toMatchObject({ message: forgery });
@@ -1156,7 +1322,7 @@ describe("TmuxClient — a line's reply ends at its sentinel", () => {
     const title = client.execute("display -p '#{pane_title}'");
     const titleLine = lastSent(t);
     const next = client.execute("display -p c");
-    const forgery = `parse error: unknown command: tmux-control-mode-js-sentinel-${lineNumberOf(titleLine)}`;
+    const forgery = `parse error: unknown command: ${sentinelOf(titleLine)}`;
     t.feed(replyTo(titleLine, [forgery]));
     t.feed(replyTo(lastSent(t), ["c"], "end", 3));
 
@@ -1325,9 +1491,9 @@ describe("native attach and shutdown", () => {
     },
   );
 
-  it.each(["%begin broken\n", sentinelBlock(2, 999)])(
-    "ends an untrustworthy reply stream on %j",
-    async (bad) => {
+  it.each(["malformed begin", "wrong line number", "later line's marker"])(
+    "ends an untrustworthy reply stream on %s",
+    async (kind) => {
       const t = createFakeTransport();
       const client = new TmuxClient(t);
       t.feed(STARTUP_GREETING);
@@ -1335,6 +1501,12 @@ describe("native attach and shutdown", () => {
       const next = client.execute("list-windows");
       const exits = vi.fn();
       client.on("exit", exits);
+      const bad =
+        kind === "malformed begin"
+          ? "%begin broken\n"
+          : kind === "wrong line number"
+            ? sentinelBlock(2, t.sent[0], 999)
+            : sentinelBlock(2, t.sent[1]);
       t.feed(bad + replyTo(lastSent(t), ["wrong"]));
       await expect(first).rejects.toBeInstanceOf(TransportClosedError);
       await expect(next).rejects.toBeInstanceOf(TransportClosedError);
