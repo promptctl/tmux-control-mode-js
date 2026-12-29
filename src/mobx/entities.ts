@@ -593,11 +593,14 @@ export class TerminalClient extends ClientBase<"terminal"> {
     //   client that shows nothing places no pane, so then no place is read.
     const shown = this.shown;
     const paneId = shown?.window.listed.activePaneId;
+    if (
+      !shown ||
+      paneId === undefined ||
+      this.model.listing?.panes.get(paneId) !== shown.window.id
+    )
+      return undefined;
     const geometry =
-      paneId === undefined || shown?.view === null
-        ? undefined
-        : this.model.fields.geometry.get(paneId);
-    if (shown === undefined || paneId === undefined) return undefined;
+      shown.view === null ? undefined : this.model.fields.geometry.get(paneId);
     const pane = this.model.pane(paneId);
     if (pane === undefined) return { paneId, pane, cell: undefined };
     const { view } = shown;
@@ -609,26 +612,28 @@ export class TerminalClient extends ClientBase<"terminal"> {
   get visiblePanes(): readonly VisiblePane[] | undefined {
     // Every input is read before any is judged (see activePane).
     const shown = this.shown;
-    if (shown?.view === null) return [];
-    const layout = shown && this.model.fields.layout.get(shown.window.id);
-    const panes = shown?.window.listed.paneIds?.map((id) => ({
-      id,
-      geometry: this.model.fields.geometry.get(id),
-    }));
-    if (
-      shown?.view === undefined ||
-      layout === undefined ||
-      panes === undefined
-    ) {
-      return undefined;
+    if (!shown) return undefined;
+    if (shown.view === null) return [];
+    const { window, view } = shown;
+    const layout = this.model.fields.layout.get(window.id);
+    const placementByPane = this.model.listing?.panes;
+    const zoomed = layout?.zoomed;
+    // Only the zoomed pane needs geometry. Its layout can arrive before
+    // tmux reports its position in the window's ordered pane list.
+    const ids = zoomed == null ? window.listed.paneIds : [zoomed];
+    const panes = ids
+      ?.filter((id) => placementByPane?.get(id) === window.id)
+      .map((id) => ({ id, geometry: this.model.fields.geometry.get(id) }));
+    if (!view || !layout || !panes) return undefined;
+    if (zoomed != null && panes.length === 0) return undefined;
+    if (zoomed === null && this.model.awaitingListing && placementByPane) {
+      const ordered = new Set(panes.map(({ id }) => id));
+      for (const [id, windowId] of placementByPane) {
+        if (windowId === window.id && !ordered.has(id)) return undefined;
+      }
     }
-    const { view } = shown;
     const visible: VisiblePane[] = [];
-    // The corresponding active-pane notification can arrive separately.
-    const shownPanes = panes.filter(
-      ({ id }) => layout.zoomed === null || id === layout.zoomed,
-    );
-    for (const { id, geometry } of shownPanes) {
+    for (const { id, geometry } of panes) {
       if (geometry === undefined) return undefined;
       if (onScreen(view, geometry)) {
         visible.push({
@@ -660,9 +665,15 @@ export class TerminalClient extends ClientBase<"terminal"> {
         : this.model.fields.status.get(listed.sessionId);
     if (listed === undefined || window === undefined) return undefined;
     if (listed.view === null) return { window, view: null };
+    const viewed = listed.view.window;
     const view =
-      status && listed.view.windowId === window.id
-        ? { ...listed.view, status }
+      status && viewed?.id === window.id && viewed.offset
+        ? {
+            width: listed.view.width,
+            height: listed.view.height,
+            ...viewed.offset,
+            status,
+          }
         : undefined;
     return { window, view };
   }

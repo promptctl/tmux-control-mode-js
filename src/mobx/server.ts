@@ -169,6 +169,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       windows: computed({ equals: compareShallow }),
       panes: computed({ equals: compareShallow }),
       clients: computed({ equals: compareShallow }),
+      panesOnScreen: computed({ equals: compareShallow }),
     });
     this.unlisten = listen(client, {
       connection: (state) => {
@@ -191,7 +192,8 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
       clients: this.reconciler.clients,
       windowNames: this.reconciler.fields.windowName,
       modes: this.fields.mode,
-      movedPane: (id) => this.fields.geometry.recover([id]),
+      movedPane: (id, previous, next) =>
+        this.reconciler.movedPane(id, previous, next),
       layout: (windowId, laid) => this.reconciler.layout(windowId, laid),
     });
     void this.start();
@@ -423,7 +425,8 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     const listing = this.listing;
     if (
       !listing ||
-      this.awaitingListing ||
+      this.reconciler.listing.failure(0) ||
+      listing.windows.get(link.windowId)?.linksUnverified ||
       this.pane(pane.id) !== pane ||
       listing.panes.get(pane.id) !== link.windowId
     )
@@ -547,7 +550,7 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     if (focus?.kind !== "client") return focus;
     if (
       this.reconciler.clients.awaitingReport ||
-      this.reconciler.listing.awaitingReport
+      this.reconciler.clients.failure(0)
     )
       return focus;
 
@@ -555,28 +558,32 @@ export class ServerModel<C extends TmuxClient = TmuxClient>
     // the report of what the terminal shows catches up. Capture the
     // chosen client's own link here, while both reports agree.
     const terminal = this.listedClients?.get(clientKey(focus.client));
-    const windowId = focus.pane?.window?.id;
+    const { pane } = focus;
+    const windowId = pane?.window?.id;
     if (
       terminal?.kind !== "terminal" ||
+      pane === undefined ||
       windowId === undefined ||
-      terminal.view?.windowId !== windowId
+      terminal.view?.window?.id !== windowId
     )
       return focus;
     const { sessionId } = terminal;
     // With active-pane, a terminal can choose a different pane from
     // the window's. Only a single-pane window is unambiguous then.
-    if (
-      terminal.flags.includes("active-pane") &&
-      listing.windows.get(windowId)?.paneIds?.length !== 1
-    )
-      return focus;
+    if (terminal.flags.includes("active-pane")) {
+      const known = listing.windows.get(windowId)?.paneIds;
+      if (known?.length !== 1 || known[0] !== pane.id) return focus;
+      for (const [id, window] of listing.panes) {
+        if (window === windowId && id !== pane.id) return focus;
+      }
+    }
     const session = listing.sessions.get(sessionId);
     if (session?.currentWindowId !== windowId || !session.links) return focus;
     const [link, ...others] = session.links.filter(
       (candidate) => candidate.windowId === windowId,
     );
-    if (!link || others.length || !focus.pane) return focus;
-    const location = this.location(sessionId, link, focus.pane);
+    if (!link || others.length) return focus;
+    const location = this.location(sessionId, link, pane);
     return location ? { ...focus, location } : focus;
   }
 
