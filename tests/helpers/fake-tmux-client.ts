@@ -41,6 +41,7 @@ import type {
   OutputMessage,
   SubscriptionChangedMessage,
   CommandResponse,
+  CommandResult,
   LayoutChangeMessage,
   WindowPaneChangedMessage,
   WindowAddMessage,
@@ -300,12 +301,12 @@ export class FakeTmuxClient {
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     this.subscriptions.add(name);
     return this.execute(refreshClientSubscribe(name, what, format));
   }
 
-  unsubscribe(name: string): Promise<CommandResponse> {
+  unsubscribe(name: string): Promise<CommandResult> {
     this.subscriptions.delete(name);
     return this.execute(refreshClientUnsubscribe(name));
   }
@@ -314,7 +315,7 @@ export class FakeTmuxClient {
     return this.sizes.claim();
   }
 
-  setSize(width: number, height: number): Promise<CommandResponse> {
+  setSize(width: number, height: number): Promise<CommandResult> {
     return this.ownSize.setSize(width, height);
   }
 
@@ -322,11 +323,11 @@ export class FakeTmuxClient {
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.ownSize.setWindowSize(windowId, width, height);
   }
 
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
+  clearWindowSize(windowId: number): Promise<CommandResult> {
     return this.ownSize.clearWindowSize(windowId);
   }
 
@@ -393,20 +394,20 @@ export class FakeTmuxClient {
    */
   injectSubscriptionChanged(
     name: string,
-    paneId: number,
+    paneId: number | null,
     value: string,
     opts: {
-      readonly sessionId?: number;
-      readonly windowId?: number;
-      readonly windowIndex?: number;
+      readonly sessionId?: number | null;
+      readonly windowId?: number | null;
+      readonly windowIndex?: number | null;
     } = {},
   ): void {
     this.dispatch({
       type: "subscription-changed",
       name,
-      sessionId: opts.sessionId ?? -1,
-      windowId: opts.windowId ?? -1,
-      windowIndex: opts.windowIndex ?? -1,
+      sessionId: opts.sessionId ?? null,
+      windowId: opts.windowId ?? null,
+      windowIndex: opts.windowIndex ?? null,
       paneId,
       value,
     });

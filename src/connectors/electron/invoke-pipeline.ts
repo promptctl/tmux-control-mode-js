@@ -15,7 +15,7 @@ import {
   mapRpcCode,
   parseRpcRequest,
   RpcError,
-  type RpcRequest,
+  type ParsedRpcRequest,
 } from "../rpc.js";
 import {
   type BridgeOutcome,
@@ -256,7 +256,7 @@ export class InvokePipeline {
     //
     // [LAW:single-enforcer] parseRpcRequest is still the only validation site;
     // RpcError never escapes — it is mapped to BridgeError at this seam.
-    let req: RpcRequest;
+    let req: ParsedRpcRequest;
     try {
       req = parseRpcRequest(raw);
     } catch (err) {

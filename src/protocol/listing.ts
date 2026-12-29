@@ -1,6 +1,7 @@
 import { readFlag } from "./flag.js";
 import { escapeFreeTextField, readFreeText } from "./free-text.js";
 import { recordFormat } from "./record.js";
+import { parseResourceId } from "./targets.js";
 import { parseUint } from "./uint.js";
 
 export function numericId(
@@ -55,7 +56,7 @@ export function listingRows(
     if (k !== "S" && k !== "W" && k !== "P") return undefined;
     const end = i + base[k].length + extra[k].length;
     if (end > fields.length) return undefined;
-    const id = parseUint(fields[i]);
+    const id = parseResourceId(fields[i]);
     if (id === undefined) return undefined;
     const row = { id, extra: fields.slice(i + base[k].length, end) };
     if (k === "S") {

@@ -20,7 +20,10 @@ import type {
   SubscriptionSurface,
   EmitterTmuxMessage,
 } from "@promptctl/tmux-control-mode-js/protocol";
-import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import type {
+  CommandResponse,
+  CommandResult,
+} from "@promptctl/tmux-control-mode-js/protocol";
 
 /** One call the page made on its connection: a `TmuxBridge` method and its arguments. */
 export type BridgeRequest =
@@ -79,7 +82,7 @@ export type WireEntry =
       readonly ts: number;
       // [LAW:one-source-of-truth] The call it answers names it: `call.id`.
       readonly call: BridgeCall;
-      readonly response: CommandResponse;
+      readonly response: CommandResult;
       readonly latencyMs: number;
     }
   | {
@@ -149,7 +152,7 @@ export type FirehoseStatusHandler = (status: FirehoseStatus) => void;
 export interface TmuxBridge extends ClientSizeSurface, SubscriptionSurface {
   execute(command: string): Promise<CommandResponse>;
   claimSize(): ClientSizeClaim;
-  sendKeys(target: string, keys: string): Promise<CommandResponse>;
+  sendKeys(target: string, keys: string): Promise<CommandResult>;
 
   connect(): void;
   disconnect(): void;

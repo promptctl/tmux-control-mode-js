@@ -1,5 +1,5 @@
 import type { ClientSizeClaim } from "../client-size.js";
-import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
+import type { CommandResult } from "../protocol/types.js";
 import { BridgeError } from "./errors.js";
 import type { SizeClaimOperation } from "./rpc.js";
 
@@ -13,7 +13,7 @@ export class ProxySizeClaims {
     private readonly send: (
       id: number,
       operation: SizeClaimOperation,
-    ) => Promise<CommandResponse>,
+    ) => Promise<CommandResult>,
   ) {}
 
   retire(): void {
@@ -25,11 +25,9 @@ export class ProxySizeClaims {
     const peer = this.peer;
     let sent = false;
     let released = false;
-    let releasing: Promise<CommandResponse> | undefined;
-    const pending = new Set<Promise<CommandResponse>>();
-    const change = (
-      operation: SizeClaimOperation,
-    ): Promise<CommandResponse> => {
+    let releasing: Promise<CommandResult> | undefined;
+    const pending = new Set<Promise<CommandResult>>();
+    const change = (operation: SizeClaimOperation): Promise<CommandResult> => {
       if (released)
         return Promise.reject(new Error("the size claim was released"));
       // An old handle cannot acquire a claim on a replacement connection.
@@ -47,9 +45,9 @@ export class ProxySizeClaims {
       void result.then(settled, settled);
       return result;
     };
-    const sendRelease = (): Promise<CommandResponse> => {
+    const sendRelease = (): Promise<CommandResult> => {
       if (!sent || peer !== this.peer || !this.active())
-        return Promise.resolve(emptyKeysResponse());
+        return Promise.resolve(null);
       return this.send(id, ["release"]).then((response) => {
         sent = false;
         return response;

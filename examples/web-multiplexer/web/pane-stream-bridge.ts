@@ -41,7 +41,10 @@ import type {
   PaneActivity,
   PaneStreamState,
 } from "./window-terminal-internals.ts";
-import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import type {
+  CommandResponse,
+  CommandResult,
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type { TmuxBridge } from "./bridge.ts";
 
 // ---------------------------------------------------------------------------
@@ -190,11 +193,11 @@ export class BridgePaneStreamClient
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.bridge.subscribeRaw(name, what, format);
   }
 
-  unsubscribe(name: string): Promise<CommandResponse> {
+  unsubscribe(name: string): Promise<CommandResult> {
     return this.bridge.unsubscribe(name);
   }
 

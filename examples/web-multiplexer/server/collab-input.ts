@@ -57,12 +57,13 @@ export class CollabInput {
    * reported here too.
    */
   async sendKeyBytes(paneId: number, bytes: Uint8Array): Promise<void> {
+    if (bytes.length === 0) return;
     try {
       const client = await this.connection.ready();
       const response = await sendKeyBytes(client, `%${paneId}`, bytes).catch(
         asCommandResponse,
       );
-      if (!response.success) {
+      if (response?.success === false) {
         console.warn(`[collab] sendKeyBytes to %${paneId} failed`);
       }
     } catch (err) {

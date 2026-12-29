@@ -17,22 +17,28 @@
 // overall size stays a ceiling (a control client that declared any size
 // counts for its lifetime), and only the `ignore-size` flag takes it out.
 //
-import { isResourceId } from "./protocol/targets.js";
-import { successfulReply, TmuxInvalidCommandError } from "./errors.js";
+import { successfulReply } from "./errors.js";
 import {
+  type ClientSize as Size,
+  type SizeWindowId,
+  TmuxInvalidCommandError,
+  parseClientSize,
+  parseSizeWindowId,
+} from "./protocol/command-input.js";
+import {
+  encodeClientSize,
+  encodeClientWindowSize,
   refreshClientClearFlags,
-  refreshClientClearWindowSize,
   refreshClientSetFlags,
-  refreshClientSize,
-  refreshClientWindowSize,
 } from "./protocol/encoder.js";
-import { emptyKeysResponse, type CommandResponse } from "./protocol/types.js";
+import type { CommandResponse, CommandResult } from "./protocol/types.js";
 
 /**
  * This client's size (`refresh-client -C`) as methods of the connection, so a
  * connection that shares one tmux client between many consumers can withdraw
  * a consumer's sizes when it goes away. `TmuxClient`, `WebSocketTmuxClient`
- * and the Electron renderer client all implement it.
+ * and the Electron renderer client all implement it. Methods return the
+ * last tmux reply, or null when the requested state requires no command.
  *
  * [LAW:single-enforcer] The client's claims are the one owner of its size; a
  * `refresh-client -C` sent with `execute()` bypasses them and outlives
@@ -43,15 +49,15 @@ export interface ClientSizeSurface {
    * Declare the overall size. tmux holds the latest claim's, and every window
    * no claim sized reads it.
    */
-  setSize(width: number, height: number): Promise<CommandResponse>;
+  setSize(width: number, height: number): Promise<CommandResult>;
   /** Declare the size of window `@windowId`. */
   setWindowSize(
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse>;
+  ): Promise<CommandResult>;
   /** Withdraw this claim's size for window `@windowId`. */
-  clearWindowSize(windowId: number): Promise<CommandResponse>;
+  clearWindowSize(windowId: number): Promise<CommandResult>;
 }
 
 /** One consumer's share of a client's size. */
@@ -61,14 +67,9 @@ export interface ClientSizeClaim extends ClientSizeSurface {
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse>;
+  ): Promise<CommandResult>;
   /** Withdraw every size. A refused cleanup can be retried with release(). */
-  release(): Promise<CommandResponse>;
-}
-
-interface Size {
-  readonly width: number;
-  readonly height: number;
+  release(): Promise<CommandResult>;
 }
 
 /**
@@ -78,19 +79,15 @@ interface Size {
 interface SizeState {
   readonly counts: boolean;
   readonly client: Size | null;
-  readonly windows: ReadonlyMap<number, Size | null>;
+  readonly windows: ReadonlyMap<SizeWindowId, Size | null>;
 }
 
 const IGNORE_SIZE = ["ignore-size"] as const;
 
-// tmux's WINDOW_MINIMUM and WINDOW_MAXIMUM.
-const SIDE_MIN = 1;
-const SIDE_MAX = 10000;
-
 const same = (a: Size, b: Size | null | undefined): boolean =>
   a.width === b?.width && a.height === b.height;
 
-type Target = "client" | number;
+type Target = "client" | SizeWindowId;
 interface Owner {
   released: boolean;
   readonly cleanup: Set<Target>;
@@ -115,35 +112,6 @@ function latest(slot?: Slot): Size | null {
   return result;
 }
 
-export function isSizeSide(side: unknown): side is number {
-  return (
-    typeof side === "number" &&
-    Number.isInteger(side) &&
-    side >= SIDE_MIN &&
-    side <= SIDE_MAX
-  );
-}
-
-function parseSize(command: string, width: number, height: number): Size {
-  if (!isSizeSide(width) || !isSizeSide(height)) {
-    throw new TmuxInvalidCommandError(
-      command,
-      `size ${String(width)}x${String(height)}: each side must be an integer in ${String(SIDE_MIN)}..${String(SIDE_MAX)}`,
-    );
-  }
-  return { width, height };
-}
-
-function parseWindow(command: string, windowId: number): number {
-  if (!isResourceId(windowId)) {
-    throw new TmuxInvalidCommandError(
-      command,
-      `window id ${String(windowId)}: must be a non-negative integer`,
-    );
-  }
-  return windowId;
-}
-
 // Reinsert an owner's size to give it precedence for this slot.
 function editSlot(
   slots: Slots,
@@ -166,7 +134,7 @@ export class ClientSizeClaims {
   // Confirmed command effects can differ from it after a partial refusal.
   private counts = false;
   private client: Size | null = null;
-  private readonly windows = new Map<number, Size>();
+  private readonly windows = new Map<SizeWindowId, Size>();
   private recompute: Recompute | null = null;
 
   /**
@@ -182,7 +150,7 @@ export class ClientSizeClaims {
     const owner: Owner = { released: false, cleanup: new Set() };
     const change = (
       edit: (slots: Slots) => readonly Target[],
-    ): Promise<CommandResponse> =>
+    ): Promise<CommandResult> =>
       this.enqueue(async () => {
         if (owner.released) throw new Error("the size claim was released");
         const proposed = new Map(this.slots);
@@ -225,11 +193,12 @@ export class ClientSizeClaims {
       width: number,
       height: number,
       overall: boolean,
-    ): Promise<CommandResponse> =>
+    ): Promise<CommandResult> =>
       change((slots) => {
-        const command = refreshClientWindowSize(windowId, width, height);
-        const window = parseWindow(command, windowId);
-        const size = parseSize(command, width, height);
+        const window = parseSizeWindowId(windowId);
+        if (window instanceof TmuxInvalidCommandError) throw window;
+        const size = parseClientSize(width, height);
+        if (size instanceof TmuxInvalidCommandError) throw size;
         if (overall) editSlot(slots, "client", owner, size);
         editSlot(slots, window, owner, size);
         return overall ? ["client", window] : [window];
@@ -237,8 +206,9 @@ export class ClientSizeClaims {
     return {
       setSize: (width, height) =>
         change((slots) => {
-          const command = refreshClientSize(width, height);
-          editSlot(slots, "client", owner, parseSize(command, width, height));
+          const size = parseClientSize(width, height);
+          if (size instanceof TmuxInvalidCommandError) throw size;
+          editSlot(slots, "client", owner, size);
           return ["client"];
         }),
       setWindowSize: (windowId, width, height) =>
@@ -247,8 +217,8 @@ export class ClientSizeClaims {
         setWindow(windowId, width, height, true),
       clearWindowSize: (windowId) =>
         change((slots) => {
-          const command = refreshClientClearWindowSize(windowId);
-          const window = parseWindow(command, windowId);
+          const window = parseSizeWindowId(windowId);
+          if (window instanceof TmuxInvalidCommandError) throw window;
           editSlot(slots, window, owner);
           return [window];
         }),
@@ -276,8 +246,8 @@ export class ClientSizeClaims {
   }
 
   private enqueue(
-    operation: () => Promise<CommandResponse>,
-  ): Promise<CommandResponse> {
+    operation: () => Promise<CommandResult>,
+  ): Promise<CommandResult> {
     const result = this.tail.then(operation);
     this.tail = result.then(
       () => undefined,
@@ -291,8 +261,8 @@ export class ClientSizeClaims {
     targets: Iterable<Target>,
     owner: Owner,
     operation: "edit" | "cleanup",
-  ): Promise<CommandResponse> {
-    let response = emptyKeysResponse();
+  ): Promise<CommandResult> {
+    let response: CommandResult = null;
     let wanted = this.state(slots, targets);
     for (;;) {
       const step = this.next(wanted, owner);
@@ -334,7 +304,7 @@ export class ClientSizeClaims {
     for (const [window, size] of wanted.windows) {
       if (size === null && this.windows.has(window)) {
         return {
-          command: refreshClientClearWindowSize(window),
+          command: encodeClientWindowSize(window),
           accept: () => {
             this.windows.delete(window);
             if (this.recompute?.kind === "size") this.recompute = null;
@@ -352,7 +322,7 @@ export class ClientSizeClaims {
 
   private setOverall(size: Size): SizeEffect {
     return {
-      command: refreshClientSize(size.width, size.height),
+      command: encodeClientSize(size),
       accept: () => {
         this.client = size;
         this.recompute = null;
@@ -360,9 +330,9 @@ export class ClientSizeClaims {
     };
   }
 
-  private setWindow(window: number, size: Size): SizeEffect {
+  private setWindow(window: SizeWindowId, size: Size): SizeEffect {
     return {
-      command: refreshClientWindowSize(window, size.width, size.height),
+      command: encodeClientWindowSize(window, size),
       accept: () => {
         this.windows.set(window, size);
         if (this.recompute?.kind === "size") this.recompute = null;
@@ -371,7 +341,7 @@ export class ClientSizeClaims {
   }
 
   private state(slots: Slots, targets: Iterable<Target>): SizeState {
-    const windows = new Map<number, Size | null>();
+    const windows = new Map<SizeWindowId, Size | null>();
     let client: Size | null = null;
     for (const target of targets) {
       const slot = slots.get(target);

@@ -46,10 +46,24 @@ export function latin1ToBytes(str: string): Uint8Array {
   return bytes;
 }
 
-// [LAW:one-source-of-truth] The one decode of a latin1-container field that
-// holds text (a name, a title, a path) to real Unicode, as UTF-8 — what tmux
-// stores. Every text field the library hands out as a string passes here.
+// [LAW:one-source-of-truth] UTF-8 text decoding lives at the byte boundary.
+// Diagnostics use replacement characters so any reply can be shown.
 const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 export function latin1ToText(latin1Field: string): string {
   return textDecoder.decode(latin1ToBytes(latin1Field));
+}
+
+const strictTextDecoder = new TextDecoder("utf-8", {
+  ignoreBOM: true,
+  fatal: true,
+});
+
+/** Read a typed text field, or undefined when the server sent invalid UTF-8. */
+export function readUtf8Field(latin1Field: string): string | undefined {
+  const bytes = latin1ToBytes(latin1Field);
+  try {
+    return strictTextDecoder.decode(bytes);
+  } catch {
+    return undefined;
+  }
 }

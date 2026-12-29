@@ -45,11 +45,24 @@ describe("TmuxClient — subscriptions are methods of the connection", () => {
     }
   });
 
-  it.each(["", "a:b", "a b", "a\0b"])(
-    "refuses the subscription name %j from methods and free functions before writing",
-    async (name) => {
+  it.each(["", "%*", "@*", "%0", "@0", "@4294967295"])(
+    "sends native scope %j with every colon in the format",
+    (what) => {
       const transport = recordingTransport();
       const client = new TmuxClient(transport);
+      void client.subscribeRaw("width", what, "#{?pane_active,yes:no,no}");
+      expect(transport.sent[0].split("\n")[0]).toBe(
+        `refresh-client -B 'width':'${what}':'#{?pane_active,yes:no,no}'`,
+      );
+    },
+  );
+
+  it.each(["", "a:b", "a b", "a\0b", null, 1])(
+    "refuses the subscription name %j from methods and free functions before writing",
+    async (value) => {
+      const transport = recordingTransport();
+      const client = new TmuxClient(transport);
+      const name = value as string;
       const attempts = [
         client.subscribeRaw(name, "%3", "#{pane_width}"),
         client.unsubscribe(name),
@@ -68,12 +81,22 @@ describe("TmuxClient — subscriptions are methods of the connection", () => {
   it.each([
     ["%3\0", "#{pane_width}"],
     ["%3:other", "#{pane_width}"],
+    ["%4294967296", "#{pane_width}"],
+    ["@4294967296", "#{window_width}"],
+    ["%*other", "#{pane_width}"],
+    ["@-1", "#{window_width}"],
+    ["pane", "#{pane_width}"],
+    [null, "#{pane_width}"],
+    ["%3", null],
+    ["%3", 24],
     ["%3", "secret\0suffix"],
   ])(
     "refuses invalid subscription fields %j and %j before writing",
-    async (what, format) => {
+    async (scope, expression) => {
       const transport = recordingTransport();
       const client = new TmuxClient(transport);
+      const what = scope as string;
+      const format = expression as string;
       const attempts = [
         client.subscribeRaw("width", what, format),
         subscribeRaw(client, "width", what, format),

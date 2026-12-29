@@ -266,6 +266,20 @@ describe("fixture: output-octal-escapes.txt", () => {
     expect(pane2Msgs[0].data[0]).toBe(0xff);
   });
 
+  it("substitutes ? for an out-of-range octal escape and keeps adjacent bytes", () => {
+    const { messages, protocolErrors } = collect(
+      "%output %0 A\\377\\400B\\4\r00\\777C\\015\r\n",
+    );
+    expect(protocolErrors).toEqual([]);
+    expect(messages).toEqual([
+      {
+        type: "output",
+        paneId: 0,
+        data: new Uint8Array([0x41, 0xff, 0x3f, 0x42, 0x3f, 0x3f, 0x43, 0x0d]),
+      },
+    ]);
+  });
+
   it("pane 3 VT sequence starts with ESC", () => {
     const { messages } = collect(fixtureContent("output-octal-escapes.txt"));
     const pane3Msg = found(
@@ -480,38 +494,38 @@ describe("fixture: subscription-changed.txt", () => {
     });
   });
 
-  it("second entry: paneId is -1 (dash)", () => {
+  it("uses null for a window report without a pane", () => {
     const { messages } = collect(fixtureContent("subscription-changed.txt"));
     expect(messages[1]).toMatchObject({
       name: "window-sub",
       sessionId: 1,
       windowId: 1,
       windowIndex: 0,
-      paneId: -1,
+      paneId: null,
       value: "window-title",
     });
   });
 
-  it("third entry: windowId and paneId are -1", () => {
+  it("uses null for window and pane fields in a session report", () => {
     const { messages } = collect(fixtureContent("subscription-changed.txt"));
     expect(messages[2]).toMatchObject({
       name: "session-sub",
       sessionId: 1,
-      windowId: -1,
-      windowIndex: -1,
-      paneId: -1,
+      windowId: null,
+      windowIndex: null,
+      paneId: null,
       value: "session-name",
     });
   });
 
-  it("fourth entry: all IDs are -1", () => {
+  it("uses null for every subject field in a global report", () => {
     const { messages } = collect(fixtureContent("subscription-changed.txt"));
     expect(messages[3]).toMatchObject({
       name: "global-sub",
-      sessionId: -1,
-      windowId: -1,
-      windowIndex: -1,
-      paneId: -1,
+      sessionId: null,
+      windowId: null,
+      windowIndex: null,
+      paneId: null,
       value: "global-value",
     });
   });
@@ -748,6 +762,16 @@ describe("fixture: paste-buffer.txt", () => {
     expect(deleted[1].name).toBe("buffer1");
     expect(deleted[2].name).toBe("default");
   });
+
+  it("keeps the full paste buffer name", () => {
+    const { messages } = collect(
+      "%paste-buffer-changed my draft 2\r\n%paste-buffer-deleted my draft 2\r\n",
+    );
+    expect(messages).toEqual([
+      { type: "paste-buffer-changed", name: "my draft 2" },
+      { type: "paste-buffer-deleted", name: "my draft 2" },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -952,19 +976,25 @@ describe("malformed input: a known-type line the parser cannot read", () => {
     // pane / window / session ids
     ["%output %x5 data", "line"],
     ["%output %12abc data", "line"],
+    ["%output %4294967296 data", "line"],
     ["%output 5 data", "line"],
     ["%pause %", "line"],
     ["%window-add @NaN", "line"],
     ["%window-close @1.5", "line"],
+    ["%window-add @4294967296", "line"],
     ["%window-pane-changed @1 %-2", "line"],
     [`%layout-change @z ${layout} ${layout} *`, "line"],
     ["%session-changed $abc main", "line"],
+    ["%session-renamed $4294967296 main", "line"],
     ["%session-window-changed $1 @", "line"],
     ["%client-session-changed /dev/ttys001 $1e3 main", "line"],
     // optional ids and the optional window index
     ["%subscription-changed s $x @1 0 %1 : v", "line"],
     ["%subscription-changed s $1 @1 one %1 : v", "line"],
     ["%subscription-changed s $1 @1 0 %+1 : v", "line"],
+    ["%subscription-changed s $4294967296 - - - : v", "line"],
+    ["%subscription-changed s $1 @4294967296 0 - : v", "line"],
+    ["%subscription-changed s $1 @1 0 %4294967296 : v", "line"],
     // guard fields and %extended-output's age
     ["%begin 1699900000 NaN 1", "begin"],
     ["%begin 1699900000 7 one", "begin"],
@@ -978,19 +1008,19 @@ describe("malformed input: a known-type line the parser cannot read", () => {
     expect(protocolErrors).toEqual([{ type: "protocol-error", kind, line }]);
   });
 
-  it("still reads the `-` of an optional id or index as -1", () => {
+  it("keeps zero and the largest resource ID alongside an absent field", () => {
     const { messages, protocolErrors } = collect(
-      "%subscription-changed s - - - - : v\n",
+      "%subscription-changed label $0 @4294967295 0 - : v\n",
     );
     expect(protocolErrors).toEqual([]);
     expect(messages).toEqual([
       {
         type: "subscription-changed",
-        name: "s",
-        sessionId: -1,
-        windowId: -1,
-        windowIndex: -1,
-        paneId: -1,
+        name: "label",
+        sessionId: 0,
+        windowId: 4294967295,
+        windowIndex: 0,
+        paneId: null,
         value: "v",
       },
     ]);
@@ -1095,36 +1125,25 @@ describe("malformed guard terminator mid-block (tmux-lifecycle-zng.4)", () => {
   });
 });
 
-describe("unknown notification type", () => {
-  it("silently skipped, no message emitted", () => {
-    const { messages } = collect("%unknown-future-type foo bar baz\n");
-    expect(messages).toHaveLength(0);
-  });
-});
-
-describe("binary garbage lines outside response block", () => {
-  it("non-% lines outside blocks are silently ignored", () => {
-    const { messages } = collect(
-      "this is not a notification\nneither is this\n",
-    );
-    expect(messages).toHaveLength(0);
-  });
-});
-
 describe("unguarded lines", () => {
-  it("reports a non-% line outside a block, and never a block's own output", () => {
+  it("reports unrecognized lines outside blocks and preserves them as raw rows inside blocks", () => {
     const unguarded: string[] = [];
-    const parser = new TmuxParser(() => {}, unexpected);
+    const output: string[] = [];
+    const types: string[] = [];
+    const parser = new TmuxParser((msg) => types.push(msg.type), unexpected);
     parser.onUnguardedLine = (line) => unguarded.push(line);
+    parser.onOutputLine = (_commandNumber, row) => output.push(row);
     parser.feed(
       "command attach-session: unknown flag -Z\r\n" +
-        "%begin 1 7 0\ninside the block\n%end 1 7 0\n" +
-        "'false' returned 1\n",
+        "%begin 1 7 0\n%future-notice inside\r\r\n%end 1 7 0\n" +
+        "%future-notice outside\r\r\n%window-add @0\n",
     );
     expect(unguarded).toEqual([
       "command attach-session: unknown flag -Z",
-      "'false' returned 1",
+      "%future-notice outside",
     ]);
+    expect(output).toEqual(["%future-notice inside\r\r"]);
+    expect(types).toEqual(["begin", "end", "window-add"]);
   });
 });
 

@@ -256,6 +256,7 @@ export class BroadcastStore {
         // A pane counts as sent only if tmux accepted it: a tmux %error
         // rejects like a bridge failure does.
         if (outcome.status === "fulfilled") {
+          if (outcome.value === null) continue;
           sentPanes++;
           sentBytes += new TextEncoder().encode(p.text).length;
         } else {

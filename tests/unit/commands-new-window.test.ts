@@ -9,7 +9,7 @@
 
 import { describe, it, expect } from "vitest";
 import { FakeTmuxClient } from "../helpers/fake-tmux-client.js";
-import type { TmuxConnection } from "../../src/client.js";
+import { TmuxClient, type TmuxConnection } from "../../src/client.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   newWindow,
@@ -18,14 +18,77 @@ import {
   WindowSetupError,
   closeWindow,
 } from "../../src/commands/index.js";
-import type { PaneProcess } from "../../src/commands/index.js";
-import { TmuxReplyFormatError } from "../../src/errors.js";
+import type {
+  NewWindowOptions,
+  PaneProcess,
+} from "../../src/commands/index.js";
+import { TmuxCommandError, TmuxReplyFormatError } from "../../src/errors.js";
+import { launchInTarget } from "../../src/panes.js";
 import {
   displayMessageVersion,
   inDirectory,
 } from "../../src/protocol/encoder.js";
+import { STARTUP_GREETING } from "./_helpers/greeting.js";
 
 const VERSION_PROBE = displayMessageVersion();
+
+it.each([
+  [{ select: 1 }, "select must be a boolean"],
+  [{ cwd: null }, "PaneProcess.cwd must be a string"],
+  [{ command: null }, "PaneProcess.command needs a program"],
+  [{ environment: null }, "PaneProcess.environment must be an object"],
+  [
+    { environment: { KEY: null } },
+    "PaneProcess.environment value of KEY must be a string",
+  ],
+  [{ sessionId: NaN }, "Invalid session id"],
+] as const)(
+  "refuses invalid launch options %j before ordinary or retained launches send anything",
+  async (invalid, diagnostic) => {
+    const { client, sent } = fakeConnection([]);
+    const options = { sessionId: 0, ...invalid } as NewWindowOptions;
+    await expect(newWindow(client, options)).rejects.toThrow(diagnostic);
+    await expect(
+      newWindow(client, { ...options, keepOnExit: "always" }),
+    ).rejects.toThrow(diagnostic);
+    expect(sent).toEqual([]);
+  },
+);
+
+it("refuses invalid program inputs before resolving the requested session", async () => {
+  const sent: string[] = [];
+  const client = new TmuxClient({
+    onData(listener) {
+      listener(STARTUP_GREETING);
+    },
+    send(command) {
+      sent.push(command);
+      return { ok: false, reason: "unexpected command", closing: false };
+    },
+    onClose() {},
+    close() {},
+  });
+  const options = {
+    session: "project",
+    directory: "/project",
+    command: ["echo", "hi"],
+  } as const;
+  for (const [invalid, diagnostic] of [
+    [{ directory: null }, "directory must be a string"],
+    [{ command: null }, "PaneProcess.command needs a program"],
+    [
+      { command: ["echo", null] },
+      "PaneProcess.command argument must be a string",
+    ],
+  ] as const) {
+    await expect(
+      // @ts-expect-error JavaScript callers can supply null fields or arguments.
+      launchInTarget(client, { ...options, ...invalid }),
+    ).rejects.toThrow(diagnostic);
+  }
+  expect(sent).toEqual([]);
+  client.close();
+});
 
 it("refuses unusable working directories and programs before allocating a pane", async () => {
   const { client, sent } = fakeConnection([]);
@@ -239,15 +302,79 @@ describe("newWindow", () => {
     [["@12\t%40"]],
     [["@12\t%40\t", "@13\t%41\t"]],
     [["@x\t%40\t"]],
+    [["@4294967296\t%40\t"]],
   ])(
-    "rejects with TmuxReplyFormatError carrying the raw reply for %j",
+    "reports possible creation without assigning IDs for %j",
     async (output) => {
-      const { client } = fakeConnection(output);
+      const { client, sent } = fakeConnection(output);
       const attempt = newWindow(client, { sessionId: 4 });
       await expect(attempt).rejects.toBeInstanceOf(TmuxReplyFormatError);
-      await expect(attempt).rejects.toMatchObject({ output });
+      await expect(attempt).rejects.toMatchObject({
+        command: "new-window",
+        output,
+        message: expect.stringMatching(
+          /may have created.*no reliable creation IDs/,
+        ),
+      });
+      expect(sent).toEqual([NEW_WINDOW]);
     },
   );
+
+  it.each([
+    [["diagnostic", "@12\t%40\t\r", "@13\t%41"]],
+    [["@12\t%40\t", "@12\t%40\t"]],
+  ])(
+    "preserves a unique pair in malformed creation reply %j",
+    async (output) => {
+      const { client, sent } = fakeConnection(output);
+      const attempt = newWindow(client, {
+        sessionId: 4,
+        environment: { API_KEY: "secret-env" },
+        command: ["tool", "secret-arg"],
+      });
+      await expect(attempt).rejects.toBeInstanceOf(WindowSetupError);
+      await expect(attempt).rejects.toMatchObject({
+        created: { windowId: 12, paneId: 40 },
+        cause: expect.objectContaining({
+          name: "TmuxReplyFormatError",
+          command: "new-window",
+          output,
+        }),
+      });
+      await expect(attempt).rejects.not.toThrow(/secret-env|secret-arg/);
+      expect(sent).toHaveLength(1);
+    },
+  );
+
+  it("preserves a tmux refusal even if its diagnostic resembles a receipt", async () => {
+    const { client, sent } = fakeConnection(["@12\t%40\t"]);
+    const execute = client.execute;
+    client.execute = async (command) => ({
+      ...(await execute(command)),
+      success: false,
+    });
+    const attempt = newWindow(client, { sessionId: 4 });
+    await expect(attempt).rejects.toBeInstanceOf(TmuxCommandError);
+    await expect(attempt).rejects.toMatchObject({
+      response: { output: ["@12\t%40\t"] },
+    });
+    expect(sent).toEqual([NEW_WINDOW]);
+  });
+});
+
+it("reports the created split pane in its existing window on a damaged reply", async () => {
+  const { client, sent } = fakeConnection(["@12\t%41\t", "diagnostic"]);
+  const attempt = splitPane(client, { paneId: 40, orientation: "horizontal" });
+  await expect(attempt).rejects.toBeInstanceOf(WindowSetupError);
+  await expect(attempt).rejects.toMatchObject({
+    created: { windowId: 12, paneId: 41 },
+    cause: expect.objectContaining({
+      name: "TmuxReplyFormatError",
+      command: "split-window",
+    }),
+    message: expect.stringContaining("reported pane %41 in window @12"),
+  });
+  expect(sent).toHaveLength(1);
 });
 
 describe("respawnPane", () => {
@@ -425,6 +552,43 @@ it("returns the temporary window's cleanup IDs if a 3.6 launch cannot split", as
   ).rejects.toMatchObject({ cause, created: { windowId: 3, paneId: 7 } });
   expect(sent).toEqual([VERSION_PROBE, `${NEW_WINDOW} -- /bin/cat -u`]);
 });
+
+it.each([
+  [["diagnostic", "@3\t%8\t"], 8],
+  [["@3\t%8\t", "@3\t%9\t"], 7],
+  [["@8\t%9\t"], 7],
+  [["@3\t%7\t"], 7],
+] as const)(
+  "preserves the retained window address from split reply %j with pane %i",
+  async (output, paneId) => {
+    const { client, sent } = fakeConnection(["@3\t%7\t"], "3.6");
+    const execute = client.execute;
+    client.execute = async (command) => {
+      const reply = await execute(command);
+      return command.includes("split-window") ? { ...reply, output } : reply;
+    };
+    const attempt = newWindow(client, {
+      sessionId: 4,
+      keepOnExit: "always",
+      command: ["tool", "secret-arg"],
+    });
+    await expect(attempt).rejects.toBeInstanceOf(WindowSetupError);
+    await expect(attempt).rejects.toMatchObject({
+      created: { windowId: 3, paneId },
+      cause: expect.objectContaining({
+        name: "TmuxReplyFormatError",
+        command: "split-window",
+        output,
+      }),
+    });
+    await expect(attempt).rejects.not.toThrow("secret-arg");
+    expect(sent).toEqual([
+      VERSION_PROBE,
+      `${NEW_WINDOW} -- /bin/cat -u`,
+      expect.stringMatching(/^set-option .* ; split-window /),
+    ]);
+  },
+);
 
 it("returns cleanup IDs on a refused retained respawn", async () => {
   const { client } = fakeConnection(["@3\t%7\t"]);

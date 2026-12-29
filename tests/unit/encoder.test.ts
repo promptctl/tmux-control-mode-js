@@ -9,6 +9,7 @@ import {
   refreshClientPaneAction,
   refreshClientSubscribe,
   refreshClientUnsubscribe,
+  listPaneTopology,
   sendKeys,
   sendKeyBytes,
   splitWindow,
@@ -91,6 +92,44 @@ describe("refreshClientClearWindowSize", () => {
   });
 });
 
+it("encodes numeric window zero and both supported size boundaries", () => {
+  expect(refreshClientWindowSize(0, 1, 10000)).toBe(
+    "refresh-client -C @0:1x10000",
+  );
+  expect(refreshClientClearWindowSize(0xffffffff)).toBe(
+    "refresh-client -C @4294967295:",
+  );
+});
+
+it.each([0, 10001, 1.5, NaN, Infinity, "80"])(
+  "rejects invalid dimensions %j from both raw size encoders",
+  (side) => {
+    for (const [width, height] of [
+      [side, 24],
+      [80, side],
+    ]) {
+      expect(() =>
+        refreshClientSize(width as number, height as number),
+      ).toThrow(TmuxInvalidCommandError);
+      expect(() =>
+        refreshClientWindowSize(0, width as number, height as number),
+      ).toThrow(TmuxInvalidCommandError);
+    }
+  },
+);
+
+it.each([-1, 0x100000000, NaN, "@0"])(
+  "rejects invalid numeric window IDs %j from raw sizing encoders",
+  (windowId) => {
+    expect(() => refreshClientWindowSize(windowId as number, 80, 24)).toThrow(
+      TmuxInvalidCommandError,
+    );
+    expect(() => refreshClientClearWindowSize(windowId as number)).toThrow(
+      TmuxInvalidCommandError,
+    );
+  },
+);
+
 describe("refreshClientPaneAction", () => {
   // tmux's command parser splits unquoted arguments on ':', so the
   // pane:action token must be quoted as a single argument.
@@ -119,24 +158,41 @@ describe("refreshClientPaneAction", () => {
   });
 });
 
+it("renders the target kind of pane actions and filtered topology reads", () => {
+  expect(refreshClientPaneAction(0, PaneAction.On)).toBe(
+    "refresh-client -A '%0:on'",
+  );
+  expect(listPaneTopology({ paneId: 0 })).toContain("#{==:#{pane_id},%0}");
+  expect(listPaneTopology({ windowId: 0 })).toContain("#{==:#{window_id},@0}");
+  expect(() => refreshClientPaneAction(NaN, PaneAction.On)).toThrow(
+    "Invalid pane id",
+  );
+  expect(() => listPaneTopology({ paneId: 0x100000000 })).toThrow(
+    "Invalid pane id",
+  );
+  expect(() => listPaneTopology({ windowId: NaN })).toThrow(
+    "Invalid window id",
+  );
+});
+
 describe("refreshClientSubscribe", () => {
   it("simple name, what, format are individually single-quoted", () => {
-    const result = refreshClientSubscribe("my-sub", "pane", "#{pane_title}");
-    expect(result).toBe("refresh-client -B 'my-sub':'pane':'#{pane_title}'");
+    const result = refreshClientSubscribe("my-sub", "%0", "#{pane_title}");
+    expect(result).toBe("refresh-client -B 'my-sub':'%0':'#{pane_title}'");
   });
 
   it("name with single quote is properly escaped", () => {
-    const result = refreshClientSubscribe("sub's", "pane", "#{pane_id}");
+    const result = refreshClientSubscribe("sub's", "%*", "#{pane_id}");
     expect(result).toContain("'sub'\\''s'");
   });
 
   it("format with special chars is properly quoted", () => {
-    const result = refreshClientSubscribe("s", "window", "$(echo)");
+    const result = refreshClientSubscribe("s", "@*", "$(echo)");
     expect(result).toContain("'$(echo)'");
   });
 
   it("does not include a trailing newline", () => {
-    const result = refreshClientSubscribe("a", "b", "c");
+    const result = refreshClientSubscribe("a", "", "c");
     expect(result.endsWith("\n")).toBe(false);
   });
 

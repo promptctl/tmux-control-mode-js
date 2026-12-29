@@ -4,7 +4,11 @@
 // starts cleanup after removing the departing peer. Resource ledgers record
 // only their own claims and transitions.
 
-import type { CommandResponse } from "../protocol/types.js";
+import type { CommandResult } from "../protocol/types.js";
+import type {
+  FormatSubscription,
+  SubscriptionName,
+} from "../protocol/command-input.js";
 
 import type { TmuxClient } from "../client.js";
 import { isCrossSessionLayoutRelayFrame } from "../cross-session-layout-messages.js";
@@ -86,10 +90,9 @@ export interface BridgeConnection<L extends boolean = boolean> {
    *
    * Behavior:
    *   - First peer to claim `name` writes the canonical `(what, format)`
-   *     and forwards `client.subscribeRaw(name, what, format)` to tmux.
+   *     and forwards the subscription to tmux.
    *   - Subsequent peers claiming the same name with MATCHING `(what, format)`
-   *     just bump the refcount; the helper synthesizes a success response so
-   *     tmux is not asked twice.
+   *     share the in-flight install reply or return null if already installed.
    *   - A peer claiming an existing name with DIFFERENT `(what, format)`
    *     is rejected with `BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT`. Silently
    *     overwriting tmux's binding would change the wire format observed by
@@ -99,10 +102,8 @@ export interface BridgeConnection<L extends boolean = boolean> {
    */
   subscribeForPeer(
     peer: Peer,
-    name: string,
-    what: string,
-    format: string,
-  ): Promise<CommandResponse>;
+    subscription: FormatSubscription,
+  ): Promise<CommandResult>;
 
   /**
    * Forward an `unsubscribe` RPC through the bridge.
@@ -110,10 +111,13 @@ export interface BridgeConnection<L extends boolean = boolean> {
    * - A peer that does not own `name` is rejected with
    *   `BRIDGE_UNKNOWN_SUBSCRIPTION` — preventing one connection from tearing
    *   down another connection's subscriptions.
-   * - When the LAST owner drops the name, `client.unsubscribe(name)` is
-   *   forwarded to tmux. Otherwise the helper synthesizes success.
+   * - When the LAST owner drops the name, the removal is forwarded to tmux.
+   *   With owners still subscribed, this returns null.
    */
-  unsubscribeForPeer(peer: Peer, name: string): Promise<CommandResponse>;
+  unsubscribeForPeer(
+    peer: Peer,
+    name: SubscriptionName,
+  ): Promise<CommandResult>;
 
   /**
    * Turn on cross-session layout coverage for this peer: the shared client
@@ -333,8 +337,8 @@ export function createBridgeConnection<L extends boolean>(
     assertLive,
     removePeer,
 
-    subscribeForPeer(peer, name, what, format) {
-      return subscription.subscribe(peer, name, what, format);
+    subscribeForPeer(peer, request) {
+      return subscription.subscribe(peer, request);
     },
 
     unsubscribeForPeer(peer, name) {

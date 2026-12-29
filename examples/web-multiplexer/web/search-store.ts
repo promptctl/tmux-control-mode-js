@@ -33,6 +33,7 @@ import { bytesToLatin1 } from "@promptctl/tmux-control-mode-js/protocol";
 import { listPaneIds } from "./list-pane-ids.ts";
 import type { TmuxConnection } from "@promptctl/tmux-control-mode-js/protocol";
 import {
+  paneNumber,
   serverScope,
   TmuxCommandError,
 } from "@promptctl/tmux-control-mode-js/protocol";
@@ -217,9 +218,10 @@ export class SearchStore {
 
       runInAction(() => {
         for (const screen of captures) {
-          if (screen)
-            for (const row of screen.lines)
-              this.appendLine(screen.paneId, bytesToLatin1(row));
+          if (screen === null) continue;
+          const paneId = paneNumber(screen.paneId);
+          for (const row of screen.lines)
+            this.appendLine(paneId, bytesToLatin1(row));
         }
         this.backfilled = true;
         this.version++;

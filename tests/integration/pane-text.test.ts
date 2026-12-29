@@ -50,7 +50,7 @@ it.runIf(process.env.TMUX_INTEGRATION === "1")(
           (rows) => rows[0]?.trimEnd() === text,
           text,
         );
-        const picture = await capturePaneScreen(client, id, {
+        const picture = await capturePaneScreen(client, `%${id}`, {
           format: "plain",
         });
         expect(rows).toEqual([

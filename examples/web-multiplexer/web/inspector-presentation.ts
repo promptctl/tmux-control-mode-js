@@ -98,6 +98,9 @@ function describe(
     };
   }
   if (w.dir === "in-response") {
+    if (w.response === null) {
+      return { type: `response #${w.call.id}`, summary: "No command sent" };
+    }
     const head = w.response.output[0] ?? "";
     const more =
       w.response.output.length > 1 ? ` …+${w.response.output.length - 1}` : "";
@@ -127,7 +130,11 @@ export function renderPayload(w: WireEntry): string {
   }
   if (w.dir === "in-response") {
     const req = JSON.stringify(w.call, null, 2);
-    return `latency: ${formatMs(w.latencyMs)}\nsuccess: ${w.response.success}\n\n--- request ---\n${req}\n\n--- response ---\n${JSON.stringify(w.response, null, 2)}`;
+    const status =
+      w.response === null
+        ? "No command sent"
+        : `success: ${w.response.success}`;
+    return `latency: ${formatMs(w.latencyMs)}\n${status}\n\n--- request ---\n${req}\n\n--- response ---\n${JSON.stringify(w.response, null, 2)}`;
   }
   return JSON.stringify({ id: w.id, message: w.message }, null, 2);
 }

@@ -15,14 +15,14 @@ import type { RequestOutcome } from "../command-line.js";
 import type { ConnectionStateMessage } from "../connection-state.js";
 import type {
   CommandResponse,
+  CommandResult,
   NewWindowResult,
   ExitMessage,
-  PaneCapture,
   PaneRecord,
   SessionRecord,
   WindowRecord,
 } from "../protocol/types.js";
-import { PaneAction, emptyKeysResponse } from "../protocol/types.js";
+import { PaneAction } from "../protocol/types.js";
 import type {
   NewWindowPlacement,
   PaneProcess,
@@ -48,6 +48,7 @@ import {
   refreshClientQueryClipboard,
   displayMessageVersion,
   displayMessageOwnClient,
+  OWN_CLIENT_REPLY_FIELDS,
   displayMessagePaneCwd,
   listWindowsCommand,
   listPanesCommand,
@@ -65,15 +66,13 @@ import {
   displayMessageServerPid,
 } from "../protocol/encoder.js";
 import {
-  parseListReply,
   parseNewWindowReply,
-  parsePaneCwdReply,
+  parsePaneCwdLine,
   parsePaneRecordLine,
   parseSessionRecordLine,
   parseWindowRecordLine,
 } from "../pane-output.js";
-import { prepareCapture } from "../pane-screen.js";
-import { latin1ToBytes } from "../protocol/byte-codec.js";
+import { readUtf8Field } from "../protocol/byte-codec.js";
 import { parseUint } from "../protocol/uint.js";
 import {
   type TmuxVersion,
@@ -99,6 +98,8 @@ import {
 import { paneIdOf } from "../protocol/targets.js";
 import { readFlag } from "../protocol/flag.js";
 import { recordFields, recordFormat } from "../protocol/record.js";
+import { readListReply, readSingleReply } from "../reply.js";
+import { readFreeText } from "../protocol/free-text.js";
 import {
   PROCESS_FIELDS,
   type PaneExit,
@@ -262,10 +263,9 @@ export type { NewWindowPlacement, PaneProcess, SplitOptions };
 async function listRecords<T>(
   client: Pick<TmuxConnection, "execute">,
   command: string,
-  parseLine: (line: string) => T | null,
+  parseLine: (line: string) => T | undefined,
 ): Promise<readonly T[]> {
-  const response = await client.execute(command);
-  return parseListReply(command, response.output, parseLine);
+  return readListReply(command, await client.execute(command), parseLine);
 }
 
 export function listWindows(
@@ -286,65 +286,53 @@ export function listSessions(
   return listRecords(client, listSessionsCommand(), parseSessionRecordLine);
 }
 
-// [LAW:one-source-of-truth] Each decoded logical line still carries its
-// bytes as Latin-1 code units. `latin1ToBytes` unwraps those bytes.
-// [LAW:carrying-cost] `-S -` makes this the one command whose output can be
-// arbitrarily large (a full scrollback, not a bounded `-F` list). Converting
-// per line into one preallocated buffer avoids materializing a second
-// full-size copy as an intermediate `rows.join("\n")` string
-// (which `String.fromCharCode`-based latin1 content doubles again, being
-// UTF-16) before it is ever reduced to bytes.
-export async function capturePane(
-  client: TmuxConnection,
-  paneId: number,
-): Promise<PaneCapture> {
-  const capture = prepareCapture(paneId, {
-    layout: "joined",
-    format: "ansi",
-    history: "all",
-  });
-  const { output } = successfulReply(await client.execute(capture.command));
-  const { rows } = capture.read(output);
-  const lines = rows.map(latin1ToBytes);
-  const separatorCount = lines.length > 0 ? lines.length - 1 : 0;
-  const bytes = new Uint8Array(
-    lines.reduce((total, line) => total + line.length, separatorCount),
-  );
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (i > 0) bytes[offset++] = 0x0a; // "\n" between captured lines
-    bytes.set(lines[i], offset);
-    offset += lines[i].length;
-  }
-  return { bytes, lineCount: lines.length };
-}
-
 // [LAW:one-source-of-truth] Command and reply format live in encoder.ts,
 // the reply grammar in pane-output.ts.
-// [LAW:no-silent-failure] A reply that is not exactly one `@N\t%N` line
-// throws rather than inventing ids. The error names the tmux command and
-// does not quote the line sent, which holds every -e value.
+// [LAW:no-silent-failure] A damaged reply can still identify the resource
+// allocated by tmux. Name the creation command without quoting its arguments.
 async function createResource(
   client: Executor,
+  operation: "new-window" | "split-window",
   command: string,
+  splitFrom?: NewWindowResult,
 ): Promise<NewWindowResult> {
+  const readReceipt = (output: readonly string[]) => {
+    const receipt = parseNewWindowReply(output);
+    if (
+      splitFrom &&
+      receipt &&
+      (receipt.created.windowId !== splitFrom.windowId ||
+        receipt.created.paneId === splitFrom.paneId)
+    )
+      return undefined;
+    return receipt;
+  };
   const response = successfulReply(
     await client.execute(command).catch((cause: unknown) => {
       if (cause instanceof TransportClosedError) {
-        const created = parseNewWindowReply(
-          cause.completed.flatMap((block) => block.output),
+        // The retained split is preceded by set-option in the same line.
+        // Its completed block alone cannot prove the split ran.
+        const receipt = readReceipt(
+          cause.completed
+            .slice(splitFrom ? 1 : 0)
+            .flatMap((block) => (block.success ? block.output : [])),
         );
-        if (created) throw new WindowSetupError(created, cause);
+        if (receipt) throw new WindowSetupError(receipt.created, cause);
       }
       throw cause;
     }),
   );
-  const result = parseNewWindowReply(response.output);
-  if (result === null) {
-    // [LAW:effects-at-boundaries] The command arguments carry process environment values.
-    throw new TmuxReplyFormatError(command.split(" ", 1)[0], response.output);
-  }
-  return result;
+  const receipt = readReceipt(response.output);
+  if (receipt?.kind === "complete") return receipt.created;
+  const cause = new TmuxReplyFormatError(
+    operation,
+    response.output,
+    receipt
+      ? "expected exactly one creation receipt"
+      : "tmux may have created a resource, but the reply contains no reliable creation IDs",
+  );
+  if (receipt) throw new WindowSetupError(receipt.created, cause);
+  throw cause;
 }
 
 /**
@@ -381,7 +369,11 @@ export async function newWindow(
 ): Promise<NewWindowResult> {
   const retention = windowRetention(options);
   if (!retention)
-    return createResource(client, encodeNewWindow(options, options));
+    return createResource(
+      client,
+      "new-window",
+      encodeNewWindow(options, options),
+    );
   const plan = prepareRetainedWindow(options, retention);
   return launch(
     client,
@@ -393,6 +385,7 @@ export async function newWindow(
         meetsTmuxVersion(version, RESPAWN_PANE_MIN_VERSION);
       const created = await createResource(
         link,
+        "new-window",
         canRespawn ? plan.empty : plan.temporary,
       );
       // [LAW:no-silent-failure] On 3.6–3.7 the split creates the
@@ -400,7 +393,12 @@ export async function newWindow(
       let receipt = created;
       try {
         if (!canRespawn) {
-          receipt = await createResource(link, plan.split(created));
+          receipt = await createResource(
+            link,
+            "split-window",
+            plan.split(created),
+            created,
+          );
           successfulReply(
             await link.execute(plan.finish(created, receipt.paneId)),
           );
@@ -483,7 +481,7 @@ export async function newEmptyWindow(
     client,
     "newEmptyWindow (new-window -E)",
     EMPTY_WINDOW_MIN_VERSION,
-    (link) => createResource(link, command),
+    (link) => createResource(link, "new-window", command),
   );
 }
 
@@ -535,27 +533,21 @@ export async function paneCwd(
     PANE_CWD_MIN_VERSION,
   );
   const command = displayMessagePaneCwd(paneId);
-  const response = await client.execute(command);
-  const cwd = parsePaneCwdReply(response.output);
-  if (cwd === null) {
-    throw new TmuxReplyFormatError(command, response.output);
-  }
-  if (cwd === "") throw new PaneCwdUnavailableError(paneId);
+  const cwd = readSingleReply(
+    command,
+    await client.execute(command),
+    parsePaneCwdLine,
+  );
+  if (cwd === null) throw new PaneCwdUnavailableError(paneId);
   return cwd;
 }
 
-// [LAW:types-are-the-program] The encoder returns null for empty keys
-// (no valid wire form exists). A null-keyed send is a no-op — resolved
-// immediately with a synthetic success so callers never see a branch.
-// [LAW:one-source-of-truth] The synthetic response is built by the canonical
-// emptyKeysResponse(); this function does not mint its own.
+// [LAW:types-are-the-program] Empty input has no wire form or reply.
 function executeKeys(
   client: TmuxConnection,
   cmd: string | null,
-): Promise<CommandResponse> {
-  return cmd === null
-    ? Promise.resolve(emptyKeysResponse())
-    : client.execute(cmd);
+): Promise<CommandResult> {
+  return cmd === null ? Promise.resolve(null) : client.execute(cmd);
 }
 
 export type { NamedKey };
@@ -590,7 +582,7 @@ export function sendKeys(
   client: TmuxConnection,
   target: string | number,
   keys: string,
-): Promise<CommandResponse> {
+): Promise<CommandResult> {
   return executeKeys(client, encodeSendKeys(target, keys));
 }
 
@@ -599,7 +591,7 @@ export function sendKeyBytes(
   client: TmuxConnection,
   target: string | number,
   bytes: Uint8Array,
-): Promise<CommandResponse> {
+): Promise<CommandResult> {
   return executeKeys(client, encodeSendKeyBytes(target, bytes));
 }
 
@@ -623,7 +615,7 @@ export async function subscribeRaw(
   name: string,
   what: string,
   format: string,
-): Promise<CommandResponse> {
+): Promise<CommandResult> {
   if (client.subscriptionOwner)
     return client.subscriptionOwner.subscribeRaw(name, what, format);
   return client.execute(refreshClientSubscribe(name, what, format));
@@ -632,7 +624,7 @@ export async function subscribeRaw(
 export async function unsubscribe(
   client: TmuxConnection,
   name: string,
-): Promise<CommandResponse> {
+): Promise<CommandResult> {
   if (client.subscriptionOwner)
     return client.subscriptionOwner.unsubscribe(name);
   return client.execute(refreshClientUnsubscribe(name));
@@ -669,16 +661,11 @@ export function clearFlags(
 export async function queryTmuxVersion(
   client: TmuxConnection,
 ): Promise<TmuxVersion> {
-  const response = successfulReply(
-    await client.execute(displayMessageVersion()),
-  );
-  if (response.output.length !== 1) {
-    throw new TmuxReplyFormatError(displayMessageVersion(), response.output);
-  }
-  const version = parseTmuxVersionValue(response.output[0]);
-  if (version === null) {
-    throw new UnrecognizedTmuxVersionError(response.output);
-  }
+  const command = displayMessageVersion();
+  const response = await client.execute(command);
+  const line = readSingleReply(command, response, readUtf8Field);
+  const version = parseTmuxVersionValue(line);
+  if (version === null) throw new UnrecognizedTmuxVersionError(response.output);
   return version;
 }
 
@@ -697,37 +684,32 @@ export interface OwnClient {
   readonly flags: readonly string[];
 }
 
-const OWN_CLIENT_LINE = /^(\d+) (\S+) (.+)$/;
-
-// [LAW:parse-dont-validate] The reply either becomes an OwnClient or throws;
-// no partially-filled identity reaches a caller.
-export function parseOwnClientLine(lines: readonly string[]): OwnClient {
-  const match = lines.length === 1 ? OWN_CLIENT_LINE.exec(lines[0]) : null;
-  if (match === null) {
-    throw new TmuxReplyFormatError(displayMessageOwnClient(), lines);
-  }
-  return {
-    pid: Number(match[1]),
-    flags: match[2].split(","),
-    name: match[3],
-  };
+function parseOwnClientLine(line: string): OwnClient | undefined {
+  const fields = recordFields(line, OWN_CLIENT_REPLY_FIELDS.length);
+  if (!fields) return undefined;
+  const [rawPid, rawFlags, rawName] = fields;
+  const pid = parseUint(rawPid);
+  const name = readFreeText(rawName);
+  if (pid === undefined || !name) return undefined;
+  const flags = rawFlags === "" ? [] : rawFlags.split(",");
+  if (flags.some((flag) => !flag || /\s/.test(flag))) return undefined;
+  return { pid, flags, name };
 }
 
 /** Identify this connection's own tmux client (see {@link OwnClient}). */
 export async function getOwnClient(client: TmuxConnection): Promise<OwnClient> {
-  const response = await client.execute(displayMessageOwnClient());
-  return parseOwnClientLine(response.output);
+  const command = displayMessageOwnClient();
+  return readSingleReply(
+    command,
+    await client.execute(command),
+    parseOwnClientLine,
+  );
 }
 
 /** The server's own pid, from `#{pid}`. */
 export async function getServerPid(client: TmuxConnection): Promise<number> {
-  const response = await client.execute(displayMessageServerPid());
-  const pid =
-    response.output.length === 1 ? parseUint(response.output[0]) : undefined;
-  if (pid === undefined) {
-    throw new TmuxReplyFormatError(displayMessageServerPid(), response.output);
-  }
-  return pid;
+  const command = displayMessageServerPid();
+  return readSingleReply(command, await client.execute(command), parseUint);
 }
 
 /** The live version, when it meets a floor, or the shortfall. */
@@ -832,7 +814,7 @@ export class WindowSetupError extends Error {
     cause: unknown,
   ) {
     super(
-      `Created window ${created.windowId}, but pane ${created.paneId} setup failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Setup failed after tmux reported pane %${created.paneId} in window @${created.windowId}. ${cause instanceof Error ? cause.message : String(cause)}`,
       { cause },
     );
     this.name = "WindowSetupError";
@@ -844,7 +826,7 @@ export async function splitPane(
   client: Executor,
   options: SplitPaneOptions,
 ): Promise<NewWindowResult> {
-  return createResource(client, encodeSplitPane(options));
+  return createResource(client, "split-window", encodeSplitPane(options));
 }
 /** Close the window across all of its links. */
 export async function closeWindow(client: Executor, windowId: number) {

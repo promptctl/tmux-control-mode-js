@@ -12,11 +12,13 @@ import type {
 import { isControlGuard, isGuardFlags } from "./types.js";
 import { decodeOctalEscapes } from "./decode.js";
 import { windowLayoutFields } from "./layout.js";
+import { stripTransportCR } from "./record.js";
+import { parseResourceId, parseSigilId } from "./targets.js";
 import { parseUint } from "./uint.js";
 
 // ---------------------------------------------------------------------------
 // Field readers — one per field convention
-// [LAW:one-source-of-truth] Canonical ID and number reading lives here only.
+// [LAW:single-enforcer] Invalid fields fail through the same line parser.
 // ---------------------------------------------------------------------------
 
 /**
@@ -39,7 +41,7 @@ function readUint(raw: string): number {
 
 /** Read `<prefix>N` (`%N`, `@N`, `$N`) → N, or the line is malformed. */
 function readPrefixedId(prefix: "%" | "@" | "$", raw: string): number {
-  return raw.startsWith(prefix) ? readUint(raw.slice(1)) : malformed();
+  return parseSigilId(prefix, raw) ?? malformed();
 }
 
 function parsePaneId(raw: string): number {
@@ -63,6 +65,16 @@ function parseSessionId(raw: string): number {
 
 // A per-type parser returns its message or throws `MalformedLine`.
 type LineParseFn = (args: string) => TmuxMessage;
+
+function splitFirstField(
+  text: string,
+  start = 0,
+): [first: string, rest?: string] {
+  const end = text.indexOf(" ", start);
+  return end === -1
+    ? [text.slice(start)]
+    : [text.slice(start, end), text.slice(end + 1)];
+}
 
 type GuardFields = Omit<BeginMessage, "type">;
 
@@ -113,14 +125,11 @@ function identifiesGuard(
 }
 
 function parseOutput(args: string): TmuxMessage {
-  const spaceIdx = args.indexOf(" ");
-  if (spaceIdx === -1) malformed();
-  const paneRaw = args.slice(0, spaceIdx);
-  const value = args.slice(spaceIdx + 1);
+  const [paneRaw, value] = splitFirstField(args);
   return {
     type: "output",
     paneId: parsePaneId(paneRaw),
-    data: decodeOctalEscapes(value),
+    data: decodeOctalEscapes(value ?? malformed()),
   };
 }
 
@@ -144,9 +153,8 @@ function parsePaneIdOnly(
   type: "pause" | "continue" | "pane-mode-changed",
 ): LineParseFn {
   return (args: string): TmuxMessage => {
-    const paneRaw = args.split(" ")[0];
-    if (!paneRaw) malformed();
-    return { type, paneId: parsePaneId(paneRaw) } as TmuxMessage;
+    const [paneRaw] = splitFirstField(args);
+    return { type, paneId: parsePaneId(paneRaw) };
   };
 }
 
@@ -158,9 +166,8 @@ function parseWindowIdOnly(
     | "unlinked-window-close",
 ): LineParseFn {
   return (args: string): TmuxMessage => {
-    const winRaw = args.split(" ")[0];
-    if (!winRaw) malformed();
-    return { type, windowId: parseWindowId(winRaw) } as TmuxMessage;
+    const [winRaw] = splitFirstField(args);
+    return { type, windowId: parseWindowId(winRaw) };
   };
 }
 
@@ -168,13 +175,12 @@ function parseWindowRenamed(
   type: "window-renamed" | "unlinked-window-renamed",
 ): LineParseFn {
   return (args: string): TmuxMessage => {
-    const spaceIdx = args.indexOf(" ");
-    if (spaceIdx === -1) malformed();
+    const [window, name] = splitFirstField(args);
     return {
       type,
-      windowId: parseWindowId(args.slice(0, spaceIdx)),
-      name: args.slice(spaceIdx + 1),
-    } as TmuxMessage;
+      windowId: parseWindowId(window),
+      name: name ?? malformed(),
+    };
   };
 }
 
@@ -202,13 +208,12 @@ function parseSessionWithName(
   type: "session-changed" | "session-renamed",
 ): LineParseFn {
   return (args: string): TmuxMessage => {
-    const spaceIdx = args.indexOf(" ");
-    if (spaceIdx === -1) malformed();
+    const [session, name] = splitFirstField(args);
     return {
       type,
-      sessionId: parseSessionId(args.slice(0, spaceIdx)),
-      name: args.slice(spaceIdx + 1),
-    } as TmuxMessage;
+      sessionId: parseSessionId(session),
+      name: name ?? malformed(),
+    };
   };
 }
 
@@ -229,14 +234,12 @@ function parseSessionWindowChanged(args: string): TmuxMessage {
 function parseClientSessionChanged(args: string): TmuxMessage {
   const spaceIdx = args.indexOf(" $");
   if (spaceIdx <= 0) malformed();
-  const rest = args.slice(spaceIdx + 1);
-  const spaceIdx2 = rest.indexOf(" ");
-  if (spaceIdx2 === -1) malformed();
+  const [session, name] = splitFirstField(args, spaceIdx + 1);
   return {
     type: "client-session-changed",
     clientName: args.slice(0, spaceIdx),
-    sessionId: parseSessionId(rest.slice(0, spaceIdx2)),
-    name: rest.slice(spaceIdx2 + 1),
+    sessionId: parseSessionId(session),
+    name: name ?? malformed(),
   };
 }
 
@@ -259,8 +262,8 @@ const subscriptionHeader =
   /^(.*) (?:\$(\d+)|-) (?:@(\d+)|-) (?:(\d+)|-) (?:%(\d+)|-)(?: .*)?$/s;
 
 // A '-' in a subscription leaves its numeric capture absent.
-function subscriptionNumber(digits: string | undefined): number {
-  return digits === undefined ? -1 : readUint(digits);
+function subscriptionId(digits: string | undefined): number | null {
+  return digits === undefined ? null : (parseResourceId(digits) ?? malformed());
 }
 
 function parseSubscriptionChanged(args: string): TmuxMessage {
@@ -275,10 +278,10 @@ function parseSubscriptionChanged(args: string): TmuxMessage {
   return {
     type: "subscription-changed",
     name,
-    sessionId: subscriptionNumber(session),
-    windowId: subscriptionNumber(window),
-    windowIndex: subscriptionNumber(index),
-    paneId: subscriptionNumber(pane),
+    sessionId: subscriptionId(session),
+    windowId: subscriptionId(window),
+    windowIndex: index === undefined ? null : readUint(index),
+    paneId: subscriptionId(pane),
     value: args.slice(colonIdx + 3),
   };
 }
@@ -418,19 +421,11 @@ const LOST_SYNC: StreamPosition = { at: "lost-sync" };
 const DCS_INTRODUCER = "\x1bP1000p";
 
 function readWireLine(line: string) {
-  let cleanEnd = line.length;
-  while (cleanEnd > 0 && line.charCodeAt(cleanEnd - 1) === 0x0d) cleanEnd--;
-  const cleanLine = cleanEnd === line.length ? line : line.slice(0, cleanEnd);
+  const cleanLine = stripTransportCR(line);
   if (cleanLine.charCodeAt(0) !== 0x25)
     return { cleanLine, type: undefined, args: "" };
-  const spaceIdx = cleanLine.indexOf(" ", 1);
-  return spaceIdx === -1
-    ? { cleanLine, type: cleanLine.slice(1), args: "" }
-    : {
-        cleanLine,
-        type: cleanLine.slice(1, spaceIdx),
-        args: cleanLine.slice(spaceIdx + 1),
-      };
+  const [type, args = ""] = splitFirstField(cleanLine, 1);
+  return { cleanLine, type, args };
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +463,7 @@ export class TmuxParser {
     null;
 
   /**
-   * Optional callback for a non-`%` line outside any response block, its
+   * Optional callback for an unrecognized line outside any response block, its
    * trailing `\r` run stripped. tmux writes one in place of a guard block
    * when it cannot parse the command it was started with (`command
    * attach-session: unknown flag -Z`), and after a block for what
@@ -653,15 +648,9 @@ export class TmuxParser {
       ? raw.slice(DCS_INTRODUCER.length)
       : raw;
     const { cleanLine, type: typeStr, args: argsStr } = readWireLine(line);
-    if (typeStr === undefined) {
-      if (this.onUnguardedLine) deliver(this.onUnguardedLine, cleanLine);
-      return;
-    }
-
-    const parser = PARSERS.get(typeStr);
+    const parser = typeStr === undefined ? undefined : PARSERS.get(typeStr);
     if (parser === undefined) {
-      // Unknown notification type — skip silently. The protocol may evolve
-      // and we must not crash on unrecognized messages.
+      if (this.onUnguardedLine) deliver(this.onUnguardedLine, cleanLine);
       return;
     }
 

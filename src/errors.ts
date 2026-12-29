@@ -18,7 +18,8 @@
 import { latin1ToText } from "./protocol/byte-codec.js";
 import { BridgeError } from "./bridge-error.js";
 import type { ConnectionState } from "./connection-state.js";
-import type { CommandResponse } from "./protocol/types.js";
+import { stripTransportCR } from "./protocol/record.js";
+import type { CommandResponse, CommandResult } from "./protocol/types.js";
 import type { TmuxVersion } from "./tmux-compat.js";
 
 export { TmuxInvalidCommandError } from "./protocol/command-input.js";
@@ -62,9 +63,8 @@ export class TmuxCommandError extends Error {
     // skipped as blank.
     const output = response.output.map(latin1ToText);
     const headline =
-      output
-        .map((line) => line.replace(/\r+$/, ""))
-        .find((line) => line.length > 0) ?? "tmux command failed (%error)";
+      output.map(stripTransportCR).find((line) => line.length > 0) ??
+      "tmux command failed (%error)";
     super(headline);
     this.name = "TmuxCommandError";
     this.response = response;
@@ -377,6 +377,11 @@ export const asError = (value: unknown): Error =>
 export function successfulReply(reply: CommandResponse): CommandResponse {
   if (!reply.success) throw new TmuxCommandError(reply);
   return reply;
+}
+
+/** A locally completed operation has no refusal to check. */
+export function successfulResult(result: CommandResult): CommandResult {
+  return result === null ? null : successfulReply(result);
 }
 
 /** The initial tmux command never finished. The owned transport has been released. */

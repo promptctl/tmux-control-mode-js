@@ -58,7 +58,7 @@ import {
   mapRpcCode,
   parseRpcRequest,
   RpcError,
-  type RpcRequest,
+  type ParsedRpcRequest,
 } from "../rpc.js";
 import {
   type BridgeOutcome,
@@ -1084,7 +1084,7 @@ class Connection<Identity> {
     // payload — parseRpcRequest from ../rpc.ts. Bad shapes raise a per-call
     // BRIDGE_UNKNOWN_METHOD or BRIDGE_PROTOCOL_ERROR; the connection stays
     // open. Per-method arg validation is handled by the same call.
-    let req: RpcRequest;
+    let req: ParsedRpcRequest;
     try {
       req = parseRpcRequest({ method: frame.method, args });
     } catch (e: unknown) {

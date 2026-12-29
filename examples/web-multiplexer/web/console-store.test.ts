@@ -126,9 +126,9 @@ function subEvent(name: string, value: string): EmitterTmuxMessage {
     type: "subscription-changed",
     name,
     sessionId: 0,
-    windowId: -1,
-    windowIndex: -1,
-    paneId: -1,
+    windowId: null,
+    windowIndex: null,
+    paneId: null,
     value: value + "\t",
   };
 }

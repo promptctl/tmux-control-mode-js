@@ -400,23 +400,51 @@ it("uses the active context when the target is omitted", async () => {
   });
   client.injectSubscriptionChanged(
     client.subscriptionNamed(""),
-    -1,
+    null,
     "active\t",
   );
   expect(values).toHaveBeenCalledExactlyOnceWith("active");
   await watch.dispose();
 });
 
+it("reports malformed UTF-8 and then delivers the next sample on the same subscription", async () => {
+  const client = new FakeTmuxClient();
+  client.setConnectionState({ status: "ready" });
+  const observed: FormatState[] = [];
+  const watch = watchFormat(
+    client,
+    { format: "#{pane_current_path}" },
+    (state) => {
+      if (state.status === "error" || state.status === "value")
+        observed.push(state);
+    },
+  );
+  const name = client.subscriptionNamed("");
+  client.injectSubscriptionChanged(name, null, "/a\xff\t");
+  client.injectSubscriptionChanged(name, null, "/caf\xc3\xa9\t");
+
+  expect(observed).toMatchObject([
+    {
+      status: "error",
+      error: { name: "TmuxReplyFormatError", output: ["/a�\t"] },
+    },
+    { status: "value", value: "/café", report: { value: "/caf\xc3\xa9" } },
+  ]);
+  expect(client.commands()).toHaveLength(1);
+  expect(client.held().subscriptions).toEqual([name]);
+  await watch.dispose();
+});
+
 it.each([
   { target: "%*", paneIds: [3, 4] },
-  { target: "@*", paneIds: [-1, -1] },
+  { target: "@*", paneIds: [null, null] },
 ])(
   "delivers each $target report from one native subscription",
   async ({ target, paneIds }) => {
     vi.useFakeTimers();
     const client = new FakeTmuxClient();
     client.setConnectionState({ status: "ready" });
-    const observations: (string | [number, string])[] = [];
+    const observations: (string | [number | null, string])[] = [];
     const watch = watchFormat(
       client,
       { target, format: title.format },

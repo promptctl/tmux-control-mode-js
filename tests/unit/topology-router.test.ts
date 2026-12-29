@@ -1736,6 +1736,11 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       cause: TmuxReplyFormatError,
     },
     {
+      name: "out-of-range window ID",
+      reply: makeOkResponse(["%5 @4294967296 $1"]),
+      cause: TmuxReplyFormatError,
+    },
+    {
       name: "row for another pane",
       reply: makeOkResponse(["%9 @2 $1"]),
       cause: TmuxReplyFormatError,

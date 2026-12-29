@@ -262,14 +262,14 @@ export interface PasteBufferDeletedMessage {
 export interface SubscriptionChangedMessage {
   readonly type: "subscription-changed";
   readonly name: string;
-  /** Raw integer from protocol. -1 when not applicable (wire format: "-"). */
-  readonly sessionId: number;
-  /** Raw integer from protocol. -1 when not applicable (wire format: "-"). */
-  readonly windowId: number;
-  /** Raw integer from protocol. -1 when not applicable (wire format: "-"). */
-  readonly windowIndex: number;
-  /** Raw integer from protocol. -1 when not applicable (wire format: "-"). */
-  readonly paneId: number;
+  /** The session ID, or null when tmux reports "-". */
+  readonly sessionId: number | null;
+  /** The window ID, or null when tmux reports "-". */
+  readonly windowId: number | null;
+  /** The window index, or null when tmux reports "-". */
+  readonly windowIndex: number | null;
+  /** The pane ID, or null when tmux reports "-". */
+  readonly paneId: number | null;
   readonly value: string;
 }
 
@@ -417,6 +417,9 @@ export interface CommandResponse {
   readonly success: boolean;
 }
 
+/** A tmux reply, or null when the operation completed without a command. */
+export type CommandResult = CommandResponse | null;
+
 /**
  * tmux's reply to a command no caller sent, one event per command: a block
  * whose guards do not carry {@link CONTROL_FLAGS} (the command line tmux was
@@ -437,11 +440,10 @@ export interface UnsolicitedResponseMessage {
 }
 
 /**
- * A line tmux wrote outside any reply block once the connection is up, with
- * its trailing `\r` run stripped: what a background `run-shell` printed, or
- * the rest of a `%subscription-changed` value that held a newline, which ends
- * a notification line. Like {@link ProtocolErrorMessage} it is not a
- * `TmuxMessage`.
+ * A line tmux wrote outside a reply block, with its trailing `\r` run stripped.
+ * This includes background `run-shell` output, continuations of multiline
+ * `%subscription-changed` values and unrecognized notifications. The client
+ * emits unrecognized notifications during startup as well.
  */
 export interface UnguardedLineMessage {
   readonly type: "unguarded-line";
@@ -534,42 +536,12 @@ export interface SessionRecord {
 }
 
 /**
- * One pane's full history from `capturePane()`. `bytes` includes escape
- * sequences and joins the logical lines with `\n`, combining soft wraps.
- * A caller that needs text can use `new TextDecoder().decode(bytes)`.
- *
- * `lineCount` counts the logical lines that form `bytes`. It distinguishes
- * a capture of zero lines from a capture of one empty line.
- */
-export interface PaneCapture {
-  readonly bytes: Uint8Array;
-  readonly lineCount: number;
-}
-
-/**
  * The window and pane `newWindow()` or `newEmptyWindow()` created: `@N` and
- * `%N` as numbers, the
- * same id form {@link PaneRecord} and `capturePane(paneId)` use, so the
- * result feeds straight into them.
+ * `%N` as numbers, matching the IDs in {@link PaneRecord}.
  */
 export interface NewWindowResult {
   readonly windowId: number;
   readonly paneId: number;
-}
-
-// [LAW:one-source-of-truth] The canonical synthetic response for any operation
-// that resolves without issuing a correlated tmux command: an empty `sendKeys`
-// input, or a bridge refcounted no-op (a subscribe/unsubscribe that only bumps
-// a refcount and never reaches tmux). commandNumber -1 marks "no command was
-// correlated" — there is no FIFO entry because nothing was sent. Every such
-// path builds its response here rather than minting its own.
-export function emptyKeysResponse(): CommandResponse {
-  return {
-    commandNumber: -1,
-    timestamp: Date.now(),
-    output: [],
-    success: true,
-  };
 }
 
 // [LAW:one-type-per-behavior] Single enum for all pane actions — instances differ by value, not type.

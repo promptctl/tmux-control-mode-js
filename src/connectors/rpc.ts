@@ -26,19 +26,24 @@
 // flow is a straight pipe per request, the variance rides in the union.
 
 import {
-  invalidSubscription,
-  invalidSubscriptionName,
+  type FormatSubscription,
+  type SubscriptionName,
+  TmuxInvalidCommandError,
+  parseClientSize,
+  parseFormatSubscription,
+  parseSizeWindowId,
+  parseSubscriptionName,
 } from "../protocol/command-input.js";
 import type { SplitOptions } from "../protocol/encoder.js";
 import {
   PaneAction,
   type CommandResponse,
+  type CommandResult,
   type PaneRecord,
   type SessionRecord,
   type WindowRecord,
 } from "../protocol/types.js";
 import { CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME } from "../cross-session-layout-messages.js";
-import { isSizeSide } from "../client-size.js";
 import { isResourceId, paneTarget } from "../protocol/targets.js";
 import type { BridgeErrorCode } from "./errors.js";
 
@@ -104,7 +109,7 @@ interface RpcSpec {
   };
   readonly sendKeys: {
     readonly args: readonly [target: string, keys: string];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly splitWindow: {
     readonly args: readonly [options?: WireSplit];
@@ -112,19 +117,19 @@ interface RpcSpec {
   };
   readonly setSize: {
     readonly args: readonly [width: number, height: number];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly setWindowSize: {
     readonly args: readonly [windowId: number, width: number, height: number];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly clearWindowSize: {
     readonly args: readonly [windowId: number];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly sizeClaim: {
     readonly args: readonly [id: number, ...operation: SizeClaimOperation];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly setPaneAction: {
     readonly args: readonly [paneId: number, action: PaneAction];
@@ -132,11 +137,11 @@ interface RpcSpec {
   };
   readonly subscribeRaw: {
     readonly args: readonly [name: string, what: string, format: string];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly unsubscribe: {
     readonly args: readonly [name: string];
-    readonly response: CommandResponse;
+    readonly response: CommandResult;
   };
   readonly setFlags: {
     readonly args: readonly [flags: readonly string[]];
@@ -178,9 +183,54 @@ export type RpcRequest = {
   };
 }[RpcMethod];
 
+// [LAW:parse-dont-validate] Keep the wire tuple while carrying the proof
+// that the bridge can admit the subscription before the ledger compares it.
+interface ParsedSubscriptionArgs {
+  readonly subscribeRaw: FormatSubscription;
+  readonly unsubscribe: readonly [SubscriptionName];
+}
+
+type ParsedArgs<M extends RpcMethod> = M extends keyof ParsedSubscriptionArgs
+  ? ParsedSubscriptionArgs[M]
+  : RpcSpec[M]["args"];
+
+export type ParsedRpcRequest = {
+  readonly [M in RpcMethod]: {
+    readonly method: M;
+    readonly args: ParsedArgs<M>;
+  };
+}[RpcMethod];
+
 export type RpcResponseMap = {
   readonly [M in RpcMethod]: RpcSpec[M]["response"];
 };
+
+/** A null success only belongs to methods that can complete without a tmux reply. */
+const NULL_RESPONSES: {
+  readonly [M in RpcMethod as null extends RpcResponseMap[M] ? M : never]: true;
+} = {
+  sendKeys: true,
+  setSize: true,
+  setWindowSize: true,
+  clearWindowSize: true,
+  sizeClaim: true,
+  subscribeRaw: true,
+  unsubscribe: true,
+  enableCrossSessionLayoutChange: true,
+  disableCrossSessionLayoutChange: true,
+};
+
+export function allowsNullResponse(method: RpcMethod): boolean {
+  return Object.hasOwn(NULL_RESPONSES, method);
+}
+
+export function wireKeys(
+  target: string | number,
+  keys: string,
+): RpcSpec["sendKeys"]["args"] | null {
+  const at = paneTarget(target);
+  return keys === "" ? null : [at, keys];
+}
 
 // ---------------------------------------------------------------------------
 // RpcProxyApi — the bridged surface a renderer-side proxy must implement.
@@ -196,7 +246,7 @@ export type RpcResponseMap = {
 export type RpcProxyApi = {
   readonly [M in Exclude<RpcMethod, "sizeClaim">]: (
     ...args: [...RpcSpec[M]["args"]]
-    // A null wire answer surfaces as `void`, matching TmuxClient's signature.
+    // Methods with an always-null wire answer surface as `void`.
     // eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- the proxy's return type, spelled through a conditional
   ) => Promise<RpcResponseMap[M] extends null ? void : RpcResponseMap[M]>;
 };
@@ -277,7 +327,7 @@ export function mapRpcCode(code: RpcErrorCode): BridgeErrorCode {
 
 type ArgValidator<M extends RpcMethod> = (
   args: readonly unknown[],
-) => RpcSpec[M]["args"];
+) => ParsedArgs<M>;
 
 type Validators = {
   readonly [M in RpcMethod]: ArgValidator<M>;
@@ -367,37 +417,26 @@ const VALIDATORS: Validators = Object.assign(
       }
     },
     setPaneAction: (args) =>
-      [
-        requireNonNegativeInteger(args, 0, "paneId"),
-        requirePaneAction(args, 1),
-      ] as const,
-    subscribeRaw: (args) => {
-      const subscription = [
-        requirePeerSubscriptionName(args),
-        requireString(args, 1, "what"),
-        requireString(args, 2, "format"),
-      ] as const;
+      [requirePaneId(args[0]), requirePaneAction(args, 1)] as const,
+    subscribeRaw: ([name, what, format]) => {
       // [LAW:effects-at-boundaries] The ledger should only compare requests
       // tmux can receive. A malformed tuple is an invalid argument even if
       // the peer already holds a valid subscription with the same name.
-      const error = invalidSubscription(...subscription);
-      if (error) throw new RpcError("INVALID_ARG", error.message);
+      const subscription = requireCommandInput(
+        parseFormatSubscription(name, what, format),
+      );
+      requirePeerSubscriptionName(subscription[0]);
       return subscription;
     },
-    unsubscribe: (args) => {
-      const name = requirePeerSubscriptionName(args);
-      const error = invalidSubscriptionName(name);
-      if (error)
-        throw new RpcError("INVALID_ARG", `arg 0 (name): ${error.message}`);
+    unsubscribe: ([rawName]) => {
+      const name = requireCommandInput(parseSubscriptionName(rawName));
+      requirePeerSubscriptionName(name);
       return [name] as const;
     },
     setFlags: (args) => [requireStringArray(args, 0, "flags")] as const,
     clearFlags: (args) => [requireStringArray(args, 0, "flags")] as const,
     requestReport: (args) =>
-      [
-        requireNonNegativeInteger(args, 0, "paneId"),
-        requireString(args, 1, "report"),
-      ] as const,
+      [requirePaneId(args[0]), requireString(args, 1, "report")] as const,
     queryClipboard: (args) => requireNoArgs(args),
     enableCrossSessionLayoutChange: (args) => requireNoArgs(args),
     disableCrossSessionLayoutChange: (args) => requireNoArgs(args),
@@ -423,7 +462,7 @@ export const RPC_METHOD_NAMES: ReadonlySet<RpcMethod> = new Set(
  * malformed input. This is the only validation site — downstream operates on
  * RpcRequest values and never re-checks shape.
  */
-export function parseRpcRequest(raw: unknown): RpcRequest {
+export function parseRpcRequest(raw: unknown): ParsedRpcRequest {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new RpcError("INVALID_REQUEST", "request must be a non-array object");
   }
@@ -452,9 +491,9 @@ export function parseRpcRequest(raw: unknown): RpcRequest {
   // allowlist instead.
   const validator = VALIDATORS[method] as (
     args: readonly unknown[],
-  ) => RpcRequest["args"];
+  ) => ParsedRpcRequest["args"];
   const args = validator(obj.args);
-  return { method, args } as RpcRequest;
+  return { method, args } as ParsedRpcRequest;
 }
 
 // ---------------------------------------------------------------------------
@@ -466,20 +505,14 @@ function parseSizeArgs(
   args: readonly unknown[],
   offset = 0,
 ): readonly [number, number] {
-  const width = args[offset];
-  const height = args[offset + 1];
-  if (!isSizeSide(width) || !isSizeSide(height)) {
-    throw new RpcError("INVALID_ARG", "size must have two valid tmux sides");
-  }
+  const { width, height } = requireCommandInput(
+    parseClientSize(args[offset], args[offset + 1]),
+  );
   return [width, height];
 }
 
 function parseWindowArgs(args: readonly unknown[]): readonly [number] {
-  const id = requireNonNegativeInteger(args, 0, "windowId");
-  if (!isResourceId(id)) {
-    throw new RpcError("INVALID_ARG", "window id is outside the tmux range");
-  }
-  return [id];
+  return [requireCommandInput(parseSizeWindowId(args[0]))];
 }
 
 function parseWindowSizeArgs(
@@ -519,51 +552,32 @@ function requireString(
   return v;
 }
 
-function requireFiniteNumber(
-  args: readonly unknown[],
-  index: number,
-  name: string,
-): number {
-  const v = args[index];
-  if (typeof v !== "number" || !Number.isFinite(v)) {
+function requirePaneId(value: unknown): number {
+  if (typeof value !== "number" || !isResourceId(value)) {
     throw new RpcError(
       "INVALID_ARG",
-      `arg ${index} (${name}) must be a finite number`,
+      "pane id must be an unsigned 32-bit integer",
     );
   }
-  return v;
+  return value;
 }
 
-// [LAW:single-enforcer] Non-negative integer check for pane IDs and dimensions.
-// Reusable across all methods that accept tmux entity IDs or sizes — same rule
-// enforced once, consumed everywhere.
-function requireNonNegativeInteger(
-  args: readonly unknown[],
-  index: number,
-  name: string,
-): number {
-  const v = requireFiniteNumber(args, index, name);
-  if (v < 0 || !Number.isInteger(v)) {
-    throw new RpcError(
-      "INVALID_ARG",
-      `arg ${index} (${name}) must be a non-negative integer`,
-    );
-  }
-  return v;
+function requireCommandInput<T>(parsed: T | TmuxInvalidCommandError): T {
+  if (parsed instanceof TmuxInvalidCommandError)
+    throw new RpcError("INVALID_ARG", parsed.message);
+  return parsed;
 }
 
 // The cross-session layout relay's subscription shares the bridge's one tmux
 // client; a peer binding the same name would replace the relay's binding and
 // silence coverage for every peer, so the name is not a peer's to take.
-function requirePeerSubscriptionName(args: readonly unknown[]): string {
-  const name = requireString(args, 0, "name");
+function requirePeerSubscriptionName(name: SubscriptionName): void {
   if (name === CROSS_SESSION_LAYOUT_SUBSCRIPTION_NAME) {
     throw new RpcError(
       "INVALID_ARG",
       `arg 0 (name) "${name}" is reserved for cross-session layout coverage`,
     );
   }
-  return name;
 }
 
 function requireStringArray(

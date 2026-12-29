@@ -84,7 +84,7 @@ it("reports linked rows and counts the reporting client separately", async () =>
   const report = (count: number) =>
     client.injectSubscriptionChanged(
       client.subscriptionNamed(""),
-      -1,
+      null,
       listing("A", false, count),
     );
   report(1);
@@ -117,7 +117,7 @@ it("retires delayed reads across a move and a reconnect, then releases just the 
   await vi.runAllTimersAsync();
   const next = client.subscriptionNamed("");
   expect(next).not.toBe(original);
-  client.injectSubscriptionChanged(next, -1, listing("new", true));
+  client.injectSubscriptionChanged(next, null, listing("new", true));
   const latest = states.at(-1);
   expect(latest?.status).toBe("current");
   if (latest?.status !== "current") throw new Error("missing tree");
@@ -158,7 +158,7 @@ it("retires delayed reads across a move and a reconnect, then releases just the 
     sessions: [{ windows: [{ name: "current" }, {}] }, {}],
   });
   client.seeds[0](ok(listing("old")));
-  client.injectSubscriptionChanged(original, -1, listing("late"));
+  client.injectSubscriptionChanged(original, null, listing("late"));
   await vi.runAllTimersAsync();
   expect(states.at(-1)).toBe(fresh);
   const stopped = watch.dispose();
@@ -173,32 +173,36 @@ it("retires delayed reads across a move and a reconnect, then releases just the 
 });
 
 it.each([
-  ["inside a field", listing("A").slice(0, -1)],
-  ["between complete rows", listing("A").replace(row("end"), "")],
-])(
-  "rejects a listing cut %s and accepts a complete later report",
-  async (_, cut) => {
-    vi.useFakeTimers();
-    const client = new Connection();
-    client.setConnectionState({ status: "ready" });
-    const states: ServerState[] = [];
-    const watch = watchTree(client, (s) => states.push(s));
-    await vi.runAllTimersAsync();
-    client.seeds[0](ok(cut));
-    await vi.runAllTimersAsync();
-    expect(states.at(-1)?.status).toBe("error");
-    client.injectSubscriptionChanged(
-      client.subscriptionNamed(""),
-      -1,
-      listing("A"),
-    );
-    expect(states.at(-1)?.status).toBe("current");
-    const done = watch.dispose();
-    await vi.runAllTimersAsync();
-    await done;
-    expect(client.held().subscriptions).toEqual([]);
-  },
-);
+  ["a listing cut inside a field", listing("A").slice(0, -1)],
+  ["a listing cut between complete rows", listing("A").replace(row("end"), "")],
+  ["a listing with only its closing field", row("end")],
+])("rejects %s and accepts a complete later report", async (_, cut) => {
+  vi.useFakeTimers();
+  const client = new Connection();
+  client.setConnectionState({ status: "ready" });
+  const states: ServerState[] = [];
+  const watch = watchTree(client, (s) => states.push(s));
+  await vi.runAllTimersAsync();
+  client.seeds[0](ok(cut));
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)).toMatchObject({
+    status: "error",
+    error: {
+      name: "TmuxReplyFormatError",
+      command: expect.stringContaining("display-message"),
+    },
+  });
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed(""),
+    null,
+    listing("A"),
+  );
+  expect(states.at(-1)?.status).toBe("current");
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
+  expect(client.held().subscriptions).toEqual([]);
+});
 
 it("invalidates immediately and carries a retired cleanup failure only to disposal", async () => {
   vi.useFakeTimers();
@@ -256,6 +260,47 @@ const linked =
   split(8) +
   row("end");
 const resized = layoutString("80x24,0,0{31x24,0,0,0,48x24,32,0,1}");
+
+it.each([
+  ["a missing window ID", row("end")],
+  ["an out-of-range pane ID", row(5, 0x100000000, 31, 23, 1, 48, 23, "end")],
+])("reports a size reply with %s as a format error", async (_, report) => {
+  vi.useFakeTimers();
+  const client = new Connection();
+  client.setConnectionState({ status: "ready" });
+  const states: ServerState[] = [];
+  const watch = watchTree(client, (state) => states.push(state));
+  await vi.runAllTimersAsync();
+  client.seeds[0](ok(linked));
+  await vi.runAllTimersAsync();
+  client.injectLayoutChange(5, resized, resized, "");
+  await vi.runAllTimersAsync();
+  client.seeds[1](ok(report));
+  await vi.runAllTimersAsync();
+  expect(states.at(-1)).toMatchObject({
+    status: "current",
+    sessions: [
+      {
+        windows: [
+          {
+            panes: [
+              {
+                id: 0,
+                visibleBounds: { cols: 31 },
+                sizeError: { name: "TmuxReplyFormatError", output: [report] },
+              },
+              { id: 1 },
+            ],
+          },
+        ],
+      },
+      {},
+    ],
+  });
+  const done = watch.dispose();
+  await vi.runAllTimersAsync();
+  await done;
+});
 
 it.each(["together", "separately", "fragmented"])(
   "publishes every linked change before any follow-up when messages arrive %s",
@@ -433,7 +478,7 @@ it("fills in only the current layout's terminal size, preserving newer names thr
     ]);
   });
   await vi.runAllTimersAsync();
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
   await vi.runAllTimersAsync();
   client.injectLayoutChange(5, TWO_PANES, TWO_PANES, "");
@@ -473,7 +518,7 @@ it("publishes each membership notice and waits for missing rows without reviving
   );
   client.setConnectionState({ status: "ready" });
   const old = client.subscriptionNamed("");
-  client.injectSubscriptionChanged(old, -1, linked);
+  client.injectSubscriptionChanged(old, null, linked);
   client.injectNotification({
     type: "window-pane-changed",
     windowId: 5,
@@ -481,11 +526,11 @@ it("publishes each membership notice and waits for missing rows without reviving
   });
   client.injectNotification({ type: "sessions-changed" });
   client.injectNotification({ type: "sessions-changed" });
-  client.injectSubscriptionChanged(old, -1, listing("stale"));
+  client.injectSubscriptionChanged(old, null, listing("stale"));
   await vi.runAllTimersAsync();
   const next = client.subscriptionNamed("");
   expect(next).not.toBe(old);
-  client.injectSubscriptionChanged(next, -1, linked);
+  client.injectSubscriptionChanged(next, null, linked);
   expect(seen).toEqual([
     ["waiting", undefined],
     ["loading", undefined],
@@ -516,7 +561,7 @@ it("keeps peers in order when an observer disconnects during a direct change", a
         : state.status,
     ),
   );
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   client.injectNotification({ type: "window-renamed", windowId: 5, name: "B" });
   expect(seen).toEqual(["loading", "A", "B", "waiting"]);
   await first.dispose();
@@ -683,7 +728,7 @@ it("separates floating panes from tiled panes hidden by zoom across every link",
       ),
     );
   });
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, listing);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, listing);
   client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
   client.injectLayoutChange(5, resized, resized, "");
   await vi.runAllTimersAsync();
@@ -724,7 +769,7 @@ it("keeps a direct fact that matches the cache when the outstanding sample disag
       window.panes[0].width,
     ]);
   });
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   client.injectNotification({ type: "sessions-changed" });
   await vi.runAllTimersAsync();
   client.injectNotification({ type: "window-renamed", windowId: 5, name: "A" });
@@ -759,14 +804,14 @@ it("keeps direct layouts and a failed membership read visible together until rec
       "error" in state && !!state.error,
     ]);
   });
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   client.injectNotification({ type: "sessions-changed" });
   await vi.runAllTimersAsync();
   client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
   client.seeds[0]({ ...ok("listing unavailable"), success: false });
   await vi.runAllTimersAsync();
   client.injectLayoutChange(5, TWO_PANES, TWO_PANES, "");
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   expect(frames).toEqual([
     ["current", 40, false],
     ["refreshing", 40, false],
@@ -794,7 +839,11 @@ it.each(["before", "after"])(
           state.sessions[0].windows[0].panes[0].height,
         ]);
     });
-    client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+    client.injectSubscriptionChanged(
+      client.subscriptionNamed(""),
+      null,
+      linked,
+    );
     client.injectLayoutChange(5, TWO_PANES, ZOOMED_0, "Z");
     await vi.runAllTimersAsync();
     client.injectNotification({ type: "sessions-changed" });
@@ -836,7 +885,7 @@ it("delivers the changed split and successive zooms before a new pane has a list
       ...windows.map((w) => w.panes[0].visibleBounds?.cols),
     ]);
   });
-  client.injectSubscriptionChanged(client.subscriptionNamed(""), -1, linked);
+  client.injectSubscriptionChanged(client.subscriptionNamed(""), null, linked);
   const three = layoutString(
     "80x24,0,0{31x24,0,0,0,48x24,32,0[48x11,32,0,1,48x12,32,12,3]}",
   );

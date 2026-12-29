@@ -18,10 +18,10 @@ import {
   sessionScope,
   windowScope,
   PANE_LIST_FORMAT,
-  parseListReply,
   parsePaneListLine,
 } from "../../src/pane-output.js";
 import type { BytesSink } from "../../src/pane-output.js";
+import { parseListReply, readListReply } from "../../src/reply.js";
 
 /** The part of a connection the move cases drive. */
 export type MovesConnection = Pick<
@@ -54,7 +54,7 @@ export async function listAllPanes(
   conn: Pick<TmuxConnection, "execute">,
 ): Promise<PanePlace[]> {
   const response = await conn.execute(LIST_ALL_PANES);
-  return parseListReply(LIST_ALL_PANES, response.output, parsePaneListLine);
+  return readListReply(LIST_ALL_PANES, response, parsePaneListLine);
 }
 
 /** The same list, read out of band through the tmux CLI, so no connection

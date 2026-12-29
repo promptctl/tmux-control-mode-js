@@ -273,6 +273,103 @@ function readJsonFrames(ws: FakeWs): ServerFrame[] {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
+  it("returns null for key input, size cleanup and shared bindings that require no tmux command", async () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    const bridge = createWebSocketBridge({
+      createClient: () => client,
+      disposeClient: () => undefined,
+    });
+    const a = createFakeWs();
+    const b = createFakeWs();
+    const closed = [bridge.handleConnection(a), bridge.handleConnection(b)];
+    try {
+      a.feedClient({ k: "hello" });
+      b.feedClient({ k: "hello" });
+      await nextTurn();
+      a.feedClient({
+        k: "call",
+        id: "install",
+        method: "subscribeRaw",
+        args: ["title", "", "#{pane_title}"],
+      });
+      await nextTurn();
+      expect(t.sent).toHaveLength(1);
+      t.feed(replyTo(t.sent[0], [], "end", 7));
+      await nextTurn();
+      expect(readJsonFrames(a)).toContainEqual({
+        k: "result",
+        id: "install",
+        ok: true,
+        response: { commandNumber: 7, timestamp: 7, output: [], success: true },
+      });
+      b.feedClient({
+        k: "call",
+        id: "join",
+        method: "subscribeRaw",
+        args: ["title", "", "#{pane_title}"],
+      });
+      await nextTurn();
+      a.feedClient({
+        k: "call",
+        id: "leave",
+        method: "unsubscribe",
+        args: ["title"],
+      });
+      a.feedClient({
+        k: "call",
+        id: "empty",
+        method: "sendKeys",
+        args: ["%0", ""],
+      });
+      a.feedClient({
+        k: "call",
+        id: "release",
+        method: "sizeClaim",
+        args: [1, "release"],
+      });
+      await nextTurn();
+      expect(t.sent).toHaveLength(1);
+      expect(readJsonFrames(b)).toContainEqual({
+        k: "result",
+        id: "join",
+        ok: true,
+        response: null,
+      });
+      for (const id of ["leave", "empty", "release"]) {
+        expect(readJsonFrames(a)).toContainEqual({
+          k: "result",
+          id,
+          ok: true,
+          response: null,
+        });
+      }
+
+      b.feedClient({
+        k: "call",
+        id: "remove",
+        method: "unsubscribe",
+        args: ["title"],
+      });
+      await nextTurn();
+      expect(commandOf(t.sent[1])).toBe(refreshClientUnsubscribe("title"));
+      t.feed(replyTo(t.sent[1], [], "end", 9));
+      await nextTurn();
+      expect(readJsonFrames(b)).toContainEqual({
+        k: "result",
+        id: "remove",
+        ok: true,
+        response: { commandNumber: 9, timestamp: 9, output: [], success: true },
+      });
+    } finally {
+      a.fireClose();
+      b.fireClose();
+      await Promise.all(closed);
+      client.close();
+    }
+  });
+
   it("withdraws peer ownership on bye before a held authorization can dispatch", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -1750,7 +1847,7 @@ describe("WebSocket bridge — cross-session layout coverage", () => {
       msg: { type: "cross-session-layout-change", sessionId: 1 },
     });
     expect(() => parseServerFrame(frame)).toThrow(
-      "event.msg(cross-session-layout-change).windowId must be a number",
+      "event.msg(cross-session-layout-change).windowId must be an unsigned 32-bit resource ID",
     );
     const ok = JSON.stringify({
       k: "event",
@@ -1945,11 +2042,11 @@ describe("WebSocket bridge — reply-stream reports", () => {
           commandNumber: "9",
           line: "%end",
         },
-        /commandNumber must be a number/,
+        /commandNumber must be an unsigned integer/,
       ],
       [
         { type: "protocol-error", kind: "terminator", line: "%end" },
-        /commandNumber must be a number/,
+        /commandNumber must be an unsigned integer/,
       ],
       [
         { type: "protocol-error", line: "%end" },
@@ -1979,6 +2076,84 @@ describe("WebSocket bridge — reply-stream reports", () => {
       expect(() => parseServerFrame(frame(msg))).toThrow(error);
     }
   });
+
+  it("rejects a null result when a method requires a tmux reply", () => {
+    const frame = { k: "result", id: "x", ok: true, response: null };
+    expect(() => parseResultFrame("execute", frame)).toThrow(
+      /result\(execute\)\.response must be an object/,
+    );
+    expect(() => parseResultFrame("setPaneAction", frame)).toThrow(
+      /result\(setPaneAction\)\.response must be an object/,
+    );
+  });
+
+  it.each([
+    ["commandNumber", -1],
+    ["commandNumber", 1.5],
+    ["commandNumber", Number.MAX_SAFE_INTEGER + 1],
+    ["timestamp", -1],
+    ["timestamp", 1.5],
+    ["timestamp", Number.MAX_SAFE_INTEGER + 1],
+  ])("rejects a command result with invalid %s %s", (field, invalid) => {
+    const response = {
+      commandNumber: 0,
+      timestamp: 0,
+      output: [],
+      success: true,
+    };
+    const frame = { k: "result", id: "x", ok: true, response };
+    expect(parseResultFrame("execute", frame)).toEqual(frame);
+    expect(() =>
+      parseResultFrame("execute", {
+        ...frame,
+        response: { ...response, [field]: invalid },
+      }),
+    ).toThrow(`result(execute).response.${field} must be an unsigned integer`);
+  });
+
+  const session = { sessionId: 0, sessionName: "main" };
+  const window = {
+    ...session,
+    windowId: 0,
+    windowName: "shell",
+    width: 80,
+    height: 24,
+  };
+  it.each([
+    [
+      "listSessions",
+      { ...session, windowCount: 1, attached: false },
+      ["sessionId"],
+    ],
+    ["listWindows", window, ["sessionId", "windowId"]],
+    [
+      "listPanes",
+      {
+        ...window,
+        paneId: 0,
+        process: { state: "empty" },
+        startCommand: "",
+        title: "",
+      },
+      ["sessionId", "windowId", "paneId"],
+    ],
+  ] as const)(
+    "keeps ID zero and rejects overflowing IDs in %s results",
+    (method, item, ids) => {
+      const frame = { k: "result", id: "x", ok: true, response: [item] };
+      expect(parseResultFrame(method, frame)).toEqual(frame);
+      for (const id of ids) {
+        expect(() =>
+          parseResultFrame(method, {
+            ...frame,
+            response: [{ ...item, [id]: 0x100000000 }],
+          }),
+        ).toThrow(
+          `result(${method}).response[0].${id} must be an unsigned 32-bit resource ID`,
+        );
+      }
+    },
+  );
 
   it("parses a result frame's tmuxError as a CommandResponse", () => {
     const tmuxError = {
@@ -2031,6 +2206,23 @@ describe("WebSocket client — tmux-message event frames", () => {
     },
   );
 
+  it.each(["begin", "end", "error"] as const)(
+    "checks the guard numbers for %s frames",
+    (type) => {
+      const guard = { type, commandNumber: 0, timestamp: 0, flags: 1 };
+      expect(parseServerFrame(frame(guard))).toEqual({
+        k: "event",
+        msg: guard,
+      });
+      expect(() =>
+        parseServerFrame(frame({ ...guard, commandNumber: -1 })),
+      ).toThrow(`event.msg(${type}).commandNumber must be an unsigned integer`);
+      expect(() =>
+        parseServerFrame(frame({ ...guard, timestamp: 0.5 })),
+      ).toThrow(`event.msg(${type}).timestamp must be an unsigned integer`);
+    },
+  );
+
   it.each(samples.map((m) => [m.type, m] as const))(
     "rejects a %s frame missing any field, naming it",
     (type, msg) => {
@@ -2044,12 +2236,38 @@ describe("WebSocket client — tmux-message event frames", () => {
     },
   );
 
+  it("keeps zero and null in a subscription event", () => {
+    const msg = {
+      type: "subscription-changed",
+      name: "workspace",
+      sessionId: 0,
+      windowId: 0,
+      windowIndex: 0,
+      paneId: null,
+      value: "editor",
+    };
+    expect(parseServerFrame(frame(msg))).toEqual({ k: "event", msg });
+  });
+
+  it.each([
+    ["paneId", "%3"],
+    ["paneId", -1],
+    ["paneId", 4294967296],
+    ["sessionId", 1.5],
+    ["windowId", 4294967296],
+    ["windowIndex", -1],
+  ])(
+    "rejects %s with invalid value %s in a subscription event",
+    (field, value) => {
+      expect(() =>
+        parseServerFrame(
+          frame({ ...MESSAGE_SAMPLES["subscription-changed"], [field]: value }),
+        ),
+      ).toThrow(`event.msg(subscription-changed).${field} must be`);
+    },
+  );
+
   it("rejects a mistyped field and drops a field the type does not declare", () => {
-    expect(() =>
-      parseServerFrame(
-        frame({ ...MESSAGE_SAMPLES["subscription-changed"], paneId: "%3" }),
-      ),
-    ).toThrow("event.msg(subscription-changed).paneId must be a number");
     expect(() => parseServerFrame(frame({ type: "exit", reason: 1 }))).toThrow(
       "event.msg(exit).reason must be a string",
     );

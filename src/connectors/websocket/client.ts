@@ -1,7 +1,6 @@
 import { ProxySizeClaims } from "../proxy-size-claims.js";
 import type { OutputChange } from "../../emitter.js";
-import { paneTarget } from "../../protocol/targets.js";
-import { wireSplit } from "../rpc.js";
+import { wireKeys, wireSplit } from "../rpc.js";
 // src/connectors/websocket/client.ts
 // WebSocket bridge — browser side.
 //
@@ -55,6 +54,7 @@ interface EmitterImpl {
 import {
   isPaneOutput,
   type CommandResponse,
+  type CommandResult,
   type OutputMessage,
   type PaneAction,
   type PaneRecord,
@@ -75,9 +75,9 @@ import { type AttachOptions, type BytesSink } from "../../pane-output.js";
 import { TopologyRouter, type RunCommand } from "../../topology-router.js";
 import { DeliveryQueue } from "../../delivery-queue.js";
 import {
-  invalidSubscription,
-  invalidSubscriptionName,
   parseCommandLine,
+  parseFormatSubscription,
+  parseSubscriptionName,
   TmuxInvalidCommandError,
 } from "../../protocol/command-input.js";
 import {
@@ -420,8 +420,9 @@ export class WebSocketTmuxClient
     return this.call("listSessions", []);
   }
 
-  sendKeys(target: string | number, keys: string): Promise<CommandResponse> {
-    return this.call("sendKeys", [paneTarget(target), keys]);
+  sendKeys(target: string | number, keys: string): Promise<CommandResult> {
+    const args = wireKeys(target, keys);
+    return args === null ? Promise.resolve(null) : this.call("sendKeys", args);
   }
 
   splitWindow(options: SplitOptions = {}): Promise<CommandResponse> {
@@ -437,7 +438,7 @@ export class WebSocketTmuxClient
     return this.sizeClaims.claim();
   }
 
-  setSize(width: number, height: number): Promise<CommandResponse> {
+  setSize(width: number, height: number): Promise<CommandResult> {
     return this.call("setSize", [width, height]);
   }
 
@@ -445,11 +446,11 @@ export class WebSocketTmuxClient
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.call("setWindowSize", [windowId, width, height]);
   }
 
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
+  clearWindowSize(windowId: number): Promise<CommandResult> {
     return this.call("clearWindowSize", [windowId]);
   }
 
@@ -465,16 +466,18 @@ export class WebSocketTmuxClient
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse> {
-    const error = invalidSubscription(name, what, format);
-    if (error) return Promise.reject(error);
-    return this.call("subscribeRaw", [name, what, format]);
+  ): Promise<CommandResult> {
+    const subscription = parseFormatSubscription(name, what, format);
+    if (subscription instanceof TmuxInvalidCommandError)
+      return Promise.reject(subscription);
+    return this.call("subscribeRaw", subscription);
   }
 
-  unsubscribe(name: string): Promise<CommandResponse> {
-    const error = invalidSubscriptionName(name);
-    if (error) return Promise.reject(error);
-    return this.call("unsubscribe", [name]);
+  unsubscribe(name: string): Promise<CommandResult> {
+    const parsedName = parseSubscriptionName(name);
+    if (parsedName instanceof TmuxInvalidCommandError)
+      return Promise.reject(parsedName);
+    return this.call("unsubscribe", [parsedName]);
   }
 
   setFlags(flags: readonly string[]): Promise<CommandResponse> {

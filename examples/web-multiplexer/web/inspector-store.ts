@@ -293,6 +293,7 @@ function summarizeForSearch(w: WireEntry): string {
     return `in ${WIRE_DIRECTIONS[w.dir].label} %${notificationType(w)} ${summarizeNotification(w, NO_LABELS)}`;
   }
   if (w.dir === "in-response") {
+    if (w.response === null) return `in response ${w.call.id} no command sent`;
     return `in response ${w.call.id} ${w.response.success ? "ok" : "err"} ${w.response.output.join(" ")}`;
   }
   return `in error ${w.id ?? ""} ${w.message}`;

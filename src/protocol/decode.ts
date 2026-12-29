@@ -18,15 +18,15 @@ const BACKSLASH = 0x5c;
 const SPACE = 0x20;
 const CR = 0x0d;
 const QUESTION = 0x3f; // '?'
+const MAX_BYTE = 0xff;
 
 /**
- * Decode tmux octal-escaped output into raw bytes, mirroring the canonical
- * client's decoder exactly:
+ * Decode tmux octal-escaped output into raw bytes:
  *
  *  - literal (unescaped) bytes < 0x20 are dropped (transport noise; real
  *    control output always arrives octal-escaped),
  *  - `\NNN` (three octal digits, with any interleaved `\r` skipped) → one byte,
- *  - a malformed escape (`\` not followed by three octal digits) → `?`,
+ *  - a malformed escape (missing digits or a value above `\377`) → `?`,
  *  - every other byte 0x20-0xFF passes through unchanged.
  *
  * Operates on a Latin-1 string (one code unit per byte — see the transport's
@@ -70,6 +70,7 @@ export function decodeOctalEscapes(encoded: string): Uint8Array {
       }
       // A legitimately escaped byte (incl. control bytes like \015) is kept;
       // only LITERAL control bytes are dropped by the guard above.
+      if (c > MAX_BYTE) c = QUESTION;
     }
 
     result[writePos++] = c;

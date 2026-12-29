@@ -35,6 +35,15 @@ describe("pane-output frame codec", () => {
     });
   });
 
+  it.each([-1, 0x100000000])(
+    "refuses to encode invalid pane ID %s",
+    (paneId) => {
+      expect(() =>
+        encodePaneOutput({ paneId, data: new Uint8Array() }),
+      ).toThrow(RangeError);
+    },
+  );
+
   it("rejects every nonzero flags byte, including the former extended layout", () => {
     const frame = encodePaneOutput({
       paneId: 1,

@@ -41,6 +41,7 @@ export type {
   ProtocolErrorMessage,
   TmuxMessage,
   CommandResponse,
+  CommandResult,
   UnsolicitedResponseMessage,
   UnguardedLineMessage,
   PaneProcessState,

@@ -9,11 +9,12 @@ import type { TmuxEventMap } from "./emitter.js";
 import {
   asError,
   successfulReply,
+  successfulResult,
   isAlreadyUnsubscribed,
   isLiveSendRefusal,
   TmuxReplyFormatError,
 } from "./errors.js";
-import { latin1ToText } from "./protocol/byte-codec.js";
+import { readUtf8Field } from "./protocol/byte-codec.js";
 import {
   readFreeText,
   textField,
@@ -21,7 +22,11 @@ import {
 } from "./protocol/free-text.js";
 import { formatTarget } from "./protocol/targets.js";
 import { listFormat } from "./protocol/encoder.js";
-import { recordFormat, recordFields } from "./protocol/record.js";
+import {
+  recordFormat,
+  recordFields,
+  stripTransportCR,
+} from "./protocol/record.js";
 import { uniqueToken } from "./token.js";
 
 type Report = TmuxEventMap["subscription-changed"];
@@ -154,7 +159,7 @@ async function available(client: Executor, id: string) {
   const { output } = successfulReply(await client.execute(command));
   if (!output.length) return false;
   // list-panes -s returns one row per link, even within one session.
-  if (output.some((line) => line.replace(/\r+$/, "") !== id))
+  if (output.some((line) => stripTransportCR(line) !== id))
     throw new TmuxReplyFormatError(command, output);
   return true;
 }
@@ -197,17 +202,20 @@ export function watchFormat(
         return listener({ status: "error", error: asError(state.cause) });
       if (state.status !== "value") return listener(state);
       const row = recordFields(state.report.value);
-      const value =
+      const bytes =
         row?.length === 1 ? unescapeFreeTextField(row[0]) : undefined;
-      if (value === undefined)
-        return listener({
-          status: "error",
-          error: new TmuxReplyFormatError(format, [state.report.value]),
-        });
+      if (bytes !== undefined) {
+        const value = readUtf8Field(bytes);
+        if (value !== undefined)
+          return listener({
+            status: "value",
+            value,
+            report: { ...state.report, value: bytes },
+          });
+      }
       listener({
-        status: "value",
-        value: latin1ToText(value),
-        report: { ...state.report, value },
+        status: "error",
+        error: new TmuxReplyFormatError(format, [state.report.value]),
       });
     },
     id === undefined
@@ -274,7 +282,7 @@ export function watchReports(
   // A borrowed adapter may throw before returning a promise. Report that
   // after the caller can attach its error listener to the new watch.
   async function subscribe({ name, request }: NamedRegistration) {
-    return successfulReply(
+    return successfulResult(
       await client.subscribeRaw(name, request.what, format),
     );
   }
@@ -333,7 +341,7 @@ export function watchReports(
   >();
   async function release(name: string) {
     try {
-      successfulReply(await client.unsubscribe(name));
+      successfulResult(await client.unsubscribe(name));
     } catch (error) {
       const retry = isLiveSendRefusal(error, client.connectionState);
       if (retry || !isAlreadyUnsubscribed(error)) {

@@ -3,7 +3,7 @@
 // tab-separated, one-line record, and the reverse of that writing.
 // No runtime dependencies. Works in browser, Deno, Bun, Node.
 
-import { latin1ToText } from "./byte-codec.js";
+import { readUtf8Field } from "./byte-codec.js";
 
 // One real backslash, tab and newline byte, used to build the `s///` pattern
 // and replacement arguments below without hand-counting backslashes in a
@@ -11,8 +11,13 @@ import { latin1ToText } from "./byte-codec.js";
 // escape the next character, so the JS-source backslash count and the
 // wire-level count are not the same number. Verified against a real tmux 3.8.
 const BACKSLASH = "\\";
-const TAB = "\t";
-const NEWLINE = "\n";
+
+// The backslash entry must come first so later escapes are written once.
+const ESCAPES = new Map([
+  [BACKSLASH, BACKSLASH],
+  ["t", "\t"],
+  ["n", "\n"],
+]);
 
 /**
  * `expr` with each backslash, tab and newline in its value written as `\\`,
@@ -24,18 +29,17 @@ const NEWLINE = "\n";
  * The returned format holds a newline byte, the pattern of its last step, so
  * it reaches tmux only through `tmuxEscape`, which carries one.
  */
-// [LAW:one-source-of-truth] `unescapeFreeTextField` below is the sole reverse
-// of this encoding; the two only ever change together.
+// [LAW:one-source-of-truth] Both directions use the same escape pairs.
 export function escapeFreeTextField(expr: string): string {
-  // Backslash goes first, so a later step's backslash is never doubled. A
-  // 2-byte pattern (one escaped backslash) with a 4-byte replacement (two
-  // escaped backslash pairs) doubles every backslash in the value.
-  const backslashes = `#{s/${BACKSLASH}${BACKSLASH}/${BACKSLASH.repeat(4)}/:${expr}}`;
-  // Tab and newline are not ERE metacharacters, so each pattern is the byte
-  // itself. Each 3-byte replacement is one escaped backslash pair (one literal
-  // backslash) and a letter.
-  const tabs = `#{s/${TAB}/${BACKSLASH}${BACKSLASH}t/:${backslashes}}`;
-  return `#{s/${NEWLINE}/${BACKSLASH}${BACKSLASH}n/:${tabs}}`;
+  for (const [letter, byte] of ESCAPES) {
+    // Backslash is the only ERE metacharacter in the table. The replacement
+    // parser consumes a backslash before each literal backslash.
+    const pattern = byte === BACKSLASH ? BACKSLASH.repeat(2) : byte;
+    const replacement =
+      letter === BACKSLASH ? BACKSLASH.repeat(4) : BACKSLASH.repeat(2) + letter;
+    expr = `#{s/${pattern}/${replacement}/:${expr}}`;
+  }
+  return expr;
 }
 
 // [LAW:one-source-of-truth] Use the same text encoding for one reply and
@@ -57,13 +61,6 @@ export function textField(format: string): string {
   return escapeFreeTextField("#{l:}" + nested);
 }
 
-// The byte each escape letter stands for.
-const ESCAPED: ReadonlyMap<string | undefined, string> = new Map([
-  [BACKSLASH, BACKSLASH],
-  ["t", TAB],
-  ["n", NEWLINE],
-]);
-
 /**
  * The value {@link escapeFreeTextField} wrote: `\\`, `\t` and `\n` read back
  * as a backslash, a tab and a newline. Scanning left to right and consuming
@@ -83,7 +80,7 @@ export function unescapeFreeTextField(field: string): string | undefined {
       out += ch;
       continue;
     }
-    const escaped = ESCAPED.get(field[++i]);
+    const escaped = ESCAPES.get(field[++i]);
     if (escaped === undefined) return undefined;
     out += escaped;
   }
@@ -94,11 +91,11 @@ export function unescapeFreeTextField(field: string): string | undefined {
  * A field {@link escapeFreeTextField} wrote, as text: the escape read back,
  * then tmux's bytes decoded from the latin1 they arrive in.
  *
- * @returns undefined when the escape did not write the field.
+ * @returns undefined for a malformed escape or invalid UTF-8.
  */
 // [LAW:one-source-of-truth] Use this reader for byte-container replies.
 //   Decoded text needs only unescapeFreeTextField.
 export function readFreeText(field: string): string | undefined {
   const bytes = unescapeFreeTextField(field);
-  return bytes === undefined ? undefined : latin1ToText(bytes);
+  return bytes === undefined ? undefined : readUtf8Field(bytes);
 }

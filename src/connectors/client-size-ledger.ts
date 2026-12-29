@@ -3,7 +3,7 @@
 import type { TmuxClient } from "../client.js";
 import type { ClientSizeClaim, ClientSizeSurface } from "../client-size.js";
 import { isConnectionGone, isLiveSendRefusal } from "../errors.js";
-import { emptyKeysResponse, type CommandResponse } from "../protocol/types.js";
+import type { CommandResult } from "../protocol/types.js";
 import { BridgeError } from "./errors.js";
 import type { SizeClaimOperation } from "./rpc.js";
 
@@ -18,7 +18,7 @@ export class PeerSizes implements ClientSizeSurface {
     this.defaultClaim = client.claimSize();
   }
 
-  async setSize(width: number, height: number): Promise<CommandResponse> {
+  async setSize(width: number, height: number): Promise<CommandResult> {
     this.assertLive();
     return this.defaultClaim.setSize(width, height);
   }
@@ -27,12 +27,12 @@ export class PeerSizes implements ClientSizeSurface {
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     this.assertLive();
     return this.defaultClaim.setWindowSize(windowId, width, height);
   }
 
-  async clearWindowSize(windowId: number): Promise<CommandResponse> {
+  async clearWindowSize(windowId: number): Promise<CommandResult> {
     this.assertLive();
     return this.defaultClaim.clearWindowSize(windowId);
   }
@@ -40,11 +40,11 @@ export class PeerSizes implements ClientSizeSurface {
   async dispatch(
     id: number,
     operation: SizeClaimOperation,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     this.assertLive();
     const claim = this.scoped.get(id);
     if (operation[0] === "release") {
-      if (claim === undefined) return emptyKeysResponse();
+      if (claim === undefined) return null;
       const response = await claim.release();
       this.scoped.delete(id);
       return response;

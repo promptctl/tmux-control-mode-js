@@ -16,6 +16,7 @@ import type { TmuxConnection } from "../../src/client.js";
 import { DeliveryQueue } from "../../src/delivery-queue.js";
 import {
   TmuxCommandError,
+  TmuxReplyFormatError,
   TransportClosedError,
   TransportSendError,
 } from "../../src/errors.js";
@@ -224,10 +225,10 @@ function fakeConnection(
         h({
           type: "subscription-changed",
           name: "ttcmjs-cross-session-layout",
-          sessionId: -1,
-          windowId: -1,
-          windowIndex: -1,
-          paneId: -1,
+          sessionId: null,
+          windowId: null,
+          windowIndex: null,
+          paneId: null,
           value,
         } as SubscriptionChangedMessage);
       }
@@ -280,6 +281,67 @@ describe("CrossSessionLayoutRelay", () => {
       }),
     ]);
   });
+
+  it("reports out-of-range coverage and buffer entries while still fetching later valid changes", async () => {
+    const fake = fakeConnection();
+    const { relay, emitted } = relayOver(fake);
+    await relay.enable();
+    fake.deliver("9007199254740993:@7,90:@4294967296,1:@4,", "@4294967296,");
+    await settle();
+    fake.deliver("2:@5,");
+    await settle();
+
+    expect(
+      emitted.filter(
+        (event) => event.type === "cross-session-layout-decode-error",
+      ),
+    ).toHaveLength(3);
+    expect(
+      emitted.filter(
+        (event) => event.type === "cross-session-layout-uncovered",
+      ),
+    ).toEqual([{ type: "cross-session-layout-uncovered", windowIds: [] }]);
+    expect(
+      layoutEvents(emitted).filter(
+        (event) => event.type !== "cross-session-layout-decode-error",
+      ),
+    ).toMatchObject([
+      { type: "cross-session-layout-change", windowId: 4 },
+      { type: "cross-session-layout-change", windowId: 5 },
+    ]);
+    expect(
+      fake.sent.filter((command) => command.includes("#{window_layout}")),
+    ).toHaveLength(2);
+    await relay.disable();
+  });
+
+  it.each([false, true])(
+    "rejects a fulfilled set-hook refusal when the hook is already installed: %j",
+    async (installed) => {
+      const fake = fakeConnection();
+      const { relay } = relayOver(fake);
+      if (installed) {
+        await relay.enable();
+        await relay.disable();
+      }
+      const execute = fake.conn.execute.bind(fake.conn);
+      const response = {
+        commandNumber: 7,
+        timestamp: 1,
+        output: ["set-hook refused"],
+        success: false,
+      };
+      fake.conn.execute = (command) =>
+        command.startsWith("set-hook")
+          ? Promise.resolve(response)
+          : execute(command);
+
+      const enabled = relay.enable();
+      await expect(enabled).rejects.toBeInstanceOf(TmuxCommandError);
+      await expect(enabled).rejects.toMatchObject({ response });
+      expect(fake.handlers.size).toBe(0);
+    },
+  );
 
   it("reports the session tmux resolves the window in, with its flags", async () => {
     const fake = fakeConnection();
@@ -497,7 +559,9 @@ describe("CrossSessionLayoutRelay", () => {
       {
         type: "cross-session-layout-fetch-failed",
         windowId: 4,
-        reason: `unexpected reply: ${JSON.stringify(reply)}`,
+        reason: expect.stringContaining(
+          `unexpected reply to "display-message -p -t '@4'`,
+        ),
       },
     ]);
   });
@@ -531,7 +595,12 @@ describe("CrossSessionLayoutRelay", () => {
   it("rejects enable when the seq counter is not an integer", async () => {
     const fake = fakeConnection("garbage");
     const { relay } = relayOver(fake);
-    await expect(relay.enable()).rejects.toThrow(/not an integer/);
+    const enabled = relay.enable();
+    await expect(enabled).rejects.toBeInstanceOf(TmuxReplyFormatError);
+    await expect(enabled).rejects.toMatchObject({
+      command: expect.stringContaining("#{@ttcmjs-cross-session-layout-seq}"),
+      output: ["garbage|1"],
+    });
     expect(fake.handlers.size).toBe(0);
   });
 });

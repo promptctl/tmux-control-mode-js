@@ -19,6 +19,7 @@ import {
 } from "../protocol/pane-process.js";
 import { numericId, listingFormat, listingRows } from "../protocol/listing.js";
 import { recordFields } from "../protocol/record.js";
+import { parseResourceId } from "../protocol/targets.js";
 import type { PaneGeometry } from "../protocol/types.js";
 import { parseUint } from "../protocol/uint.js";
 import { Feed, type FeedHub, type FeedSpec } from "./feed.js";
@@ -269,7 +270,7 @@ function readView(
 ): ListedView | null | undefined {
   if (height === "") return null;
   const view = {
-    windowId: parseUint(windowId),
+    windowId: parseResourceId(windowId),
     width: parseUint(width),
     height: parseUint(height),
     offsetX: readOffset(offsetX),
@@ -297,7 +298,7 @@ function readClient(
   const clientName = readFreeText(f[0]);
   const tty = readFreeText(f[1]);
   const flags = f[2] === "" ? [] : f[2].split(",");
-  const sessionId = parseUint(f[3]);
+  const sessionId = parseResourceId(f[3]);
   if (
     clientName === undefined ||
     tty === undefined ||
@@ -330,7 +331,12 @@ export const CLIENTS: FeedSpec<ListedClients, 0> = {
   format: () => everyRecord("client", CLIENT_FIELDS),
   equals: compareStructural,
   read: (value) => {
-    const listed = readRecords(value, CLIENT_FIELDS.length, readClient);
+    const listed = readRecords(
+      "client",
+      value,
+      CLIENT_FIELDS.length,
+      readClient,
+    );
     const byKey: ListedClients | undefined =
       listed &&
       new Map(
@@ -364,7 +370,8 @@ export function fieldSpec<V>(group: FieldGroup<V>): FeedSpec<V> {
   return {
     stem: group.stem,
     format: (ids) => records(group.owner, ids, group.fields),
-    read: (value) => readRecords(value, group.fields.length, group.read),
+    read: (value) =>
+      readRecords(group.owner, value, group.fields.length, group.read),
     equals: compareStructural,
   };
 }

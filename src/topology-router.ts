@@ -32,7 +32,6 @@ import {
   TopologyEpochTracker,
   type Contradiction,
   parsePaneListLine,
-  parseListReply,
   serverScope,
   type AttachOptions,
   type ChunkPayload,
@@ -51,7 +50,8 @@ import {
 } from "./sinks/decoder.js";
 import { automaticPaneFlow, type PaneFlowPort } from "./pane-flow.js";
 import type { DeliveryQueue, Outcome } from "./delivery-queue.js";
-import { successfulReply, TmuxReplyFormatError } from "./errors.js";
+import { TmuxReplyFormatError } from "./errors.js";
+import { readListReply } from "./reply.js";
 
 /** Construction options for {@link TopologyRouter}. */
 export interface TopologyRouterOptions {
@@ -1588,13 +1588,12 @@ export class TopologyRouter {
     match: (row: PaneListEntry) => boolean = () => true,
   ): PaneListEntry[] {
     if (!reply.ok) throw reply.error;
-    const { output } = successfulReply(reply.value);
-    const rows = parseListReply(command, output, parsePaneListLine);
+    const rows = readListReply(command, reply.value, parsePaneListLine);
     const locations = new Map<number, number>();
     for (const row of rows) {
       const previous = locations.get(row.paneId);
       if (!match(row) || (previous !== undefined && previous !== row.windowId))
-        throw new TmuxReplyFormatError(command, output);
+        throw new TmuxReplyFormatError(command, reply.value.output);
       locations.set(row.paneId, row.windowId);
     }
     return rows;

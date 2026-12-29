@@ -49,14 +49,14 @@ const SAMPLES = MESSAGE_SAMPLES;
 // Edge-case fixtures that share a variant with SAMPLES but exercise a different
 // path through the serializer (optional ids, absent reason, control bytes).
 const EDGE_CASES: readonly TmuxMessage[] = [
-  // subscription-changed with every optional id absent (-1 → "-" on the wire).
+  // subscription-changed with every optional id absent (null → "-" on the wire).
   {
     type: "subscription-changed",
     name: "global",
-    sessionId: -1,
-    windowId: -1,
-    windowIndex: -1,
-    paneId: -1,
+    sessionId: null,
+    windowId: null,
+    windowIndex: null,
+    paneId: null,
     value: "v",
   },
   // exit with no reason — serializes to a bare `%exit`.

@@ -19,6 +19,7 @@ import {
   TmuxReplyFormatError,
   isConnectionGone,
   isLiveSendRefusal,
+  successfulResult,
 } from "../../errors.js";
 import { listPanes } from "../../commands/index.js";
 import { latin1ToText } from "../../protocol/byte-codec.js";
@@ -177,7 +178,7 @@ export class WindowEngine {
       else this.apply({ kind: "flags", flags });
     } else if (ev.name === this.metaName && ev.windowId === this.windowN) {
       const meta = parsePaneMeta(ev.value);
-      if (meta === null) this.malformedValue(ev.value);
+      if (ev.paneId === null || meta === null) this.malformedValue(ev.value);
       else this.apply({ kind: "pane-meta", pane: paneIdOf(ev.paneId), meta });
     }
   };
@@ -283,11 +284,7 @@ export class WindowEngine {
       c.execute(ALL_WINDOWS_COMMAND),
     ]);
     if (epoch !== this.epoch) return;
-    const membership = parseMembership(
-      this.windowId,
-      attached.output,
-      all.output,
-    );
+    const membership = parseMembership(this.windowId, attached, all);
     if (membership !== "attached") {
       this.sync = { kind: "gone", reason: membership };
       this.publish();
@@ -300,7 +297,7 @@ export class WindowEngine {
     ]);
     if (epoch !== this.epoch) return;
     const first = factsFromSnapshot(
-      parseSnapshot(this.windowId, snapshot.output, panes),
+      parseSnapshot(this.windowId, snapshot, panes),
     );
     if (first.kind === "malformed") {
       throw new TmuxReplyFormatError(
@@ -321,15 +318,21 @@ export class WindowEngine {
    */
   private subscribe(): void {
     const onFail = (err: unknown): void => {
-      if (!isConnectionGone(err))
+      if (
+        !isConnectionGone(err) ||
+        isLiveSendRefusal(err, this.connection.connectionState)
+      ) {
         this.report({ seam: "subscribe", cause: err });
+      }
     };
     this.subscribed = true;
     void this.connection
       .subscribeRaw(this.flagsName, this.windowId, FLAGS_FORMAT)
+      .then(successfulResult)
       .catch(onFail);
     void this.connection
       .subscribeRaw(this.metaName, "%*", PANE_META_FORMAT)
+      .then(successfulResult)
       .catch(onFail);
   }
 
@@ -501,8 +504,14 @@ export class WindowEngine {
     c.off("subscription-changed", this.onSubscription);
     for (const id of [...this.panes.keys()]) this.disposePane(id);
     if (this.subscribed && c.connectionState.status !== "closed") {
-      void c.unsubscribe(this.flagsName).catch(rethrowUnlessUnsubscribed);
-      void c.unsubscribe(this.metaName).catch(rethrowUnlessUnsubscribed);
+      void c
+        .unsubscribe(this.flagsName)
+        .then(successfulResult)
+        .catch(rethrowUnlessUnsubscribed);
+      void c
+        .unsubscribe(this.metaName)
+        .then(successfulResult)
+        .catch(rethrowUnlessUnsubscribed);
     }
   }
 }

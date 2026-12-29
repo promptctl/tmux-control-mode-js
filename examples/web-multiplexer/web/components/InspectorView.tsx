@@ -414,11 +414,15 @@ const DetailPanel = observer(function DetailPanel({
           </Text>
           <Badge
             size="xs"
-            color={entry.wire.response.success ? "grape" : "red"}
+            color={entry.wire.response?.success === false ? "red" : "grape"}
             variant="light"
           >
             {formatMs(entry.wire.latencyMs)} —{" "}
-            {entry.wire.response.success ? "ok" : "error"}
+            {entry.wire.response === null
+              ? "no command sent"
+              : entry.wire.response.success
+                ? "ok"
+                : "error"}
           </Badge>
         </Group>
       )}

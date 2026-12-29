@@ -6,6 +6,32 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
+### Changed
+
+- `capturePaneScreen` from `/browser` takes a tmux pane ID such as `"%3"`.
+  Pass the `pane_id` from discovery directly. A window ID or a bare number
+  cannot accidentally select a pane with the same number.
+- Raw `subscription-changed` fields use `null` for tmux's dash. Zero remains
+  a valid ID or window index. Check for `null` instead of `-1`.
+- Low-level input, size and subscription calls that need no tmux command
+  return `null`. Callers sharing an in-flight command get its real reply.
+  Upgrade both ends of WebSocket and Electron bridges together.
+- Raw subscriptions require a native tmux scope. Use `""` for the attached
+  session, a pane or window ID for one resource, or `"%*"` and `"@*"` for groups.
+
+### Fixed
+
+- A malformed creation reply with one trustworthy window and pane pair
+  preserves that address on the launch error.
+- Formatted replies handle CRLF without trimming captured bytes. Invalid
+  UTF-8 in encoded text fields is reported instead of changing a path.
+- Unknown percent lines outside replies surface as `unguarded-line`.
+  Out-of-range octal escapes follow the malformed escape rule.
+- Invalid sizes, resource IDs and launch options fail before they can
+  affect another target.
+
 ## [0.12.0] - 2026-12-29
 
 ### Changed
@@ -1502,7 +1528,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...v0.10.0

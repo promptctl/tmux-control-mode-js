@@ -30,7 +30,10 @@ import type {
   TmuxConnection,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
-import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import type {
+  CommandResponse,
+  CommandResult,
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type {
   BridgeCall,
   BridgeRequest,
@@ -59,7 +62,7 @@ import { describeError } from "../shared/describe-error.ts";
 export interface BridgeConnection
   extends TmuxConnection, ClientSizeSurface, SubscriptionSurface {
   claimSize(): ClientSizeClaim;
-  sendKeys(target: string, keys: string): Promise<CommandResponse>;
+  sendKeys(target: string, keys: string): Promise<CommandResult>;
   close(): void | Promise<void>;
 }
 
@@ -161,12 +164,12 @@ export class LibraryBridge implements TmuxBridge {
     name: string,
     what: string,
     format: string,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.call({ kind: "subscribeRaw", name, what, format }, (c) =>
       c.subscribeRaw(name, what, format),
     );
   }
-  unsubscribe(name: string): Promise<CommandResponse> {
+  unsubscribe(name: string): Promise<CommandResult> {
     return this.call({ kind: "unsubscribe", name }, (c) => c.unsubscribe(name));
   }
 
@@ -174,7 +177,7 @@ export class LibraryBridge implements TmuxBridge {
     return this.call({ kind: "execute", command }, (c) => c.execute(command));
   }
 
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
+  sendKeys(target: string, keys: string): Promise<CommandResult> {
     return this.call({ kind: "sendKeys", target, keys }, (c) =>
       c.sendKeys(target, keys),
     );
@@ -191,7 +194,7 @@ export class LibraryBridge implements TmuxBridge {
   // [LAW:one-source-of-truth] A size call goes through the connection's own
   //   size surface, which settles what tmux is sent across every claim, so
   //   the log shows the call the page made rather than a command it guesses.
-  setSize(width: number, height: number): Promise<CommandResponse> {
+  setSize(width: number, height: number): Promise<CommandResult> {
     return this.call({ kind: "setSize", width, height }, (c) =>
       c.setSize(width, height),
     );
@@ -201,13 +204,13 @@ export class LibraryBridge implements TmuxBridge {
     windowId: number,
     width: number,
     height: number,
-  ): Promise<CommandResponse> {
+  ): Promise<CommandResult> {
     return this.call({ kind: "setWindowSize", windowId, width, height }, (c) =>
       c.setWindowSize(windowId, width, height),
     );
   }
 
-  clearWindowSize(windowId: number): Promise<CommandResponse> {
+  clearWindowSize(windowId: number): Promise<CommandResult> {
     return this.call({ kind: "clearWindowSize", windowId }, (c) =>
       c.clearWindowSize(windowId),
     );
@@ -327,10 +330,10 @@ export class LibraryBridge implements TmuxBridge {
     );
   }
 
-  private call(
+  private call<T extends CommandResult>(
     request: BridgeRequest,
-    invoke: (connection: BridgeConnection) => Promise<CommandResponse>,
-  ): Promise<CommandResponse> {
+    invoke: (connection: BridgeConnection) => Promise<T>,
+  ): Promise<T> {
     this.nextId += 1;
     const call: BridgeCall = { ...request, id: `e${this.nextId}` };
     const sentAt = this.clock.now();
@@ -360,7 +363,7 @@ export class LibraryBridge implements TmuxBridge {
   private logResponse(
     call: BridgeCall,
     sentAt: number,
-    response: CommandResponse,
+    response: CommandResult,
   ): void {
     const now = this.clock.now();
     this.emitWire({

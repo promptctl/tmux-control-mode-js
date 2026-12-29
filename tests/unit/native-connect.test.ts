@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { connect, TmuxStartupTimeoutError } from "../../src/index.js";
+import {
+  connect,
+  PaneLaunchError,
+  TmuxReplyFormatError,
+  TmuxStartupTimeoutError,
+} from "../../src/index.js";
 import { MockTmuxServer } from "../../src/mock/index.js";
 import * as launcher from "../../src/transport/spawn.js";
 
@@ -142,6 +147,53 @@ describe("native attach", () => {
       client.close();
     }
   });
+
+  it.each([
+    ["3.8", "new-window", "%7", ["new-window"]],
+    ["3.6", "split-window", "%8", ["new-window", "set-option", "split-window"]],
+  ] as const)(
+    "reports the public launch address when tmux %s returns a damaged %s receipt",
+    async (version, operation, paneId, setup) => {
+      const output = [`@3\t${paneId}\t`, "diagnostic"];
+      const server = new MockTmuxServer({
+        respond(command) {
+          const verb = command.split(" ", 1)[0];
+          if (verb === "list-windows")
+            return { kind: "ok", output: ["\t$4\t"] };
+          if (verb === "display-message")
+            return { kind: "ok", output: [version] };
+          if (verb === operation) return { kind: "ok", output };
+          if (verb === "new-window")
+            return { kind: "ok", output: ["@3\t%7\t"] };
+        },
+      });
+      vi.spyOn(launcher, "spawnTmuxIn").mockReturnValue(server);
+      const pending = connect();
+      server.start();
+      const client = await pending;
+      try {
+        const attempt = client.launch({
+          session: "work",
+          directory: "/",
+          command: ["tool", "secret-arg"],
+        });
+        await expect(attempt).rejects.toBeInstanceOf(PaneLaunchError);
+        await expect(attempt).rejects.toMatchObject({
+          created: { session_id: "$4", window_id: "@3", pane_id: paneId },
+          cause: expect.any(TmuxReplyFormatError),
+        });
+        await expect(attempt).rejects.toMatchObject({
+          cause: { command: operation, output },
+        });
+        await expect(attempt).rejects.not.toThrow("secret-arg");
+        expect(
+          server.sentCommands.map((command) => command.split(" ", 1)[0]),
+        ).toEqual(["list-windows", "display-message", ...setup]);
+      } finally {
+        client.close();
+      }
+    },
+  );
 
   it("refuses to issue checked operations on a copy of the connected client", async () => {
     const server = new MockTmuxServer();

@@ -1,5 +1,5 @@
 import type { TmuxConnection } from "../../client.js";
-import { successfulReply } from "../../errors.js";
+import { successfulResult } from "../../errors.js";
 import type { TerminalSink } from "./terminal-sink.js";
 import { sendKeyBytes } from "../../commands/index.js";
 
@@ -23,7 +23,7 @@ export function terminalInput(
       return;
     }
     void sendKeyBytes(connection, paneId, bytes)
-      .then(successfulReply)
+      .then(successfulResult)
       .catch(onError);
   };
 }

@@ -23,7 +23,10 @@ import type {
   EmitterMessage,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { BridgeError } from "@promptctl/tmux-control-mode-js/websocket/protocol";
-import type { CommandResponse } from "@promptctl/tmux-control-mode-js/protocol";
+import type {
+  CommandResponse,
+  CommandResult,
+} from "@promptctl/tmux-control-mode-js/protocol";
 import { ManualClock } from "@promptctl/tmux-control-mode-js/chaos";
 import type { WireEntry } from "./bridge.ts";
 import type { FirehoseTapEvents } from "./firehose-feed.ts";
@@ -60,8 +63,10 @@ class FakeConnection implements BridgeConnection {
     this.calls.push({ command, reply });
     return reply.promise;
   }
-  sendKeys(target: string, keys: string): Promise<CommandResponse> {
-    return this.execute(`send-keys -t ${target} ${keys}`);
+  sendKeys(target: string, keys: string): Promise<CommandResult> {
+    return keys === ""
+      ? Promise.resolve(null)
+      : this.execute(`send-keys -t ${target} ${keys}`);
   }
   claimSize(): never {
     throw new Error("unused size claim");
@@ -182,6 +187,18 @@ describe("LibraryBridge calls", () => {
       { dir: "in-error", id: "e1" },
     ]);
     expect(errors).toHaveLength(1);
+  });
+
+  it("logs completion without a tmux response for empty input", async () => {
+    const { bridge, connections, wire, errors } = rig();
+    bridge.connect();
+    await expect(bridge.sendKeys("%0", "")).resolves.toBeNull();
+    expect(connections[0].calls).toEqual([]);
+    expect(wire).toMatchObject([
+      { dir: "out", call: { kind: "sendKeys", target: "%0", keys: "" } },
+      { dir: "in-response", response: null },
+    ]);
+    expect(errors).toEqual([]);
   });
 
   it("logs a size call as the call the page made", async () => {

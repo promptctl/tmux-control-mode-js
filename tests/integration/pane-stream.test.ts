@@ -209,7 +209,7 @@ describe.skipIf(!RUN_INTEGRATION)(
         await pressKey(connection, paneId, "Enter");
         await expectText("START-ABC");
 
-        const capture = await capturePaneScreen(connection, paneId);
+        const capture = await capturePaneScreen(connection, `%${paneId}`);
         const oracle = new Terminal({
           ...capture.geometry,
           allowProposedApi: true,
@@ -346,7 +346,7 @@ describe.skipIf(!RUN_INTEGRATION)(
           const position = await client.execute(
             `display-message -p -t %${paneId} '#{cursor_x} #{cursor_y}'`,
           );
-          const screen = await capturePaneScreen(client, paneId, {
+          const screen = await capturePaneScreen(client, `%${paneId}`, {
             history,
             format: "plain",
           });
