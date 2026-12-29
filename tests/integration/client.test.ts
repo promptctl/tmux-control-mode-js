@@ -1412,7 +1412,7 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     const values: string[] = [];
     const watch = watchFormat(
       client,
-      { what: "", format: "value: #{@watch}" },
+      { format: "value: #{@watch}" },
       (state) => {
         if (state.status === "value") values.push(state.value);
       },
@@ -1440,7 +1440,7 @@ describe.skipIf(!RUN_INTEGRATION)("Free-function command surface", () => {
     const titles: string[] = [];
     const title = watchFormat(
       client,
-      { what: "%" + paneId, format: "#{pane_title}" },
+      { target: `%${paneId}`, format: "#{pane_title}" },
       (s) => {
         if (s.status === "value") titles.push(s.value);
       },

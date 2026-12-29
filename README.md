@@ -505,12 +505,30 @@ const watch = tmux.watchFormat({ target: "%0", format: "#{@state}" }, state => {
 await watch.dispose();
 ```
 
-Use a pane ID, a window ID or omit `target` for the active context.
+Use a pane ID or window ID to watch one resource. Omit `target` for the
+active context. To follow all panes or all windows in the attached session,
+use tmux's `%*` or `@*` respectively. Each group uses one native subscription.
+For example, this reports which pane's title changed, even when several
+panes have the same title.
+
+```ts
+const titles = tmux.watchFormat({ target: "%*", format: "#{pane_title}" }, state => {
+  if (state.status === "value") console.log(state.report.paneId, state.value);
+});
+// When the panel closes
+await titles.dispose();
+```
+
+For window reports, use `state.report.windowId` and `state.report.windowIndex`.
+The same targets work with `watchFormat(connection, query, listener)` from
+`/browser`. A one-time `readFormat` accepts only a single ID or the active
+context.
+
 The watch borrows your client. It never switches sessions or opens a
 second client. `loading` means registration is in progress. `ready` means
 tmux accepted the subscription and a value may follow. An empty string is
-a value. A target outside the attached session is `unavailable`. A lost
-connection reports `waiting` with its connection state.
+a value. An individual target outside the attached session is `unavailable`.
+A lost connection reports `waiting` with its connection state.
 
 ## Keep a selected pane
 

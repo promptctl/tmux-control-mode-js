@@ -66,36 +66,30 @@ export interface ReportWatch extends Watch {
   refresh(): void;
 }
 
-// [LAW:types-are-the-program] A selector is either explicit tmux syntax
-// or one concrete resource. Omitting both follows the active context.
 export interface FormatQuery {
+  /** A pane or window ID, or omit for the active context. Watches also accept %* and @*. */
   readonly target?: string;
   readonly format: string;
   readonly what?: never;
 }
-interface RawQuery {
-  readonly what: string;
-  readonly format: string;
-  readonly target?: never;
+
+// [LAW:no-silent-failure] Declining a removed selector prevents fallback to the active context.
+function rejectWhat(query: object): void {
+  if ("what" in query)
+    throw new TypeError("Use target instead of what for format queries.");
 }
 
 /** Read several named expressions together. Names stay in JavaScript. */
 export async function readFormats<K extends string>(
   client: Executor,
-  {
-    target,
-    fields,
-    what,
-  }: {
+  query: {
     readonly target?: string;
     readonly fields: Readonly<Record<K, string>>;
     readonly what?: never;
   },
 ): Promise<Record<K, string>> {
-  if (what !== undefined)
-    throw new TypeError(
-      "Use target for one-time reads. Raw what selectors are subscription-only.",
-    );
+  rejectWhat(query);
+  const { target, fields } = query;
   const at = target === undefined ? undefined : formatTarget(target);
   const names = Object.keys(fields) as K[];
   // [LAW:parse-dont-validate] Check identity in this reply, never in a separate lookup.
@@ -119,15 +113,15 @@ export async function readFormats<K extends string>(
   ) as Record<K, string>;
 }
 
-/** Evaluate the same query accepted by watchFormat once. */
+/** Evaluate a format once for a single pane, window or the active context. */
 export async function readFormat(
   client: Executor,
   query: FormatQuery,
 ): Promise<string> {
+  rejectWhat(query);
   return (
     await readFormats(client, {
       target: query.target,
-      what: query.what,
       fields: { value: query.format },
     })
   ).value;
@@ -166,23 +160,26 @@ async function available(client: Executor, id: string) {
 /** Observe a tmux format across ready lifetimes of a borrowed connection. */
 export function watchFormat(
   client: TmuxConnection & SubscriptionSurface,
-  query: FormatQuery | RawQuery,
+  query: FormatQuery,
   listener: (state: FormatState) => void,
 ): Watch {
-  const { format } = query;
-  const what =
-    query.what ??
-    (query.target === undefined ? "" : formatTarget(query.target));
+  rejectWhat(query);
+  const { target, format } = query;
+  // [LAW:domain-language] tmux owns wildcard membership for the installed subscription.
+  const id =
+    target === undefined || target === "%*" || target === "@*"
+      ? undefined
+      : formatTarget(target);
   let revision = 0;
   const publish = (state: FormatState) => deliver([listener], state);
   const watch = watchReports(
     client,
-    what,
+    id ?? target ?? "",
     recordFormat([textField(format)]),
     (state) => {
       const start = ++revision;
-      if (query.target && state.status === "ready") {
-        void available(client, what).then(
+      if (id !== undefined && state.status === "ready") {
+        void available(client, id).then(
           (found) => {
             if (start === revision)
               publish(found ? state : { status: "unavailable" });
@@ -211,11 +208,11 @@ export function watchFormat(
         report: { ...state.report, value },
       });
     },
-    query.target && what.startsWith("@")
-      ? windowMembershipChanges
-      : query.target
-        ? membershipChanges
-        : [],
+    id === undefined
+      ? []
+      : id.startsWith("@")
+        ? windowMembershipChanges
+        : membershipChanges,
   );
   return {
     dispose() {

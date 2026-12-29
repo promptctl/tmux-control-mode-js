@@ -197,6 +197,61 @@ describe.skipIf(!version)("checked pane selections", () => {
     await other.dispose();
   });
 
+  it("reports every pane and window in the attached session for group targets", async (context) => {
+    const { client, run } = await workspace(context);
+    run("rename-window", "-t", "@0", "first");
+    run("split-window", "-dt", "%0", "sleep", "60");
+    run("new-window", "-dt", "work:4", "-n", "second", "sleep", "60");
+
+    const paneValues: string[] = [];
+    const windowValues: string[] = [];
+    const panes = client.watchFormat(
+      { target: "%*", format: "#{window_name}.#{pane_index}" },
+      (state) => {
+        if (state.status !== "value") return;
+        const { sessionId, windowId, windowIndex, paneId } = state.report;
+        paneValues.push(
+          `$${sessionId} @${windowId}/${windowIndex} %${paneId}: ${state.value}`,
+        );
+      },
+    );
+    const windows = client.watchFormat(
+      { target: "@*", format: "#{window_name}" },
+      (state) => {
+        if (state.status !== "value") return;
+        const { sessionId, windowId, windowIndex } = state.report;
+        windowValues.push(
+          `$${sessionId} @${windowId}/${windowIndex}: ${state.value}`,
+        );
+      },
+    );
+    try {
+      await Promise.all([
+        readUntil(
+          () => paneValues,
+          (values) => values.length >= 3,
+          "%* reports",
+        ),
+        readUntil(
+          () => windowValues,
+          (values) => values.length >= 2,
+          "@* reports",
+        ),
+      ]);
+      expect(paneValues.sort()).toEqual([
+        "$0 @0/0 %0: first.0",
+        "$0 @0/0 %1: first.1",
+        "$0 @1/4 %2: second.0",
+      ]);
+      expect(windowValues.sort()).toEqual([
+        "$0 @0/0: first",
+        "$0 @1/4: second",
+      ]);
+    } finally {
+      await Promise.all([panes.dispose(), windows.dispose()]);
+    }
+  });
+
   it("delivers a preview and output lines on one selected attachment", async (context) => {
     const { client, run } = await workspace(context);
     run(
