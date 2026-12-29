@@ -880,6 +880,39 @@ or you detach. Other panes and readers keep their own buffers.
 For text chunks, attach a fresh `createTextStreamSink(handler)` per reader.
 It keeps split UTF-8 characters separate across panes, even at server scope.
 
+### Following output while panes move
+
+Use `windowScope(id)` or `sessionScope(id)` to follow membership as it
+changes. The client can deliver bytes to pane and server readers immediately.
+For window and session readers it may need to ask tmux where a pane belongs.
+It holds up to 4 MiB per connection while it waits. If membership remains
+unknown, the router reports how many bytes it could not place. Output
+already assigned to a session keeps that destination while earlier bytes
+are pending, even if the pane moves again.
+
+Use the reader's `gap` or `onGap` to reset a partial record. When the
+client cannot identify any recipient, there may be no reader to notify.
+Listen for `topology-error` on the client to account for loss even if the
+connection closes before the first listing arrives.
+
+```ts
+client.on("topology-error", ({ error }) => {
+  if (error.kind === "output-loss") {
+    console.warn(error.reason, error.bytes);
+  } else {
+    console.error(error.kind, error.cause);
+  }
+});
+```
+
+An `output-loss` reports bytes once across affected scopes. Its reason is
+`overflow`, `unresolved`, `disconnect` or `close`. A failed listing reports
+`bootstrap`, `window-refresh` (with `windowId`) or `pane-lookup` (with
+`paneId`). For automatic pause or continue failures, narrow to
+`error.kind === "flow"` before reading `error.paneId` and `error.action`.
+
+### Raw subscriptions
+
 For `client.subscribeRaw(name, what, format)`, use a nonempty name without
 whitespace or colons. tmux uses the first two colons to separate the
 fields, so `what` cannot contain a colon and `format` can. None of these

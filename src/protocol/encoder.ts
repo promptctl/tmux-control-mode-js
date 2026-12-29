@@ -197,8 +197,8 @@ export function listPaneTopology(
   const flags = !target
     ? "-a"
     : "windowId" in target
-      ? `-t @${target.windowId} -a -f '#{==:#{window_id},@${target.windowId}}'`
-      : `-t %${target.paneId} -a`;
+      ? `-a -f '#{==:#{window_id},@${target.windowId}}'`
+      : `-a -f '#{==:#{pane_id},%${target.paneId}}'`;
   return command(`list-panes ${flags} -F '${PANE_LIST_FORMAT}'`);
 }
 

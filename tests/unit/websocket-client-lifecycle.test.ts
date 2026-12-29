@@ -31,6 +31,7 @@ import {
   type ServerFrame,
 } from "../../src/connectors/websocket/protocol.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
+import { listPaneTopology } from "../../src/protocol/encoder.js";
 import {
   attachLineSink,
   createTextStreamSink,
@@ -38,7 +39,10 @@ import {
   type LineHandler,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { sessionScope } from "../../src/pane-output.js";
-import type { ConnectionState } from "../../src/connection-state.js";
+import type {
+  ConnectionState,
+  TopologyError,
+} from "../../src/connection-state.js";
 import { MockWebSocketHub, type MockWS } from "./_helpers/websocket-hub.js";
 
 function makeClient(
@@ -76,8 +80,8 @@ function makeClient(
 
 // Returns the parsed JSON for every text frame that looks like a JSON
 // client frame; binary placeholders are skipped.
-function sentFrames(ws: MockWS): { k: string; id?: string }[] {
-  const out: { k: string; id?: string }[] = [];
+function sentFrames(ws: MockWS): { k: string; id?: string; args?: string[] }[] {
+  const out: ReturnType<typeof sentFrames> = [];
   for (const s of ws.sent) {
     if (s === "<binary>") continue;
     try {
@@ -979,7 +983,9 @@ describe("topology across a reconnect", () => {
       { scope: sessionScope(1) },
     );
     const bootstraps = (ws: MockWS) =>
-      ws.sent.filter((s) => s.includes("list-panes -a")).length;
+      sentFrames(ws).filter(
+        (frame) => frame.k === "call" && frame.args?.[0] === listPaneTopology(),
+      ).length;
     expect(bootstraps(hub.sockets[0]!)).toBe(1);
 
     hub.fireClose(0, 1006, "abnormal");
@@ -1002,8 +1008,8 @@ describe("topology across a reconnect", () => {
 
   it("reports a refresh a draining bridge refused, and keeps querying on the same connection", async () => {
     const { client, hub } = makeClient();
-    const errors: unknown[] = [];
-    client.on("topology-error", (ev) => errors.push(ev));
+    const errors: TopologyError[] = [];
+    client.on("topology-error", ({ error }) => errors.push(error));
     void client.connect();
     hub.open();
     hub.welcome();
@@ -1016,7 +1022,7 @@ describe("topology across a reconnect", () => {
     const queries = () =>
       sentFrames(ws).filter(
         (f): f is { k: string; id: string; args: string[] } =>
-          f.k === "call" && f.id !== undefined,
+          f.k === "call" && f.id !== undefined && f.args !== undefined,
       );
     const answer = (id: string, ok: boolean) =>
       ws.fire("message", {
@@ -1054,15 +1060,21 @@ describe("topology across a reconnect", () => {
     windowAdd(5);
     await new Promise((r) => setImmediate(r));
     const refresh = queries().at(-1)!;
-    expect(refresh.args[0]).toMatch(/^list-panes -t @5/);
+    expect(refresh.args[0]).toBe(listPaneTopology({ windowId: 5 }));
     answer(refresh.id, false);
     await new Promise((r) => setImmediate(r));
-    expect(errors).toHaveLength(1);
+    expect(errors).toEqual([
+      expect.objectContaining({
+        kind: "window-refresh",
+        windowId: 5,
+        cause: expect.objectContaining({ code: "BRIDGE_CLOSED" }),
+      }),
+    ]);
 
     windowAdd(6);
     await new Promise((r) => setImmediate(r));
-    expect(queries().some((q) => /^list-panes -t @6/.test(q.args[0]!))).toBe(
-      true,
+    expect(queries().map((q) => q.args[0])).toContain(
+      listPaneTopology({ windowId: 6 }),
     );
     await client.close();
   });

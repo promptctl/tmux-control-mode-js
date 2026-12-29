@@ -51,7 +51,10 @@ import {
   textOf,
   type ArrivedChunk,
 } from "../../../tests/helpers/topology-moves.ts";
-import type { ConnectionState } from "@promptctl/tmux-control-mode-js/protocol";
+import type {
+  ConnectionState,
+  TopologyError,
+} from "@promptctl/tmux-control-mode-js/protocol";
 import type { WireEntry } from "./bridge.ts";
 import type { DemoIpc } from "./demo-ipc.ts";
 import { electronBridge } from "./electron-bridge.ts";
@@ -75,11 +78,10 @@ const demoIpc: DemoIpc = {
   copilotSuggest: unused,
 };
 
-/** A bridge connected over a fake IPC: main answers every invoke with
- *  `envelope`, and answers the proxy's registration with `onRegister`, as it
- *  happens, before `send` returns. */
+/** A bridge connected over fake IPC. Main answers the proxy's registration
+ *  with `onRegister` as it happens, before `send` returns. */
 function connectedBridge(
-  envelope: InvokeResultEnvelope = {
+  reply: InvokeResultEnvelope | (() => InvokeResultEnvelope) = {
     status: "ok",
     response: { commandNumber: 0, timestamp: 0, output: [], success: true },
   },
@@ -103,7 +105,8 @@ function connectedBridge(
   };
   const ipc: IpcRendererLike = {
     invoke: (_channel, { id }) => {
-      fromMain({ type: "invoke-reply", id, result: envelope });
+      const result = typeof reply === "function" ? reply() : reply;
+      fromMain({ type: "invoke-reply", id, result });
       return Promise.resolve({ via: "event" });
     },
     send: (channel: string, proxy: ProxyId) => {
@@ -229,26 +232,105 @@ describe("the Electron bridge's pane output", () => {
 });
 
 describe("BridgePaneStreamClient over the Electron bridge", () => {
-  it("a BRIDGE_CLOSED reply that beats main's closed retires the router's connection, so it reports no topology error", async () => {
-    const { bridge, fromMain } = connectedBridge({
-      status: "bridge-error",
-      error: { code: "BRIDGE_CLOSED", message: "main went away" },
+  it("keeps the pending listing and held output on a repeated ready snapshot", async () => {
+    const { bridge, fromMain, wire } = connectedBridge({
+      status: "ok",
+      response: {
+        commandNumber: 1,
+        timestamp: 0,
+        output: ["%7 @1 $1"],
+        success: true,
+      },
     });
-    fromMain(READY);
-    await settle();
     const conn = new BridgePaneStreamClient(bridge);
-    const reported: Error[] = [];
-    conn.on("topology-error", (ev) => reported.push(ev.error));
+    const events: string[] = [];
+    conn.on("connection-state", ({ state }) => events.push(state.status));
+    conn.on("reconnected", () => events.push("reconnected"));
+    fromMain(READY);
 
-    // A window sink needs topology, so the router bootstraps on the live
-    // connection; main answers BRIDGE_CLOSED before its `closed` arrives.
-    conn.attachBytesSink(
-      { write: () => undefined, end: () => undefined },
+    const delivered = deferred<ArrivedChunk>();
+    const chunks: ArrivedChunk[] = [];
+    const stop = conn.attachBytesSink(
+      {
+        write: (chunk) => {
+          chunks.push(chunk);
+          delivered.resolve(chunk);
+        },
+        gap: () => events.push("gap"),
+        end: () => events.push("end"),
+      },
       { scope: windowScope(1) },
     );
-    await settle();
+    try {
+      fromMain({
+        type: "output",
+        paneId: 7,
+        data: new TextEncoder().encode("held"),
+      });
+      // Deliver the snapshot before the successful invoke's promise settles.
+      fromMain(READY);
+      expect(chunks).toEqual([]);
+      expect(wire.filter((dir) => dir === "out")).toHaveLength(1);
 
-    expect(reported).toEqual([]);
+      await delivered.promise;
+      expect(chunks).toHaveLength(1);
+      expect(textOf(chunks, 7)).toBe("held");
+      expect(events).toEqual(["ready", "ready"]);
+      expect(wire.filter((dir) => dir === "out")).toHaveLength(1);
+    } finally {
+      stop();
+      bridge.disconnect();
+    }
+  });
+
+  it("recovers scoped byte delivery after a failed send on a ready bridge", async () => {
+    let calls = 0;
+    const { bridge, fromMain } = connectedBridge(() =>
+      ++calls === 1
+        ? {
+            status: "bridge-error",
+            error: { code: "BRIDGE_CLOSED", message: "upstream send refused" },
+          }
+        : {
+            status: "ok",
+            response: {
+              commandNumber: 1,
+              timestamp: 0,
+              output: ["%7 @1 $1"],
+              success: true,
+            },
+          },
+    );
+    const conn = new BridgePaneStreamClient(bridge);
+    const failure = deferred<TopologyError>();
+    conn.on("topology-error", ({ error }) => failure.resolve(error));
+    fromMain(READY);
+
+    const first: ArrivedChunk[] = [];
+    const stopFirst = conn.attachBytesSink(makeRecordingSink(first), {
+      scope: windowScope(1),
+    });
+    expect(await failure.promise).toMatchObject({
+      kind: "bootstrap",
+      cause: expect.objectContaining({ code: "BRIDGE_CLOSED" }),
+    });
+    expect(conn.connectionState).toEqual({ status: "ready" });
+
+    const second = deferred<ArrivedChunk>();
+    const stopSecond = conn.attachBytesSink(
+      { write: second.resolve, end: () => undefined },
+      { scope: windowScope(1) },
+    );
+    expect(calls).toBe(2);
+    fromMain({
+      type: "output",
+      paneId: 7,
+      data: new TextEncoder().encode("recovered"),
+    });
+    expect(await second.promise).toEqual(first[0]);
+    expect(textOf(first, 7)).toBe("recovered");
+    stopSecond();
+    stopFirst();
     bridge.disconnect();
   });
 });

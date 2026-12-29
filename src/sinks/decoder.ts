@@ -7,12 +7,14 @@ const reset = Symbol("reset before flush");
 export const finishPane = Symbol("finish pane");
 export const activePaneIds = Symbol("active pane IDs");
 export const stopDecoding = Symbol("stop decoding");
+export const writeFinal = Symbol("write before final flush");
 
 export type Decoder = BytesSink & {
   [reset]?: BytesSink["gap"];
   [finishPane]?: (paneId: number) => void;
   [activePaneIds]?: () => IterableIterator<number>;
   [stopDecoding]?: () => void;
+  [writeFinal]?: BytesSink["write"];
 };
 
 export function decoderSink(

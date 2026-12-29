@@ -33,14 +33,17 @@ import {
   type ArrivedChunk,
 } from "../helpers/topology-moves.js";
 import type { TmuxClient } from "../../src/client.js";
+import type { TopologyError } from "../../src/connection-state.js";
 import {
   serverScope,
   sessionScope,
   windowScope,
   paneScope,
   PANE_LIST_FORMAT,
+  parseListReply,
   parsePaneListLine,
 } from "../../src/pane-output.js";
+import { listPaneTopology } from "../../src/protocol/encoder.js";
 
 const RUN_INTEGRATION = process.env.TMUX_INTEGRATION === "1";
 
@@ -223,12 +226,30 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
     dispose();
   }, 15000);
 
-  // The router reads these two answers when it locates an unplaced pane.
-  it("SCOPE-03d: list-panes -t %P lists a live pane's window and refuses a killed pane with can't find pane", async () => {
+  it("SCOPE-03d: filtered listings show every link of a pane and return empty for absent panes and windows", async () => {
     const session = uniqueName("sess-locate");
     client = await attachSession(socketName, session);
     const [pane] = await listAllPanes(client);
     expect(pane).toBeDefined();
+    const other = uniqueName("sess-locate-linked");
+    const otherId = tmux(socketName, [
+      "new-session",
+      "-d",
+      "-P",
+      "-F",
+      "#{session_id}",
+      "-s",
+      other,
+      "sleep 30",
+    ]).trim();
+    tmux(socketName, [
+      "link-window",
+      "-d",
+      "-s",
+      `@${pane!.windowId}`,
+      "-t",
+      `${other}:`,
+    ]);
     const split = tmux(socketName, [
       "split-window",
       "-P",
@@ -238,20 +259,43 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
       `%${pane!.paneId}`,
       "sleep 30",
     ]).trim();
-    const locate = (id: string) =>
-      client!.execute(`list-panes -t ${id} -F '${PANE_LIST_FORMAT}'`);
-
-    const live = await locate(split);
-    expect(live.output.map(parsePaneListLine)).toContainEqual(
-      expect.objectContaining({
-        paneId: Number(split.slice(1)),
-        windowId: pane!.windowId,
-        sessionId: pane!.sessionId,
-      }),
-    );
+    const paneId = Number(split.slice(1));
+    const locate = listPaneTopology({ paneId });
+    const live = await client.execute(locate);
+    const placements = parseListReply(locate, live.output, parsePaneListLine);
+    expect(
+      placements.map(({ paneId, windowId }) => [paneId, windowId]),
+    ).toEqual([
+      [paneId, pane!.windowId],
+      [paneId, pane!.windowId],
+    ]);
+    expect(
+      placements.map((row) => row.sessionId).sort((a, b) => a - b),
+    ).toEqual([pane!.sessionId, Number(otherId.slice(1))]);
 
     tmux(socketName, ["kill-pane", "-t", split]);
-    await expect(locate(split)).rejects.toThrow(/^can't find pane/);
+    await expect(client.execute(locate)).resolves.toMatchObject({
+      output: [],
+      success: true,
+    });
+
+    const transient = tmux(socketName, [
+      "new-window",
+      "-d",
+      "-P",
+      "-F",
+      "#{window_id}",
+      "-t",
+      `${session}:`,
+      "sleep 30",
+    ]).trim();
+    const refresh = listPaneTopology({ windowId: Number(transient.slice(1)) });
+    expect((await client.execute(refresh)).output).toHaveLength(1);
+    tmux(socketName, ["kill-window", "-t", transient]);
+    await expect(client.execute(refresh)).resolves.toMatchObject({
+      output: [],
+      success: true,
+    });
   }, 15000);
 
   // A session sink on a recorded client, with a second pane split into the
@@ -263,7 +307,7 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
     client = await attachSession(socketName, session, {
       wrapTransport: (inner) => recordingTransport(inner, sent),
     });
-    const errors: Error[] = [];
+    const errors: TopologyError[] = [];
     client.on("topology-error", (e) => errors.push(e.error));
     const pane = parsePaneListLine(
       tmux(socketName, [
@@ -296,10 +340,11 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
   }
 
   // Wait until the router has asked about `paneId` and had the answer.
-  async function locatedAfter(sent: string[], paneId: string) {
+  async function locatedAfter(sent: string[], mark: number, paneId: string) {
+    const locate = listPaneTopology({ paneId: Number(paneId.slice(1)) });
     await readUntil(
-      () => sent.filter((c) => c.startsWith("list-panes ")),
-      (asked) => asked.some((c) => c.startsWith(`list-panes -t ${paneId} `)),
+      () => sent.slice(mark).map((line) => line.split("\n")[0]),
+      (asked) => asked.includes(locate),
       `the router never asked about ${paneId}`,
     );
     await client!.execute("display-message -p ok");
@@ -308,11 +353,11 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
   it("SCOPE-03e: a pane exiting from a multi-pane window costs no server-wide query", async () => {
     const s = await splitUnderRecord("sess-exit");
     tmux(socketName, ["kill-pane", "-t", s.split]);
-    await locatedAfter(s.sent, s.split);
+    await locatedAfter(s.sent, s.mark, s.split);
 
     expect(
-      s.sent.slice(s.mark).filter((c) => c.startsWith("list-panes -a ")),
-    ).toEqual([]);
+      s.sent.slice(s.mark).map((line) => line.split("\n")[0]),
+    ).not.toContain(listPaneTopology());
     // The surviving pane still routes to its session: its echo, typed after
     // the kill, is not output it printed before.
     await sendOutputToPane(client!, s.pane.paneId);
@@ -330,11 +375,11 @@ describe.skipIf(!RUN_INTEGRATION)("Scope-based pane output", () => {
     tmux(socketName, ["new-session", "-d", "-s", other, "sleep 30"]);
     const s = await splitUnderRecord("sess-join-out");
     tmux(socketName, ["join-pane", "-d", "-s", s.split, "-t", `${other}:`]);
-    await locatedAfter(s.sent, s.split);
+    await locatedAfter(s.sent, s.mark, s.split);
 
     expect(
-      s.sent.slice(s.mark).filter((c) => c.startsWith("list-panes -a ")),
-    ).toEqual([]);
+      s.sent.slice(s.mark).map((line) => line.split("\n")[0]),
+    ).not.toContain(listPaneTopology());
     // tmux sends %output only for panes in windows of the attached session
     // (control.c), so the joined pane's output cannot be watched here: the
     // unit suite routes it. Here, tmux's real answer was one the router read.

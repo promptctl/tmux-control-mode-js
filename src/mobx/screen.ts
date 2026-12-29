@@ -297,7 +297,7 @@ class Drawing {
         changed();
       });
     const refused = ({ error }: TmuxEventMap["topology-error"]) => {
-      if (error.paneId === paneId) interrupt(error);
+      if (error.kind === "flow" && error.paneId === paneId) interrupt(error);
     };
     connection.on("topology-error", refused);
     this.stopListening = () => connection.off("topology-error", refused);

@@ -6,6 +6,27 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+### Changed
+
+- The `topology-error` event now carries a `TopologyError` from `/protocol`.
+  Check `error.kind` to distinguish listing failures, automatic flow control
+  and output loss. Callers that used `error.paneId` to identify a failed
+  pause or continue should check for `"flow"` first.
+- Window and session readers retain the bytes that fit within the 4 MiB
+  buffer. An `"output-loss"` error reports the byte count and reason,
+  including when a connection ends before tmux answers.
+
+### Fixed
+
+- Opening or closing an unrelated window no longer discards a useful pane
+  listing. Delayed replies from an earlier connection cannot change where
+  the current connection sends output.
+- A failed lookup no longer counts as proof that a pane disappeared.
+  An Electron client can continue routing output after a refused command
+  on a live connection.
+
 ## [0.11.0] - 2026-12-29
 
 ### Changed
@@ -1481,7 +1502,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...v0.9.0

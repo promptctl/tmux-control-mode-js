@@ -2,11 +2,12 @@
 // What a pane's screen shows and lists as failed, from what its stream
 // reports — tmux-reactive-51u.s60.
 
-import { autorun, computed, runInAction } from "mobx";
+import { autorun, computed, runInAction, when } from "mobx";
 import { expect, it } from "vitest";
 import { TmuxCommandError } from "../../../src/errors.js";
 import type { Cell } from "../../../src/mobx/placement.js";
 import { PaneScreen } from "../../../src/mobx/screen.js";
+import { PaneAction, type TopologyError } from "../../../src/protocol.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import { paneReport, seedCaptureFooter } from "../../helpers/seed-state.js";
 
@@ -78,6 +79,33 @@ it("shows nothing once a capture fails, and lists why until one draws", async ()
   expect(screen.rows).toBeUndefined();
   expect(screen.failure).toBe(refused);
   stop();
+});
+
+it("keeps a drawn screen through a pane lookup failure and withdraws it on a flow failure", async () => {
+  const client = new FakeTmuxClient();
+  const screen = screenOver(client);
+  const stop = autorun(() => void screen.rows);
+  try {
+    await when(() => screen.rows !== undefined);
+    const lookup: TopologyError = Object.assign(new Error("lookup refused"), {
+      kind: "pane-lookup" as const,
+      paneId: 0,
+    });
+    client.injectNotification({ type: "topology-error", error: lookup });
+    expect(screen.failure).toBeUndefined();
+    expect(screen.rows).toHaveLength(24);
+
+    const flow: TopologyError = Object.assign(new Error("continue refused"), {
+      kind: "flow" as const,
+      paneId: 0,
+      action: PaneAction.Continue,
+    });
+    client.injectNotification({ type: "topology-error", error: flow });
+    expect(screen.failure).toBe(flow);
+    expect(screen.rows).toBeUndefined();
+  } finally {
+    stop();
+  }
 });
 
 it("finds text at the cell it is drawn in, after a blank inserted into a wide character", async () => {
