@@ -19,6 +19,7 @@ import {
   attachSession,
   attachClient,
   recordingTransport,
+  waitForPaneText,
 } from "../helpers/integration.js";
 import type { TmuxClient, TmuxClientOptions } from "../../src/client.js";
 import {
@@ -78,9 +79,10 @@ async function listAllPanes(
 function sendOutputToPane(
   client: TmuxClient,
   paneId: number,
-  marker = `idle-test-${paneId}`,
 ): Promise<unknown> {
-  return client.execute(`send-keys -t %${paneId} 'echo ${marker}' Enter`);
+  return client.execute(
+    `send-keys -t %${paneId} 'echo idle-test-${paneId}' Enter`,
+  );
 }
 
 function makeRecordingSink(arrived: number[]): BytesSink {
@@ -199,21 +201,27 @@ describe.skipIf(!RUN_INTEGRATION)("Idle pane suppression", () => {
     const stopSource = attachLineSink(client, (line) => source.push(line), {
       scope: windowScope(initial.windowId),
     });
+    const rawCat = 'stty raw -echo && printf "READY\\n" && exec cat';
     const split = await client.execute(
-      `split-window -d -t %${initial.paneId} -P -F '#{pane_id} #{window_id} #{session_id}'`,
+      `split-window -d -t %${initial.paneId} -P -F '#{pane_id} #{window_id} #{session_id}' /bin/sh -c '${rawCat}'`,
     );
     const pane = parsePaneListLine(split.output[0]);
     if (!pane) throw new Error("split did not return a pane");
+    await waitForPaneText(client, pane.paneId, "READY");
+    const sendLine = (marker: string) =>
+      client.execute(
+        `send-keys -l -t %${pane.paneId} '${marker}' ; send-keys -t %${pane.paneId} C-j`,
+      );
     const before = uniqueName("before");
     const saw = (lines: LineEvent[], marker: string) =>
       lines.some(
         ({ paneId, line }) => paneId === pane.paneId && line === marker,
       );
-    await sendOutputToPane(client, pane.paneId, before);
+    await sendLine(before);
     await readUntil(
-      () => saw(source, before),
-      Boolean,
-      "source missed pane output",
+      () => source,
+      (lines) => saw(lines, before),
+      `source missed %${pane.paneId} line ${before}`,
     );
     expect(sentAction(sent, pane.paneId, PaneAction.Continue)).toBe(false);
 
@@ -234,13 +242,13 @@ describe.skipIf(!RUN_INTEGRATION)("Idle pane suppression", () => {
     );
     await waitForAction(sent, pane.paneId, PaneAction.Continue);
     const after = uniqueName("after");
-    await sendOutputToPane(client, pane.paneId, after);
+    await sendLine(after);
     await readUntil(
-      () => saw(destination, after),
-      Boolean,
-      "destination missed pane output",
+      () => destination,
+      (lines) => saw(lines, after),
+      `destination missed %${pane.paneId} line ${after}`,
     );
-    expect(saw(source, after)).toBe(false);
+    expect(source).not.toContainEqual({ paneId: pane.paneId, line: after });
 
     sent.length = 0;
     stopDestination();
