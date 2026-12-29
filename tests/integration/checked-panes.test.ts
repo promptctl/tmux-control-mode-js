@@ -197,7 +197,7 @@ describe.skipIf(!version)("checked pane selections", () => {
     await other.dispose();
   });
 
-  it("delivers a preview and complete output lines on one selected attachment", async (context) => {
+  it("delivers a preview and output lines on one selected attachment", async (context) => {
     const { client, run } = await workspace(context);
     run(
       "new-session",
@@ -205,7 +205,7 @@ describe.skipIf(!version)("checked pane selections", () => {
       "remote",
       "/bin/sh",
       "-c",
-      'stty -echo; echo READY; read answer; printf "sync\\nreply:%s\\n" "$answer"; exec sleep 60',
+      'stty -echo; echo READY; read answer; printf "reply:%s\\nobserved tail" "$answer"; exec sleep 60',
     );
     const [selected] = await client.panes(["-t", "remote:"]);
     const states: PaneTextState[] = [];
@@ -214,7 +214,6 @@ describe.skipIf(!version)("checked pane selections", () => {
       onText: (s) => states.push(s),
       onLine: ({ line }) => lines.push(line),
       onGap: () => lines.push("gap"),
-      completeOnly: true,
     });
     const screen = (text: string) =>
       readUntil(
@@ -226,11 +225,13 @@ describe.skipIf(!version)("checked pane selections", () => {
       await screen("READY");
       expect(run("list-clients").split("\n")).toHaveLength(2);
       await selected.sendOnly("yes", { enter: true });
-      await screen("reply:yes");
+      await screen("observed tail");
       expect(lines).toContain("reply:yes");
+      expect(lines).not.toContain("observed tail");
     } finally {
       view.dispose();
     }
+    expect(lines.at(-1)).toBe("observed tail");
     await readUntil(
       () => run("list-clients"),
       (s) => s.split("\n").length === 1,

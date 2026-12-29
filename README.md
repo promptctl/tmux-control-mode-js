@@ -718,16 +718,16 @@ const view = await followPane(pane, {
   onText: render,
   onLine: ({ line }) => console.log(line),
   onGap: () => console.warn("Output interrupted"),
-  completeOnly: true,
 });
 // When the monitor closes
 view.dispose();
 ```
 
-A preview samples the screen. Lines come from new output only.
-`completeOnly` skips the first line on attachment and after each
-interruption because it may have started before observation resumed.
-A session switch breaks continuity even if the same pane is still visible.
+A preview samples the screen. Lines come from new output only. If you
+attach mid-line, `onLine` receives the part you observed. A gap discards
+the interrupted fragment, calls `onGap` and starts the next line with the
+first new bytes. A session switch breaks continuity even if the same pane
+is still visible. Disposing the view delivers any remaining partial line.
 
 ## Compatibility
 
@@ -856,11 +856,8 @@ interrupted fragment and calls `onGap`. The reader delivers a final
 partial line when tmux confirms the pane is gone, the connection ends,
 or you detach. Other panes and readers keep their own buffers.
 
-For complete records, pass `completeOnly: true`. The reader skips to the
-first newline on each pane after attachment or a gap and delivers only
-subsequent newline-terminated lines. For text chunks, attach a fresh
-`createTextStreamSink(handler)` per reader. It keeps split UTF-8 characters
-separate across panes, even at server scope.
+For text chunks, attach a fresh `createTextStreamSink(handler)` per reader.
+It keeps split UTF-8 characters separate across panes, even at server scope.
 
 For `client.subscribeRaw(name, what, format)`, use a nonempty name without
 whitespace or colons. tmux uses the first two colons to separate the

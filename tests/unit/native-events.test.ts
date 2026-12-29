@@ -174,21 +174,22 @@ it("keeps bytes, interruption and rename notifications separate from command tex
   ]);
 });
 
-it("interrupts native and complete-line readers once per switch, even back to the same pane", () => {
-  const { client, feed } = attached();
+it("interrupts native and line readers once per switch, even back to the same pane", () => {
+  const { client, feed, disconnect } = attached();
   const seen: unknown[] = [];
   const native: unknown[] = [];
   subscribe(client, "gap", (gap) => native.push(gap));
   attachLineSink(client, ({ line }) => seen.push(line), {
     scope: paneScope(5),
-    completeOnly: true,
     onGap: (id) => seen.push(id),
   });
   feed(
-    "%output %5 sync\\012DE\n%session-changed $1 other\n%session-changed $0 work\n%output %5 PLOY\\012done\\012\n",
+    "%output %5 before\\012DE\n%session-changed $1 other\n%session-changed $0 work\n%output %5 PLOY\\012done\\012tail\n",
   );
-  expect(seen).toEqual([5, 5, "done"]);
+  expect(seen).toEqual(["before", 5, 5, "PLOY", "done"]);
   expect(native).toEqual([{}, {}]);
+  disconnect();
+  expect(seen).toEqual(["before", 5, 5, "PLOY", "done", "tail"]);
 });
 
 it("keeps split UTF-8 across a session list update but discards it on switch", () => {

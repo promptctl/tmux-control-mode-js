@@ -47,18 +47,12 @@ function holdListing() {
 }
 
 describe("attachLineSink (unit)", () => {
-  it("marks every reader's break between lines and within a character", () => {
+  it("reports breaks between lines and within a character", () => {
     const c = newRouter();
-    function record(completeOnly: boolean) {
-      const log: (string | number | undefined)[] = [];
-      const stop = attachLineSink(c, (e) => log.push(e.line), {
-        completeOnly,
-        onGap: (id) => log.push(id),
-      });
-      return { log, stop };
-    }
-    const all = record(false),
-      strict = record(true);
+    const log: (string | number | undefined)[] = [];
+    const stop = attachLineSink(c, (e) => log.push(e.line), {
+      onGap: (id) => log.push(id),
+    });
     c.dispatchBytes(out(1, Buffer.from("first\nbefore\n")));
     c.handleNotification({ type: "output-disabled", paneId: 1 });
     c.handleNotification({ type: "output-enabled", paneId: 1 });
@@ -68,10 +62,9 @@ describe("attachLineSink (unit)", () => {
     c.handleNotification({ type: "output-enabled", paneId: 1 });
     c.dispatchBytes(out(1, [0xa9, 10]));
     c.dispatchBytes(out(2, Buffer.from(" line\n")));
-    strict.stop();
     c.handleNotification({ type: "output-disabled" });
-    all.stop();
-    expect(all.log).toEqual([
+    stop();
+    expect(log).toEqual([
       "first",
       "before",
       1,
@@ -82,19 +75,16 @@ describe("attachLineSink (unit)", () => {
       "intact line",
       undefined,
     ]);
-    expect(strict.log).toEqual(["before", 1, "next", 1]);
   });
-  it("requires each reader to see both boundaries for this pane", () => {
+  it("delivers each reader's first observed suffix on attachment and after a gap", () => {
     const c = newRouter();
-    const log: string[] = [],
-      strict: string[] = [];
+    const early: string[] = [];
+    const late: string[] = [];
     const write = (id: number, s: string) =>
       c.dispatchBytes(out(id, Buffer.from(s)));
-    const logger = attachLineSink(c, (e) => log.push(e.line));
+    const stopEarly = attachLineSink(c, (e) => early.push(e.line));
     write(1, "REA");
-    const stop = attachLineSink(c, (e) => strict.push(e.line), {
-      completeOnly: true,
-    });
+    const stopLate = attachLineSink(c, (e) => late.push(e.line));
     write(1, "DY\nint");
     write(2, "suffix\nother");
     write(1, "act\r\nprefix");
@@ -104,7 +94,7 @@ describe("attachLineSink (unit)", () => {
     write(2, " pane\n");
     c.handleNotification({ type: "output-disabled" });
     write(2, "unknown\nok\ntail");
-    expect(log).toEqual([
+    expect(early).toEqual([
       "READY",
       "suffix",
       "intact",
@@ -114,9 +104,20 @@ describe("attachLineSink (unit)", () => {
       "unknown",
       "ok",
     ]);
-    logger();
-    stop();
-    expect(strict).toEqual(["intact", "fresh", "other pane", "ok"]);
+    expect(late).toEqual([
+      "DY",
+      "suffix",
+      "intact",
+      "READY",
+      "fresh",
+      "other pane",
+      "unknown",
+      "ok",
+    ]);
+    stopEarly();
+    stopLate();
+    expect(early.at(-1)).toBe("tail");
+    expect(late.at(-1)).toBe("tail");
   });
   it("LINE-10: emits one event per LF-terminated line, no trailing newline", () => {
     const client = newRouter();
@@ -220,11 +221,11 @@ describe("attachLineSink (unit)", () => {
       scope: paneScope(1),
     });
 
-    client.dispatchBytes(out(1, Buffer.from("complete\n")));
-    expect(events).toEqual(["complete"]);
+    client.dispatchBytes(out(1, Buffer.from("\ncomplete\n")));
+    expect(events).toEqual(["", "complete"]);
     dispose();
 
-    expect(events).toEqual(["complete"]); // no second call
+    expect(events).toEqual(["", "complete"]);
   });
 
   // LINE-18: detach during dispatch — snapshot protects co-consumers
@@ -381,8 +382,9 @@ describe("independent reader histories", () => {
     expect(gaps).toEqual([]);
   });
 
-  it("stops the current chunk on self-disposal and flushes an earlier pane tail", () => {
-    const client = newRouter();
+  it("stops the current and queued chunks on self-disposal and flushes an earlier pane tail", () => {
+    const delivery = new DeliveryQueue();
+    const client = new TopologyRouter(delivery, () => {});
     const stopped: LineEvent[] = [];
     const active: LineEvent[] = [];
     const stop = attachLineSink(client, (event) => {
@@ -391,8 +393,10 @@ describe("independent reader histories", () => {
     });
     const stopActive = attachLineSink(client, (event) => active.push(event));
     client.dispatchBytes(out(2, Buffer.from("accepted tail")));
-    client.dispatchBytes(out(1, Buffer.from("first\nsecond\nunread tail")));
-    client.dispatchBytes(out(1, Buffer.from(" completed\n")));
+    delivery.step(() => {
+      client.dispatchBytes(out(1, Buffer.from("first\nsecond\nunread tail")));
+      client.dispatchBytes(out(1, Buffer.from(" completed\n")));
+    });
     stopActive();
 
     expect(stopped).toEqual([

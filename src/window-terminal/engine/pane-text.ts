@@ -1,13 +1,16 @@
 import { paneScope } from "../../pane-output.js";
 import { type PaneLocation } from "../../commands/index.js";
 import { type TmuxEventMap } from "../../emitter.js";
-import { type LineHandler, type LineSinkOptions } from "../../line-sink.js";
+import {
+  attachLineReader,
+  type LineHandler,
+  type LineSinkOptions,
+} from "../../line-sink.js";
 import {
   observePaneFlow,
   type PaneFlowSink,
   type OutputBlock,
 } from "../../pane-output.js";
-import { lineDecoder } from "../../line-sink.js";
 import { resourceId } from "../../protocol/targets.js";
 import {
   paneSelection,
@@ -226,12 +229,8 @@ type Handlers = {
   | {
       readonly onLine?: never;
       readonly onGap?: never;
-      readonly completeOnly?: never;
     }
-  | ({ readonly onLine: LineHandler } & Pick<
-      LineSinkOptions,
-      "onGap" | "completeOnly"
-    >)
+  | ({ readonly onLine: LineHandler } & Pick<LineSinkOptions, "onGap">)
 );
 
 function transcript(
@@ -242,24 +241,15 @@ function transcript(
   if (!options.onLine) return;
   // This reader's history is tied to one verified interval.
   // An unrelated pane reader on this client keeps its prefix.
-  // A callback may close the watch in the middle of a multi-line chunk.
-  const onLine = options.onLine;
-  let active = true;
-  const decoder = lineDecoder((line) => {
-    if (active) onLine(line);
-  }, options);
-  const detach = connection.attachBytesSink(decoder, {
+  const reader = attachLineReader(connection, options.onLine, {
     scope: paneScope(paneId),
+    onGap: options.onGap,
   });
-  function stop() {
-    active = false;
-    detach();
-  }
   return {
-    stop,
+    stop: reader.stop,
     interrupt() {
-      deliver([decoder.gap], paneId);
-      stop();
+      deliver([reader.gap], paneId);
+      reader.stop();
     },
   };
 }

@@ -2821,7 +2821,28 @@ describe("public watchPane", () => {
     });
     watch.dispose();
   });
-  it("stops within a chunk when a complete line closes the preview", async () => {
+  it("flushes the observed line tail when the preview is disposed", async () => {
+    const client = previewClient();
+    const lines: string[] = [];
+    const pending = followPane(
+      { sessionId: 0, windowId: 0, paneId: PANE_ID },
+      {
+        connection: client,
+        onText: () => {},
+        onLine: ({ line }) => lines.push(line),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const view = await pending;
+    client.injectOutput(PANE_ID, Buffer.from("first\nobserved tail"));
+    expect(lines).toEqual(["first"]);
+    view.dispose();
+    view.dispose();
+    client.injectOutput(PANE_ID, Buffer.from("later\n"));
+    await vi.runAllTimersAsync();
+    expect(lines).toEqual(["first", "observed tail"]);
+  });
+  it("stops within a chunk when a line closes the preview", async () => {
     const client = previewClient();
     const log: string[] = [];
     const pending = followPane(
@@ -2829,7 +2850,6 @@ describe("public watchPane", () => {
       {
         connection: client,
         onText: () => {},
-        completeOnly: true,
         onLine: ({ line }) => {
           log.push(line);
           if (line === "done") view.dispose();
@@ -2838,9 +2858,13 @@ describe("public watchPane", () => {
     );
     await vi.runAllTimersAsync();
     const view = await pending;
-    client.injectOutput(PANE_ID, Buffer.from("\nfirst\ndone\nextra\n"));
+    client.injectOutput(
+      PANE_ID,
+      Buffer.from("first\ndone\nextra\nunread tail"),
+    );
     expect(log).toEqual(["first", "done"]);
     await vi.runAllTimersAsync();
+    expect(log).toEqual(["first", "done"]);
   });
 
   it("reports the routed session gap only once when a selected view also loses coverage", async () => {

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Removed
+
+- Remove `completeOnly` from calls to `attachLineSink` and `followPane`.
+  Both readers deliver the first line they observe after attachment or a
+  gap, even if it starts mid-line. Disposing either reader delivers any
+  remaining partial line.
+
 ## [0.10.0] - 2026-12-29
 
 ### Changed

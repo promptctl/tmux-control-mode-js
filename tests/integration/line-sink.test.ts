@@ -137,11 +137,10 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         const stop = attachLineSink(c, (line) => lines.push(line), {
           scope: sessionScope(sessionId),
         });
-        const matches: string[] = [];
-        const stopMatching = attachLineSink(c, (e) => matches.push(e.line), {
+        const paneLines: string[] = [];
+        const stopPane = attachLineSink(c, (e) => paneLines.push(e.line), {
           scope: paneScope(paneId),
-          completeOnly: true,
-          onGap: (id) => matches.push("gap " + id),
+          onGap: (id) => paneLines.push("gap " + id),
         });
         const bytes: (string | number)[] = [];
         let ends = 0;
@@ -197,16 +196,10 @@ describe.skipIf(!RUN_INTEGRATION)("attachLineSink (integration)", () => {
         expect(bytes.filter((x) => typeof x === "number")).toEqual([paneId]);
         expect(bytes.slice(0, bytes.indexOf(paneId)).join("")).toBe("PRE");
         expect(bytes.slice(bytes.indexOf(paneId) + 1).join("")).toBe("POST\n");
-        await c.execute("send-keys -t %" + paneId + " READY C-j");
-        await readUntil(
-          () => matches,
-          (ms) => ms.includes("READY"),
-          "complete marker",
-        );
-        stopMatching();
+        stopPane();
         stopServer();
         expect(serverBreaks).toEqual([mode === "flags" ? undefined : paneId]);
-        expect(matches).toEqual(["gap " + paneId, "READY"]);
+        expect(paneLines).toEqual(["gap " + paneId, "POST"]);
         expect(lines).toHaveLength(2);
         expect(lines).toContainEqual({ paneId, line: "POST" });
         expect(lines).toContainEqual({
