@@ -16,6 +16,7 @@ import {
   type PaneTextState,
 } from "@promptctl/tmux-control-mode-js/pane-text";
 import { watchPane } from "@promptctl/tmux-control-mode-js/pane-stream";
+import { PaneAction, type TopologyError } from "../../../src/protocol.js";
 import { FakeTmuxClient } from "../../helpers/fake-tmux-client.js";
 import {
   observePaneFlow,
@@ -3151,7 +3152,7 @@ describe("public watchPane", () => {
       sinks: 0,
     });
   });
-  it("reports failure to resume the selected pane on an owned connection", async () => {
+  it("reports a flow failure for the selected pane and ignores its lookup failure", async () => {
     const client = previewClient();
     const states: PaneTextState[] = [];
     const pending = followPane(
@@ -3164,8 +3165,17 @@ describe("public watchPane", () => {
     await vi.runAllTimersAsync();
     const view = await pending;
     client.injectGap(PANE_ID);
-    const error = Object.assign(new Error("continue refused"), {
+    const lookup: TopologyError = Object.assign(new Error("lookup refused"), {
+      kind: "pane-lookup" as const,
       paneId: PANE_ID,
+    });
+    client.injectNotification({ type: "topology-error", error: lookup });
+    expect(states.at(-1)).toEqual({ status: "acquiring" });
+
+    const error: TopologyError = Object.assign(new Error("continue refused"), {
+      kind: "flow" as const,
+      paneId: PANE_ID,
+      action: PaneAction.Continue,
     });
     client.injectNotification({ type: "topology-error", error });
     expect(states.at(-1)).toEqual({

@@ -1,5 +1,5 @@
 import type { LineRequests } from "./command-line.js";
-import type { ConnectionState } from "./connection-state.js";
+import type { ConnectionState, TopologyError } from "./connection-state.js";
 import type { OutputChange } from "./emitter.js";
 // src/topology-router.ts
 // TopologyRouter — the shared substrate component for pane-output routing.
@@ -46,11 +46,12 @@ import {
   finishPane,
   resetBeforeFlush,
   stopDecoding,
+  writeFinal,
   type Decoder,
 } from "./sinks/decoder.js";
 import { automaticPaneFlow, type PaneFlowPort } from "./pane-flow.js";
 import type { DeliveryQueue, Outcome } from "./delivery-queue.js";
-import { TmuxCommandError, TmuxReplyFormatError } from "./errors.js";
+import { successfulReply, TmuxReplyFormatError } from "./errors.js";
 
 /** Construction options for {@link TopologyRouter}. */
 export interface TopologyRouterOptions {
@@ -75,21 +76,41 @@ export type RunCommand = (cmd: string) => Promise<CommandResponse>;
 const scopedOutputs = ["window", "session"] as const;
 
 interface BoundWindow {
-  readonly routing: PaneRouting;
+  routing: PaneRouting;
   readonly links: WindowLinks;
 }
 
 type Cutoffs = Partial<Record<ScopedOutput, number>>;
 
-interface HeldEvent extends Omit<ChunkPayload, "data"> {
+function hasCutoff(cutoffs: Cutoffs): boolean {
+  return cutoffs.window !== undefined || cutoffs.session !== undefined;
+}
+type OutputLossReason = Extract<
+  TopologyError,
+  { kind: "output-loss" }
+>["reason"];
+type HeldLossReason = Exclude<OutputLossReason, "overflow">;
+type ScopedRoutes = Partial<Record<ScopedOutput, PaneRouting>>;
+
+interface HeldAdmission extends Omit<ChunkPayload, "data"> {
   through: Cutoffs;
   bound: BoundWindow | undefined;
-  // [LAW:types-are-the-program] A gap has no data, distinct from a
-  // zero-length write. Pauses can coalesce, but switches are distinct.
-  readonly switched?: boolean;
-  readonly data: Uint8Array | null;
-  readonly notified?: ReadonlySet<Decoder>;
+  placementLost?: true;
 }
+
+// [LAW:types-are-the-program] A queued scope exit only needs to reset prior
+// recipients. It has neither a payload nor an explicit gap for new readers.
+type HeldEvent = HeldAdmission &
+  (
+    | { readonly kind: "data"; readonly data: Uint8Array; lossReported?: true }
+    | {
+        readonly kind: "gap";
+        readonly switched: boolean;
+        readonly notified: ReadonlySet<Decoder>;
+      }
+    | { readonly kind: "exit" }
+  );
+
 interface Hold {
   events: HeldEvent[];
   // [LAW:one-source-of-truth] Index the final retained event per pane for
@@ -109,20 +130,23 @@ interface Hold {
 //   construction, however the adapter announces it.
 interface LiveConnection {
   readonly phase: "live";
+  readonly topology: PaneTopologyManager;
+  readonly epoch: TopologyEpochTracker;
   readonly flow: OutputFlow;
   readonly automatic: ReturnType<typeof automaticPaneFlow>;
   readonly flowPort: PaneFlowPort;
   readonly recentOutput: Map<number, number>;
   readonly retiring: Map<number, { queued: boolean }>;
   readonly locating: Map<number, number>;
+  readonly refreshing: Map<number, number>;
   readonly pendingPresence: Map<number, number>;
   presenceQueued: boolean;
   outputRevision: number;
   readonly run: RunCommand;
   readonly located: Set<number>;
   readonly hold: Hold;
-  readonly inFlight: Set<symbol>;
-  bootstrap: symbol;
+  readonly inFlight: Set<number | typeof READY_REPLAY>;
+  bootstrap?: number;
 }
 type Connection =
   | { readonly phase: "none" }
@@ -133,6 +157,7 @@ type Connection =
     };
 
 const NO_CONNECTION: Connection = { phase: "none" };
+const READY_REPLAY = Symbol();
 
 // [LAW:one-source-of-truth] A pause, pane Off and the client flag
 // overlap. Undoing one must never grant coverage through another.
@@ -171,7 +196,7 @@ class OutputFlow {
 }
 
 /**
- * Reporting seam for a failed topology bootstrap.
+ * Reporting seam for topology errors.
  *
  * [LAW:effects-at-boundaries] The router is a pure substrate with no emitter; it
  *   cannot perform the notification itself. It DESCRIBES the failure by calling
@@ -181,10 +206,10 @@ class OutputFlow {
  *   optional callback: a TopologyRouter that silently drops bootstrap failures
  *   is not constructible.
  */
+export type ReportTopologyError = (error: TopologyError) => void;
+
 // Cap on output held for unplaced panes (see TopologyRouter.hold).
 export const HELD_BYTES_LIMIT = 4 * 1024 * 1024;
-
-export type ReportTopologyError = (error: Error) => void;
 
 // [LAW:no-silent-failure] A rejected command can carry any thrown value; normalize
 //   to Error and give it a self-describing prefix so a consumer that logs only
@@ -203,16 +228,6 @@ function topologyError(query: string, value: unknown): Error {
     detail = Object.prototype.toString.call(value);
   }
   return new Error(`topology ${query} failed: ${detail}`, { cause: value });
-}
-
-// tmux's %error answer to `list-panes -t @W` / `-t %P` for a window or pane
-// that no longer exists. (`display-message -p -t %P` cannot say this: for a
-// gone pane it prints an empty line and succeeds.)
-function isTargetGone(err: unknown, target: "window" | "pane"): boolean {
-  return (
-    err instanceof TmuxCommandError &&
-    err.message.startsWith(`can't find ${target}`)
-  );
 }
 
 /**
@@ -234,24 +249,15 @@ function isTargetGone(err: unknown, target: "window" | "pane"): boolean {
 export class TopologyRouter {
   // [LAW:single-enforcer] SinkRegistry is the one byte-dispatch path.
   private readonly sinks = new SinkRegistry();
-  // [LAW:one-source-of-truth] PaneTopologyManager is the sole topology table.
-  private readonly topology = new PaneTopologyManager();
-  // [LAW:single-enforcer] TopologyEpochTracker is the ONE race-protection mechanism.
-  //   No second staleness guard co-exists with it.
-  private readonly epoch = new TopologyEpochTracker();
-
-  // The runner the transport adapter injected on connection-ready. Topology
-  // queries use it only while `live`: a query's answer must come from the
-  // connection it was asked on. Pane actions use it while `lost` too, because
-  // an adapter may keep it through a reconnect backoff so queued actions reach
-  // the next connection.
+  // The runner and its observations are live together. An answer only
+  // describes the connection that was asked.
   // [LAW:no-ambient-temporal-coupling] none → live → (lost →) none.
   //   onTransportReady, onTransportLost and onTransportClose own the moves.
   private connection: Connection = NO_CONNECTION;
 
   private readonly idlePaneSuppression: boolean;
 
-  // [LAW:effects-at-boundaries] The one seam from a failed bootstrap effect to
+  // [LAW:effects-at-boundaries] The one seam from failed topology work to
   //   the outside world. The router computes; this reports.
   private readonly reportTopologyError: ReportTopologyError;
 
@@ -305,13 +311,13 @@ export class TopologyRouter {
       return;
     const scoped = this.sinks.hasTopologyDependentSinks();
     const panes = new Set([
-      ...this.topology.paneIds(),
+      ...conn.topology.paneIds(),
       ...this.sinks.paneScopedPaneIds(),
       ...conn.automatic.paneIds(),
     ]);
     const demand = new Map<number, boolean>();
     for (const paneId of panes) {
-      const meta = this.topology.routing(paneId);
+      const meta = conn.topology.routing(paneId);
       // An unplaced pane may yet belong to a scoped reader. Keep the stream
       // available while the lookup catches up.
       const unresolved = !meta
@@ -340,9 +346,9 @@ export class TopologyRouter {
    * a previous runner has in flight, and triggers a topology bootstrap if
    * any session- or window-scoped sinks are already attached.
    *
-   * Idempotent for the same readiness state — re-calling with the same
-   * runner triggers a fresh bootstrap. A replacement runner starts a new
-   * stream. Queued sends in `beforeBootstrap` run after that boundary.
+   * Re-announcing the same runner preserves pending work. A replacement
+   * runner starts a new stream. Queued sends in `beforeBootstrap` run
+   * after that boundary.
    */
   onTransportReady(runCommand: RunCommand, beforeBootstrap?: () => void): void {
     this.delivery.step(() => this.ready(runCommand, beforeBootstrap));
@@ -366,6 +372,8 @@ export class TopologyRouter {
           : { status: "closed", reason: "transport-error" });
       const conn: LiveConnection = {
         phase: "live",
+        topology: new PaneTopologyManager(),
+        epoch: new TopologyEpochTracker(),
         flow: new OutputFlow(),
         automatic: automaticPaneFlow(this.stream ?? {}),
         flowPort: {
@@ -379,7 +387,9 @@ export class TopologyRouter {
               if (this.connection !== conn || !this.canWrite()) return;
               this.reportError(
                 Object.assign(topologyError(action + " of %" + paneId, cause), {
+                  kind: "flow" as const,
                   paneId,
+                  action,
                 }),
               );
             }),
@@ -387,6 +397,7 @@ export class TopologyRouter {
         recentOutput: new Map(),
         retiring: new Map(),
         locating: new Map(),
+        refreshing: new Map(),
         pendingPresence: new Map(),
         presenceQueued: false,
         outputRevision: 0,
@@ -400,27 +411,23 @@ export class TopologyRouter {
           refusedBytes: 0,
         },
         inFlight: new Set(),
-        bootstrap: Symbol(),
       };
       this.connection = conn;
     }
-    // [LAW:single-enforcer] A new runner is a connection change even when
-    //   no loss announced the old one (an adapter may re-announce ready):
-    //   the epoch makes the old runner's answers stale.
-    this.epoch.supersedeAll();
+    const conn = this.connection;
     // Queued commands may synchronously deliver bytes. They follow the
     // stream boundary and precede the topology query they can affect.
     if (beforeBootstrap) {
-      const { inFlight } = this.connection;
-      const replay = Symbol();
-      inFlight.add(replay);
+      conn.inFlight.add(READY_REPLAY);
       try {
         beforeBootstrap();
       } finally {
-        inFlight.delete(replay);
+        conn.inFlight.delete(READY_REPLAY);
       }
     }
-    this.bootstrap();
+    if (this.connection !== conn) return;
+    if (previous !== conn) this.bootstrap();
+    this.releaseHeld(conn);
   }
 
   /**
@@ -437,40 +444,33 @@ export class TopologyRouter {
   private readonly lost = (run: RunCommand): void => {
     // [LAW:single-enforcer] The same identity rule as every query path: late
     //   evidence about an earlier connection says nothing about the current one.
-    if (this.connection.phase !== "live" || this.connection.run !== run) return;
-    this.abandon(this.connection.hold);
-    this.connection.automatic.close();
+    const conn = this.connection;
+    if (conn.phase !== "live" || conn.run !== run) return;
+    this.abandon(conn, "disconnect");
+    conn.automatic.close();
     this.connection = {
       phase: "lost",
       attachedBy: this.sinks.attachSeq(),
     };
-    // [LAW:single-enforcer] The epoch is the one staleness authority: losing
-    //   the connection supersedes every query in flight on it.
-    this.epoch.supersedeAll();
-    // The rows describe a server this client can no longer see; the next
-    // connection's bootstrap holds output until it seeds, so none misroutes.
-    this.topology.clear();
   };
 
   /**
    * Called by the transport adapter when the connection closes.
    *
-   * Calls `end()` exactly once on every still-attached sink and clears all
-   * buckets; a write still queued for one of them is dropped. After this call
-   * no command is issued and every query in flight is stale.
+   * Drains held output and calls `end()` exactly once on every still-attached
+   * sink. After this call no command is issued and every query in flight is stale.
    */
   onTransportClose(): void {
     this.delivery.step(this.close);
   }
 
   private readonly close = (): void => {
-    if (this.connection.phase === "live") {
-      this.abandon(this.connection.hold);
-      this.connection.automatic.close();
+    const conn = this.connection;
+    if (conn.phase === "live") {
+      this.abandon(conn, "close");
+      conn.automatic.close();
     }
     this.connection = NO_CONNECTION;
-    this.epoch.supersedeAll();
-    this.topology.clear();
     this.sinks.endAll();
   };
 
@@ -504,8 +504,7 @@ export class TopologyRouter {
       if (
         (scope.kind === "session" || scope.kind === "window") &&
         this.connection.phase === "live" &&
-        (!this.stream ||
-          !this.connection.inFlight.has(this.connection.bootstrap))
+        (!this.stream || !this.hasPendingBootstrap(this.connection))
       ) {
         this.bootstrap();
       }
@@ -517,6 +516,7 @@ export class TopologyRouter {
         this.delivery.step(() => {
           posted.cancel();
           dispose();
+          if (this.connection.phase === "live") this.pruneHeld(this.connection);
           this.reconcileInterest();
         });
     });
@@ -527,9 +527,8 @@ export class TopologyRouter {
   // Only those attachments and panes with a held break occupy space here.
   private readonly deferred = new WeakMap<Decoder, Set<number>>();
 
-  // The sink the registry holds for a consumer's: its writes and its end are
-  // posted, so they reach the consumer after the step that routed them. The
-  // deliverers are bound once here, not per chunk.
+  // The registry posts writes and end through this wrapper. Each callback
+  // runs after the transition that scheduled it and is bound once per reader.
   // [LAW:dataflow-not-control-flow] Ending swaps the sink the queued writes
   //   go to, so none reaches the consumer once its disposer or the
   //   connection's close has run; its end follows, exactly once.
@@ -546,7 +545,18 @@ export class TopologyRouter {
       writeTo(chunk);
     };
     const gap = (paneId?: number): void => reset(paneId);
-    const end = (): void => sink.end();
+    const end = (): void => {
+      sink[stopDecoding]?.();
+      sink.end();
+    };
+    let cancelled = false;
+    let finalWrites = 0;
+    // A close queues the last held suffix before end. A disposer can still
+    // cancel it from inside an earlier callback.
+    const writeBeforeEnd = (chunk: ChunkPayload): void => {
+      finalWrites--;
+      if (!cancelled) sink.write(chunk);
+    };
     let active = true;
     const posted: Decoder & { cancel(): void } = {
       write: (chunk) => {
@@ -556,6 +566,10 @@ export class TopologyRouter {
             (pendingWrites.get(chunk.paneId) ?? 0) + 1,
           );
         this.delivery.post(write, chunk);
+      },
+      [writeFinal]: (chunk) => {
+        finalWrites++;
+        this.delivery.post(writeBeforeEnd, chunk);
       },
       gap: (paneId) => {
         // [LAW:no-ambient-temporal-coupling] Retire this interruption at
@@ -567,12 +581,13 @@ export class TopologyRouter {
       // [LAW:effects-at-boundaries] Only explicit cancellation silences
       // user callbacks. Close still owes the reader its gap before end.
       cancel: () => {
+        cancelled = true;
         sink[stopDecoding]?.();
         reset = resetBeforeFlush(sink) ?? (() => undefined);
       },
       end: () => {
         active = false;
-        sink[stopDecoding]?.();
+        if (!finalWrites) sink[stopDecoding]?.();
         writeTo = () => undefined;
         const pending = this.deferred.get(posted);
         if (pending) {
@@ -620,6 +635,16 @@ export class TopologyRouter {
     return (conn.recentOutput.get(paneId) ?? 0) > since;
   }
 
+  private hasPendingBootstrap(conn: LiveConnection): boolean {
+    return conn.bootstrap !== undefined && conn.inFlight.has(conn.bootstrap);
+  }
+
+  private hasListingBefore(conn: LiveConnection, at = Infinity): boolean {
+    for (const query of conn.inFlight)
+      if (typeof query === "number" && query < at) return true;
+    return false;
+  }
+
   private retirePane(
     conn: LiveConnection,
     paneId: number,
@@ -627,14 +652,21 @@ export class TopologyRouter {
     since: number,
   ): void {
     if (
-      this.topology.hasNewerEvidence(paneId, at) ||
-      this.receivedNewerOutput(conn, paneId, since)
+      conn.topology.hasNewerEvidence(paneId, at) ||
+      (!this.stream && this.receivedNewerOutput(conn, paneId, since))
     )
       return;
-    this.topology.retirePane(paneId, at);
+    conn.topology.retirePane(paneId, at);
     conn.pendingPresence.delete(paneId);
     conn.flow.retire(paneId);
-    conn.automatic.retire(paneId);
+    // Output that preceded a counted reply may have started a Pause whose
+    // own reply is still ahead of us. Leave that pressure attempt with its owner.
+    if (
+      !this.stream ||
+      !this.receivedNewerOutput(conn, paneId, since) ||
+      !conn.automatic.hasPendingPause(paneId)
+    )
+      conn.automatic.retire(paneId);
     conn.retiring.set(paneId, { queued: false });
   }
 
@@ -655,30 +687,38 @@ export class TopologyRouter {
   private checkMissingPresence(
     where: number | "all",
     present: readonly number[] = [],
-    at = this.epoch.markPresence(),
+    at?: number,
   ): void {
     const conn = this.connection;
     if (conn.phase !== "live") return;
+    const evidence = at ?? conn.epoch.markPresence();
     const tracked = this.trackedPanes(conn);
     const scoped = this.needsTopology();
-    if (!scoped) this.topology.keepOnly(tracked);
+    // The current table still fences replies issued before the last scoped
+    // reader left. Keep that evidence until those replies have settled.
+    if (!scoped && !this.hasListingBefore(conn))
+      conn.topology.keepOnly(tracked);
     const reported = new Set(present);
     for (const id of tracked) {
       if (reported.has(id)) continue;
-      const window = this.topology.windowOf(id);
+      const window = conn.topology.windowOf(id);
       if (
         scoped
-          ? this.topology.routing(id) === undefined &&
+          ? conn.topology.routing(id) === undefined &&
             (where === "all" || window === undefined || window === where)
           : where === "all" || window === undefined || window === where
       )
-        conn.pendingPresence.set(id, at);
+        conn.pendingPresence.set(id, evidence);
     }
     this.schedulePresenceCheck(conn);
   }
 
   private schedulePresenceCheck(conn: LiveConnection): void {
-    if (conn.presenceQueued || !conn.pendingPresence.size || conn.inFlight.size)
+    if (
+      conn.presenceQueued ||
+      !conn.pendingPresence.size ||
+      this.hasPendingBootstrap(conn)
+    )
       return;
     conn.presenceQueued = true;
     // Notifications read together share a check. Their observers still run
@@ -686,11 +726,17 @@ export class TopologyRouter {
     queueMicrotask(() =>
       this.delivery.step(() => {
         conn.presenceQueued = false;
-        if (this.connection !== conn || conn.inFlight.size) return;
+        if (this.connection !== conn || this.hasPendingBootstrap(conn)) return;
         const tracked = this.trackedPanes(conn);
-        if ([...conn.pendingPresence.keys()].some((id) => tracked.has(id)))
+        for (const paneId of conn.pendingPresence.keys()) {
+          if (!tracked.has(paneId)) conn.pendingPresence.delete(paneId);
+        }
+        if (
+          [...conn.pendingPresence.keys()].some(
+            (paneId) => !this.hasPendingPlacement(conn, paneId),
+          )
+        )
           this.bootstrap(true);
-        else conn.pendingPresence.clear();
       }),
     );
   }
@@ -706,7 +752,7 @@ export class TopologyRouter {
     }, undefined);
   }
 
-  private reportError(error: Error): void {
+  private reportError(error: TopologyError): void {
     this.delivery.post(this.reportTopologyError, error);
   }
 
@@ -730,18 +776,21 @@ export class TopologyRouter {
   // Bound once, as is every per-message transition: a step allocates no closure.
   private readonly route = (payload: ChunkPayload): void => {
     const conn = this.connection;
-    const paneId = payload.paneId;
-    const meta = this.topology.routing(paneId);
-    if (conn.phase === "live") {
-      conn.flow.writing(paneId);
-      conn.retiring.delete(paneId);
-      conn.pendingPresence.delete(paneId);
-      if (conn.inFlight.size)
-        conn.recentOutput.set(paneId, ++conn.outputRevision);
-      if (this.idlePaneSuppression && !meta)
-        this.topology.observeOutput(paneId, this.epoch.markPresence());
+    if (conn.phase !== "live") {
+      this.sinks.dispatch(payload, undefined, liveAdmission);
+      return;
     }
-    if (conn.phase !== "live" || !this.needsTopology()) {
+    const { paneId } = payload;
+    const { hold, topology, epoch } = conn;
+    const meta = topology.routing(paneId);
+    conn.flow.writing(paneId);
+    conn.retiring.delete(paneId);
+    conn.pendingPresence.delete(paneId);
+    if (conn.inFlight.size)
+      conn.recentOutput.set(paneId, ++conn.outputRevision);
+    if (this.idlePaneSuppression && !meta)
+      topology.observeOutput(paneId, epoch.markPresence());
+    if (!this.needsTopology()) {
       this.sinks.dispatch(payload, meta, liveAdmission);
       return;
     }
@@ -751,12 +800,13 @@ export class TopologyRouter {
       if (!meta) this.locate(paneId);
       return;
     }
+    const hasEarlier =
+      hold.last.window.has(paneId) || hold.last.session.has(paneId);
     if (
       meta &&
       (meta.sessionId !== undefined ||
         !this.sinks.hasScopedReaders("session")) &&
-      !conn.hold.last.window.has(paneId) &&
-      !conn.hold.last.session.has(paneId)
+      !hasEarlier
     ) {
       this.sinks.dispatch(payload, meta, liveAdmission);
       return;
@@ -767,25 +817,27 @@ export class TopologyRouter {
     const by = this.sinks.attachSeq();
     for (const scope of scopedOutputs) {
       if (!this.sinks.hasScopedReaders(scope)) continue;
-      const earlier = conn.hold.last[scope].get(paneId)?.through[scope];
+      const earlier = hold.last[scope].get(paneId)?.through[scope];
       if (ready.includes(scope)) {
         if (earlier !== undefined) after[scope] = through[scope] = earlier;
       } else through[scope] = by;
     }
     this.sinks.dispatch(payload, meta, { kind: "live", scopes: ready, after });
-    const canHold =
-      (this.canWrite() || conn.inFlight.size > 0) &&
-      (conn.inFlight.size > 0 || !conn.located.has(paneId));
-    if (payload.data.byteLength) {
-      if (canHold && Object.keys(through).length)
+    if (payload.data.byteLength && hasCutoff(through)) {
+      if (
+        hasEarlier ||
+        this.hasPendingPlacement(conn, paneId, meta?.windowId) ||
+        (!meta && this.canWrite() && !conn.located.has(paneId))
+      )
         this.hold(conn, payload, through, meta);
-      else
+      else {
         for (const scope of scopedOutputs) {
-          if (through[scope] !== undefined)
-            this.sinks.scopedGap(paneId, through[scope], undefined, undefined, [
-              scope,
-            ]);
+          const limit = through[scope];
+          if (limit !== undefined)
+            this.sinks.scopedGap(paneId, limit, undefined, undefined, [scope]);
         }
+        this.reportOutputLoss("unresolved", payload.data.byteLength);
+      }
     }
     if (!meta) this.locate(paneId);
   };
@@ -796,9 +848,12 @@ export class TopologyRouter {
     );
   }
 
-  private boundWindow(meta?: PaneRouting): BoundWindow | undefined {
+  private boundWindow(
+    conn: LiveConnection,
+    meta?: PaneRouting,
+  ): BoundWindow | undefined {
     return (
-      meta && { routing: meta, links: this.topology.windowLinks(meta.windowId) }
+      meta && { routing: meta, links: conn.topology.windowLinks(meta.windowId) }
     );
   }
 
@@ -807,9 +862,19 @@ export class TopologyRouter {
     for (const scope of scopedOutputs)
       if (event.through[scope] !== undefined)
         hold.last[scope].set(event.paneId, event);
+    if (event.kind === "data") hold.bytes += event.data.byteLength;
   }
 
-  // Keep one copy even when both scoped audiences still need this chunk.
+  private takeHeld(hold: Hold): HeldEvent[] {
+    const events = hold.events;
+    hold.events = [];
+    hold.last.window.clear();
+    hold.last.session.clear();
+    hold.bytes = 0;
+    return events;
+  }
+
+  // Keep one copy of the fitting prefix, even if both scoped audiences need it.
   private hold(
     conn: LiveConnection,
     payload: ChunkPayload,
@@ -817,21 +882,77 @@ export class TopologyRouter {
     meta?: PaneRouting,
   ): void {
     const hold = conn.hold;
-    const size = payload.data.byteLength;
-    if (hold.bytes + size > HELD_BYTES_LIMIT) {
-      hold.refusedBytes += size;
-      for (const scope of scopedOutputs)
-        if (through[scope] !== undefined)
-          this.interruptScoped(payload.paneId, false, [scope], through[scope]);
+    const { paneId, data } = payload;
+    const bound = this.boundWindow(conn, meta);
+    const admission = { paneId, through, bound };
+    if (!this.hasHeldRecipient(conn, admission)) {
+      // There can still be an exit behind the earlier held output. Let it
+      // break that stream in order without charging bytes addressed elsewhere.
+      this.rememberExit(hold, admission);
       return;
     }
-    hold.bytes += size;
-    this.remember(hold, {
-      ...payload,
-      data: new Uint8Array(payload.data),
-      through,
-      bound: this.boundWindow(meta),
-    });
+    const size = data.byteLength;
+    const retained = Math.min(size, HELD_BYTES_LIMIT - hold.bytes);
+    if (retained) {
+      this.remember(hold, {
+        ...admission,
+        kind: "data",
+        age: payload.age,
+        data: new Uint8Array(data.subarray(0, retained)),
+      });
+    }
+    if (retained < size) {
+      hold.refusedBytes += size - retained;
+      this.holdGap(hold, paneId, { ...through }, bound, false);
+    }
+  }
+
+  private hasHeldRecipient(
+    conn: LiveConnection,
+    event: HeldAdmission,
+  ): boolean {
+    for (const scope of scopedOutputs) {
+      const by = event.through[scope];
+      if (by === undefined) continue;
+      const routing = this.heldRouting(conn, event, scope);
+      if (
+        this.sinks.hasHeldRecipient(
+          scope,
+          by,
+          0,
+          routing === "lost" ? undefined : routing,
+        )
+      )
+        return true;
+    }
+    return false;
+  }
+
+  private rememberPending(conn: LiveConnection, event: HeldEvent): void {
+    if (
+      event.kind === "exit" ||
+      (event.kind === "data" && !this.hasHeldRecipient(conn, event))
+    )
+      this.rememberExit(conn.hold, event);
+    else this.remember(conn.hold, event);
+  }
+
+  private rememberExit(
+    hold: Hold,
+    { paneId, through, bound }: HeldAdmission,
+  ): void {
+    for (const scope of scopedOutputs) {
+      const throughExit = through[scope];
+      const previous = hold.last[scope].get(paneId);
+      if (throughExit === undefined || previous?.kind !== "exit") continue;
+      previous.through[scope] = Math.max(
+        previous.through[scope] ?? 0,
+        throughExit,
+      );
+      through[scope] = undefined;
+    }
+    if (hasCutoff(through))
+      this.remember(hold, { paneId, through, bound, kind: "exit" });
   }
 
   // Keep a break behind only the scopes that still have earlier bytes held.
@@ -842,23 +963,19 @@ export class TopologyRouter {
     by = this.sinks.attachSeq(),
   ): void {
     const conn = this.connection;
-    const meta = this.topology.routing(paneId);
     if (conn.phase !== "live")
-      return this.sinks.scopedGap(paneId, by, meta, undefined, scopes);
-
-    const { hold } = conn;
+      return this.sinks.scopedGap(paneId, by, undefined, undefined, scopes);
+    const meta = conn.topology.routing(paneId);
     const ready = this.readyScopes(meta);
     const through: Cutoffs = {};
-    const notified = new Set<Decoder>();
-    const bound = this.boundWindow(meta);
     for (const scope of scopes) {
-      const last = hold.last[scope].get(paneId);
+      const last = conn.hold.last[scope].get(paneId);
       const earlier = last?.through[scope];
       const known = ready.includes(scope);
-      if (
-        known ||
-        (!last && (!conn.inFlight.size || !this.sinks.hasScopedReaders(scope)))
-      )
+      const awaiting =
+        this.sinks.hasScopedReaders(scope) &&
+        this.hasPendingPlacement(conn, paneId, meta?.windowId);
+      if (known || (!last && !awaiting))
         this.sinks.scopedGap(paneId, by, meta, undefined, [scope], {
           [scope]: earlier,
         });
@@ -866,35 +983,62 @@ export class TopologyRouter {
         ? earlier === undefined
           ? undefined
           : Math.min(earlier, by)
-        : last || (conn.inFlight.size && this.sinks.hasScopedReaders(scope))
+        : last || awaiting
           ? by
           : undefined;
+      if (limit !== undefined) through[scope] = limit;
+    }
+    this.holdGap(
+      conn.hold,
+      paneId,
+      through,
+      this.boundWindow(conn, meta),
+      switched,
+    );
+  }
+
+  private holdGap(
+    hold: Hold,
+    paneId: number,
+    through: Cutoffs,
+    bound: BoundWindow | undefined,
+    switched: boolean,
+  ): void {
+    const notified = new Set<Decoder>();
+    for (const scope of scopedOutputs) {
+      const limit = through[scope];
       if (limit === undefined) continue;
+      const last = hold.last[scope].get(paneId);
       if (
-        last?.data === null &&
+        last?.kind === "gap" &&
         !last.switched &&
         !switched &&
-        last.bound?.links === bound?.links
+        !last.placementLost &&
+        last.bound?.links === bound?.links &&
+        (scope === "window" ||
+          (last.bound?.routing.sessionId === bound?.routing.sessionId &&
+            last.bound?.routing.sessionIds === bound?.routing.sessionIds))
       ) {
-        last.through[scope] = limit;
+        last.through[scope] = Math.max(last.through[scope] ?? 0, limit);
+        through[scope] = undefined;
         continue;
       }
       const previous = [...this.sinks.scopedReaders(scope, paneId, limit)];
       if (!last) {
         for (const sink of previous) notified.add(sink);
         this.sinks.scopedGap(paneId, limit, undefined, undefined, [scope]);
-      } else
+      } else {
         for (const reader of previous) {
           const pending = this.deferred.get(reader) ?? new Set<number>();
           pending.add(paneId);
           this.deferred.set(reader, pending);
         }
-      through[scope] = limit;
+      }
     }
-    if (Object.keys(through).length)
+    if (hasCutoff(through))
       this.remember(hold, {
         paneId,
-        data: null,
+        kind: "gap",
         through,
         bound,
         notified,
@@ -902,91 +1046,158 @@ export class TopologyRouter {
       });
   }
 
-  // Replay every held chunk whose pane topology now knows, in arrival order,
-  // to the window/session attachments that existed when it arrived. Chunks
-  // still unplaced wait while a query remains outstanding; once none does,
-  // their pane is located, and once that has answered too, nothing can place
-  // them and they are dropped (pane/server sinks already got them live). Runs
-  // synchronously at the end of every query, so per-pane order holds against
-  // any chunk dispatched after it.
-  // [LAW:dataflow-not-control-flow] Called unconditionally on every settle;
-  //   an empty hold makes it a no-op.
   private releaseHeld(conn: LiveConnection, locateUnplaced = true): void {
     const { hold } = conn;
     // A listing can reveal panes before they print. Convert the client-wide
     // break to the same ordered scoped gap as soon as an ID is known.
     if (hold.clientGaps.length)
-      for (const id of this.topology.paneIds()) this.coverClientGaps(conn, id);
+      for (const id of conn.topology.paneIds()) this.coverClientGaps(conn, id);
     if (locateUnplaced && !conn.inFlight.size) hold.clientGaps.length = 0;
-    if (hold.refusedBytes > 0) {
-      this.reportError(
-        new Error(
-          `topology hold overflow: ${hold.refusedBytes} bytes of early output ` +
-            `for unplaced panes were not delivered to session/window sinks`,
-        ),
-      );
-      hold.refusedBytes = 0;
+    if (locateUnplaced) {
+      const unplaced = new Set<number>();
+      for (const { paneId, bound, placementLost } of hold.events)
+        if (
+          !bound &&
+          !placementLost &&
+          !conn.retiring.has(paneId) &&
+          !conn.topology.routing(paneId)
+        )
+          unplaced.add(paneId);
+      for (const id of unplaced) {
+        if (this.connection !== conn) return;
+        this.locate(id);
+      }
     }
-    const events = hold.events;
-    hold.events = [];
-    hold.last.window.clear();
-    hold.last.session.clear();
-    hold.bytes = 0;
+    if (this.connection !== conn) return;
+    this.drainHeld(conn, "unresolved", locateUnplaced);
+    this.finishRetirements(conn);
+  }
+
+  private drainHeld(
+    conn: LiveConnection,
+    reason: HeldLossReason,
+    settleUnplaced = true,
+  ): void {
+    const { hold } = conn;
+    this.reportOutputLoss("overflow", hold.refusedBytes);
+    hold.refusedBytes = 0;
+    const events = this.takeHeld(hold);
+    if (!events.length) return;
+    const final = reason !== "unresolved";
+
+    // Find the next known suffix for each unresolved prefix. A reader of
+    // that suffix can need the break before its first write for this pane.
+    const nextRouting = new Map<number, ScopedRoutes>();
+    const suffixes = new Map<HeldEvent, ScopedRoutes>();
+    let index = events.length - 1;
+    for (
+      let event = events[index];
+      event !== undefined;
+      event = events[--index]
+    ) {
+      this.resolveHeldPlacement(conn, event);
+      for (const scope of scopedOutputs) {
+        const by = event.through[scope];
+        if (by === undefined) continue;
+        const routing = this.heldRouting(conn, event, scope);
+        const later = nextRouting.get(event.paneId);
+        if (routing && routing !== "lost") {
+          if (
+            event.kind !== "data" ||
+            !this.sinks.hasHeldRecipient(scope, by, 0, routing)
+          )
+            continue;
+          const next = later ?? {};
+          next[scope] = routing;
+          nextRouting.set(event.paneId, next);
+        } else if (later?.[scope]) {
+          const suffix = suffixes.get(event) ?? {};
+          suffix[scope] = later[scope];
+          suffixes.set(event, suffix);
+        }
+      }
+    }
+
+    let lostBytes = 0;
+    const gapCutoffs = new Map<PaneRouting, Cutoffs>();
     for (const event of events) {
-      const { paneId, data, age } = event;
-      event.bound ??= this.boundWindow(this.topology.routing(paneId));
+      const { paneId, age } = event;
       const pending: Cutoffs = {};
       for (const scope of scopedOutputs) {
         const attachedBy = event.through[scope];
         if (attachedBy === undefined) continue;
-        const routing = this.replayRouting(event.bound, scope);
-        if (conn.retiring.has(paneId)) {
-          this.sinks.scopedGap(paneId, attachedBy, undefined, undefined, [
-            scope,
-          ]);
-          continue;
-        }
-        if (routing === undefined) {
-          pending[scope] = attachedBy;
-          continue;
-        }
-        // A reader may have attached after the earlier unresolved bytes.
-        // Release its known output while retaining the older readers' prefix.
+        const routing = this.heldRouting(conn, event, scope);
+        const meta = routing === "lost" ? undefined : routing;
+        // Late readers can receive a known suffix before older readers.
         const earlier = hold.last[scope].get(paneId)?.through[scope] ?? 0;
-        if (earlier > 0) pending[scope] = Math.min(attachedBy, earlier);
-        if (attachedBy <= earlier) continue;
+        const awaiting =
+          routing === undefined &&
+          !final &&
+          (!settleUnplaced ||
+            this.hasPendingPlacement(
+              conn,
+              paneId,
+              event.bound?.routing.windowId,
+            ));
+        const waitingBy = awaiting ? attachedBy : Math.min(attachedBy, earlier);
+        if (this.sinks.hasHeldReader(scope, paneId, waitingBy))
+          pending[scope] = waitingBy;
+        if (
+          awaiting ||
+          !this.sinks.hasHeldReader(scope, paneId, attachedBy, earlier, meta)
+        )
+          continue;
         const after = { [scope]: earlier };
-        if (data === null || routing === "lost") {
+        if (
+          event.kind === "exit" ||
+          (event.kind === "data" &&
+            meta &&
+            !this.sinks.hasHeldRecipient(scope, attachedBy, earlier, meta))
+        ) {
           this.sinks.scopedGap(
             paneId,
             attachedBy,
-            routing === "lost" ? undefined : routing,
-            event.notified,
+            undefined,
+            undefined,
             [scope],
             after,
           );
+        } else if (event.kind === "gap" || !meta) {
+          const suffix = meta ? undefined : suffixes.get(event)?.[scope];
+          if (suffix) {
+            const cutoffs = gapCutoffs.get(suffix) ?? {};
+            after[scope] = Math.max(earlier, cutoffs[scope] ?? 0);
+            cutoffs[scope] = Math.max(after[scope], attachedBy);
+            gapCutoffs.set(suffix, cutoffs);
+          }
+          this.sinks.scopedGap(
+            paneId,
+            attachedBy,
+            meta ?? suffix,
+            event.kind === "gap" ? event.notified : undefined,
+            [scope],
+            after,
+          );
+          if (event.kind === "data" && !event.lossReported) {
+            event.lossReported = true;
+            lostBytes += event.data.byteLength;
+          }
         } else {
-          this.sinks.dispatch({ paneId, data, age }, routing, {
+          this.sinks.dispatch({ paneId, data: event.data, age }, meta, {
             kind: "replay",
             attachedBy,
             scopes: [scope],
             after,
+            final: final || undefined,
           });
         }
       }
-      if (Object.keys(pending).length) {
+      if (hasCutoff(pending)) {
         event.through = pending;
-        this.remember(hold, event);
-        hold.bytes += data?.byteLength ?? 0;
+        this.rememberPending(conn, event);
       }
     }
-    this.finishRetirements(conn);
-    if (!locateUnplaced) return;
-    for (const paneId of this.heldPaneIds(hold)) {
-      if (this.connection !== conn || conn.inFlight.size) return;
-      this.locate(paneId);
-    }
-    if (this.connection === conn && !conn.inFlight.size) this.abandon(hold);
+    this.reportOutputLoss(reason, lostBytes);
   }
 
   private coverClientGaps(conn: LiveConnection, paneId: number): void {
@@ -997,16 +1208,38 @@ export class TopologyRouter {
     }
   }
 
-  private replayRouting(
-    bound: BoundWindow | undefined,
+  private resolveHeldPlacement(
+    conn: LiveConnection,
+    event: HeldAdmission,
+  ): void {
+    if (event.placementLost) return;
+    const bound = (event.bound ??= this.boundWindow(
+      conn,
+      conn.topology.routing(event.paneId),
+    ));
+    if (
+      bound &&
+      bound.routing.sessionId === undefined &&
+      !bound.links.invalidated &&
+      bound.links.sessions
+    )
+      bound.routing = {
+        windowId: bound.routing.windowId,
+        ...bound.links.sessions,
+      };
+  }
+
+  private heldRouting(
+    conn: LiveConnection,
+    event: HeldAdmission,
     scope: ScopedOutput,
   ): PaneRouting | "lost" | undefined {
-    if (!bound) return;
+    const { bound, paneId } = event;
+    if (event.placementLost) return "lost";
+    if (!bound) return conn.retiring.has(paneId) ? "lost" : undefined;
     if (scope === "window" || bound.routing.sessionId !== undefined)
       return bound.routing;
-    if (bound.links.invalidated) return "lost";
-    const sessions = bound.links.sessions;
-    if (sessions) return { windowId: bound.routing.windowId, ...sessions };
+    if (bound.links.invalidated || conn.retiring.has(paneId)) return "lost";
   }
 
   private *heldPaneIds(hold: Hold): Iterable<number> {
@@ -1014,16 +1247,65 @@ export class TopologyRouter {
     yield* hold.last.session.keys();
   }
 
-  private abandon(hold: Hold): void {
-    for (const scope of scopedOutputs) {
-      for (const { paneId, through } of hold.last[scope].values())
-        this.sinks.scopedGap(paneId, through[scope], undefined, undefined, [
-          scope,
-        ]);
-      hold.last[scope].clear();
+  // A positive notification can announce a move that took place after these
+  // bytes. Only a reply that can still describe their own placement may place
+  // them. Chunks that already knew their window can still learn its links.
+  private discardUnbound(conn: LiveConnection, paneId: number): void {
+    const { hold } = conn;
+    if (!hold.last.window.has(paneId) && !hold.last.session.has(paneId)) return;
+    for (const event of hold.events)
+      if (event.paneId === paneId && !event.bound) event.placementLost = true;
+  }
+
+  // Freeze any newly resolved membership and release space for bytes that
+  // no remaining reader can receive, even when a scope exit must still wait.
+  private pruneHeld(conn: LiveConnection): void {
+    const { hold } = conn;
+    if (!hold.events.length) return;
+    for (const event of this.takeHeld(hold)) {
+      this.resolveHeldPlacement(conn, event);
+      for (const scope of scopedOutputs) {
+        const by = event.through[scope];
+        if (by === undefined) continue;
+        const routing = this.heldRouting(conn, event, scope);
+        const earlier = hold.last[scope].get(event.paneId)?.through[scope] ?? 0;
+        if (
+          !this.sinks.hasHeldReader(
+            scope,
+            event.paneId,
+            Math.min(by, earlier),
+          ) &&
+          !this.sinks.hasHeldReader(
+            scope,
+            event.paneId,
+            by,
+            earlier,
+            routing === "lost" ? undefined : routing,
+          )
+        )
+          event.through[scope] = undefined;
+      }
+      if (hasCutoff(event.through)) this.rememberPending(conn, event);
     }
-    hold.events.length = 0;
-    hold.bytes = 0;
+  }
+
+  private abandon(conn: LiveConnection, reason: HeldLossReason): void {
+    this.drainHeld(conn, reason);
+    conn.hold.clientGaps.length = 0;
+  }
+
+  private reportOutputLoss(reason: OutputLossReason, bytes: number): void {
+    if (!bytes) return;
+    const context =
+      reason === "overflow" ? "hold overflow" : `output loss (${reason})`;
+    this.reportError(
+      Object.assign(
+        new Error(
+          `topology ${context}: ${bytes} bytes of early output were not delivered to session/window sinks`,
+        ),
+        { kind: "output-loss" as const, reason, bytes },
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1047,23 +1329,38 @@ export class TopologyRouter {
   // [LAW:single-enforcer] Keep a break ordered with held output, even
   // when its session membership is still being discovered.
   private interruptAll(cause: "session-changed" | "output-disabled"): void {
+    const conn = this.connection;
     this.sinks.directGap(undefined);
     const panes = new Set(this.sinks.scopedPaneIds());
-    if (this.sinks.hasTopologyDependentSinks())
-      for (const id of this.topology.paneIds()) panes.add(id);
-    if (this.connection.phase === "live")
-      for (const id of this.heldPaneIds(this.connection.hold)) panes.add(id);
+    if (conn.phase === "live") {
+      if (this.sinks.hasTopologyDependentSinks())
+        for (const id of conn.topology.paneIds()) panes.add(id);
+      for (const id of this.heldPaneIds(conn.hold)) panes.add(id);
+    }
     for (const id of panes)
       this.interruptScoped(id, cause === "session-changed");
     if (
-      this.connection.phase === "live" &&
-      this.connection.inFlight.size &&
+      conn.phase === "live" &&
+      conn.inFlight.size &&
       this.sinks.hasTopologyDependentSinks()
     )
-      this.connection.hold.clientGaps.push({
+      conn.hold.clientGaps.push({
         by: this.sinks.attachSeq(),
         covered: panes,
       });
+  }
+
+  private beforePaneWindow(
+    conn: LiveConnection,
+    paneId: number,
+    windowId: number,
+  ): void {
+    if (conn.topology.routing(paneId)?.windowId !== windowId) {
+      this.discardUnbound(conn, paneId);
+      conn.located.delete(paneId);
+    }
+    conn.retiring.delete(paneId);
+    conn.pendingPresence.delete(paneId);
   }
 
   private readonly routeNotification = (
@@ -1104,12 +1401,15 @@ export class TopologyRouter {
         // comes for a window leaving one session that lives on in another
         // (unlink-window, move-window), and an add for a known window brought
         // along with the session it had (move-window, link-window). Its panes
-        // are unplaced and any query sent before the change is discarded; the
-        // refresh re-places them, or fails because the window no longer
-        // exists and leaves it removed.
+        // are unplaced until a listing supplies new membership.
         {
-          const at = this.epoch.invalidateWindow(msg.windowId);
-          this.topology.removeWindow(msg.windowId, at);
+          const conn = this.connection;
+          if (conn.phase !== "live") break;
+          const at = conn.epoch.markPresence();
+          if (this.hasListingBefore(conn, at))
+            conn.epoch.recordWindow(msg.windowId, at);
+          for (const paneId of conn.topology.removeWindow(msg.windowId, at))
+            conn.located.delete(paneId);
           if (
             msg.type === "window-close" ||
             msg.type === "unlinked-window-close"
@@ -1119,55 +1419,59 @@ export class TopologyRouter {
           this.refreshWindow(msg.windowId);
         }
         break;
-      case "layout-change":
+      case "layout-change": {
+        const conn = this.connection;
+        if (conn.phase !== "live") break;
         // Positive layout members prove their window. An omission only
         // invalidates the old window, and floating panes can be omitted.
         if (msg.layout.kind === "parsed") {
           const panes = msg.layout.panes.map((p) => p.paneId);
-          const conn = this.connection;
-          const at =
-            conn.phase === "live" && conn.inFlight.has(conn.bootstrap)
-              ? this.epoch.recordLayout(msg.windowId, panes)
-              : this.epoch.markPresence();
-          if (conn.phase === "live") {
-            for (const paneId of panes) {
-              conn.retiring.delete(paneId);
-              conn.pendingPresence.delete(paneId);
-            }
-            const scoped = this.needsTopology();
-            const tracked = scoped ? undefined : this.trackedPanes(conn);
-            const contradicted = this.topology.unplaceContradicted(
-              msg.windowId,
-              panes,
-              at,
-              (id) => tracked?.has(id) ?? true,
-            );
-            this.releaseHeld(conn, false);
-            this.reconcileInterest();
-            if (this.connection !== conn) break;
-            this.checkMissingPresence(msg.windowId, panes, at);
-            if (scoped) this.requery(contradicted, msg.windowId);
-          }
+          const at = conn.epoch.markPresence();
+          const olderListing = this.hasListingBefore(conn, at);
+          if (olderListing) conn.epoch.recordLayout(msg.windowId, panes, at);
+          for (const paneId of panes)
+            this.beforePaneWindow(conn, paneId, msg.windowId);
+          const scoped = this.needsTopology();
+          // Retain placements an outstanding reply could contradict, even
+          // if its last scoped reader detached before this report arrived.
+          const tracked =
+            scoped || olderListing ? undefined : this.trackedPanes(conn);
+          const contradicted = conn.topology.unplaceContradicted(
+            msg.windowId,
+            panes,
+            at,
+            (id) => tracked?.has(id) ?? true,
+          );
+          this.releaseHeld(conn, false);
+          this.reconcileInterest();
+          if (this.connection !== conn) break;
+          this.checkMissingPresence(msg.windowId, panes, at);
+          if (scoped) this.requery(contradicted, msg.windowId);
         } else {
-          this.epoch.forgetLayout(msg.windowId);
-          this.checkMissingPresence(msg.windowId);
+          const at = conn.epoch.markPresence();
+          if (this.hasListingBefore(conn, at))
+            conn.epoch.recordWindow(msg.windowId, at);
+          this.checkMissingPresence(msg.windowId, [], at);
           this.refreshWindow(msg.windowId);
         }
         break;
+      }
       case "window-pane-changed": {
         const conn = this.connection;
         if (
           conn.phase !== "live" ||
-          (!this.needsTopology() && !this.trackedPanes(conn).has(msg.paneId))
+          (!this.needsTopology() &&
+            !this.hasListingBefore(conn) &&
+            conn.topology.windowOf(msg.paneId) === undefined &&
+            !this.trackedPanes(conn).has(msg.paneId))
         )
           break;
-        const meta = this.topology.routing(msg.paneId);
-        conn.retiring.delete(msg.paneId);
-        conn.pendingPresence.delete(msg.paneId);
-        const leftWindow = this.topology.observePaneWindow(
+        const meta = conn.topology.routing(msg.paneId);
+        this.beforePaneWindow(conn, msg.paneId, msg.windowId);
+        const leftWindow = conn.topology.observePaneWindow(
           msg.paneId,
           msg.windowId,
-          this.epoch.markPresence(),
+          conn.epoch.markPresence(),
         );
         this.releaseHeld(conn, false);
         this.reconcileInterest();
@@ -1215,20 +1519,25 @@ export class TopologyRouter {
     conn: LiveConnection,
     command: TmuxCommand,
     settle: (reply: Outcome<CommandResponse>) => void,
-    query = Symbol(),
+    query: number,
   ): void {
     conn.inFlight.add(query);
     const complete = (reply: Outcome<CommandResponse>) => {
       try {
-        if (this.connection === conn && (reply.ok || this.canWrite()))
+        if (
+          conn.inFlight.has(query) &&
+          this.connection === conn &&
+          (reply.ok || this.canWrite())
+        )
           settle(reply);
       } finally {
         if (conn.inFlight.delete(query) && this.connection === conn) {
           this.releaseHeld(conn);
           this.schedulePresenceCheck(conn);
-          if (!conn.inFlight.size) {
+          if (!this.hasListingBefore(conn)) {
             conn.recentOutput.clear();
-            this.topology.pruneRetired();
+            conn.topology.pruneRetired();
+            conn.epoch.prune();
           }
         }
       }
@@ -1259,8 +1568,38 @@ export class TopologyRouter {
     ]);
   }
 
-  // [LAW:single-enforcer] One bootstrap implementation. No transport adapter
-  //   re-implements it.
+  private hasPendingPlacement(
+    conn: LiveConnection,
+    paneId: number,
+    windowId = conn.topology.windowOf(paneId),
+  ): boolean {
+    return (
+      this.hasPendingBootstrap(conn) ||
+      conn.inFlight.has(READY_REPLAY) ||
+      conn.locating.has(paneId) ||
+      (windowId !== undefined && conn.refreshing.has(windowId))
+    );
+  }
+
+  // [LAW:parse-dont-validate] A refusal or bad row supplies no topology evidence.
+  private readListing(
+    command: TmuxCommand,
+    reply: Outcome<CommandResponse>,
+    match: (row: PaneListEntry) => boolean = () => true,
+  ): PaneListEntry[] {
+    if (!reply.ok) throw reply.error;
+    const { output } = successfulReply(reply.value);
+    const rows = parseListReply(command, output, parsePaneListLine);
+    const locations = new Map<number, number>();
+    for (const row of rows) {
+      const previous = locations.get(row.paneId);
+      if (!match(row) || (previous !== undefined && previous !== row.windowId))
+        throw new TmuxReplyFormatError(command, output);
+      locations.set(row.paneId, row.windowId);
+    }
+    return rows;
+  }
+
   private bootstrap(checkPresence = false): void {
     const conn = this.connection;
     if (
@@ -1269,281 +1608,303 @@ export class TopologyRouter {
       (!checkPresence && !this.needsTopology())
     )
       return;
-    // [LAW:single-enforcer] A full listing supersedes every earlier
-    // query. None can place held output or delay a new locate now.
-    const gen = this.epoch.startBootstrap();
-    const candidates = this.trackedPanes(conn);
+    const sent = conn.epoch.markPresence();
+    const candidates = new Set([
+      ...this.trackedPanes(conn),
+      ...this.heldPaneIds(conn.hold),
+    ]);
     const since = conn.outputRevision;
-    conn.inFlight.clear();
-    conn.locating.clear();
     conn.pendingPresence.clear();
-    conn.bootstrap = Symbol();
+    // An independent request can overtake the earlier full listing.
+    if (!this.stream && conn.bootstrap !== undefined)
+      conn.inFlight.delete(conn.bootstrap);
+    conn.bootstrap = sent;
     const command = listPaneTopology();
-    // [LAW:no-ambient-temporal-coupling] The reply is an entry point: it
-    //   settles as one step, so no sink or listener runs mid-settle.
     this.query(
       conn,
       command,
-      (reply) =>
-        this.settleBootstrap(conn, gen, command, reply, candidates, since),
-      conn.bootstrap,
+      (reply) => {
+        const at = this.stream ? conn.epoch.markPresence() : sent;
+        this.settleBootstrap(conn, at, command, reply, candidates, since);
+      },
+      sent,
     );
   }
 
   private settleBootstrap(
     conn: LiveConnection,
-    gen: number,
-    command: string,
+    at: number,
+    command: TmuxCommand,
     reply: Outcome<CommandResponse>,
-    candidates: ReadonlySet<number>,
+    candidates: Set<number>,
     since: number,
   ): void {
+    const { topology, epoch } = conn;
+    if (this.stream) {
+      for (const id of this.trackedPanes(conn)) candidates.add(id);
+      for (const id of this.heldPaneIds(conn.hold)) candidates.add(id);
+    }
+    let rows: PaneListEntry[];
     try {
-      // A failed reply takes the same path as a reply that does not parse.
-      if (!reply.ok) throw reply.error;
-      const r = reply.value;
-      if (!this.epoch.isBootstrapCurrent(gen)) {
-        // A window-close mid-flight makes this result stale without starting a
-        // replacement. Still the latest bootstrap means nothing newer will
-        // seed, so re-query: otherwise the topology stays empty and every held
-        // chunk is dropped. The re-run counts itself in flight before this
-        // finally releases, so held chunks wait for it.
-        if (this.epoch.isLatestBootstrap(gen))
-          this.bootstrap(candidates.size > 0);
-        return;
-      }
-      const rows = parseListReply(command, r.output, parsePaneListLine);
-      const present = new Set(rows.map((row) => row.paneId));
-      const known = new Set([...this.topology.paneIds(), ...candidates]);
-      const left = new Set(
-        this.topology.seed(
-          this.needsTopology()
-            ? rows
-            : rows.filter((row) => known.has(row.paneId)),
-          gen,
-          (id) => this.receivedNewerOutput(conn, id, since),
-        ),
-      );
-      for (const paneId of known) {
-        if (!present.has(paneId)) this.retirePane(conn, paneId, gen, since);
-      }
-      // [LAW:single-enforcer] A bootstrap sent before a move lists the moved
-      //   pane in its old window; the epoch tracker hands back the layouts
-      //   seen since it started, and their windows' refreshes already follow
-      //   the move, so only what the layouts contradict is asked again.
-      const lost = new Set<number>();
-      for (const [windowId, { panes, at }] of this.epoch.takeLayouts()) {
-        const c = this.topology.unplaceContradicted(windowId, panes, at);
-        for (const id of c.leftWindows) left.add(id);
-        for (const id of c.lostPanes) lost.add(id);
-      }
-      this.reconcileInterest();
-      if (this.connection === conn)
-        this.requery({ leftWindows: left, lostPanes: lost });
-    } catch (err) {
-      // [LAW:single-enforcer] Respect the ONE staleness authority on the failure
-      //   path too: if a newer bootstrap has since started, or the connection
-      //   it ran on was lost, the next bootstrap owns the outcome (it will seed
-      //   a healthy topology or report its own failure), so this superseded
-      //   rejection stays silent — `connection-state` already represents a
-      //   drop, and reporting it would be a false alarm on an already-repaired
-      //   connection. A failure that is still the latest
-      //   bootstrap — including one whose gen was bumped only by a window-close —
-      //   IS the authoritative topology state and must surface.
-      if (!this.epoch.isLatestBootstrap(gen)) return;
-      // [LAW:no-silent-failure] The bootstrap effect failed. An empty topology
-      //   is NOT a handled fallback here: with no topology, dispatch matches only
-      //   pane- and server-scoped sinks (meta === undefined), so every
-      //   session/window-scoped consumer would silently receive zero bytes,
-      //   indistinguishable from a genuinely empty tmux. Lift the failure to the
-      //   seam so the consumer can tell the two apart. [LAW:effects-at-boundaries]
-      //   Non-terminal: the event-driven bootstrap triggers (session-changed,
-      //   window events, a new topology-scoped attach) re-attempt this, so a
-      //   later success recovers a starved sink — no ambient retry timer needed.
-      //   [LAW:no-ambient-temporal-coupling]
+      rows = this.readListing(command, reply);
+    } catch (cause) {
       this.reportPresenceError(
         conn,
         [...candidates].filter(
           (id) =>
-            !this.topology.hasNewerEvidence(id, gen) &&
+            !topology.hasNewerEvidence(id, at) &&
             !this.receivedNewerOutput(conn, id, since),
         ),
-        err,
+        cause,
       );
-      this.reportError(topologyError("bootstrap", err));
+      this.reportError(
+        Object.assign(topologyError("bootstrap", cause), {
+          kind: "bootstrap" as const,
+        }),
+      );
+      return;
+    }
+    const present = new Set(rows.map(({ paneId }) => paneId));
+    const known = new Set([...topology.paneIds(), ...candidates]);
+    const windowCurrent = (windowId: number) =>
+      epoch.isWindowCurrent(windowId, at);
+    const absent = [...known].filter((paneId) => {
+      const windowId = topology.windowOf(paneId);
+      return (
+        !present.has(paneId) &&
+        (windowId === undefined || windowCurrent(windowId))
+      );
+    });
+    const leftWindows = topology.seed(
+      this.needsTopology()
+        ? rows
+        : rows.filter(({ paneId }) => known.has(paneId)),
+      at,
+      windowCurrent,
+    );
+    epoch.recordFullListing(at);
+    if (!this.stream) this.supersedeTargetedListings(conn, at);
+    for (const paneId of absent) this.retirePane(conn, paneId, at, since);
+    const contradicted = this.protectLayouts(conn, at, {
+      leftWindows,
+      lostPanes: new Set(),
+    });
+    this.confirmRows(conn, rows, at);
+    this.pruneHeld(conn);
+    this.reconcileInterest();
+    if (this.connection === conn) this.requery(contradicted);
+  }
+
+  private supersedeTargetedListings(conn: LiveConnection, at: number): void {
+    for (const query of conn.inFlight)
+      if (typeof query === "number" && query < at) conn.inFlight.delete(query);
+    for (const [paneId, sent] of conn.locating) {
+      if (sent >= at) continue;
+      conn.locating.delete(paneId);
+      conn.located.delete(paneId);
+    }
+    for (const [windowId, sent] of conn.refreshing)
+      if (sent < at) conn.refreshing.delete(windowId);
+  }
+
+  // The latest layout can contradict a row for a pane not known when the
+  // layout arrived. Apply that evidence before exposing any listing result.
+  private protectLayouts(
+    conn: LiveConnection,
+    at: number,
+    contradicted: Contradiction,
+    windowId?: number,
+  ): Contradiction {
+    const leftWindows = new Set(contradicted.leftWindows);
+    const lostPanes = new Set(contradicted.lostPanes);
+    for (const [id, layout] of conn.epoch.layoutsAfter(at, windowId)) {
+      const result = conn.topology.unplaceContradicted(
+        id,
+        layout.panes,
+        layout.at,
+      );
+      for (const left of result.leftWindows) leftWindows.add(left);
+      for (const lost of result.lostPanes) lostPanes.add(lost);
+    }
+    return { leftWindows, lostPanes };
+  }
+
+  private confirmRows(
+    conn: LiveConnection,
+    rows: readonly PaneListEntry[],
+    at: number,
+  ): void {
+    for (const { paneId, windowId } of rows) {
+      if (conn.topology.routing(paneId)?.windowId !== windowId) continue;
+      if ((conn.pendingPresence.get(paneId) ?? 0) <= at)
+        conn.pendingPresence.delete(paneId);
     }
   }
 
-  // The queries that re-place what the table was told it got wrong. A new
-  // refresh supersedes any sent before the move. A lost pane is asked about at
-  // once, whatever else is in flight: a listing in flight may name the window
-  // it went to, but none is known to, and a redundant ask costs one reply.
-  private requery(c: Contradiction, ...windows: number[]): void {
+  // The queries that re-place what the table was told it got wrong. A pane
+  // lost from one window may still be present in any other window.
+  private requery(contradicted: Contradiction, ...windows: number[]): void {
     const conn = this.connection;
-    for (const id of new Set([...c.leftWindows, ...windows])) {
+    for (const id of new Set([...contradicted.leftWindows, ...windows])) {
       if (this.connection !== conn) return;
       this.refreshWindow(id);
     }
-    for (const paneId of c.lostPanes) {
+    for (const paneId of contradicted.lostPanes) {
       if (this.connection !== conn) return;
       this.ask(paneId);
     }
   }
 
-  // [LAW:single-enforcer] The one place a window's listing is applied, from a
-  //   refresh or a locate, once the epoch has judged it current.
-  private applyListing(
-    conn: LiveConnection,
-    windowId: number,
-    rows: readonly Omit<PaneListEntry, "windowId">[],
-    gen: number,
-  ): void {
-    const contradicted = this.topology.updateWindow(windowId, rows, gen);
-    for (const { paneId } of rows)
-      if (
-        this.topology.routing(paneId)?.windowId === windowId &&
-        (conn.pendingPresence.get(paneId) ?? 0) <= gen
-      )
-        conn.pendingPresence.delete(paneId);
-    this.reconcileInterest();
-    if (this.connection === conn) this.requery(contradicted);
-  }
-
   private refreshWindow(windowId: number): void {
     const conn = this.queryConnection();
     if (conn === null) return;
-    const gen = this.epoch.startWindowRefresh(windowId);
+    const sent = conn.epoch.markPresence();
+    conn.refreshing.set(windowId, sent);
     const command = listPaneTopology({ windowId });
-    this.query(conn, command, (reply) =>
-      this.settleWindowRefresh(conn, windowId, gen, command, reply),
+    this.query(
+      conn,
+      command,
+      (reply) => {
+        const latest = conn.refreshing.get(windowId) === sent;
+        if (latest) conn.refreshing.delete(windowId);
+        const at = this.stream ? conn.epoch.markPresence() : sent;
+        this.settleWindowRefresh(conn, windowId, at, command, reply, latest);
+      },
+      sent,
     );
   }
 
   private settleWindowRefresh(
     conn: LiveConnection,
     windowId: number,
-    gen: number,
-    command: string,
+    at: number,
+    command: TmuxCommand,
     reply: Outcome<CommandResponse>,
+    latest: boolean,
   ): void {
+    if (!conn.epoch.isWindowCurrent(windowId, at)) return;
+    let rows: PaneListEntry[];
     try {
-      if (!reply.ok) throw reply.error;
-      const r = reply.value;
-      if (!this.epoch.isListingCurrent(windowId, gen)) return;
-      const rows = parseListReply(command, r.output, parsePaneListLine);
-      if (rows.some((row) => row.windowId !== windowId))
-        throw new TmuxReplyFormatError(command, r.output);
-      this.applyListing(conn, windowId, rows, gen);
-    } catch (err) {
-      // [LAW:single-enforcer] Same staleness authority as the success path: a
-      //   newer refresh (a window-close's among them) or the connection's
-      //   loss owns this window now.
-      if (!this.epoch.isListingCurrent(windowId, gen)) return;
-      // A refresh is sent because the window's rows are suspect, so they go
-      // whatever the failure; their panes are held, not misrouted.
-      const unplaced = this.topology.removeWindow(windowId, gen);
-      const tracked = this.trackedPanes(conn);
-      const affected = unplaced.filter((id) => tracked.has(id));
-      this.reconcileInterest();
-      if (this.connection !== conn) return;
-      // A window that no longer exists is the answer a close's refresh
-      // expects; any other failure may have left a live window's panes
-      // unplaced, so re-place them with the server-wide query and report it.
-      if (isTargetGone(err, "window")) {
-        for (const paneId of affected) {
-          if (this.connection !== conn) return;
-          this.ask(paneId);
-        }
-      } else {
-        this.reportPresenceError(conn, affected, err);
-        this.bootstrap();
-        this.reportError(topologyError(`refresh of @${windowId}`, err));
-      }
+      rows = this.readListing(
+        command,
+        reply,
+        (row) => row.windowId === windowId,
+      );
+    } catch (cause) {
+      if (!latest && !this.stream) return;
+      // The reason we needed a refresh is still unresolved. A refusal
+      // cannot invalidate the members or links we still know.
+      const affected = [...this.trackedPanes(conn)].filter(
+        (id) =>
+          conn.topology.windowOf(id) === windowId &&
+          conn.topology.routing(id) === undefined,
+      );
+      this.reportPresenceError(conn, affected, cause);
+      if (!this.hasPendingBootstrap(conn)) this.bootstrap();
+      this.reportError(
+        Object.assign(topologyError(`refresh of @${windowId}`, cause), {
+          kind: "window-refresh" as const,
+          windowId,
+        }),
+      );
+      return;
     }
+    const updated = conn.topology.updateWindow(windowId, rows, at);
+    if (!this.stream && this.hasListingBefore(conn, at))
+      conn.epoch.recordWindow(windowId, at);
+    const contradicted = this.protectLayouts(conn, at, updated, windowId);
+    this.confirmRows(conn, rows, at);
+    this.pruneHeld(conn);
+    this.reconcileInterest();
+    if (this.connection === conn) this.requery(contradicted);
   }
 
-  // Locate a pane that printed before topology knew it, once per pane per
-  // connection. Asking once bounds a failing ask to one report per pane, not
-  // one per chunk it prints.
-  // [LAW:single-enforcer] The output path's gate on ask(): asked only once
-  //   nothing else is outstanding, since any query in flight may place the
-  //   pane itself (the bootstrap, or the refresh its %window-add or
-  //   %layout-change started), and a pane placed that way costs no query of
-  //   its own. Arrival and every release both ask here. A pane a layout or
-  //   listing lost is asked about by requery() without this gate: no query in
-  //   flight is known to place it, and it can be lost again after it was
-  //   asked about.
+  // A full listing, this pane's lookup or its known window can place it.
+  // Unrelated window requests may still be unanswered when we need this pane.
   private locate(paneId: number): void {
     const conn = this.queryConnection();
-    if (conn === null || conn.inFlight.size > 0 || conn.located.has(paneId))
+    if (
+      conn === null ||
+      this.hasPendingPlacement(conn, paneId) ||
+      conn.located.has(paneId)
+    )
       return;
-    conn.located.add(paneId);
     this.ask(paneId);
   }
 
-  // Ask tmux for the window a pane is in. tmux never reuses a pane id, so the
-  // answer is final whenever it comes: a listing of the pane's window, or
-  // "can't find pane" — gone, along with any output it could still print.
   private ask(paneId: number): void {
     const conn = this.queryConnection();
     if (conn === null) return;
     const pending = conn.locating.get(paneId);
     if (
       pending !== undefined &&
-      !this.topology.hasNewerEvidence(paneId, pending)
+      !conn.topology.hasNewerEvidence(paneId, pending)
     )
       return;
-    const gen = this.epoch.startLocate();
+    const sent = conn.epoch.markPresence();
     const since = conn.outputRevision;
-    conn.locating.set(paneId, gen);
+    conn.located.add(paneId);
+    conn.locating.set(paneId, sent);
     const command = listPaneTopology({ paneId });
-    this.query(conn, command, (reply) => {
-      if (conn.locating.get(paneId) !== gen) return;
-      conn.locating.delete(paneId);
-      this.settleLocate(conn, paneId, gen, since, command, reply);
-    });
+    this.query(
+      conn,
+      command,
+      (reply) => {
+        const latest = conn.locating.get(paneId) === sent;
+        if (latest) conn.locating.delete(paneId);
+        if (!latest && !this.stream) return;
+        const at = this.stream ? conn.epoch.markPresence() : sent;
+        this.settleLocate(conn, paneId, at, since, command, reply);
+      },
+      sent,
+    );
   }
 
   private settleLocate(
     conn: LiveConnection,
     paneId: number,
-    gen: number,
+    at: number,
     since: number,
-    command: string,
+    command: TmuxCommand,
     reply: Outcome<CommandResponse>,
   ): void {
+    if (!conn.epoch.isListingCurrent(at)) return;
+    let rows: PaneListEntry[];
     try {
-      // [LAW:single-enforcer] The epoch's rule, success and failure alike: a
-      //   newer bootstrap owns this pane's placement, and an answer from a
-      //   connection no longer current says nothing about this one.
-      if (!this.epoch.isLocateCurrent(gen)) return;
-      if (!reply.ok) throw reply.error;
-      const { output } = reply.value;
-      const rows = parseListReply(command, output, parsePaneListLine);
-      const row = rows.find((e) => e.paneId === paneId);
-      // The listing of a pane's window that omits the pane is not an answer.
-      if (row === undefined) throw new TmuxReplyFormatError(command, output);
-      // -t checks the target. -a supplies all links, including unrelated windows. A
-      // refresh or window event sent after it owns the window instead.
-      if (!this.epoch.isListingCurrent(row.windowId, gen)) return;
-      this.applyListing(
-        conn,
-        row.windowId,
-        rows.filter((r) => r.windowId === row.windowId),
-        gen,
+      rows = this.readListing(command, reply, (row) => row.paneId === paneId);
+    } catch (cause) {
+      if (conn.topology.hasNewerEvidence(paneId, at)) return;
+      this.reportPresenceError(conn, [paneId], cause);
+      if (!this.hasPendingBootstrap(conn)) this.bootstrap();
+      this.reportError(
+        Object.assign(topologyError(`locate of %${paneId}`, cause), {
+          kind: "pane-lookup" as const,
+          paneId,
+        }),
       );
-    } catch (err) {
-      if (this.topology.hasNewerEvidence(paneId, gen)) return;
-      // A gone pane is the answer that ends its hold. Any other failure may
-      // leave a live pane unplaced, so — as a failed window refresh does —
-      // re-place it with the server-wide query, and report it.
-      if (isTargetGone(err, "pane")) {
-        this.retirePane(conn, paneId, gen, since);
-      } else {
-        this.reportPresenceError(conn, [paneId], err);
-        this.bootstrap();
-        this.reportError(topologyError(`locate of %${paneId}`, err));
-      }
+      return;
     }
+    const row = rows[0];
+    if (!row) {
+      if (!this.stream && this.receivedNewerOutput(conn, paneId, since)) {
+        if (!conn.topology.hasNewerEvidence(paneId, at))
+          conn.pendingPresence.set(paneId, at);
+      } else {
+        this.retirePane(conn, paneId, at, since);
+      }
+      return;
+    }
+    if (!conn.epoch.isWindowCurrent(row.windowId, at)) return;
+    const leftWindows = conn.topology.updatePane(rows, at);
+    const contradicted = this.protectLayouts(
+      conn,
+      at,
+      { leftWindows, lostPanes: new Set() },
+      row.windowId,
+    );
+    this.confirmRows(conn, rows, at);
+    this.pruneHeld(conn);
+    this.reconcileInterest();
+    if (this.connection === conn) this.requery(contradicted);
   }
 }

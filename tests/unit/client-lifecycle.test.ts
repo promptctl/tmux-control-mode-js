@@ -21,6 +21,7 @@ import { TmuxClient } from "../../src/client.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import type { ConnectionState } from "../../src/connection-state.js";
 import { bytesToLatin1 } from "../../src/protocol/byte-codec.js";
+import { listPaneTopology } from "../../src/protocol/encoder.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
 import {
   TmuxCommandError,
@@ -754,7 +755,9 @@ describe("TmuxClient — consumer code runs between messages", () => {
     t.feed(STARTUP_GREETING);
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(t.sent.some((s) => s.startsWith("list-panes -a"))).toBe(true);
+    expect(t.sent.map((line) => line.split("\n")[0])).toContain(
+      listPaneTopology(),
+    );
     expect(client.connectionState).toEqual({
       status: "closed",
       reason: "disposed",
@@ -866,6 +869,71 @@ describe("TmuxClient — consumer code runs between messages", () => {
   });
 });
 
+describe("TmuxClient — topology reply order", () => {
+  it.each(["one read", "split reads"])(
+    "uses the counted listing at its wire position in %s",
+    (delivery) => {
+      const t = createFakeTransport();
+      const client = new TmuxClient(t);
+      const received: string[] = [];
+      for (const windowId of [5, 6]) {
+        client.attachBytesSink(
+          {
+            write: ({ data }) =>
+              received.push(`@${windowId}: ${bytesToLatin1(data)}`),
+            end: () => undefined,
+          },
+          { scope: windowScope(windowId) },
+        );
+      }
+      t.feed(STARTUP_GREETING);
+      const listing = lastSent(t);
+      expect(listing.split("\n")[0]).toBe(listPaneTopology());
+
+      const wire =
+        "%window-pane-changed @5 %7\n" +
+        "%output %7 before\n" +
+        replyTo(listing, ["%7 @6 $1"], "end", 2) +
+        "%output %7 after\n";
+      const reads =
+        delivery === "one read" ? [wire] : wire.match(/[\s\S]{1,11}/g)!;
+      for (const read of reads) t.feed(read);
+
+      expect(received).toEqual(["@5: before", "@6: after"]);
+      client.close();
+    },
+  );
+
+  it("finishes decoder histories at the counted empty listing", () => {
+    const t = createFakeTransport();
+    const client = new TmuxClient(t);
+    const sessionLines: string[] = [];
+    const paneLines: string[] = [];
+    attachLineSink(client, ({ line }) => sessionLines.push(line), {
+      scope: sessionScope(1),
+    });
+    attachLineSink(client, ({ line }) => paneLines.push(line), {
+      scope: paneScope(6),
+    });
+    t.feed(STARTUP_GREETING);
+    t.feed(replyTo(lastSent(t), ["%5 @2 $1"]));
+
+    t.feed("%sessions-changed\n");
+    const listing = lastSent(t);
+    expect(listing.split("\n")[0]).toBe(listPaneTopology());
+    t.feed("%output %5 tail\n%output %6 first seen during listing\n");
+    expect(sessionLines).toEqual([]);
+    expect(paneLines).toEqual([]);
+
+    t.feed(replyTo(listing, [], "end", 3));
+    expect(sessionLines).toEqual(["tail"]);
+    expect(paneLines).toEqual(["first seen during listing"]);
+    client.close();
+    expect(sessionLines).toEqual(["tail"]);
+    expect(paneLines).toEqual(["first seen during listing"]);
+  });
+});
+
 describe("TmuxClient — a transport refusing a send", () => {
   // tmux died: writes fail (EPIPE) but output already sent still arrives, and
   // the close follows with the true reason.
@@ -931,7 +999,7 @@ describe("TmuxClient — a transport refusing a send", () => {
     expect(topologyErrors).not.toHaveBeenCalled();
     // The refresh the window-add asked for was the last query sent: no
     // recovery bootstrap followed its refusal.
-    expect(t.sent.at(-1)).toMatch(/^list-panes -t @5/);
+    expect(lastSent(t).split("\n")[0]).toBe(listPaneTopology({ windowId: 5 }));
     expect(t.sent.length).toBe(afterWindowAdd);
     expect(states.at(-1)).toBe("closed");
   });

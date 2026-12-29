@@ -17,8 +17,14 @@ import type {
   PaneScope,
 } from "../../src/pane-output.js";
 import { windowScope, sessionScope, paneScope } from "../../src/pane-output.js";
+import type { TopologyError } from "../../src/connection-state.js";
+import { listPaneTopology } from "../../src/protocol/encoder.js";
 import type { CommandResponse } from "../../src/protocol/types.js";
-import { TmuxCommandError, TransportSendError } from "../../src/errors.js";
+import {
+  TmuxCommandError,
+  TmuxReplyFormatError,
+  TransportSendError,
+} from "../../src/errors.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import { deferred } from "../helpers/deferred.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
@@ -38,24 +44,8 @@ function makeOkResponse(lines: string[] = []): CommandResponse {
   return { commandNumber: 1, timestamp: 0, output: lines, success: true };
 }
 
-// tmux's %error reply to list-panes -t for a window that no longer exists.
-function windowGone(target: string): TmuxCommandError {
-  return new TmuxCommandError({
-    commandNumber: 1,
-    timestamp: 0,
-    output: [`can't find window: ${target}`],
-    success: false,
-  });
-}
-
-// tmux's %error reply to list-panes -t for a pane that no longer exists.
-function paneGone(target: string): TmuxCommandError {
-  return new TmuxCommandError({
-    commandNumber: 1,
-    timestamp: 0,
-    output: [`can't find pane: ${target}`],
-    success: false,
-  });
+function makeRefusedResponse(lines: string[] = []): CommandResponse {
+  return { ...makeOkResponse(lines), success: false };
 }
 
 function makeSink(): BytesSink & {
@@ -74,6 +64,10 @@ function makeSink(): BytesSink & {
   };
   return sink;
 }
+
+const fullListing = listPaneTopology();
+const windowListing = (windowId: number) => listPaneTopology({ windowId });
+const paneListing = (paneId: number) => listPaneTopology({ paneId });
 
 // A runCommand that always resolves immediately with empty output.
 const noop: (cmd: string) => Promise<CommandResponse> = () =>
@@ -103,12 +97,14 @@ it("reports a refused idle Pause while the native connection can still deliver b
     close() {},
   };
   const client = new TmuxClient(transport, { idlePaneSuppression: true });
-  const refusal = deferred<Error>();
+  const refusal = deferred<TopologyError>();
   client.on("topology-error", ({ error }) => refusal.resolve(error));
   feed(STARTUP_GREETING);
-  expect(sent[0]).toContain("list-panes -a ");
+  expect(sent[0].split("\n")[0]).toBe(fullListing);
   feed(replyTo(sent[0], ["%5 @2 $1"]));
   expect(await refusal.promise).toMatchObject({
+    kind: "flow",
+    action: "pause",
     paneId: 5,
     cause: expect.any(TransportSendError),
   });
@@ -203,7 +199,7 @@ describe("TopologyRouter — transport lifecycle", () => {
     router.onTransportReady(run);
     // Allow the async bootstrap to settle
     await Promise.resolve();
-    expect(calls.some((c) => c.includes("list-panes"))).toBe(true);
+    expect(calls.includes(fullListing)).toBe(true);
   });
 
   it("onTransportReady does NOT trigger bootstrap when only server-scoped sinks exist", async () => {
@@ -296,7 +292,7 @@ describe("TopologyRouter — sink registration", () => {
 
     router.attachBytesSink(makeSink(), { scope: sessionScope(5) });
     await Promise.resolve();
-    expect(calls.some((c) => c.includes("list-panes"))).toBe(true);
+    expect(calls.includes(fullListing)).toBe(true);
   });
 });
 
@@ -344,9 +340,7 @@ describe("TopologyRouter — handleNotification topology updates", () => {
 
     router.handleNotification({ type: "window-add", windowId: 20 });
     await Promise.resolve();
-    expect(
-      calls.some((c) => c.includes("list-panes") && c.includes("@20")),
-    ).toBe(true);
+    expect(calls.includes(windowListing(20))).toBe(true);
   });
 
   it("sessions-changed triggers a full bootstrap when topology-dependent sinks exist", async () => {
@@ -363,7 +357,7 @@ describe("TopologyRouter — handleNotification topology updates", () => {
 
     router.handleNotification({ type: "sessions-changed" });
     await Promise.resolve();
-    expect(calls.some((c) => c.includes("list-panes -a"))).toBe(true);
+    expect(calls.includes(fullListing)).toBe(true);
   });
 
   it("pane-scope and server-scope sinks still receive bytes after window-close (topology race safe)", async () => {
@@ -387,12 +381,12 @@ describe("TopologyRouter — handleNotification topology updates", () => {
 // 4. Topology race protection
 // ---------------------------------------------------------------------------
 
-describe("TopologyRouter — topology race protection (single epoch mechanism)", () => {
+describe("TopologyRouter — topology race protection", () => {
   it("synchronous window-close supersedes a stale async list-panes response", async () => {
     const router = newRouter();
     let resolveListPanes!: (r: CommandResponse) => void;
     const run = (cmd: string) => {
-      if (cmd.includes("list-panes -a")) {
+      if (cmd === fullListing) {
         return new Promise<CommandResponse>((res) => {
           resolveListPanes = res;
         });
@@ -442,7 +436,7 @@ describe("TopologyRouter — topology race protection (single epoch mechanism)",
     const router = newRouter();
     let resolveRefresh!: (r: CommandResponse) => void;
     const run = (cmd: string) =>
-      cmd.includes("list-panes -t")
+      cmd === windowListing(10)
         ? new Promise<CommandResponse>((res) => {
             resolveRefresh = res;
           })
@@ -517,7 +511,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     );
     let listPanesShouldReject = firstOutcome === "reject";
     const run = (cmd: string): Promise<CommandResponse> => {
-      if (cmd.includes("list-panes -a")) {
+      if (cmd === fullListing) {
         return listPanesShouldReject
           ? Promise.reject(new Error("list-panes failed: no server"))
           : Promise.resolve(makeOkResponse(["%1 @10 $100"]));
@@ -600,7 +594,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     let rejectA!: (e: Error) => void;
     let call = 0;
     const run = (cmd: string): Promise<CommandResponse> => {
-      if (cmd.includes("list-panes -a")) {
+      if (cmd === fullListing) {
         call++;
         if (call === 1) {
           // Bootstrap A: hangs until we reject it below.
@@ -640,7 +634,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     );
     let rejectA!: (e: Error) => void;
     const run = (cmd: string): Promise<CommandResponse> => {
-      if (cmd.includes("list-panes -a")) {
+      if (cmd === fullListing) {
         return new Promise<CommandResponse>((_res, rej) => {
           rejectA = rej;
         });
@@ -667,7 +661,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     );
     let rejectA!: (e: Error) => void;
     const run = (cmd: string): Promise<CommandResponse> => {
-      if (cmd.includes("list-panes -a")) {
+      if (cmd === fullListing) {
         return new Promise<CommandResponse>((_res, rej) => {
           rejectA = rej;
         });
@@ -698,7 +692,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     );
     let rejectA!: (e: Error) => void;
     const runA = (cmd: string): Promise<CommandResponse> =>
-      cmd.includes("list-panes -a")
+      cmd === fullListing
         ? new Promise<CommandResponse>((_res, rej) => {
             rejectA = rej;
           })
@@ -731,7 +725,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     );
     let rejectRefresh!: (e: Error) => void;
     const runA = (cmd: string): Promise<CommandResponse> =>
-      cmd.includes("list-panes -t")
+      cmd === windowListing(10)
         ? new Promise<CommandResponse>((_res, rej) => {
             rejectRefresh = rej;
           })
@@ -763,7 +757,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
     // must fall back rather than convert the rejection into an unhandled one.
     const weird = Object.create(null) as object;
     const run = (cmd: string): Promise<CommandResponse> =>
-      cmd.includes("list-panes -a")
+      cmd === fullListing
         ? Promise.reject(weird)
         : Promise.resolve(makeOkResponse());
 
@@ -787,7 +781,7 @@ describe("TopologyRouter — bootstrap failure surfacing", () => {
 
 describe("TopologyRouter — chunks that arrive before topology places their pane", () => {
   // A runner whose replies the test releases one at a time, in order. A
-  // locate (`list-panes -t %P`) is queued apart from the window and
+  // pane-filtered listing is queued apart from the window and
   // server-wide queries, so a test addresses each kind by its own order.
   function controlledRun() {
     interface Reply {
@@ -799,7 +793,12 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     const locates: Reply[] = [];
     const run = (cmd: string) =>
       new Promise<CommandResponse>((resolve, reject) => {
-        (cmd.includes(" -t %") ? locates : replies).push({
+        const paneId = cmd.match(/,%([0-9]+)\}/)?.[1];
+        const queue =
+          paneId !== undefined && cmd === paneListing(Number(paneId))
+            ? locates
+            : replies;
+        queue.push({
           cmd,
           resolve,
           reject,
@@ -834,7 +833,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       const router = newRouter();
       const session = trace(router, sessionScope(1));
       router.onTransportReady(async (cmd) => {
-        if (!cmd.includes(" -t %5 ")) return makeOkResponse();
+        if (cmd !== paneListing(5)) return makeOkResponse();
         router.handleNotification({ type: "pause", paneId: 5 });
         router.handleNotification({ type: "continue", paneId: 5 });
         return makeOkResponse(["%5 @2 $1"]);
@@ -1320,11 +1319,10 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(paneIdsOf(sink)).toEqual([1]);
     router.dispatchBytes(makeChunk(2));
     expect(current.locates).toHaveLength(1);
-    router.onTransportReady(current.run);
-    current.replies[1].resolve(makeOkResponse(["%1 @10 $1", "%2 @10 $1"]));
+    current.locates[0].resolve(makeOkResponse(["%2 @10 $1"]));
     await settle();
     router.dispatchBytes(makeChunk(3));
-    expect(current.locates[1].cmd).toContain("-t %3");
+    expect(current.locates[1].cmd).toBe(paneListing(3));
     expect(paneIdsOf(sink)).toEqual([1, 2]);
   });
 
@@ -1336,7 +1334,9 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.onTransportReady(current.run);
     router.dispatchBytes(makeChunk(1));
     router.onTransportReady(current.run);
-    current.replies[1].resolve(makeOkResponse(["%1 @10 $1"]));
+    expect(current.replies.map(({ cmd }) => cmd)).toEqual([fullListing]);
+    expect(current.locates).toEqual([]);
+    current.replies[0].resolve(makeOkResponse(["%1 @10 $1"]));
     await settle();
     expect(paneIdsOf(sink)).toEqual([1]);
   });
@@ -1455,23 +1455,46 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(paneIdsOf(sink)).toEqual([5]);
   });
 
-  it("re-queries when a window-close makes the only bootstrap stale", async () => {
+  it("seeds unaffected panes before the refreshed window answers", async () => {
     const router = newRouter();
-    const { run, replies } = controlledRun();
+    const { run, replies, locates } = controlledRun();
+    const session = trace(router, sessionScope(1));
+    const staleWindow = trace(router, windowScope(9));
     router.onTransportReady(run);
-    const sink = makeSink();
-    router.attachBytesSink(sink, { scope: sessionScope(1) });
+    router.handleNotification({ type: "window-add", windowId: 9 });
     router.handleNotification({ type: "window-close", windowId: 9 });
-    router.dispatchBytes(makeChunk(5));
+    write(router, 5, "before seed");
 
-    replies[0]!.resolve(makeOkResponse(["%5 @2 $1"])); // stale: closed @9
-    replies[1]!.reject(windowGone("@9"));
+    expect(replies.map(({ cmd }) => cmd)).toEqual([
+      fullListing,
+      windowListing(9),
+      windowListing(9),
+    ]);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1", "%9 @9 $1"]));
     await settle();
-    expect(replies).toHaveLength(3);
-    expect(sink.chunks).toHaveLength(0);
-    replies[2]!.resolve(makeOkResponse(["%5 @2 $1"]));
+    expect(session.events).toEqual(["5:before seed"]);
+
+    write(router, 9, "stale member");
+    write(router, 5, "after seed");
+    expect(session.events).toEqual(["5:before seed", "5:after seed"]);
+    expect(staleWindow.events).toEqual([]);
+    expect(locates.map(({ cmd }) => cmd)).toEqual([paneListing(9)]);
+
+    replies[2].resolve(makeOkResponse());
+    replies[1].resolve(makeOkResponse(["%9 @9 $1"]));
+    locates[0].resolve(makeOkResponse());
     await settle();
-    expect(paneIdsOf(sink)).toEqual([5]);
+    expect(session.events.filter((event) => event.startsWith("9:"))).toEqual(
+      [],
+    );
+    expect(
+      staleWindow.events.filter((event) => event.startsWith("9:")),
+    ).toEqual([]);
+    expect(replies.map(({ cmd }) => cmd)).toEqual([
+      fullListing,
+      windowListing(9),
+      windowListing(9),
+    ]);
   });
 
   it("a superseded refresh that fails does not remove the window", async () => {
@@ -1493,52 +1516,39 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(paneIdsOf(sink)).toEqual([7]);
   });
 
-  it("re-queries when a window-add makes the only bootstrap stale", async () => {
-    // move-window during the bootstrap: its reply can list @9 in its old
-    // session, and move-window sends no layout to correct it.
-    const router = newRouter();
-    const { run, replies } = controlledRun();
-    router.onTransportReady(run);
-    const sink = makeSink();
-    router.attachBytesSink(sink, { scope: sessionScope(1) });
-    router.handleNotification({ type: "window-add", windowId: 9 });
-    router.dispatchBytes(makeChunk(5));
-
-    replies[0]!.resolve(makeOkResponse(["%5 @9 $2"])); // stale: before the move
-    replies[1]!.resolve(makeOkResponse(["%5 @9 $1"])); // superseded by the re-query
-    await settle();
-    expect(replies).toHaveLength(3);
-    expect(sink.chunks).toHaveLength(0);
-    replies[2]!.resolve(makeOkResponse(["%5 @9 $1"]));
-    await settle();
-    expect(paneIdsOf(sink)).toEqual([5]);
-  });
-
-  it("drops held chunks once no query can place them (failed bootstrap, gone pane)", async () => {
-    const router = newRouter();
+  it("reports unresolved output once and never replays it after recovery", async () => {
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
+    );
     const { run, replies, locates } = controlledRun();
+    const sink = trace(router, sessionScope(1));
     router.onTransportReady(run);
-    const sink = makeSink();
-    router.attachBytesSink(sink, { scope: sessionScope(1) });
-    router.dispatchBytes(makeChunk(5));
-    replies[0]!.reject(new Error("boom"));
+    write(router, 5, "lost");
+    const cause = new Error("listing refused");
+    replies[0].reject(cause);
     await settle();
-    locates[0]!.reject(paneGone("%5"));
+    locates[0].resolve(makeOkResponse());
     await settle();
 
-    // A later bootstrap placing %5 must not resurrect the dropped chunk.
+    expect(errors).toMatchObject([
+      { kind: "bootstrap", cause },
+      { kind: "output-loss", reason: "unresolved", bytes: 4 },
+    ]);
     router.handleNotification({ type: "sessions-changed" });
-    replies[1]!.resolve(makeOkResponse(["%5 @2 $1"]));
+    replies[1].resolve(makeOkResponse(["%5 @2 $1"]));
     await settle();
-    expect(sink.chunks).toHaveLength(0);
+    write(router, 5, "live");
+    expect(sink.events).toEqual(["5:live"]);
+    expect(errors).toHaveLength(2);
   });
 
   it.each(["abandoned", "replayed"])(
     "breaks an existing scoped stream only when held bytes are lost (%s)",
     async (fate) => {
-      const errors: string[] = [];
+      const errors: TopologyError[] = [];
       const router = new TopologyRouter(new DeliveryQueue(), (e) =>
-        errors.push(e.message),
+        errors.push(e),
       );
       const { run, replies, locates } = controlledRun();
       const session = trace(router, sessionScope(1));
@@ -1564,27 +1574,21 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       write(router, 6, "KEPT");
       router.handleNotification({ type: "window-add", windowId: 2 });
       write(router, 5, "LOST");
-      expect(replies[1].cmd).toContain(" -t @2 ");
+      expect(replies[1].cmd).toBe(windowListing(2));
       replies[1].reject(new Error("window"));
       await settle();
-      expect(replies[2].cmd).toContain(" -a ");
+      expect(replies[2].cmd).toBe(fullListing);
       replies[2].reject(new Error("first fallback"));
       await settle();
-      expect(locates[0].cmd).toContain(" -t %5 ");
+      expect(locates[0].cmd).toBe(paneListing(5));
       locates[0].reject(new Error("pane"));
       await settle();
-      expect(replies[3].cmd).toContain(" -a ");
+      expect(replies[3].cmd).toBe(fullListing);
       expect(window.events).toEqual(["5:PRE"]);
       const lost = fate === "abandoned";
       if (lost) {
         replies[3].reject(new Error("last fallback"));
         await settle();
-        expect(errors).toEqual([
-          "topology refresh of @2 failed: window",
-          "topology bootstrap failed: first fallback",
-          "topology locate of %5 failed: pane",
-          "topology bootstrap failed: last fallback",
-        ]);
         router.handleNotification({ type: "sessions-changed" });
         retiring.stop();
         retiring.stop();
@@ -1608,39 +1612,49 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       expect(scoped).toEqual([lost ? "POST" : "PRELOSTPOST", "KEPTGOING"]);
       expect(direct).toEqual(["PRELOSTPOST"]);
       expect(stopped).toEqual(lost ? [] : direct);
+      expect(errors).toMatchObject([
+        { kind: "window-refresh", windowId: 2 },
+        { kind: "bootstrap" },
+        { kind: "pane-lookup", paneId: 5 },
+        ...(lost
+          ? [
+              { kind: "bootstrap" },
+              { kind: "output-loss", reason: "unresolved", bytes: 4 },
+            ]
+          : []),
+      ]);
       expect(locates).toHaveLength(1);
       expect(replies).toHaveLength(lost ? 5 : 4);
     },
   );
 
-  it("signals skipped bytes when the pane has already used its locate", async () => {
+  it("checks a previously located pane again after its window closes", async () => {
     const router = newRouter();
     const { run, replies, locates } = controlledRun();
     const reader = trace(router, sessionScope(1));
     router.onTransportReady(run);
     replies[0].resolve(makeOkResponse());
     await settle();
-    write(router, 5, "PRE");
-    const rows = makeOkResponse(["%5 @2 $1"]);
-    locates[0].resolve(rows);
+    write(router, 5, "before");
+    locates[0].resolve(makeOkResponse(["%5 @2 $1"]));
     await settle();
+
     router.handleNotification({ type: "window-close", windowId: 2 });
-    replies[1].reject(windowGone("@2"));
+    answerRefreshWith(replies, 2, []);
     await settle();
-    expect(reader.events).toEqual(["5:PRE"]);
-    write(router, 5, "LOST");
-    write(router, 5, "MORE");
-    expect(locates).toHaveLength(1);
-    expect(reader.events).toEqual(["5:PRE", "gap 5"]);
-    router.handleNotification({ type: "sessions-changed" });
-    replies[2].resolve(rows);
+    write(router, 5, "after");
+    expect(locates.map(({ cmd }) => cmd)).toEqual([
+      paneListing(5),
+      paneListing(5),
+    ]);
+    expect(reader.events).toEqual(["5:before"]);
+    locates[1].resolve(makeOkResponse(["%5 @3 $1"]));
     await settle();
-    write(router, 5, "POST\n");
-    expect(reader.events).toEqual(["5:PRE", "gap 5", "5:POST\n"]);
+    expect(reader.events).toEqual(["5:before", "5:after"]);
   });
 
-  it("ignores an old connection's late failure and refused byte count", async () => {
-    const errors: Error[] = [];
+  it("accounts for an old connection's output on replacement and ignores a late failure", async () => {
+    const errors: TopologyError[] = [];
     const router = new TopologyRouter(new DeliveryQueue(), (e) =>
       errors.push(e),
     );
@@ -1658,11 +1672,14 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     await settle();
     write(router, 5, "END\n");
     expect(reader.events).toEqual(["gap undefined", "5:NEW", "5:END\n"]);
-    expect(errors).toEqual([]);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "overflow", bytes: 3 },
+      { kind: "output-loss", reason: "disconnect", bytes: HELD_BYTES_LIMIT },
+    ]);
   });
 
   // A seeded router with nothing in flight, and a session sink for $1.
-  async function seeded(onError: (e: Error) => void = () => undefined) {
+  async function seeded(onError: (e: TopologyError) => void = () => undefined) {
     const router = new TopologyRouter(new DeliveryQueue(), onError);
     const { run, replies, locates } = controlledRun();
     router.onTransportReady(run);
@@ -1677,10 +1694,8 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     const s = await seeded();
     // split-window: %7 prints before the %layout-change that announces it.
     s.router.dispatchBytes(makeChunk(7));
-    expect(s.locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %7 "),
-    ]);
-    s.locates[0]!.resolve(makeOkResponse(["%1 @1 $1", "%7 @1 $1"]));
+    expect(s.locates.map((q) => q.cmd)).toEqual([paneListing(7)]);
+    s.locates[0]!.resolve(makeOkResponse(["%7 @1 $1"]));
     await settle();
     expect(paneIdsOf(s.sink)).toEqual([7]);
     expect(s.replies).toEqual([]);
@@ -1692,9 +1707,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     s.router.dispatchBytes(makeChunk(7));
     s.locates[0]!.reject(new Error("boom"));
     await settle();
-    expect(s.replies.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -a "),
-    ]);
+    expect(s.replies.map((q) => q.cmd)).toEqual([fullListing]);
     // More output while the bootstrap is out asks nothing more about %7.
     s.router.dispatchBytes(makeChunk(7));
     s.replies[0]!.resolve(makeOkResponse(["%1 @1 $1", "%7 @1 $1"]));
@@ -1705,6 +1718,67 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       "topology locate of %7 failed: boom",
     ]);
   });
+
+  it.each([
+    {
+      name: "empty refusal",
+      reply: makeRefusedResponse(),
+      cause: TmuxCommandError,
+    },
+    {
+      name: "diagnostic for another pane",
+      reply: makeRefusedResponse(["can't find pane: %9"]),
+      cause: TmuxCommandError,
+    },
+    {
+      name: "malformed row",
+      reply: makeOkResponse(["%5 a bad row"]),
+      cause: TmuxReplyFormatError,
+    },
+    {
+      name: "row for another pane",
+      reply: makeOkResponse(["%9 @2 $1"]),
+      cause: TmuxReplyFormatError,
+    },
+  ])(
+    "keeps a live pane after a pane lookup returns $name",
+    async ({ reply, cause }) => {
+      const errors: TopologyError[] = [];
+      const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+        errors.push(error),
+      );
+      const direct: string[] = [];
+      attachLineSink(router, ({ line }) => direct.push(line), {
+        scope: paneScope(5),
+      });
+      const scoped = trace(router, sessionScope(1));
+      const { run, replies, locates } = controlledRun();
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%4 @2 $1", "%5 @2 $1"]));
+      await settle();
+
+      write(router, 5, "tail");
+      router.handleNotification(layoutChange(2, LAYOUT_4));
+      expect(locates.map(({ cmd }) => cmd)).toEqual([paneListing(5)]);
+      answerRefreshWith(replies, 2, ["%4 @2 $1"]);
+      await settle();
+      locates[0].resolve(reply);
+      await settle();
+
+      expect(direct).toEqual([]);
+      expect(errors).toMatchObject([
+        { kind: "pane-lookup", paneId: 5, cause: expect.any(cause) },
+      ]);
+      expect(errors[0].cause).toMatchObject({ output: reply.output });
+      expect(replies.at(-1)?.cmd).toBe(fullListing);
+      replies.at(-1)!.resolve(makeOkResponse(["%4 @2 $1", "%5 @3 $1"]));
+      await settle();
+      write(router, 5, "-live\n");
+      expect(direct).toEqual(["tail-live"]);
+      expect(scoped.events.at(-1)).toBe("5:-live\n");
+      expect(errors).toHaveLength(1);
+    },
+  );
 
   it("locates no pane a query already in flight places", async () => {
     const router = newRouter();
@@ -1731,32 +1805,29 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.dispatchBytes(makeChunk(7));
     replies[0]!.resolve(makeOkResponse(["%1 @1 $1"]));
     await settle();
-    expect(locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %7 "),
-    ]);
-    locates[0]!.resolve(makeOkResponse(["%1 @1 $1", "%7 @1 $1"]));
+    expect(locates.map((q) => q.cmd)).toEqual([paneListing(7)]);
+    locates[0]!.resolve(makeOkResponse(["%7 @1 $1"]));
     await settle();
     expect(paneIdsOf(sink)).toEqual([7]);
     expect(replies).toHaveLength(1);
   });
 
-  it("drops a gone pane's output without reporting it", async () => {
-    const errors: Error[] = [];
+  it("reports lost bytes while an empty pane listing confirms absence", async () => {
+    const errors: TopologyError[] = [];
     const s = await seeded((e) => errors.push(e));
     s.router.dispatchBytes(makeChunk(7));
-    s.locates[0]!.reject(paneGone("%7"));
-    await settle();
-    // Its id is never reused, so the answer stands: no more asking about %7.
-    s.router.dispatchBytes(makeChunk(7));
+    s.locates[0]!.resolve(makeOkResponse());
     await settle();
     expect(s.locates).toHaveLength(1);
-    expect(errors).toEqual([]);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "unresolved", bytes: 1 },
+    ]);
     expect(s.replies).toEqual([]);
     expect(s.sink.chunks).toEqual([]);
   });
 
   it("holds nothing past a lost connection, and locates again on the next", async () => {
-    const errors: Error[] = [];
+    const errors: TopologyError[] = [];
     const s = await seeded((e) => errors.push(e));
     s.router.dispatchBytes(makeChunk(7));
     s.router.onTransportLost(s.run);
@@ -1772,7 +1843,9 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(s.sink.chunks).toEqual([]);
     s.router.dispatchBytes(makeChunk(8));
     expect(next.locates).toHaveLength(1);
-    expect(errors).toEqual([]);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "disconnect", bytes: 1 },
+    ]);
   });
 
   it("holds nothing past a new connection announced without a loss", async () => {
@@ -1789,24 +1862,24 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(s.sink.chunks).toEqual([]);
   });
 
-  it("keeps or drops a pane's held output whole, never with a gap", async () => {
-    const s = await seeded();
-    // %7 is located already: its locate failed, and so did the bootstrap
-    // that followed it.
-    s.router.dispatchBytes(makeChunk(7));
-    s.locates[0]!.reject(new Error("boom"));
+  it("places a pane through both session links without changing its sibling", async () => {
+    const router = newRouter();
+    const first = trace(router, sessionScope(1));
+    const second = trace(router, sessionScope(2));
+    const { run, replies, locates } = controlledRun();
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%1 @1 $1", "%1 @1 $2"]));
     await settle();
-    s.replies.shift()!.reject(new Error("boom"));
+
+    write(router, 7, "early");
+    expect(locates.map(({ cmd }) => cmd)).toEqual([paneListing(7)]);
+    locates[0].resolve(makeOkResponse(["%7 @1 $1", "%7 @1 $2"]));
     await settle();
-    // A refresh is out while %7, %8, %7 print, so all three are held.
-    s.router.handleNotification({ type: "window-add", windowId: 2 });
-    for (const id of [7, 8, 7]) s.router.dispatchBytes(makeChunk(id));
-    s.replies.shift()!.resolve(makeOkResponse(["%9 @2 $1"]));
-    await settle();
-    // Locating %8 keeps every unplaced chunk, both of %7's included.
-    s.locates[1]!.resolve(makeOkResponse(["%7 @1 $1", "%8 @1 $1"]));
-    await settle();
-    expect(paneIdsOf(s.sink)).toEqual([7, 8, 7]);
+    write(router, 1, "sibling");
+
+    expect(first.events).toEqual(["7:early", "1:sibling"]);
+    expect(second.events).toEqual(first.events);
+    expect(replies.map(({ cmd }) => cmd)).toEqual([fullListing]);
   });
 
   it("locates an unannounced pane for idle suppression with no topology sink", async () => {
@@ -1816,9 +1889,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     replies.shift()!.resolve(makeOkResponse(["%1 @1 $1"]));
     await settle();
     router.dispatchBytes(makeChunk(7));
-    expect(locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %7 "),
-    ]);
+    expect(locates.map((q) => q.cmd)).toEqual([paneListing(7)]);
   });
 
   it("replays the bytes as they arrived, not a buffer reused since", async () => {
@@ -1837,13 +1908,12 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
   });
 
   it("interrupts only the readers that missed a refused middle chunk", async () => {
-    const errors: string[] = [];
-    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
-      errors.push(e.message),
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
     );
     const { run, replies } = controlledRun();
     const pane = trace(router, paneScope(5));
-    const server = trace(router);
     const session = trace(router, sessionScope(1));
     const window = trace(router, windowScope(2));
     const lines: string[] = [];
@@ -1853,85 +1923,201 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.onTransportReady(run);
     write(router, 5, "PRE");
     write(router, 6, "KEPT");
-    const lost = "X".repeat(HELD_BYTES_LIMIT);
-    write(router, 5, lost);
+    router.dispatchBytes(makeChunk(9, new Uint8Array(HELD_BYTES_LIMIT - 7)));
+    write(router, 5, "LOST");
     const late = trace(router, sessionScope(1));
+
+    replies
+      .at(-1)!
+      .resolve(makeOkResponse(["%5 @2 $1", "%6 @2 $1", "%9 @9 $2"]));
+    await settle();
     write(router, 5, "POST\n");
     write(router, 6, "GOING\n");
-    const rows = makeOkResponse(["%5 @2 $1", "%6 @2 $1"]);
-    replies[0].resolve(rows);
-    await settle();
-    expect(session.events).toEqual([]);
-    replies[1].resolve(rows);
-    await settle();
 
     const replay = ["5:PRE", "6:KEPT", "gap 5", "5:POST\n", "6:GOING\n"];
     expect(session.events).toEqual(replay);
     expect(window.events).toEqual(replay);
     expect(lines).toEqual(["POST", "KEPTGOING"]);
     expect(late.events).toEqual(["5:POST\n", "6:GOING\n"]);
-    expect(pane.events).toEqual(["5:PRE", "5:" + lost, "5:POST\n"]);
-    expect(server.events).toEqual([
-      "5:PRE",
-      "6:KEPT",
-      "5:" + lost,
-      "5:POST\n",
-      "6:GOING\n",
-    ]);
-    expect(errors).toEqual([
-      "topology hold overflow: " +
-        HELD_BYTES_LIMIT +
-        " bytes of early output for unplaced panes were not delivered to session/window sinks",
+    expect(pane.events).toEqual(["5:PRE", "5:LOST", "5:POST\n"]);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "overflow", bytes: 4 },
     ]);
   });
 
-  it("coalesces final refusals before a live suffix or disposal", async () => {
-    const errors: string[] = [];
-    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
-      errors.push(e.message),
+  it.each([
+    "one chunk",
+    "split across the limit",
+    "split at the limit",
+  ] as const)(
+    "retains the same byte prefix and one gap with %s",
+    async (split) => {
+      const errors: TopologyError[] = [];
+      const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+        errors.push(error),
+      );
+      const { run, replies } = controlledRun();
+      const prefix = Buffer.alloc(HELD_BYTES_LIMIT, 65);
+      prefix.write("boundary", HELD_BYTES_LIMIT - 8);
+      const body = Buffer.concat([prefix, Buffer.from("refused")]);
+      const live = Buffer.from("live");
+      const chunks =
+        split === "one chunk"
+          ? [body]
+          : split === "split across the limit"
+            ? [
+                body.subarray(0, HELD_BYTES_LIMIT - 3),
+                body.subarray(HELD_BYTES_LIMIT - 3, HELD_BYTES_LIMIT + 2),
+                body.subarray(HELD_BYTES_LIMIT + 2),
+              ]
+            : [prefix, body.subarray(HELD_BYTES_LIMIT)];
+
+      function collect(scope?: PaneScope) {
+        const events: (Uint8Array | number | "end" | undefined)[] = [];
+        router.attachBytesSink(
+          {
+            write: ({ data }) => events.push(data),
+            gap: (id) => events.push(id),
+            end: () => events.push("end"),
+          },
+          { scope },
+        );
+        return events;
+      }
+      const readers = [
+        collect(sessionScope(1)),
+        collect(sessionScope(1)),
+        collect(windowScope(2)),
+      ];
+      const direct = [collect(paneScope(5)), collect()];
+      router.onTransportReady(run);
+      for (const chunk of chunks) router.dispatchBytes(makeChunk(5, chunk));
+      for (const events of readers) expect(events).toEqual([]);
+
+      replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      router.dispatchBytes(makeChunk(5, live));
+      router.onTransportClose();
+      for (const events of readers) {
+        const gap = events.indexOf(5);
+        expect(gap).toBeGreaterThan(0);
+        expect(
+          Buffer.concat(events.slice(0, gap) as Uint8Array[]).equals(prefix),
+        ).toBe(true);
+        expect(events.slice(gap)).toEqual([5, live, "end"]);
+      }
+      for (const events of direct) {
+        expect(events.at(-1)).toBe("end");
+        expect(
+          Buffer.concat(events.slice(0, -1) as Uint8Array[]).equals(
+            Buffer.concat([body, live]),
+          ),
+        ).toBe(true);
+      }
+      expect(errors).toMatchObject([
+        { kind: "output-loss", reason: "overflow", bytes: 7 },
+      ]);
+    },
+  );
+
+  it.each(["close", "disconnect"] as const)(
+    "accounts for retained and refused bytes once when the listing is interrupted by %s",
+    async (reason) => {
+      const errors: TopologyError[] = [];
+      const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+        errors.push(error),
+      );
+      const { run, replies } = controlledRun();
+      const session = trace(router, sessionScope(1));
+      const window = trace(router, windowScope(2));
+      const direct = makeSink();
+      router.attachBytesSink(direct, { scope: paneScope(5) });
+      router.onTransportReady(run);
+      router.dispatchBytes(makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT + 2)));
+      router.dispatchBytes(makeChunk(5, new Uint8Array(3)));
+
+      if (reason === "disconnect") router.onTransportLost(run);
+      router.onTransportClose();
+      // No scoped reader had been admitted for this pane.
+      expect(session.events).toEqual(["end"]);
+      expect(window.events).toEqual(session.events);
+      expect(direct.chunks.map(({ data }) => data.length)).toEqual([
+        HELD_BYTES_LIMIT + 2,
+        3,
+      ]);
+      expect(direct.ended).toBe(1);
+      const accounted = [
+        { kind: "output-loss", reason: "overflow", bytes: 5 },
+        { kind: "output-loss", reason, bytes: HELD_BYTES_LIMIT },
+      ];
+      expect(errors).toMatchObject(accounted);
+
+      replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      expect(session.events).toEqual(["end"]);
+      expect(window.events).toEqual(session.events);
+      expect(errors).toMatchObject(accounted);
+    },
+  );
+
+  it("excludes a known out-of-scope suffix from the hold budget", async () => {
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
     );
-    const { run, replies } = controlledRun();
+    const { run, replies, locates } = controlledRun();
     const session = trace(router, sessionScope(1));
-    const lines: string[] = [];
-    const stop = attachLineSink(router, ({ line }) => lines.push(line), {
-      scope: windowScope(2),
-    });
     router.onTransportReady(run);
-    write(router, 5, "PRE");
-    const huge = makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT));
-    router.dispatchBytes(huge);
-    router.dispatchBytes(huge);
-    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    replies[0].resolve(makeOkResponse(["%6 @3 $2"]));
     await settle();
-    stop();
-    expect(lines).toEqual([]);
-    expect(session.events).toEqual(["5:PRE", "gap 5"]);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain(String(2 * HELD_BYTES_LIMIT) + " bytes");
-    write(router, 5, "POST\n");
-    expect(session.events).toEqual(["5:PRE", "gap 5", "5:POST\n"]);
+
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 4,
+      paneId: 5,
+    });
+    write(router, 5, "A");
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 3,
+      paneId: 5,
+    });
+    router.dispatchBytes(makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT)));
+    write(router, 7, "later");
+    expect(session.events).toEqual([]);
+    expect(locates.map(({ cmd }) => cmd)).toEqual([paneListing(7)]);
+    locates[0].resolve(makeOkResponse(["%7 @7 $1"]));
+    await settle();
+    expect(session.events).toEqual(["7:later"]);
+
+    const oldWindow = replies
+      .filter(({ cmd }) => cmd === windowListing(4))
+      .at(-1)!;
+    oldWindow.resolve(makeOkResponse(["%8 @4 $1"]));
+    await settle();
+    expect(session.events).toEqual(["7:later", "5:A", "gap 5"]);
+    expect(errors).toEqual([]);
   });
 
-  it("refuses output past the hold cap and reports it", async () => {
-    const errors: Error[] = [];
-    const router = new TopologyRouter(new DeliveryQueue(), (e) =>
-      errors.push(e),
+  it("releases the budget of a detached reader for new held output", async () => {
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
     );
     const { run, replies } = controlledRun();
+    const old = makeSink();
+    const dispose = router.attachBytesSink(old, { scope: sessionScope(1) });
     router.onTransportReady(run);
-    const sink = makeSink();
-    router.attachBytesSink(sink, { scope: sessionScope(1) });
     router.dispatchBytes(makeChunk(5, new Uint8Array(HELD_BYTES_LIMIT)));
-    router.dispatchBytes(makeChunk(5, new Uint8Array(1)));
-
-    replies[0]!.resolve(makeOkResponse(["%5 @2 $1"]));
+    const next = trace(router, sessionScope(2));
+    dispose();
+    write(router, 6, "new");
+    replies[1].resolve(makeOkResponse(["%5 @2 $1", "%6 @3 $2"]));
     await settle();
-    expect(sink.chunks.map((c) => c.data.byteLength)).toEqual([
-      HELD_BYTES_LIMIT,
-    ]);
-    expect(errors.map((e) => e.message)).toEqual([
-      expect.stringMatching(/^topology hold overflow: 1 bytes/),
-    ]);
+    expect(next.events).toEqual(["6:new"]);
+    expect(old.chunks).toEqual([]);
+    expect(old.ended).toBe(1);
+    expect(errors).toEqual([]);
   });
 
   // %4 and %5 start in @2/$1, %6 in @3/$2. Another client moves %5 into @3,
@@ -1947,9 +2133,9 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     replies: ReturnType<typeof controlledRun>["replies"],
     windowId: 2 | 3 | "all",
   ) {
-    const flag = windowId === "all" ? "-a " : `-t @${windowId} `;
-    const r = [...replies].reverse().find((q) => q.cmd.includes(flag));
-    if (r === undefined) throw new Error(`expected a list-panes ${flag}query`);
+    const command = windowId === "all" ? fullListing : windowListing(windowId);
+    const r = [...replies].reverse().find((q) => q.cmd === command);
+    if (r === undefined) throw new Error(`expected ${command}`);
     r.resolve(
       makeOkResponse(
         windowId === "all" ? [...AFTER[2], ...AFTER[3]] : AFTER[windowId],
@@ -1957,24 +2143,25 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     );
   }
 
-  // Answer the latest locate of `%paneId` with the post-move listing of the
-  // window it went to.
+  // Answer the locate with only this pane, once per link of its new window.
   function answerLocate(
     locates: ReturnType<typeof controlledRun>["locates"],
     paneId: number,
     windowId: 2 | 3,
   ) {
-    const r = [...locates]
-      .reverse()
-      .find((q) => q.cmd.includes(`-t %${paneId} `));
-    if (r === undefined) throw new Error(`expected a list-panes -t %${paneId}`);
-    r.resolve(makeOkResponse(AFTER[windowId]));
+    const r = [...locates].reverse().find((q) => q.cmd === paneListing(paneId));
+    if (r === undefined) throw new Error(`expected ${paneListing(paneId)}`);
+    r.resolve(
+      makeOkResponse(
+        AFTER[windowId].filter((row) => row.startsWith(`%${paneId} `)),
+      ),
+    );
   }
 
   const asked = (
     replies: ReturnType<typeof controlledRun>["replies"],
-    flag: string,
-  ) => replies.filter((q) => q.cmd.includes(flag)).length;
+    command: string,
+  ) => replies.filter((q) => q.cmd === command).length;
 
   function answerRefreshWith(
     replies: ReturnType<typeof controlledRun>["replies"],
@@ -1982,8 +2169,8 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     lines: string[],
   ) {
     const r = replies.at(-1);
-    if (r === undefined || !r.cmd.includes(`-t @${windowId} `))
-      throw new Error(`expected a list-panes -t @${windowId} refresh`);
+    if (r === undefined || r.cmd !== windowListing(windowId))
+      throw new Error(`expected ${windowListing(windowId)}`);
     r.resolve(makeOkResponse(lines));
   }
 
@@ -1997,7 +2184,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
 
   async function movedPane(
     layoutChanges: [number, string][],
-    onError: (e: Error) => void = () => undefined,
+    onError: (e: TopologyError) => void = () => undefined,
   ) {
     const router = new TopologyRouter(new DeliveryQueue(), onError);
     const { run, replies, locates } = controlledRun();
@@ -2043,13 +2230,87 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     answerLocate(s.locates, 5, 3);
     await settle();
     expect(paneIdsOf(s.newSession)).toEqual([5]);
-    expect(asked(s.replies, "-t @3 ")).toBe(1);
+    expect(asked(s.replies, windowListing(3))).toBe(1);
     answerRefresh(s.replies, 3);
     await settle();
     expect(paneIdsOf(s.oldSession)).toEqual([4]);
     expect(paneIdsOf(s.newSession)).toEqual([5]);
     expect(paneIdsOf(s.newWindow)).toEqual([5]);
-    expect(asked(s.replies, "list-panes -a ")).toBe(0);
+    expect(asked(s.replies, fullListing)).toBe(0);
+  });
+
+  it.each([true, false])(
+    "stops routing to the source after a listing finds a move with intervening output=%s",
+    async (interveningOutput) => {
+      const errors: TopologyError[] = [];
+      const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+        errors.push(error),
+      );
+      const { run, replies } = controlledRun();
+      const source = trace(router, windowScope(2));
+      const oldSession = trace(router, sessionScope(1));
+      const nextSession = trace(router, sessionScope(2));
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%4 @2 $1", "%5 @2 $1"]));
+      await settle();
+
+      router.handleNotification({ type: "sessions-changed" });
+      const listing = replies.at(-1)!;
+      expect(listing.cmd).toBe(fullListing);
+      if (interveningOutput) write(router, 5, "during listing");
+      router.handleNotification({ type: "window-add", windowId: 3 });
+      const refresh = replies.at(-1)!;
+      expect(refresh.cmd).toBe(windowListing(3));
+      listing.resolve(makeOkResponse(["%4 @2 $1", "%5 @3 $2"]));
+      await settle();
+
+      const onlyWrites = (events: string[]) =>
+        events.filter((event) => event.startsWith("5:"));
+      const sourceWrites = interveningOutput ? ["5:during listing"] : [];
+      write(router, 5, "while links are unknown");
+      expect(onlyWrites(source.events)).toEqual(sourceWrites);
+      expect(onlyWrites(oldSession.events)).toEqual(sourceWrites);
+      expect(nextSession.events).toEqual([]);
+
+      refresh.resolve(makeOkResponse(["%5 @3 $2"]));
+      await settle();
+      write(router, 5, "confirmed");
+      expect(onlyWrites(source.events)).toEqual(sourceWrites);
+      expect(onlyWrites(oldSession.events)).toEqual(sourceWrites);
+      expect(onlyWrites(nextSession.events)).toEqual([
+        "5:while links are unknown",
+        "5:confirmed",
+      ]);
+      expect(errors).toEqual([]);
+      router.onTransportClose();
+    },
+  );
+
+  it("settles held output before a lookup contradicted by a newer full listing answers", async () => {
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
+    );
+    const { run, replies, locates } = controlledRun();
+    const session = makeSink();
+    router.attachBytesSink(session, { scope: sessionScope(1) });
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse());
+    await settle();
+    write(router, 5, "missing");
+    expect(locates.map(({ cmd }) => cmd)).toEqual([paneListing(5)]);
+
+    router.handleNotification({ type: "sessions-changed" });
+    replies[1].resolve(makeOkResponse());
+    await settle();
+    expect(session.chunks).toEqual([]);
+    const accounted = [{ kind: "output-loss", reason: "unresolved", bytes: 7 }];
+    expect(errors).toMatchObject(accounted);
+
+    locates[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    expect(session.chunks).toEqual([]);
+    expect(errors).toMatchObject(accounted);
   });
 
   it("keeps newer destination membership after a source listing answers last", async () => {
@@ -2112,7 +2373,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     for (const reply of replies.slice(1).reverse()) {
       reply.resolve(
         makeOkResponse(
-          reply.cmd.includes("-t @2 ") ? BEFORE.slice(0, 2) : [BEFORE[2]],
+          reply.cmd === windowListing(2) ? BEFORE.slice(0, 2) : [BEFORE[2]],
         ),
       );
       await Promise.resolve();
@@ -2152,7 +2413,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
 
     const bReply = [...replies]
       .reverse()
-      .find(({ cmd }) => cmd.includes("-t @3 "))!;
+      .find(({ cmd }) => cmd === windowListing(3))!;
     bReply.resolve(makeOkResponse(["%6 @3 $2"]));
     await Promise.resolve();
     expect(first.events).toEqual(["5:two"]);
@@ -2186,6 +2447,73 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(currentSession.events).toEqual(b.events);
     router.onTransportClose();
   });
+
+  it("keeps the active pane's new window across a period with no scoped readers", async () => {
+    const router = newRouter();
+    const { run, replies } = controlledRun();
+    const first = trace(router, windowScope(2));
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse(["%5 @2 $1"]));
+    await settle();
+    first.stop();
+
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 3,
+      paneId: 5,
+    });
+    const source = trace(router, windowScope(2));
+    const destination = trace(router, windowScope(3));
+    write(router, 5, "only in @3");
+
+    expect(source.events).toEqual([]);
+    expect(destination.events).toEqual(["5:only in @3"]);
+    expect(first.events).toEqual(["end"]);
+  });
+
+  it.each([
+    ["active-pane report", "pane lookup"],
+    ["active-pane report", "window refresh"],
+    ["parsed layout", "pane lookup"],
+    ["parsed layout", "window refresh"],
+  ] as const)(
+    "retains a %s for an untracked pane when an older %s is pending after detach",
+    async (report, query) => {
+      const router = newRouter();
+      const { run, replies, locates } = controlledRun();
+      const first = trace(router, windowScope(2));
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse());
+      await settle();
+
+      if (query === "pane lookup") write(router, 5, "before detach");
+      else router.handleNotification({ type: "window-add", windowId: 2 });
+      const stale = query === "pane lookup" ? locates.at(-1) : replies.at(-1);
+      if (stale === undefined) throw new Error("expected a pending listing");
+      expect(stale.cmd).toBe(
+        query === "pane lookup" ? paneListing(5) : windowListing(2),
+      );
+      first.stop();
+
+      const requests = replies.length + locates.length;
+      router.handleNotification(
+        report === "parsed layout"
+          ? layoutChange(3, LAYOUT_6_5)
+          : { type: "window-pane-changed", windowId: 3, paneId: 5 },
+      );
+      expect(replies.length + locates.length).toBe(requests);
+
+      const source = trace(router, windowScope(2));
+      const destination = trace(router, windowScope(3));
+      stale.resolve(makeOkResponse(["%5 @2 $1"]));
+      await settle();
+      write(router, 5, "after reattach");
+      expect(first.events).toEqual(["end"]);
+      expect(source.events).toEqual([]);
+      expect(destination.events).toEqual(["5:after reattach"]);
+      router.onTransportClose();
+    },
+  );
 
   it("invalidates a contradicted source window while only direct readers are attached", async () => {
     const router = newRouter();
@@ -2233,7 +2561,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     await Promise.resolve();
     replies[1].resolve(makeOkResponse(["%4 @2 $1"]));
     await Promise.resolve();
-    locates[0].reject(paneGone("%5"));
+    locates[0].resolve(makeOkResponse());
     await Promise.resolve();
     expect(direct).toEqual(["final"]);
     expect(scoped).toEqual(["final"]);
@@ -2255,15 +2583,15 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       write(router, 5, " second");
       if (trigger === "close") {
         router.handleNotification({ type: "window-close", windowId: 9 });
-        replies[1].reject(windowGone("@9"));
+        replies[1].resolve(makeOkResponse());
       } else {
         router.handleNotification(layoutChange(2, LAYOUT_4));
         replies[1].resolve(makeOkResponse(["%4 @2 $1"]));
       }
-      locates[0].reject(paneGone("%5"));
+      locates[0].resolve(makeOkResponse());
       await Promise.resolve();
       await Promise.resolve();
-      expect(replies.at(-1)?.cmd).toContain("list-panes -a ");
+      expect(replies.at(-1)?.cmd).toBe(fullListing);
       expect(direct).toEqual([]);
       replies.at(-1)!.resolve(makeOkResponse(["%4 @2 $1"]));
       await Promise.resolve();
@@ -2293,12 +2621,12 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.handleNotification({ type: "window-close", windowId: 2 });
     if (outcome === "last scoped reader detaches") {
       stopScoped();
-      replies[1].reject(windowGone("@2"));
+      replies[1].resolve(makeOkResponse());
     } else replies[1].resolve(makeOkResponse(["%6 @2 $2"]));
     await Promise.resolve();
     await Promise.resolve();
     const check = replies.at(-1)!;
-    expect(check.cmd).toContain("list-panes -a ");
+    expect(check.cmd).toBe(fullListing);
     expect(direct).toEqual([]);
     expect(locates).toHaveLength(0);
     check.resolve(
@@ -2347,6 +2675,113 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.onTransportClose();
   });
 
+  it.each(["close", "loss and close in one step"] as const)(
+    "delivers a known suffix after an unresolved prefix on %s",
+    async (ending) => {
+      const errors: TopologyError[] = [];
+      const delivery = new DeliveryQueue();
+      const router = new TopologyRouter(delivery, (error) =>
+        errors.push(error),
+      );
+      const original = trace(router, sessionScope(1));
+      const lines: string[] = [];
+      attachLineSink(router, ({ line }) => lines.push(line), {
+        scope: sessionScope(1),
+        onGap: () => lines.push("gap"),
+      });
+      const { run, replies } = controlledRun();
+      router.onTransportReady(run);
+      replies[0].resolve(makeOkResponse(["%4 @2 $1", "%5 @2 $1"]));
+      await settle();
+
+      router.handleNotification(layoutChange(3, LAYOUT_6_5));
+      write(router, 5, "uncertain");
+      router.handleNotification({
+        type: "window-pane-changed",
+        windowId: 2,
+        paneId: 5,
+      });
+      const late = trace(router, sessionScope(1));
+      write(router, 5, "known");
+      expect(original.events).toEqual([]);
+      expect(late.events).toEqual(["5:known"]);
+
+      delivery.step(() => {
+        if (ending !== "close") router.onTransportLost(run);
+        router.onTransportClose();
+      });
+      expect(original.events).toEqual(["gap 5", "5:known", "end"]);
+      expect(late.events).toEqual(["5:known", "end"]);
+      expect(lines).toEqual(["gap", "known"]);
+      const accounted = [
+        {
+          kind: "output-loss",
+          reason: ending === "close" ? "close" : "disconnect",
+          bytes: 9,
+        },
+      ];
+      expect(errors).toMatchObject(accounted);
+
+      replies.at(-1)!.resolve(makeOkResponse(["%5 @3 $1"]));
+      await settle();
+      expect(original.events).toEqual(["gap 5", "5:known", "end"]);
+      expect(lines).toEqual(["gap", "known"]);
+      expect(errors).toMatchObject(accounted);
+    },
+  );
+
+  it("keeps a held suffix's confirmed session when the window's links change again", async () => {
+    const errors: TopologyError[] = [];
+    const router = new TopologyRouter(new DeliveryQueue(), (error) =>
+      errors.push(error),
+    );
+    const { run, replies } = controlledRun();
+    const first = trace(router, sessionScope(1));
+    const second = trace(router, sessionScope(2));
+    const latest = trace(router, sessionScope(3));
+    router.onTransportReady(run);
+    replies[0].resolve(makeOkResponse());
+    await settle();
+
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 2,
+      paneId: 5,
+    });
+    write(router, 5, "A");
+    router.handleNotification({
+      type: "window-pane-changed",
+      windowId: 3,
+      paneId: 5,
+    });
+    write(router, 5, "B");
+    answerRefreshWith(replies, 3, ["%5 @3 $2"]);
+    await settle();
+    expect(second.events).toEqual([]);
+
+    router.handleNotification({ type: "window-add", windowId: 3 });
+    const newLinks = replies.at(-1)!;
+    expect(newLinks.cmd).toBe(windowListing(3));
+    const oldWindow = replies
+      .filter(({ cmd }) => cmd === windowListing(2))
+      .at(-1)!;
+    oldWindow.resolve(makeOkResponse(["%4 @2 $1"]));
+    await settle();
+    expect(first.events).toContain("5:A");
+    expect(second.events).toEqual(["5:B"]);
+    expect(latest.events).toEqual([]);
+    expect(errors).toEqual([]);
+
+    newLinks.resolve(makeOkResponse(["%5 @3 $3"]));
+    await settle();
+    write(router, 5, "C");
+    expect(latest.events).toEqual(["5:C"]);
+    expect(second.events.filter((event) => event.startsWith("5:"))).toEqual([
+      "5:B",
+    ]);
+    expect(errors).toEqual([]);
+  });
+
   it("replays a newly placed suffix to late readers while earlier placements are unresolved", async () => {
     const router = newRouter();
     const original = trace(router, sessionScope(1));
@@ -2368,7 +2803,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(late.events).toEqual([]);
     expect(original.events).toEqual([]);
 
-    const window = replies.find(({ cmd }) => cmd.includes("-t @4 "))!;
+    const window = replies.find(({ cmd }) => cmd === windowListing(4))!;
     window.resolve(makeOkResponse(["%7 @4 $1", "%5 @4 $1"]));
     await Promise.resolve();
     write(router, 5, "third");
@@ -2444,7 +2879,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     // The new window's layout already moved %5, so the old one's loses nothing.
     expect(s.locates).toEqual([]);
     for (const r of s.replies.splice(0)) {
-      r.resolve(makeOkResponse(AFTER[r.cmd.includes("-t @2 ") ? 2 : 3]));
+      r.resolve(makeOkResponse(AFTER[r.cmd === windowListing(2) ? 2 : 3]));
     }
     await settle();
     expect(paneIdsOf(s.oldSession)).toEqual([4]);
@@ -2480,34 +2915,42 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(paneIdsOf(sink)).toEqual([5]);
   });
 
-  it("routes a pane broken out of its window to the window it lands in", async () => {
-    // break-pane: the source layout omits the pane, then %window-add.
-    const s = await movedPane([[2, LAYOUT_4]]);
+  it("routes future output of a broken-out pane after the new window is confirmed", async () => {
+    const errors: TopologyError[] = [];
+    const s = await movedPane([[2, LAYOUT_4]], (error) => errors.push(error));
     s.router.handleNotification({ type: "window-add", windowId: 3 });
-    expect(paneIdsOf(s.oldSession)).toEqual([4]);
     answerRefresh(s.replies, 2);
-    answerLocate(s.locates, 5, 3); // stale: the window-add's refresh owns @3
-    answerRefresh(s.replies, 3);
+    answerLocate(s.locates, 5, 3); // stale links: the window-add's refresh owns @3
     await settle();
     expect(paneIdsOf(s.oldSession)).toEqual([4]);
+    expect(paneIdsOf(s.newSession)).toEqual([]);
+
+    answerRefresh(s.replies, 3);
+    await settle();
+    s.router.dispatchBytes(makeChunk(5));
+    expect(paneIdsOf(s.oldSession)).toEqual([4]);
     expect(paneIdsOf(s.newSession)).toEqual([5]);
-    expect(asked(s.replies, "list-panes -a ")).toBe(0);
+    expect(paneIdsOf(s.newWindow)).toEqual([5]);
+    expect(asked(s.replies, fullListing)).toBe(0);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "unresolved", bytes: 1 },
+    ]);
   });
 
   // join-pane into a window of a session tmux sends no layout for: only the
   // source layout's omission tells, and only a query about the pane finds it.
   it("routes a pane joined out to an unannounced window once a query about the pane finds it", async () => {
     const s = await movedPane([[2, LAYOUT_4]]);
-    expect(s.locates.at(-1)!.cmd).toContain("list-panes -t %5 ");
+    expect(s.locates.at(-1)!.cmd).toBe(paneListing(5));
     // tmux answers in send order: @2's refresh, then the locate of %5.
     answerRefresh(s.replies, 2);
     answerLocate(s.locates, 5, 3);
     await settle();
     expect(paneIdsOf(s.oldSession)).toEqual([4]);
     expect(paneIdsOf(s.newSession)).toEqual([5]);
-    // The locate's reply is @3's listing: no refresh of @3 follows it.
-    expect(asked(s.replies, "-t @3 ")).toBe(0);
-    expect(asked(s.replies, "list-panes -a ")).toBe(0);
+    // The pane listing already provides its destination's session links.
+    expect(asked(s.replies, windowListing(3))).toBe(0);
+    expect(asked(s.replies, fullListing)).toBe(0);
   });
 
   it("asks about a pane that printed while nothing read topology once a reader needs it", async () => {
@@ -2521,37 +2964,44 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     replies.at(-1)!.reject(new Error("server busy"));
     await settle();
     router.dispatchBytes(makeChunk(7));
-    expect(locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %7 "),
-    ]);
+    expect(locates.map((q) => q.cmd)).toEqual([paneListing(7)]);
   });
 
-  it("asks about a pane's held output even after a lost-pane ask about it failed", async () => {
-    const s = await movedPane([[2, LAYOUT_4]]);
+  it("reports held and subsequent output once a pane lookup and its fallback fail", async () => {
+    const errors: TopologyError[] = [];
+    const s = await movedPane([[2, LAYOUT_4]], (error) => errors.push(error));
     answerRefresh(s.replies, 2);
-    // The lost-pane ask and the server-wide query it falls back to both fail;
-    // %5's held chunk is then asked about on its own account.
-    s.locates.at(-1)!.reject(new Error("server busy"));
+    const cause = new Error("server busy");
+    s.locates.at(-1)!.reject(cause);
     await settle();
-    s.replies.at(-1)!.reject(new Error("server busy"));
+    expect(s.replies.at(-1)?.cmd).toBe(fullListing);
+    s.replies.at(-1)!.reject(cause);
     await settle();
-    expect(s.locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %5 "),
-      expect.stringContaining("list-panes -t %5 "),
+    write(s.router, 5, "more");
+    expect(s.locates.map(({ cmd }) => cmd)).toEqual([paneListing(5)]);
+    expect(errors).toMatchObject([
+      { kind: "pane-lookup", paneId: 5, cause },
+      { kind: "bootstrap", cause },
+      { kind: "output-loss", reason: "unresolved", bytes: 1 },
+      { kind: "output-loss", reason: "unresolved", bytes: 4 },
     ]);
+    expect(paneIdsOf(s.pane)).toEqual([5, 5]);
+    expect(paneIdsOf(s.newSession)).toEqual([]);
   });
 
   it("sends no server-wide query when a pane in a multi-pane window exits", async () => {
-    const errors: Error[] = [];
+    const errors: TopologyError[] = [];
     const s = await movedPane([[2, LAYOUT_4]], (e) => errors.push(e));
     // tmux answers in send order: @2's refresh, then the locate of %5.
     answerRefresh(s.replies, 2);
-    s.locates.at(-1)!.reject(paneGone("%5"));
+    s.locates.at(-1)!.resolve(makeOkResponse());
     await settle();
     s.router.dispatchBytes(makeChunk(4));
     expect(paneIdsOf(s.oldSession)).toEqual([4, 4]);
-    expect(asked(s.replies, "list-panes -a ")).toBe(0);
-    expect(errors).toEqual([]);
+    expect(asked(s.replies, fullListing)).toBe(0);
+    expect(errors).toMatchObject([
+      { kind: "output-loss", reason: "unresolved", bytes: 1 },
+    ]);
   });
 
   it("routes a window moved in from another session to its new session", async () => {
@@ -2609,7 +3059,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
       s.router.onTransportLost(s.run);
       [...s.replies]
         .reverse()
-        .find((q) => q.cmd.includes("-t @3 "))!
+        .find((q) => q.cmd === windowListing(3))!
         .reject(drop);
       await settle();
       expect(errors).toEqual([]);
@@ -2680,9 +3130,7 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     expect(first.replies).toEqual([]);
     const next = controlledRun();
     router.onTransportReady(next.run);
-    expect(next.replies.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -a "),
-    ]);
+    expect(next.replies.map((q) => q.cmd)).toEqual([fullListing]);
   });
 
   it("re-places a moved-in pane with a server-wide query when its window's refresh fails", async () => {
@@ -2691,13 +3139,13 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     // that would have placed %5.
     const s = await movedPane([[3, LAYOUT_6_5]], (e) => errors.push(e));
     const refresh3 = () =>
-      [...s.replies].reverse().find((q) => q.cmd.includes("-t @3 "))!;
+      [...s.replies].reverse().find((q) => q.cmd === windowListing(3))!;
     refresh3().reject(new Error("server exited unexpectedly"));
     await settle();
     expect(errors.map((e) => e.message)).toEqual([
       "topology refresh of @3 failed: server exited unexpectedly",
     ]);
-    expect(s.replies.at(-1)!.cmd).toContain("list-panes -a ");
+    expect(s.replies.at(-1)!.cmd).toBe(fullListing);
     // Output between the failure and the server-wide answer is held for it.
     s.router.dispatchBytes(makeChunk(5));
     answerRefresh(s.replies, "all");
@@ -2711,11 +3159,11 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     const errors: Error[] = [];
     const s = await movedPane([], (e) => errors.push(e));
     s.router.handleNotification({ type: "window-close", windowId: 2 });
-    s.replies.at(-1)!.reject(windowGone("@2"));
+    s.replies.at(-1)!.resolve(makeOkResponse());
     await settle();
     // The answer a close expects: nothing to report, nothing to re-query.
     expect(errors).toEqual([]);
-    expect(s.replies.at(-1)!.cmd).toContain("-t @2 ");
+    expect(s.replies.at(-1)!.cmd).toBe(windowListing(2));
     s.router.dispatchBytes(makeChunk(4));
     expect(paneIdsOf(s.oldSession)).toEqual([4, 5]);
   });
@@ -2733,14 +3181,12 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.handleNotification(layoutChange(2, "0000,80x24,0,0,4"));
     answerRefreshWith(replies, 2, ["%4 @2 $1"]);
     await settle();
-    expect(locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %5 "),
-    ]);
+    expect(locates.map((q) => q.cmd)).toEqual([paneListing(5)]);
     locates[0]!.resolve(makeOkResponse(["%5 @7 $2"]));
     await settle();
     router.dispatchBytes(makeChunk(5));
     expect(paneIdsOf(sink)).toEqual([5]);
-    expect(asked(replies, "list-panes -a ")).toBe(1);
+    expect(asked(replies, fullListing)).toBe(1);
   });
 
   it("asks about each pane several layouts lose from a bootstrap's seed, with no server-wide query", async () => {
@@ -2751,17 +3197,14 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.handleNotification(layoutChange(2, LAYOUT_4));
     router.handleNotification(layoutChange(3, "b263,80x24,0,0,6"));
     for (const r of replies.splice(0)) {
-      if (r.cmd.includes("list-panes -a "))
+      if (r.cmd === fullListing)
         r.resolve(
           makeOkResponse(["%4 @2 $1", "%5 @2 $1", "%6 @3 $1", "%8 @3 $1"]),
         );
     }
     await settle();
-    expect(asked(replies, "list-panes -a ")).toBe(0);
-    expect(locates.map((q) => q.cmd)).toEqual([
-      expect.stringContaining("list-panes -t %5 "),
-      expect.stringContaining("list-panes -t %8 "),
-    ]);
+    expect(asked(replies, fullListing)).toBe(0);
+    expect(locates.map((q) => q.cmd)).toEqual([paneListing(5), paneListing(8)]);
   });
 
   it("asks tmux nothing about a pane lost once no sink reads topology", async () => {
@@ -2777,16 +3220,14 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     router.handleNotification(layoutChange(2, LAYOUT_4));
     detach();
     const sent = replies.length;
-    replies
-      .find((r) => r.cmd.includes("list-panes -a "))!
-      .resolve(makeOkResponse(BEFORE));
+    replies.find((r) => r.cmd === fullListing)!.resolve(makeOkResponse(BEFORE));
     await settle();
     expect(locates).toEqual([]);
     expect(replies).toHaveLength(sent);
     expect(errors).toEqual([]);
   });
 
-  it("does not hold a bootstrap's seed to a layout an unparsed one replaced", async () => {
+  it("uses a fresh window listing when an unparsed layout supersedes a parsed one", async () => {
     const router = newRouter();
     const { run, replies } = controlledRun();
     router.onTransportReady(run);
@@ -2796,12 +3237,12 @@ describe("TopologyRouter — chunks that arrive before topology places their pan
     const bad = layoutChange(2, "0000,80x24,0,0,4");
     expect(bad.layout.kind).not.toBe("parsed");
     router.handleNotification(bad); // e.g. a split that added %6
-    for (const r of replies.splice(0)) {
-      if (r.cmd.includes("list-panes -a "))
-        r.resolve(makeOkResponse(["%4 @2 $1", "%6 @2 $1"]));
-    }
+    replies[0].resolve(makeOkResponse(["%4 @2 $1", "%6 @2 $1"]));
     await settle();
     router.dispatchBytes(makeChunk(6));
+    expect(paneIdsOf(sink)).toEqual([]);
+    answerRefreshWith(replies, 2, ["%4 @2 $1", "%6 @2 $1"]);
+    await settle();
     expect(paneIdsOf(sink)).toEqual([6]);
   });
 
@@ -2927,7 +3368,7 @@ describe("TopologyRouter — what a sink hears after a callback ends it", () => 
     router.onTransportReady((cmd) => {
       if (down) throw new Error("runner down");
       return Promise.resolve(
-        makeOkResponse(cmd.includes("list-panes -a") ? ["%1 @10 $100"] : []),
+        makeOkResponse(cmd === fullListing ? ["%1 @10 $100"] : []),
       );
     });
     await settle();

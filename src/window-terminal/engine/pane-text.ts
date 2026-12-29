@@ -152,7 +152,7 @@ function observe(
     },
   };
   function refused({ error }: TmuxEventMap["topology-error"]) {
-    if (error.paneId === paneId)
+    if (error.kind === "flow" && error.paneId === paneId)
       publish({ status: "error", phase: "subscribe", cause: error });
   }
   // Attaching can trigger a synchronous continue. Register its listener

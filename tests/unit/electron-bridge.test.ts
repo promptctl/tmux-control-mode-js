@@ -28,6 +28,7 @@ import { dispatchBridgeRequest } from "../../src/connectors/bridge-dispatch.js";
 import { createBridgeConnection } from "../../src/connectors/bridge-connection.js";
 import type { TmuxTransport } from "../../src/transport/types.js";
 import { PaneAction, type TmuxMessage } from "../../src/protocol/types.js";
+import type { TopologyError } from "../../src/protocol.js";
 import { paneScope, sessionScope } from "../../src/pane-output.js";
 import {
   IPC,
@@ -735,7 +736,7 @@ describe("Electron IPC bridge — event forwarding", () => {
     // Event-driven: resolve when the proxy surfaces the failure, so the test
     // waits exactly as long as the real IPC round-trip needs — no fixed
     // microtask-depth flush, and a broken path fails by timeout, not vacuously.
-    const topologyError = new Promise<Error>((resolve) => {
+    const topologyError = new Promise<TopologyError>((resolve) => {
       proxy.on("topology-error", (ev) => resolve(ev.error));
     });
 
@@ -751,8 +752,10 @@ describe("Electron IPC bridge — event forwarding", () => {
 
     const err = await topologyError;
     expect(err).toBeInstanceOf(Error);
-    expect(err.message).toMatch(/^topology bootstrap failed:/);
-    expect((err as Error & { cause?: unknown }).cause).toBeDefined();
+    expect(err).toMatchObject({
+      kind: "bootstrap",
+      cause: expect.any(TmuxCommandError),
+    });
   });
 
   it("fails a call whose invoke returns no InvokeReturn, rather than hang", async () => {
@@ -773,43 +776,64 @@ describe("Electron IPC bridge — event forwarding", () => {
     });
   });
 
-  it("does not report a bootstrap whose BRIDGE_CLOSED reply beats main's closed event", async () => {
-    // The race: main rejects the in-flight invoke as BRIDGE_CLOSED, and that
-    // reply reaches the renderer while its last connection-state is still ready.
-    let listener: IpcRendererOnListener | undefined;
-    let address: ProxyId | undefined;
-    const ipc: IpcRendererLike = {
-      on: (_c, l) => {
-        listener = l;
-      },
-      removeListener: () => undefined,
-      send: (_c: unknown, proxy: ProxyId) => {
-        address = proxy;
-      },
-      invoke: () => {
-        return Promise.resolve({
-          via: "invoke",
-          result: {
-            status: "bridge-error",
-            error: new BridgeError("BRIDGE_CLOSED", "exited").toPayload(),
-          },
-        });
-      },
+  it("retries scoped routing after a live send refusal and ends both sinks on main's close", async () => {
+    const hub = createIpcHub();
+    const t = createFakeTransport();
+    const send = t.transport.send;
+    t.transport.send = (line) => {
+      t.transport.send = send;
+      expect(line.split("\n")[0]).toBe(listPaneTopology());
+      return { ok: false, reason: "upstream send refused", closing: false };
     };
-    const proxy = createRendererBridge(ipc);
-    const errors: unknown[] = [];
-    proxy.on("topology-error", (ev) => errors.push(ev));
-    listener!(
-      {},
-      {
-        to: address!,
-        msg: { type: "connection-state", state: { status: "ready" } },
-      },
-    );
-    proxy.attachBytesSink({ write() {}, end() {} }, { scope: sessionScope(1) });
-    // The fake replies through microtasks only; one macrotask drains them all.
-    await new Promise((r) => setTimeout(r, 0));
-    expect(errors).toEqual([]);
+    const client = new TmuxClient(t.transport);
+    t.feed(STARTUP_GREETING);
+    createMainBridge(client, hub.ipcMain);
+    const proxy = createRendererBridge(hub.createRenderer().ipcRenderer);
+    await hub.settled();
+
+    const errors: TopologyError[] = [];
+    proxy.on("topology-error", ({ error }) => errors.push(error));
+    const events: string[] = [];
+    const attach = (name: string) =>
+      proxy.attachBytesSink(
+        {
+          write: ({ data }) =>
+            events.push(`${name}: ${Buffer.from(data).toString()}`),
+          end: () => events.push(`${name}: end`),
+        },
+        { scope: sessionScope(1) },
+      );
+    attach("first");
+    await hub.settled();
+
+    expect(errors).toEqual([
+      expect.objectContaining({
+        kind: "bootstrap",
+        cause: expect.objectContaining({ code: "BRIDGE_CLOSED" }),
+      }),
+    ]);
+    expect(proxy.connectionState).toEqual({ status: "ready" });
+    expect(events).toEqual([]);
+
+    attach("second");
+    await hub.settled();
+    expect(t.commands()).toEqual([listPaneTopology()]);
+    t.answer(["%7 @5 $1"]);
+    await hub.settled();
+    t.feed("%output %7 recovered\n");
+    await hub.settled();
+    expect(events).toEqual(["first: recovered", "second: recovered"]);
+
+    t.fireClose("EPIPE");
+    await hub.settled();
+    expect(proxy.connectionState.status).toBe("closed");
+    expect(events).toEqual([
+      "first: recovered",
+      "second: recovered",
+      "first: end",
+      "second: end",
+    ]);
+    expect(errors).toHaveLength(1);
   });
 
   it("a listener that closes on main's closed hears one closed{disposed}, after it", () => {

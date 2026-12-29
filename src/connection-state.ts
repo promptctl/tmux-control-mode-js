@@ -2,6 +2,8 @@
 // Unified ConnectionState shape — every TmuxClient-shaped class produces values
 // of this exact union.
 
+import type { PaneAction } from "./protocol/types.js";
+
 // [LAW:one-source-of-truth] One declaration; transports map their internal
 // state machines onto this shape. Consumers never see per-connector dialects.
 
@@ -86,27 +88,40 @@ export interface ReconnectedMessage {
 }
 
 /**
- * Emitted when a listing fails, the hold for unplaced output overflows
- * or an automatic continue fails for a paused pane. Without this event
- * a reader could mistake lost output for a quiet pane.
+ * A failed topology query, automatic flow action or loss of pane output.
+ * A failed command preserves its rejection as `cause`. An output-loss
+ * error accounts for bytes the router could not deliver.
+ */
+export type TopologyError = Error &
+  (
+    | { readonly kind: "bootstrap" }
+    | { readonly kind: "window-refresh"; readonly windowId: number }
+    | { readonly kind: "pane-lookup"; readonly paneId: number }
+    | {
+        readonly kind: "flow";
+        readonly paneId: number;
+        readonly action: PaneAction;
+      }
+    | {
+        readonly kind: "output-loss";
+        readonly reason: "overflow" | "unresolved" | "disconnect" | "close";
+        readonly bytes: number;
+      }
+  );
+
+/**
+ * A router failure that could otherwise leave a reader mistaking missing
+ * output for a quiet pane. A failed query is non-terminal and may recover
+ * on a later topology event or scoped attach.
  *
  * [LAW:no-silent-failure] The failure is surfaced, not swallowed.
  *   [LAW:effects-at-boundaries] The router (pure substrate) describes the
  *   failure through an injected seam; the transport adapter (which owns the
  *   emitter) performs this emission.
- *
- * A failed query is non-terminal: the router's event-driven bootstrap triggers
- * (`session-changed`, window events, a new topology-scoped attach) re-attempt
- * the bootstrap, so a later success recovers a starved sink. Output an
- * overflowing hold refused is never delivered to those sinks.
  */
 export interface TopologyErrorMessage {
   readonly type: "topology-error";
-  /**
-   * A failed command supplies its rejection as `cause`. A failed automatic
-   * continue also identifies the pane whose readers are waiting.
-   */
-  readonly error: Error & { readonly paneId?: number };
+  readonly error: TopologyError;
 }
 
 /**

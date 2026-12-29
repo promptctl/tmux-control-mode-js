@@ -416,7 +416,10 @@ describe("LibraryBridge connection facts", () => {
     });
     connections[0].emit({
       type: "topology-error",
-      error: new Error("no pane"),
+      error: Object.assign(new Error("no pane"), {
+        kind: "pane-lookup" as const,
+        paneId: 4,
+      }),
     });
 
     expect(errors).toEqual([

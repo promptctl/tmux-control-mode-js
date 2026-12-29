@@ -139,6 +139,7 @@ export class TmuxClientProxy
   //   none of them are duplicated here. Constructed in the body, after `emitter`,
   //   so its bootstrap-failure seam can perform emission.
   private readonly router: TopologyRouter;
+  private readonly run: RunCommand = (command) => this.execute(command);
   private readonly eventHandler: IpcRendererOnListener;
   private readonly ackBatchBytes: number;
   /**
@@ -221,23 +222,12 @@ export class TmuxClientProxy
       this.router.dispatchBytes({ paneId: msg.paneId, data: msg.data });
       return;
     }
-    // [LAW:no-ambient-temporal-coupling] connection-state drives the router
-    //   lifecycle. onTransportReady wires the execute callback;
-    //   onTransportClose tears down all attached sinks.
+    // [LAW:no-ambient-temporal-coupling] Connection state drives the router's
+    //   lifecycle. A command can fail while the bridge remains ready.
     if (msg.type === "connection-state") {
       this.currentConnectionState = msg.state;
       if (msg.state.status === "ready") {
-        // [LAW:no-ambient-temporal-coupling] A BRIDGE_CLOSED reply can beat
-        //   main's `closed` event over IPC; it is the renderer's first word
-        //   that this connection dropped. The runner names the connection,
-        //   so a late reply from an earlier one retires nothing.
-        const run: RunCommand = (cmd) =>
-          this.execute(cmd).catch((err: unknown) => {
-            if (err instanceof BridgeError && err.code === "BRIDGE_CLOSED")
-              this.router.onTransportLost(run);
-            throw err;
-          });
-        this.router.onTransportReady(run);
+        this.router.onTransportReady(this.run);
       } else if (msg.state.status === "closed") {
         this.router.onTransportClose();
       }

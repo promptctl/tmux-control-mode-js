@@ -121,7 +121,12 @@ describe("BridgeConnection — cross-session layout coverage", () => {
         response: { commandNumber: 4, timestamp: 1, output: [], success: true },
       },
     ] as EmitterMessage[];
-    const topology = { type: "topology-error" } as EmitterMessage;
+    const topology: EmitterMessage = {
+      type: "topology-error",
+      error: Object.assign(new Error("bootstrap failed"), {
+        kind: "bootstrap" as const,
+      }),
+    };
     for (const forwards of [false, true]) {
       const { bridge } = makeBridge(forwards);
       const peer = bridge.registerPeer();

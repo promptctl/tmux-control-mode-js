@@ -12,7 +12,7 @@ export {
   type StartupState,
 } from "./client.js";
 export type { TmuxTransport, SendResult } from "./transport/types.js";
-export type { ConnectionState } from "./connection-state.js";
+export type { ConnectionState, TopologyError } from "./connection-state.js";
 export type {
   LineRequests,
   Replies,

@@ -34,7 +34,6 @@ import type {
 import {
   DeliveryQueue,
   TopologyRouter,
-  isConnectionGone,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { PaneStream } from "./window-terminal-internals.ts";
 import type {
@@ -63,8 +62,7 @@ export class BridgePaneStreamClient
   implements TmuxConnection, SubscriptionSurface
 {
   private _connectionState: ConnectionState = { status: "connecting" };
-  // Becomes true on the first `ready` transition; subsequent `ready`
-  // transitions are reconnects and fire the registered handlers.
+  // Tracks whether entering `ready` restores a previously live connection.
   private everReady = false;
 
   // [LAW:one-source-of-truth] One registry keyed by event type: every
@@ -114,37 +112,27 @@ export class BridgePaneStreamClient
   };
 
   private readonly onBridgeState = (state: ConnectionState): void => {
+    const ready = state.status === "ready";
+    const wasReady = this._connectionState.status === "ready";
     // [LAW:no-ambient-temporal-coupling] The router moves to the new
     //   connection before any consumer hears of it, so a `connection-state`
     //   handler never queries a dropped connection. The bridge reconnects
     //   after `closed`, and each PaneStream keeps its sink across that, so
     //   leaving `ready` is a lost connection, never the router's close
     //   (which ends every sink for good).
-    this.retire();
-    this.retire = () => undefined;
-    if (state.status === "ready") {
-      // The runner names the connection: each ready gets its own, so late
-      // evidence about an earlier connection retires nothing.
-      // [LAW:no-ambient-temporal-coupling] A reply saying the connection is
-      //   gone can beat the bridge's own state change (Electron's
-      //   BRIDGE_CLOSED races main's `closed` over IPC; the server's error
-      //   frame races its socket's close); it retires the connection, as
-      //   the library's renderer runner does. Both demo bridges answer
-      //   BRIDGE_CLOSED only for a connection that is gone.
-      const run: RunCommand = (command) =>
-        this.execute(command).catch((err: unknown) => {
-          if (isConnectionGone(err)) this.router.onTransportLost(run);
-          throw err;
-        });
+    if (ready && !wasReady) {
+      const run: RunCommand = (command) => this.execute(command);
       this.router.onTransportReady(run);
       this.retire = () => this.router.onTransportLost(run);
+    } else if (!ready && wasReady) {
+      this.retire();
+      this.retire = () => undefined;
     }
-    // [LAW:one-source-of-truth] Every transition the bridge reports is
-    //   announced: which states differ is the library's rule, applied where
-    //   the transitions are made, not a second rule here.
+    // [LAW:one-source-of-truth] Announce every state the bridge reports.
+    // Another ready snapshot keeps the current runner and its pending work.
     this._connectionState = state;
     this.announce({ type: "connection-state", state });
-    if (state.status !== "ready") return;
+    if (!ready || wasReady) return;
     if (this.everReady) {
       // [LAW:single-enforcer] The only place that decides "this is a
       // reconnect" for all PaneStream instances on this bridge.

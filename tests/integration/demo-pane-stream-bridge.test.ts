@@ -21,8 +21,10 @@ import {
   TmuxCommandError,
   serverScope,
   windowScope,
+  type TopologyError,
 } from "@promptctl/tmux-control-mode-js/protocol";
 import { MockTmuxServer } from "../../src/mock/index.js";
+import { listPaneTopology } from "../../src/protocol/encoder.js";
 import { readUntil, tmux, waitForEvent } from "../helpers/integration.js";
 import { describeTopologyMoves } from "../helpers/topology-moves.js";
 import {
@@ -102,19 +104,23 @@ function mockClient(
 const noSink = { write: () => undefined, end: () => undefined };
 
 describe("BridgePaneStreamClient command seam", () => {
-  it("a tmux %error rejects as TmuxCommandError, so the router's refresh of a gone window reports nothing", async () => {
-    // @9 is a window that is gone.
+  it("rejects a direct command refusal and accepts an empty refresh of a missing window", async () => {
+    const refused = "list-panes -t @9";
+    const refresh = listPaneTopology({ windowId: 9 });
+    const queries: string[] = [];
     const tmuxServer = new MockTmuxServer({
-      respond: (command) =>
-        command.includes("-t @9")
-          ? { kind: "error", output: ["can't find window: @9"] }
-          : undefined,
+      respond: (command) => {
+        queries.push(command);
+        if (command === refused)
+          return { kind: "error", output: ["can't find window: @9"] };
+        if (command === refresh) return { kind: "ok", output: [] };
+      },
     });
     const { conn } = await page(() => mockClient(tmuxServer));
-    const reported: Error[] = [];
+    const reported: TopologyError[] = [];
     conn.on("topology-error", (ev) => reported.push(ev.error));
 
-    await expect(conn.execute("list-panes -t @9")).rejects.toBeInstanceOf(
+    await expect(conn.execute(refused)).rejects.toBeInstanceOf(
       TmuxCommandError,
     );
     conn.attachBytesSink(noSink, { scope: windowScope(9) });
@@ -129,10 +135,11 @@ describe("BridgePaneStreamClient command seam", () => {
     // this command, so its reply has been handled once this one's has.
     await conn.execute("display-message -p barrier");
 
+    expect(queries).toContain(refresh);
     expect(reported).toEqual([]);
   });
 
-  it("a command the server's lost tmux connection could not carry retires the router's connection before the socket closes, so it reports no topology error", async () => {
+  it("retires the failed listing on a bridge disconnect and keeps the scoped sink", async () => {
     // The server's tmux client ends with the router's first command in flight.
     let loseOnCommand = false;
     const tmuxServer = new MockTmuxServer();
@@ -149,22 +156,25 @@ describe("BridgePaneStreamClient command seam", () => {
       close: () => tmuxServer.close(),
     };
     const { conn } = await page(() => mockClient(tmuxServer, dying));
-    const reported: Error[] = [];
+    const reported: TopologyError[] = [];
     conn.on("topology-error", (ev) => reported.push(ev.error));
-    const states: string[] = [];
-    conn.on("connection-state", ({ state }) => states.push(state.status));
+    const unavailable = waitForEvent(
+      conn,
+      "connection-state",
+      ({ state }) => state.status !== "ready",
+    );
+    let ended = false;
     loseOnCommand = true;
 
-    conn.attachBytesSink(noSink, { scope: windowScope(1) });
-    // The page hears the lost connection in the task that also fails the
-    // command; the check runs in a later one.
-    await readUntil(
-      () => states,
-      (seen) => seen.some((status) => status !== "ready"),
-      "the page never heard its tmux connection was lost",
+    const stop = conn.attachBytesSink(
+      { ...noSink, end: () => (ended = true) },
+      { scope: windowScope(1) },
     );
+    await unavailable;
 
+    expect(ended).toBe(false);
     expect(reported).toEqual([]);
+    stop();
   });
 
   it("delivers connection-state after the consumer code running when the bridge closed, never inside it", async () => {
