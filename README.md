@@ -505,12 +505,33 @@ const watch = tmux.watchFormat({ target: "%0", format: "#{@state}" }, state => {
 await watch.dispose();
 ```
 
-Use a pane ID, a window ID or omit `target` for the active context.
+Use a pane ID or window ID to watch one resource. Omit `target` for the
+active context. tmux samples [format subscriptions](SPEC.md#14-subscriptions)
+about once a second. The watch delivers each report as it arrives. A change
+that reverses between samples can go unreported.
+
+Use `%*` for all panes or `@*` for all windows in the attached session.
+Each group uses one native subscription. This example identifies the pane
+even when several panes have the same title.
+
+```ts
+const titles = tmux.watchFormat({ target: "%*", format: "#{pane_title}" }, state => {
+  if (state.status === "value") console.log(state.report.paneId, state.value);
+});
+// When the panel closes
+await titles.dispose();
+```
+
+For window reports, use `state.report.windowId` and `state.report.windowIndex`.
+The same targets work with `watchFormat(connection, query, listener)` from
+`/browser`. A one-time `readFormat` accepts only a single ID or the active
+context.
+
 The watch borrows your client. It never switches sessions or opens a
 second client. `loading` means registration is in progress. `ready` means
 tmux accepted the subscription and a value may follow. An empty string is
-a value. A target outside the attached session is `unavailable`. A lost
-connection reports `waiting` with its connection state.
+a value. An individual target outside the attached session is `unavailable`.
+A lost connection reports `waiting` with its connection state.
 
 ## Keep a selected pane
 
@@ -718,16 +739,16 @@ const view = await followPane(pane, {
   onText: render,
   onLine: ({ line }) => console.log(line),
   onGap: () => console.warn("Output interrupted"),
-  completeOnly: true,
 });
 // When the monitor closes
 view.dispose();
 ```
 
-A preview samples the screen. Lines come from new output only.
-`completeOnly` skips the first line on attachment and after each
-interruption because it may have started before observation resumed.
-A session switch breaks continuity even if the same pane is still visible.
+A preview samples the screen. Lines come from new output only. If you
+attach mid-line, `onLine` receives the part you observed. A gap discards
+the interrupted fragment, calls `onGap` and starts the next line with the
+first new bytes. A session switch breaks continuity even if the same pane
+is still visible. Disposing the view delivers any remaining partial line.
 
 ## Compatibility
 
@@ -856,11 +877,8 @@ interrupted fragment and calls `onGap`. The reader delivers a final
 partial line when tmux confirms the pane is gone, the connection ends,
 or you detach. Other panes and readers keep their own buffers.
 
-For complete records, pass `completeOnly: true`. The reader skips to the
-first newline on each pane after attachment or a gap and delivers only
-subsequent newline-terminated lines. For text chunks, attach a fresh
-`createTextStreamSink(handler)` per reader. It keeps split UTF-8 characters
-separate across panes, even at server scope.
+For text chunks, attach a fresh `createTextStreamSink(handler)` per reader.
+It keeps split UTF-8 characters separate across panes, even at server scope.
 
 For `client.subscribeRaw(name, what, format)`, use a nonempty name without
 whitespace or colons. tmux uses the first two colons to separate the

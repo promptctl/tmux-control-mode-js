@@ -197,7 +197,62 @@ describe.skipIf(!version)("checked pane selections", () => {
     await other.dispose();
   });
 
-  it("delivers a preview and complete output lines on one selected attachment", async (context) => {
+  it("reports every pane and window in the attached session for group targets", async (context) => {
+    const { client, run } = await workspace(context);
+    run("rename-window", "-t", "@0", "first");
+    run("split-window", "-dt", "%0", "sleep", "60");
+    run("new-window", "-dt", "work:4", "-n", "second", "sleep", "60");
+
+    const paneValues: string[] = [];
+    const windowValues: string[] = [];
+    const panes = client.watchFormat(
+      { target: "%*", format: "#{window_name}.#{pane_index}" },
+      (state) => {
+        if (state.status !== "value") return;
+        const { sessionId, windowId, windowIndex, paneId } = state.report;
+        paneValues.push(
+          `$${sessionId} @${windowId}/${windowIndex} %${paneId}: ${state.value}`,
+        );
+      },
+    );
+    const windows = client.watchFormat(
+      { target: "@*", format: "#{window_name}" },
+      (state) => {
+        if (state.status !== "value") return;
+        const { sessionId, windowId, windowIndex } = state.report;
+        windowValues.push(
+          `$${sessionId} @${windowId}/${windowIndex}: ${state.value}`,
+        );
+      },
+    );
+    try {
+      await Promise.all([
+        readUntil(
+          () => paneValues,
+          (values) => values.length >= 3,
+          "%* reports",
+        ),
+        readUntil(
+          () => windowValues,
+          (values) => values.length >= 2,
+          "@* reports",
+        ),
+      ]);
+      expect(paneValues.sort()).toEqual([
+        "$0 @0/0 %0: first.0",
+        "$0 @0/0 %1: first.1",
+        "$0 @1/4 %2: second.0",
+      ]);
+      expect(windowValues.sort()).toEqual([
+        "$0 @0/0: first",
+        "$0 @1/4: second",
+      ]);
+    } finally {
+      await Promise.all([panes.dispose(), windows.dispose()]);
+    }
+  });
+
+  it("delivers a preview and output lines on one selected attachment", async (context) => {
     const { client, run } = await workspace(context);
     run(
       "new-session",
@@ -205,7 +260,7 @@ describe.skipIf(!version)("checked pane selections", () => {
       "remote",
       "/bin/sh",
       "-c",
-      'stty -echo; echo READY; read answer; printf "sync\\nreply:%s\\n" "$answer"; exec sleep 60',
+      'stty -echo; echo READY; read answer; printf "reply:%s\\nobserved tail" "$answer"; exec sleep 60',
     );
     const [selected] = await client.panes(["-t", "remote:"]);
     const states: PaneTextState[] = [];
@@ -214,7 +269,6 @@ describe.skipIf(!version)("checked pane selections", () => {
       onText: (s) => states.push(s),
       onLine: ({ line }) => lines.push(line),
       onGap: () => lines.push("gap"),
-      completeOnly: true,
     });
     const screen = (text: string) =>
       readUntil(
@@ -226,11 +280,13 @@ describe.skipIf(!version)("checked pane selections", () => {
       await screen("READY");
       expect(run("list-clients").split("\n")).toHaveLength(2);
       await selected.sendOnly("yes", { enter: true });
-      await screen("reply:yes");
+      await screen("observed tail");
       expect(lines).toContain("reply:yes");
+      expect(lines).not.toContain("observed tail");
     } finally {
       view.dispose();
     }
+    expect(lines.at(-1)).toBe("observed tail");
     await readUntil(
       () => run("list-clients"),
       (s) => s.split("\n").length === 1,

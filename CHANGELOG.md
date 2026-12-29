@@ -6,6 +6,26 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
+### Changed
+
+- `watchFormat` uses `target` on both the Node client and `/browser`.
+  Use `"%*"` for all panes or `"@*"` for all windows in the attached
+  session. Each group uses one native tmux subscription. Individual pane
+  and window IDs report `unavailable` outside the session and resume when
+  the resource becomes available again.
+
+### Removed
+
+- Replace `what` with `target` in `watchFormat` calls. For `what: ""`, omit
+  the selector. Passing `what` now throws before subscribing. The protocol
+  method `subscribeRaw(name, what, format)` is unchanged.
+- Remove `completeOnly` from calls to `attachLineSink` and `followPane`.
+  Both readers deliver the first line they observe after attachment or a
+  gap, even if it starts mid-line. Disposing either reader delivers any
+  remaining partial line.
+
 ## [0.10.0] - 2026-12-29
 
 ### Changed
@@ -1461,7 +1481,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.8.0...v0.8.1

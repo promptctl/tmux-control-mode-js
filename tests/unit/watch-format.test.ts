@@ -23,7 +23,7 @@ import { BridgeError } from "../../src/bridge-error.js";
 import { TransportSendError as RefusedSend } from "../../src/errors.js";
 import { watchReports } from "../../src/watch-format.js";
 
-const title = { what: "%3", format: "#{pane_title}" };
+const title = { target: "%3", format: "#{pane_title}" };
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -31,6 +31,9 @@ afterEach(() => {
 it("follows a title across reconnects without reviving a stopped watch", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
+  client.setExecuteResponse((command) =>
+    command.startsWith("list-panes") ? title.target : "",
+  );
   const values: string[] = [];
   const states: string[] = [];
   const record = (state: FormatState) => {
@@ -92,7 +95,7 @@ it("owns one registration when the loading listener reconnects synchronously", a
   expect(client.held().subscriptions).toEqual([]);
 });
 
-it("distinguishes a missing pane from an empty value after it returns", async () => {
+it("keeps checking the original pane when it is missing and returns", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
@@ -109,11 +112,12 @@ it("distinguishes a missing pane from an empty value after it returns", async ()
         }
       : execute(cmd),
   );
-  const watch = watchFormat(
-    client,
-    { target: "%0", format: "#{pane_title}" },
-    (s) => states.push(s),
-  );
+  const query: { target?: string; format: string } = {
+    target: "%0",
+    format: "#{pane_title}",
+  };
+  const watch = watchFormat(client, query, (s) => states.push(s));
+  delete query.target;
   await vi.runAllTimersAsync();
   expect(states.at(-1)?.status).toBe("unavailable");
   present = true;
@@ -229,8 +233,8 @@ it.each([
     vi.useFakeTimers();
     const client = new FakeTmuxClient();
     client.setConnectionState({ status: "ready" });
-    const watch = watchReports(client, title.what, title.format, () => {});
-    const older = client.subscriptionNamed(title.what);
+    const watch = watchReports(client, title.target, title.format, () => {});
+    const older = client.subscriptionNamed(title.target);
     const remove = vi
       .spyOn(client, "unsubscribe")
       .mockRejectedValueOnce(refusal);
@@ -253,7 +257,7 @@ it("retains both cleanup causes when two owned registrations cannot be removed",
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
-  const watch = watchReports(client, title.what, title.format, () => {});
+  const watch = watchReports(client, title.target, title.format, () => {});
   const failures = [
     new Error("retirement failed"),
     new Error("removal failed"),
@@ -274,7 +278,7 @@ it("waits for a retirement that synchronously reenters disposal", async () => {
   vi.useFakeTimers();
   const client = new FakeTmuxClient();
   client.setConnectionState({ status: "ready" });
-  const watch = watchReports(client, title.what, title.format, () => {});
+  const watch = watchReports(client, title.target, title.format, () => {});
   const retirement = deferred<Awaited<ReturnType<typeof client.unsubscribe>>>();
   const disposed = vi.fn();
   vi.spyOn(client, "unsubscribe").mockImplementationOnce(() => {
@@ -298,7 +302,7 @@ it("ignores a late refusal from the fallback while the requested watch registers
   vi.spyOn(client, "subscribeRaw").mockReturnValueOnce(former.promise);
   const failures = vi.fn();
   const samples = vi.fn();
-  const watch = watchReports(client, title.what, title.format, (state) => {
+  const watch = watchReports(client, title.target, title.format, (state) => {
     if (state.status === "error") failures(state.cause);
     if (state.status === "value") samples(state.report.value, state.requested);
   });
@@ -324,12 +328,12 @@ it("keeps a working pane report after a replacement scope is refused", async () 
   const refusal = { reason: "wildcard subscriptions refused" };
   const rejected = vi.fn();
   const observed = vi.fn();
-  const watch = watchReports(client, title.what, title.format, (state) => {
+  const watch = watchReports(client, title.target, title.format, (state) => {
     if (state.status === "error") rejected(state.cause);
     if (state.status === "value") observed(state.report.value, state.requested);
   });
   await vi.runAllTimersAsync();
-  const first = client.subscriptionNamed(title.what);
+  const first = client.subscriptionNamed(title.target);
   vi.spyOn(client, "subscribeRaw").mockRejectedValueOnce(refusal);
   watch.rearm("%*");
   await vi.runAllTimersAsync();
@@ -387,14 +391,101 @@ it("keeps pane and window zero distinct across input and subscriptions", async (
   await Promise.all([win.dispose(), pane.dispose()]);
 });
 
-it("does not silently read the active pane for a raw subscription selector", async () => {
+it("uses the active context when the target is omitted", async () => {
   const client = new FakeTmuxClient();
-  // @ts-expect-error JavaScript caller reuses a raw subscription.
-  await expect(readFormat(client, title)).rejects.toThrow(/target/);
+  client.setConnectionState({ status: "ready" });
+  const values = vi.fn();
+  const watch = watchFormat(client, { format: title.format }, (state) => {
+    if (state.status === "value") values(state.value);
+  });
+  client.injectSubscriptionChanged(
+    client.subscriptionNamed(""),
+    -1,
+    "active\t",
+  );
+  expect(values).toHaveBeenCalledExactlyOnceWith("active");
+  await watch.dispose();
+});
+
+it.each([
+  { target: "%*", paneIds: [3, 4] },
+  { target: "@*", paneIds: [-1, -1] },
+])(
+  "delivers each $target report from one native subscription",
+  async ({ target, paneIds }) => {
+    vi.useFakeTimers();
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const observations: (string | [number, string])[] = [];
+    const watch = watchFormat(
+      client,
+      { target, format: title.format },
+      (state) => {
+        if (state.status !== "value") {
+          observations.push(state.status);
+          return;
+        }
+        const { paneId, windowId } = state.report;
+        observations.push([target === "%*" ? paneId : windowId, state.value]);
+      },
+    );
+    const name = client.subscriptionNamed(target);
+    await vi.runAllTimersAsync();
+    expect(observations).toEqual(["loading", "ready"]);
+
+    const first = { sessionId: 1, windowId: 2 };
+    const added = { sessionId: 1, windowId: 5 };
+    client.injectSubscriptionChanged(name, paneIds[0], "wide\t", first);
+    client.injectNotification({ type: "window-add", windowId: added.windowId });
+    client.injectSubscriptionChanged(name, paneIds[1], "new\t", added);
+    client.injectSubscriptionChanged(name, paneIds[0], "narrow\t", first);
+    client.injectSubscriptionChanged(name, paneIds[0], "wide\t", first);
+    const [firstId, addedId] =
+      target === "%*" ? paneIds : [first.windowId, added.windowId];
+    expect(observations.slice(2)).toEqual([
+      [firstId, "wide"],
+      [addedId, "new"],
+      [firstId, "narrow"],
+      [firstId, "wide"],
+    ]);
+    await vi.runAllTimersAsync();
+    expect(client.held().subscriptions).toEqual([name]);
+    expect(client.commands()).toHaveLength(1);
+    const done = watch.dispose();
+    await vi.runAllTimersAsync();
+    await done;
+  },
+);
+
+it.each([{ what: "%3" }, { what: "" }, { what: "@*", target: "%3" }])(
+  "rejects a removed selector before subscribing or reading ($what)",
+  async (selector) => {
+    const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
+    const query = { ...selector, format: title.format };
+    const listener = vi.fn();
+    // @ts-expect-error JavaScript caller sends the removed selector.
+    expect(() => watchFormat(client, query, listener)).toThrow(/Use target/);
+    // @ts-expect-error JavaScript caller sends the removed selector.
+    await expect(readFormat(client, query)).rejects.toThrow(/Use target/);
+    await expect(
+      // @ts-expect-error JavaScript caller sends the removed selector.
+      readFormats(client, { ...selector, fields: { title: title.format } }),
+    ).rejects.toThrow(/Use target/);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.held().listeners).toEqual([]);
+    expect(client.commands()).toEqual([]);
+  },
+);
+
+it.each(["%*", "@*"])("rejects %s before a one-time read", async (target) => {
+  const client = new FakeTmuxClient();
+  await expect(readFormat(client, { ...title, target })).rejects.toThrow(
+    RangeError,
+  );
   await expect(
-    // @ts-expect-error JavaScript caller reuses a raw subscription.
-    readFormats(client, { ...title, fields: { title: title.format } }),
-  ).rejects.toThrow(/target/);
+    readFormats(client, { target, fields: { title: title.format } }),
+  ).rejects.toThrow(RangeError);
   expect(client.commands()).toEqual([]);
 });
 
@@ -408,13 +499,17 @@ it("refuses invalid ids before issuing a command", () => {
   expect(client.commands()).toEqual([]);
 });
 
-it.each(["%00", "@01", "%4294967296", "@4294967296"])(
-  "rejects ambiguous or overflowing %s before subscribing",
+it.each(["", "editor:0", "%00", "@01", "%4294967296", "@4294967296"])(
+  "rejects invalid format target %j before subscribing or reading",
   async (target) => {
     const client = new FakeTmuxClient();
+    client.setConnectionState({ status: "ready" });
     const query = { target, format: "#{pane_title}" };
     expect(() => watchFormat(client, query, () => {})).toThrow(RangeError);
     await expect(readFormat(client, query)).rejects.toThrow(RangeError);
+    await expect(
+      readFormats(client, { target, fields: { title: query.format } }),
+    ).rejects.toThrow(RangeError);
     expect(client.held().subscriptions).toHaveLength(0);
     expect(client.commands()).toEqual([]);
   },
