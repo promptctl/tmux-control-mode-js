@@ -53,7 +53,10 @@ const CAPTURE_FLAGS = {
 // consumes the soft-wrap flags.
 export interface CaptureRequest {
   readonly command: string;
-  read(output: readonly string[]): {
+  read(
+    output: readonly string[],
+    replyCommand?: string,
+  ): {
     rows: string[];
     state: string;
     framed: boolean;
@@ -104,7 +107,7 @@ export function prepareCapture(
   const command = `%if ${tmuxEscape(CAPTURE_PANE_FRAMING_FORMAT)} ${withHistory(flags.framed)} %else ${withHistory(flags.unframed)} %endif ; ${footer}`;
   return {
     command,
-    read(output) {
+    read(output, replyCommand = command) {
       const last = output.at(-1) ?? "";
       const fields = recordFields(last);
       const flag = fields?.[0] ?? "";
@@ -112,11 +115,11 @@ export function prepareCapture(
       // [LAW:no-silent-failure] A malformed footer cannot choose the legacy
       // decoder, even when the visible rows happen to resemble legacy text.
       if (framed === undefined || (stateFormat === "" && fields?.length !== 1))
-        throw new TmuxReplyFormatError(command, output.slice(-1));
+        throw new TmuxReplyFormatError(replyCommand, output.slice(-1));
 
       return {
         rows: framed
-          ? decodeFramedRows(command, output, layout === "joined")
+          ? decodeFramedRows(replyCommand, output, layout === "joined")
           : output.slice(0, -1),
         state: last.slice(flag.length + 1),
         framed,
@@ -195,32 +198,63 @@ export function dimension(field: string | undefined): number | undefined {
   return n === 0 ? undefined : n;
 }
 
-const SCREEN_FORMAT = recordFormat([
-  "#{pane_width}",
-  "#{pane_height}",
-  "#{history_size}",
-]);
+const PANE_WIDTH = "#{pane_width}";
+const PANE_HEIGHT = "#{pane_height}";
+const HISTORY_SIZE = "#{history_size}";
+const SCREEN_FORMAT = recordFormat([PANE_WIDTH, PANE_HEIGHT, HISTORY_SIZE]);
 
-/** Capture the visible screen, optionally preceded by history, with physical row boundaries intact. */
+/**
+ * Capture the visible screen, optionally preceded by history, with physical
+ * row boundaries intact. Throws if the pane grid changes before capture.
+ */
 export async function capturePaneScreen(
   client: Pick<TmuxConnection, "execute">,
   paneId: PaneId,
   { history = 0, format = "ansi" }: ScreenCaptureOptions = {},
 ): Promise<PaneScreen> {
-  const capture = prepareCapture(
-    paneNumber(paneId),
-    { history, format, layout: "screen" },
-    SCREEN_FORMAT,
+  const pane = paneNumber(paneId);
+  const capture = prepareCapture(pane, { history, format, layout: "screen" });
+  const target = paneIdOf(pane);
+  const metadataCommand = displayMessageFormat(SCREEN_FORMAT, target);
+  const { output: metadata } = successfulReply(
+    await client.execute(metadataCommand),
   );
-  const { output } = successfulReply(await client.execute(capture.command));
-  const { rows, state, framed } = capture.read(output);
-  // [LAW:parse-dont-validate] Metadata is the final line, never screen
-  // text. Refuse a truncated reply instead of fabricating an empty pane.
-  const fields = recordFields(state);
+  // [LAW:parse-dont-validate] Only a complete metadata reply can authorize
+  // the capture and supply the geometry used to interpret its rows.
+  const fields =
+    metadata.length === 1 ? recordFields(metadata[0], 3) : undefined;
   const geometry = fields && parseGrid(fields[0], fields[1]);
-  const available = fields?.length === 3 ? parseUint(fields[2]) : undefined;
+  const available = parseUint(fields?.[2]);
   if (!geometry || available === undefined)
-    throw new TmuxReplyFormatError(capture.command, [state]);
+    throw new TmuxReplyFormatError(
+      metadataCommand,
+      metadata,
+      "invalid pane screen metadata",
+    );
+
+  // [LAW:no-ambient-temporal-coupling] tmux checks the live grid before
+  // running capture-pane. A resize in an after-capture hook is then harmless
+  // because the returned geometry already describes the captured grid.
+  const dimensionsMatch = `#{==:${PANE_WIDTH}x${PANE_HEIGHT},${geometry.cols}x${geometry.rows}}`;
+  // A bounded capture can use newer scrollback if the requested depth fits.
+  const historyMatches =
+    history !== "all" && available >= history
+      ? `#{e|>=:${HISTORY_SIZE},${history}}`
+      : `#{==:${HISTORY_SIZE},${available}}`;
+  const matches =
+    history === 0
+      ? dimensionsMatch
+      : `#{&&:${dimensionsMatch},${historyMatches}}`;
+  const command = `if-shell -F -t ${target} ${tmuxEscape(matches)} ${tmuxEscape(capture.command)}`;
+  const { output } = successfulReply(await client.execute(command));
+  if (output.length === 0)
+    throw new TmuxReplyFormatError(
+      command,
+      output,
+      "pane grid changed before capture",
+    );
+  const { rows, framed } = capture.read(output, command);
+
   const count =
     geometry.rows +
     (history === "all" ? available : Math.min(history, available));
@@ -230,8 +264,8 @@ export async function capturePaneScreen(
     !framed && rows.length === count + 1 && rows.at(-1) === "";
   if (rows.length !== count && !extraLegacyLine)
     throw new TmuxReplyFormatError(
-      capture.command,
-      [state],
+      command,
+      output.slice(-1),
       `expected ${count} capture rows, received ${rows.length}`,
     );
   return {

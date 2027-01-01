@@ -119,10 +119,19 @@ function historyConnection(history: string[]): {
     ...fakeSinkRegistry().registry,
     execute: (command) => {
       commands.push(command);
-      const output = command.startsWith("list-panes")
-        ? ["%7", "%7"]
-        : [...history, "", "0\t80\t1\t" + history.length + "\t"];
-      return Promise.resolve({ ...OK, output });
+      if (command.startsWith("list-panes")) {
+        return Promise.resolve({ ...OK, output: ["%7", "%7"] });
+      }
+      if (command.startsWith("display-message -p -t '%7' ")) {
+        return Promise.resolve({
+          ...OK,
+          output: [`80\t1\t${history.length}\t`],
+        });
+      }
+      if (command.startsWith("if-shell -F -t %7 ")) {
+        return Promise.resolve({ ...OK, output: [...history, "", "0\t"] });
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`));
     },
     on: (event: string, h: (ev: never) => void) => {
       expect(event).toBe("reconnected");
@@ -149,15 +158,21 @@ describe("SearchStore backfill", () => {
     ]);
     const store = new SearchStore(conn);
 
-    await store.ensureBackfilled();
-    expect(commands).toEqual([
+    const backfillCommands = [
       expect.stringContaining("list-panes -a"),
+      expect.stringContaining("display-message -p -t '%7' "),
       expect.stringContaining("capture-pane -pqN -S - -t %7"),
+    ];
+    await store.ensureBackfilled();
+    expect(commands).toEqual(backfillCommands);
+    store.setQuery("history");
+    expect(store.results.map(({ paneId, text }) => [paneId, text])).toEqual([
+      [7, "old history"],
     ]);
 
     reconnect();
     await vi.advanceTimersByTimeAsync(0);
-    expect(commands).toHaveLength(4);
+    expect(commands).toEqual([...backfillCommands, ...backfillCommands]);
     expect(store.backfilled).toBe(true);
 
     store.dispose();
