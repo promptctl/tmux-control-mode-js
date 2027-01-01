@@ -54,18 +54,27 @@ export class BridgeProtocolError extends BridgeError {
 // [LAW:single-enforcer] Every catch around a consumer's hook (authenticate,
 //   createClient) words the thrown value here.
 export function thrownMessage(err: unknown): string {
-  return err instanceof BridgeError
-    ? err.toPayload().message
-    : err instanceof Error
-      ? err.message
-      : String(err);
+  try {
+    const message =
+      err instanceof BridgeError
+        ? err.toPayload().message
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    if (typeof message === "string") return message;
+  } catch {
+    // A hook can throw a value whose message or string conversion throws.
+  }
+  return "thrown value has no readable message";
 }
 
 export function toBridgeProtocolError(err: unknown): BridgeError {
-  return err instanceof BridgeError
-    ? err
-    : new BridgeError(
-        "BRIDGE_PROTOCOL_ERROR",
-        err instanceof Error ? err.message : String(err),
-      );
+  try {
+    if (err instanceof BridgeError && typeof err.message === "string") {
+      return err;
+    }
+  } catch {
+    // A thrown proxy or accessor need not support inspection.
+  }
+  return new BridgeError("BRIDGE_PROTOCOL_ERROR", thrownMessage(err));
 }

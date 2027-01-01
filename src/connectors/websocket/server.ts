@@ -31,8 +31,7 @@
 // [LAW:one-source-of-truth] This file owns per-connection state. The
 // dispatch table, the pending-call map, the rate-limit window, and the
 // heartbeat timers live here and nowhere else.
-// [LAW:single-enforcer] Exactly one place (`finalize`) tears a connection
-// down. Every error path funnels through it.
+// [LAW:single-enforcer] Connection owns the close decision and resource release.
 
 import type { TmuxClient } from "../../client.js";
 import type { ConnectionState as TmuxConnectionState } from "../../connection-state.js";
@@ -45,13 +44,16 @@ import {
   toBridgeProtocolError,
   encodePaneOutput,
   encodeServerFrame,
-  parseClientFrame,
+  parseReceivedClientFrame,
   truncateCloseReason,
   type BridgeErrorCode,
   type CallFrame,
-  type ClientFrame,
+  type ReceivedCallFrame,
+  type ReceivedClientFrame,
   type FrameByKind,
   type HelloFrame,
+  type ResultErrFrame,
+  type ResultFrame,
   type ServerFrame,
 } from "./protocol.js";
 import { thrownMessage } from "../errors.js";
@@ -68,10 +70,13 @@ import {
 } from "../bridge-dispatch.js";
 import {
   createBridgeConnection,
-  DEFAULT_OUTPUT_LOW_WATERMARK,
   type BridgeConnection,
   type Peer,
 } from "../bridge-connection.js";
+import {
+  parseOutputWatermarks,
+  type OutputWatermarks,
+} from "../backpressure-ledger.js";
 import { waitAtMost } from "../wait-at-most.js";
 
 import type {
@@ -94,12 +99,15 @@ import {
   type DurationMs,
   type PositiveInt,
 } from "./limits.js";
-import { CallPump } from "./call-pump.js";
+import { CallPump, type CallTicket } from "./call-pump.js";
 import { Handshake } from "./handshake.js";
+import { OutputDrain } from "./output-drain.js";
 import {
   GOING_AWAY,
   INTERNAL_ERROR,
+  INVALID_PAYLOAD,
   NORMAL_CLOSURE,
+  PROTOCOL_ERROR,
   REFUSED,
   type ServerCloseCode,
 } from "./close-code.js";
@@ -107,6 +115,7 @@ import {
 // A text frame's payload and a close frame's reason are UTF-8 (RFC 6455
 // §5.6, §5.5.1); `ws` hands both over as bytes.
 const wsText = new TextDecoder();
+const wsFrameText = new TextDecoder("utf-8", { fatal: true });
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -117,6 +126,7 @@ const DEFAULTS = Object.freeze({
   heartbeatTimeoutMs: 10_000,
   requestTimeoutMs: 30_000,
   helloTimeoutMs: 5_000,
+  closeTimeoutMs: 5_000,
   drainMs: 10_000,
   maxInflight: 64,
 }) satisfies Record<string, number>;
@@ -195,20 +205,17 @@ export interface WebSocketBridgeOptions<Identity = unknown> {
    *  Default: unlimited. */
   readonly rateLimit?: RateLimitConfig;
 
-  /** Ping period. The heartbeat is the one liveness bound the bridge owns:
-   *  a peer that misses a pong is closed, and a peer that then never answers
-   *  the close frame is terminated at the next pong deadline. `0` turns the
-   *  heartbeat off, and with it both bounds; otherwise an integer number of
-   *  ms in [1, 2^31-1], or `createWebSocketBridge` throws `BRIDGE_INVALID_ARG`.
-   *  Default 30s. */
+  /** Ping period. A missed pong initiates a close. The close handshake has
+   *  its own five-second deadline. Use `0` to turn off pings or an integer
+   *  number of ms in [1, 2^31-1]. Default 30s. */
   readonly heartbeatIntervalMs?: number;
   /** How long after a ping its pong may arrive: an integer number of ms in
    *  [1, 2^31-1], or `createWebSocketBridge` throws `BRIDGE_INVALID_ARG`.
    *  Default 10s. */
   readonly heartbeatTimeoutMs?: number;
-  /** How long a call may wait for its tmux reply before the bridge answers
-   *  `BRIDGE_TIMEOUT`: an integer number of ms in [1, 2^31-1], or
-   *  `createWebSocketBridge` throws `BRIDGE_INVALID_ARG`. Default 30s. */
+  /** How long a call may spend in authorization and execution before the
+   *  bridge answers `BRIDGE_TIMEOUT`. An integer number of ms in [1, 2^31-1],
+   *  or `createWebSocketBridge` throws `BRIDGE_INVALID_ARG`. Default 30s. */
   readonly requestTimeoutMs?: number;
   /** Calls a connection may have in flight at once: an integer >= 1, or
    *  `createWebSocketBridge` throws `BRIDGE_INVALID_ARG`. Default 64. */
@@ -332,9 +339,7 @@ function startBridge<Identity>(
     ws: ServerWebSocketLike,
     request?: UpgradeRequest,
   ): Promise<void> {
-    // [LAW:single-enforcer] Every socket is a Connection, a refused one too:
-    // its close handshake is then under the heartbeat's deadline and in the
-    // set the drain terminates, like every other close the bridge opens.
+    // A refused socket also enters the bounded connection lifetime.
     const conn = new Connection(
       ws,
       request,
@@ -388,93 +393,76 @@ function createSocketBridge<Identity>(
   client: TmuxClient,
   opts: ConnectionOptions<Identity>,
   identity: Identity,
+  defaults: ResolvedDefaults,
 ): BridgeConnection<false> {
-  return createBridgeConnection({
-    client,
-    forwardsLifecycle: false,
-    outputHighWatermark: opts.outputHighWatermark,
-    outputLowWatermark: opts.outputLowWatermark,
-    // [LAW:effects-at-boundaries] Pane actions can reflect the demands of
-    // several peers, so their reports carry no socket identity.
-    reportResumeFailure: ({ paneId, error }) =>
-      emitObservability(opts, {
-        kind: "pane-resume-failed",
-        identity: undefined,
-        paneId,
-        code: error.code,
-        message: error.message,
-      }),
-    reportCoverageReleaseFailure: (error) =>
-      emitObservability(opts, {
-        kind: "cross-session-layout-release-failed",
-        identity,
-        code: error.code,
-        message: error.message,
-      }),
-    reportResourceError: (error) =>
-      emitObservability(opts, {
-        kind: "resource-error",
-        identity: undefined,
-        code: error.code,
-        message: error.message,
-      }),
-  });
+  return createBridgeConnection(
+    {
+      client,
+      forwardsLifecycle: false,
+      // [LAW:effects-at-boundaries] Pane actions can reflect the demands of
+      // several peers, so their reports carry no socket identity.
+      reportResumeFailure: ({ paneId, error }) =>
+        emitObservability(opts, {
+          kind: "pane-resume-failed",
+          identity: undefined,
+          paneId,
+          code: error.code,
+          message: error.message,
+        }),
+      reportCoverageReleaseFailure: (error) =>
+        emitObservability(opts, {
+          kind: "cross-session-layout-release-failed",
+          identity,
+          code: error.code,
+          message: error.message,
+        }),
+      reportResourceError: (error) =>
+        emitObservability(opts, {
+          kind: "resource-error",
+          identity: undefined,
+          code: error.code,
+          message: error.message,
+        }),
+    },
+    defaults.watermarks,
+  );
 }
 
-// ---------------------------------------------------------------------------
-// Connection state machine
-//
-// [LAW:dataflow-not-control-flow] State is a discriminated union, not an
-// enum + nullable side-data. The only path to a TmuxClient reference is
-// through the `running`/`draining` variants; the type system makes
-// `client === null` unrepresentable inside `onCall`. The previous shape
-// (nullable `client` + `phase` enum + a defensive `if (client === null)`
-// "invariant violation" guard) is gone — the invariant lives on the type.
-// ---------------------------------------------------------------------------
-
-type ConnectionState<Identity> =
-  /** No hello received yet; no client. Initial state. */
-  | { readonly kind: "pending-hello" }
-  /**
-   * Hello frame accepted; authenticate()/createClient() in flight. No
-   * resources exist yet — everything onHello builds lives in its own local
-   * scope until it commits to `running`. A second hello arriving in this
-   * window is a protocol error (the `!== "pending-hello"` guard in onHello
-   * covers it); onHello itself checks for closed on each
-   * resume and disposes whatever it already built. [LAW:no-ambient-temporal-coupling]
-   */
-  | { readonly kind: "handshaking" }
-  /** Hello accepted, client created, accepting calls. */
-  | {
-      readonly kind: "running";
-      readonly client: TmuxClient;
-      readonly ctx: ConnectionContext<Identity>;
-      readonly bridge: BridgeConnection<false>;
-      readonly peer: Peer;
-      readonly extendedOutput?: true;
-    }
-  /** Drain initiated; existing in-flight calls finish, new calls rejected. */
-  | {
-      readonly kind: "draining";
-      readonly client: TmuxClient;
-      readonly ctx: ConnectionContext<Identity>;
-      readonly bridge: BridgeConnection<false>;
-      readonly peer: Peer;
-      readonly extendedOutput?: true;
-      readonly deadlineMs: number;
-    }
-  | { readonly kind: "closing"; readonly borrowed?: BorrowedClient<Identity> }
-  | { readonly kind: "closed" };
-
-interface BorrowedClient<Identity> {
+// [LAW:types-are-the-program] Only serving phases carry a usable peer. A
+// close decision retains its cause until the socket end arrives.
+interface ServingPeer<Identity> {
   readonly client: TmuxClient;
   readonly ctx: ConnectionContext<Identity>;
+  readonly bridge: BridgeConnection<false>;
+  readonly peer: Peer;
+  readonly extendedOutput?: true;
 }
 
-type RunningState<Identity> = Extract<
-  ConnectionState<Identity>,
-  { kind: "running" }
->;
+type RunningState<Identity> = ServingPeer<Identity> &
+  ({ readonly kind: "running" } | { readonly kind: "draining" });
+
+type CloseCause =
+  | { readonly error: BridgeError }
+  | { readonly reason: string }
+  | undefined;
+
+type ConnectionState<Identity> =
+  | { readonly kind: "pending-hello" }
+  | { readonly kind: "handshaking" }
+  | RunningState<Identity>
+  | { readonly kind: "closing"; readonly cause: CloseCause }
+  | {
+      readonly kind: "ending";
+      readonly cause: CloseCause;
+      readonly socketEnd: SocketEnd;
+      readonly force: boolean;
+    }
+  | { readonly kind: "closed" };
+
+type SocketOperation = Extract<
+  BridgeObservabilityEvent,
+  { kind: "socket-operation-failed" }
+>["operation"];
 
 interface ResolvedDefaults {
   readonly heartbeat: HeartbeatCadence;
@@ -482,6 +470,7 @@ interface ResolvedDefaults {
   readonly helloTimeoutMs: DurationMs;
   readonly maxInflight: PositiveInt;
   readonly rateLimit: RateLimit | undefined;
+  readonly watermarks: OutputWatermarks;
 }
 
 // [LAW:parse-dont-validate] The consumer's timing and capacity options cross
@@ -497,23 +486,30 @@ function resolveDefaults<Identity>(
     heartbeat: {
       intervalMs: parseHeartbeatInterval(
         "heartbeatIntervalMs",
-        opts.heartbeatIntervalMs ?? DEFAULTS.heartbeatIntervalMs,
+        opts.heartbeatIntervalMs === undefined
+          ? DEFAULTS.heartbeatIntervalMs
+          : opts.heartbeatIntervalMs,
       ),
       timeoutMs: parseDurationMs(
         "heartbeatTimeoutMs",
-        opts.heartbeatTimeoutMs ?? DEFAULTS.heartbeatTimeoutMs,
+        opts.heartbeatTimeoutMs === undefined
+          ? DEFAULTS.heartbeatTimeoutMs
+          : opts.heartbeatTimeoutMs,
       ),
     },
     requestTimeoutMs: parseDurationMs(
       "requestTimeoutMs",
-      opts.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs,
+      opts.requestTimeoutMs === undefined
+        ? DEFAULTS.requestTimeoutMs
+        : opts.requestTimeoutMs,
     ),
     helloTimeoutMs: parseDurationMs("helloTimeoutMs", DEFAULTS.helloTimeoutMs),
     maxInflight: parsePositiveInt(
       "maxInflight",
-      opts.maxInflight ?? DEFAULTS.maxInflight,
+      opts.maxInflight === undefined ? DEFAULTS.maxInflight : opts.maxInflight,
     ),
     rateLimit: parseRateLimit(opts.rateLimit),
+    watermarks: parseOutputWatermarks(opts),
   };
 }
 
@@ -524,6 +520,18 @@ function admissionKey(frame: CallFrame): string | undefined {
       return typeof frame.args[0] === "string"
         ? `subscription:${frame.args[0]}`
         : undefined;
+    case "setPaneAction":
+    case "requestReport":
+      return typeof frame.args[0] === "number"
+        ? `pane:%${frame.args[0]}`
+        : undefined;
+    case "sendKeys":
+      return typeof frame.args[0] === "string"
+        ? `pane:${frame.args[0]}`
+        : undefined;
+    case "setFlags":
+    case "clearFlags":
+      return "flags";
     case "enableCrossSessionLayoutChange":
     case "disableCrossSessionLayoutChange":
       return "cross-session-layout";
@@ -536,38 +544,39 @@ function admissionKey(frame: CallFrame): string | undefined {
   return undefined;
 }
 
+function callErrorFrame(
+  id: string,
+  code: BridgeErrorCode,
+  message: string,
+): ResultErrFrame {
+  return { k: "result", id, ok: false, error: { code, message } };
+}
+
+// [LAW:decomposition] The shared dispatcher classifies outcomes. The
+// WebSocket connector translates them into result frames.
+function callResultFrame(id: string, outcome: BridgeOutcome): ResultFrame {
+  switch (outcome.kind) {
+    case "ok":
+      return { k: "result", id, ok: true, response: outcome.response };
+    case "tmux-error":
+      return { k: "result", id, ok: false, tmuxError: outcome.response };
+    case "bridge-error":
+      return callErrorFrame(id, outcome.error.code, outcome.error.message);
+  }
+}
+
 class Connection<Identity> {
-  // [LAW:one-source-of-truth] Single state field; (client, ctx) live inside
-  // the variant that needs them, not as parallel nullable fields.
   private state: ConnectionState<Identity> = { kind: "pending-hello" };
-  // The identity this connection's events report: none until authenticate()
-  // accepts, then `ctx.identity`. A field rather than a read of `state`,
-  // because events fire while handshaking and after a close, and neither
-  // state carries a `ctx`.
-  private identity: Identity | undefined = undefined;
-  // Set by sendFatalAndClose; read by the "close" listener once the real
-  // close event lands, so finalize's one connection-closed emission can
-  // carry the BridgeErrorCode a peer-initiated close never has.
-  // [LAW:single-enforcer]
-  private fatal: BridgeError | undefined = undefined;
-
-  private readonly onAnyEventRef: (msg: EmitterMessage) => void;
-  private readonly byteForwarder: BytesSink;
-  // Disposer for `client.attachBytesSink(this.byteForwarder)`, populated
-  // on hello (alongside `client.on('*', this.onAnyEventRef)`) and cleared
-  // in finalize. Mirrors the off-pair for the state channel.
-  private detachByteForwarder: (() => void) | null = null;
-
-  // [LAW:decomposition] These four collaborators each own one concern that
-  // was previously fused into Connection's private fields. Connection wires
-  // them with callbacks and delegates; it owns no timer or rate-window state.
+  private identity: Identity | undefined;
+  private readonly servingReleases: (() => void)[] = [];
+  private readonly socketReleases: (() => void)[] = [];
+  private holdingResources = false;
   private readonly rateLimiter: RateLimiter;
-  private readonly heartbeat: Heartbeat;
+  private readonly heartbeat: Heartbeat<string>;
+  private readonly outputDrain: OutputDrain;
+
   private readonly callPump: CallPump;
-  private readonly admissions = new Map<
-    string,
-    Promise<AuthorizeResult | undefined>
-  >();
+  private readonly admissions = new Map<string, Promise<void>>();
   private readonly handshake: Handshake<Identity>;
 
   private closed!: () => void;
@@ -584,49 +593,46 @@ class Connection<Identity> {
     // The bridge's drain deadline, read at the welcome. [LAW:one-source-of-truth]
     private readonly drainDeadlineMs: () => number | undefined,
   ) {
-    this.onAnyEventRef = (msg: EmitterMessage): void => {
-      this.onUpstreamEvent(msg);
-    };
-    // [LAW:single-enforcer] Byte channel is multiplexer-shaped; the bridge
-    //   attaches one all-panes sink instead of inspecting every wildcard
-    //   event for pane output. The emitter no longer carries byte messages,
-    //   so this is the only path bytes reach the wire.
-    this.byteForwarder = {
-      write: (msg) => this.onByteOutput(msg),
-      // [LAW:types-are-the-program] end() is required by BytesSink contract;
-      // forwarding sink has no per-pane state to flush.
-      end(): void {
-        /* stateless sink */
-      },
-    };
-
     this.rateLimiter = new RateLimiter(defaults.rateLimit);
 
+    let pingSequence = 0;
     this.heartbeat = new Heartbeat(defaults.heartbeat, {
-      onTick: () => this.maybeFlushBuffered(),
-      ping: () => this.ws.ping(),
-      onTimeout: () => this.onPongDeadline(),
+      nextToken: () => String(++pingSequence),
+      ping: (token, reportFailure) => {
+        if (!this.socketIsOpen() || this.hasDeparted()) return;
+        this.ws.ping(token, undefined, (err) => {
+          if (err !== undefined && err !== null) reportFailure(err);
+        });
+      },
+      onPingError: (err) =>
+        this.reportSocketFailure("ping", thrownMessage(err)),
+      onTimeout: () =>
+        this.sendFatalAndClose(
+          "BRIDGE_CLOSED",
+          `heartbeat timeout after ${defaults.heartbeat.timeoutMs}ms`,
+        ),
+    });
+    this.outputDrain = new OutputDrain(defaults.watermarks.low, {
+      readBufferedAmount: () => this.readBufferedAmount(),
+      onDrain: () => {
+        const peer = this.servingPeer();
+        peer?.bridge.clearPeerOutstanding(peer.peer);
+      },
+      onError: (err) => this.failSocket("read-buffer", err),
     });
 
     this.callPump = new CallPump(
       defaults.maxInflight,
       defaults.requestTimeoutMs,
-      {
-        onTimeout: (id, startedAt) => {
-          this.replyError(
-            id,
+      (ticket) => {
+        this.replyCall(
+          callErrorFrame(
+            ticket.id,
             "BRIDGE_TIMEOUT",
             `request timed out after ${defaults.requestTimeoutMs}ms`,
-          );
-          this.emit({
-            kind: "result",
-            identity: this.identity,
-            id,
-            ok: false,
-            code: "BRIDGE_TIMEOUT",
-            durationMs: Date.now() - startedAt,
-          });
-        },
+          ),
+          ticket.startedAt,
+        );
       },
     );
 
@@ -637,114 +643,140 @@ class Connection<Identity> {
     );
   }
 
-  async run(): Promise<void> {
-    this.installWsListeners();
-    // [LAW:one-source-of-truth] Admission reads the bridge's one drain record,
-    // the same read the welcome makes: a socket that opens into a drain is
-    // refused.
-    if (this.drainDeadlineMs() === undefined) {
-      this.handshake.arm(() =>
-        this.sendFatalAndClose(
-          "BRIDGE_PROTOCOL_ERROR",
-          `no hello frame within ${this.defaults.helloTimeoutMs}ms`,
-        ),
+  run(): Promise<void> {
+    this.handshake.arm(() => {
+      const waitingForHello = this.state.kind === "pending-hello";
+      this.sendFatalAndClose(
+        waitingForHello ? "BRIDGE_PROTOCOL_ERROR" : "BRIDGE_TIMEOUT",
+        `no ${waitingForHello ? "hello" : "welcome"} frame within ${this.defaults.helloTimeoutMs}ms`,
       );
-    } else {
+    });
+    this.retain(this.servingReleases, () => this.handshake.clear());
+    try {
+      this.holdResources(() => this.installWsListeners());
+    } catch (err) {
+      this.failSocket("listen", err);
+    }
+    return this.whenClosed;
+  }
+
+  private installWsListeners(): void {
+    // An on-only adapter can keep these callbacks after the socket ends.
+    // Clearing their target releases the connection and leaves 'error' safe.
+    const listener: { owner: Connection<Identity> | undefined } = {
+      owner: this,
+    };
+    this.retain(this.socketReleases, () => {
+      listener.owner = undefined;
+    });
+    this.ws.on("error", (err) => listener.owner?.failSocket(undefined, err));
+    if (this.hasDeparted()) return;
+    this.ws.on("close", (code, reason) => {
+      const owner = listener.owner;
+      if (owner === undefined) return;
+      let text: string;
+      try {
+        text = typeof reason === "string" ? reason : wsText.decode(reason);
+      } catch (err) {
+        owner.failSocket(undefined, err);
+        return;
+      }
+      owner.endSocket({ kind: "close-event", code, reason: text });
+    });
+    if (this.hasDeparted()) return;
+    if (this.drainDeadlineMs() !== undefined) {
       this.sendFatalAndClose(
         "BRIDGE_CLOSED",
         "bridge is shutting down",
         GOING_AWAY,
       );
+      return;
     }
-    await this.whenClosed;
+    try {
+      this.readBufferedAmount();
+    } catch (err) {
+      const message = thrownMessage(err);
+      this.sendFatalAndClose(
+        "BRIDGE_INVALID_ARG",
+        message,
+        INTERNAL_ERROR,
+        () => this.reportSocketFailure("read-buffer", message),
+      );
+      return;
+    }
+    if (!this.socketIsOpen() || this.hasDeparted()) {
+      if (!this.hasDeparted()) {
+        this.failSocket(
+          "read-state",
+          new Error("upgraded WebSocket is not open"),
+        );
+      }
+      return;
+    }
+    this.ws.on("pong", (data) => {
+      if (typeof data === "string" || data instanceof Uint8Array) {
+        listener.owner?.heartbeat.onPong(
+          typeof data === "string" ? data : wsText.decode(data),
+        );
+      }
+    });
+    if (this.hasDeparted()) return;
+    this.ws.on("message", (data, isBinary) =>
+      listener.owner?.onMessage(data, isBinary),
+    );
   }
 
-  // -------------------------------------------------------------------------
-  // WS event wiring
-  //
-  // [LAW:dataflow-not-control-flow] Same pipeline on every frame: parse →
-  // dispatch. The dispatch table branches on typed discriminators, not raw
-  // strings. Binary frames are rejected — the protocol has no client→server
-  // binary messages in v1.
-  // -------------------------------------------------------------------------
-  private installWsListeners(): void {
-    this.ws.on("message", (data: unknown, isBinary: boolean) => {
-      // [LAW:single-enforcer] A connection whose close is decided reads no
-      // more frames. `ws` still emits `message` on a CLOSING socket, so
-      // without this a hello after a fatal would authenticate and build a
-      // client for a socket already told to go, and a frame after finalize
-      // would restart the heartbeat finalize stopped.
-      if (this.isTearingDown()) return;
-      if (isBinary) {
-        this.sendFatalAndClose(
-          "BRIDGE_PROTOCOL_ERROR",
-          "binary frames are not accepted from the client in protocol v1",
-        );
-        return;
-      }
-      if (typeof data === "string") this.onFrame(data);
-      else if (data instanceof Uint8Array) this.onFrame(wsText.decode(data));
-      else
-        this.sendFatalAndClose(
-          "BRIDGE_PROTOCOL_ERROR",
-          `a text frame's payload must be a string or bytes, got ${Object.prototype.toString.call(data)}`,
-        );
-    });
-
-    this.ws.on("close", (code: number, reason: Uint8Array | string) => {
-      // [LAW:single-enforcer] `this.fatal` carries the BridgeErrorCode when
-      // this close was triggered by sendFatalAndClose rather than a
-      // peer-initiated disconnect — set there, read here, so the one
-      // existing emission site (finalize) can report it without a second,
-      // manually-paired event at each sendFatalAndClose call site.
-      this.finalize(undefined, {
-        kind: "close-event",
-        code,
-        reason: typeof reason === "string" ? reason : wsText.decode(reason),
-      });
-    });
-
-    this.ws.on("error", (err: Error) => {
-      this.finalize(
-        new BridgeError("BRIDGE_INTERNAL", `socket error: ${err.message}`),
-        { kind: "error", message: err.message },
+  private onMessage(data: unknown, isBinary: boolean): void {
+    if (this.isTearingDown() || this.handshake.expireIfDue()) return;
+    if (isBinary) {
+      this.sendFatalAndClose(
+        "BRIDGE_PROTOCOL_ERROR",
+        "binary frames are not accepted from the client in protocol v1",
       );
-    });
-
-    this.ws.on("pong", () => this.heartbeat.onPong());
-
-    // No inbound-ping listener: `ws` auto-replies with pong, and a no-op
-    // handler would only read as "something happens here". The outbound
-    // heartbeat (this.ws.ping + the "pong" deadline above) is the liveness
-    // mechanism this server actually owns.
+      return;
+    }
+    if (typeof data === "string") {
+      this.onFrame(data);
+      return;
+    }
+    if (!(data instanceof Uint8Array)) {
+      let shape: string = typeof data;
+      try {
+        shape = Object.prototype.toString.call(data);
+      } catch {
+        // A custom Symbol.toStringTag cannot prevent reporting the bad frame.
+      }
+      this.sendFatalAndClose(
+        "BRIDGE_PROTOCOL_ERROR",
+        `a text frame's payload must be a string or bytes, got ${shape}`,
+      );
+      return;
+    }
+    let text: string;
+    try {
+      text = wsFrameText.decode(data);
+    } catch {
+      this.sendFatalAndClose(
+        "BRIDGE_PROTOCOL_ERROR",
+        "a text frame's payload must be valid UTF-8",
+        INVALID_PAYLOAD,
+      );
+      return;
+    }
+    this.onFrame(text);
   }
 
   private onFrame(raw: string): void {
-    let frame: ClientFrame;
+    let frame: ReceivedClientFrame;
     try {
-      frame = parseClientFrame(raw);
+      frame = parseReceivedClientFrame(raw);
     } catch (err) {
-      // [LAW:single-enforcer] Normalization lives in toBridgeProtocolError.
-      // The parser only throws BridgeProtocolError, whose `.message` already
-      // carries the `[BRIDGE_PROTOCOL_ERROR]` prefix — the value this event
-      // and the fatal frame have always carried.
-      const msg = toBridgeProtocolError(err).message;
-      this.emit({
-        kind: "protocol-error",
-        identity: this.identity,
-        message: msg,
-      });
-      this.sendFatalAndClose("BRIDGE_PROTOCOL_ERROR", msg);
+      this.sendFatalAndClose(
+        "BRIDGE_PROTOCOL_ERROR",
+        toBridgeProtocolError(err).message,
+      );
       return;
     }
-    this.dispatch(frame);
-  }
-
-  private dispatch(frame: ClientFrame): void {
-    // Hello is the one frame allowed pre-hello; this single guard is the only
-    // load-bearing protocol invariant left in this function. Everything else
-    // is absorbed by readClientFrame's per-kind handlers. "handshaking" counts as
-    // pre-hello too — the handshake in flight hasn't produced a client yet.
     if (
       frame.k !== "hello" &&
       (this.state.kind === "pending-hello" || this.state.kind === "handshaking")
@@ -758,19 +790,15 @@ class Connection<Identity> {
     readClientFrame(this, frame);
   }
 
-  // [LAW:dataflow-not-control-flow] Per-kind handlers. State narrowing for
-  // `call` happens in routeCall, the only place that needs it.
-  routeCall(frame: CallFrame): void {
-    if (this.state.kind === "draining") {
-      this.replyError(frame.id, "BRIDGE_CLOSED", "bridge is draining");
-      return;
-    }
-    if (this.state.kind === "running") {
-      void this.onCall(frame, this.state);
-      return;
-    }
-    // pending-hello is excluded by the dispatch gate; closed drops silently —
-    // the close handler will tear down inflight.
+  routeCall(frame: ReceivedCallFrame): void {
+    const state = this.servingPeer();
+    if (state === undefined) return;
+    void this.onCall(frame, state).catch((err: unknown) => {
+      this.sendFatalAndClose(
+        "BRIDGE_INTERNAL",
+        `call failed: ${thrownMessage(err)}`,
+      );
+    });
   }
 
   replyPong(id: string): void {
@@ -778,32 +806,41 @@ class Connection<Identity> {
   }
 
   closeBye(): void {
-    this.retirePeer();
-    this.ws.close(NORMAL_CLOSURE, "bye");
+    this.closeWith({ reason: "bye" }, NORMAL_CLOSURE, "bye");
   }
 
   // -------------------------------------------------------------------------
   // Hello / welcome
   // -------------------------------------------------------------------------
 
-  // [LAW:single-enforcer] A closing socket can still receive frames while its
-  // handshake finishes. Admission and authorization both check before acting.
-  private isTearingDown(): boolean {
+  private servingPeer(): RunningState<Identity> | undefined {
+    const state = this.state;
+    return state.kind === "running" || state.kind === "draining"
+      ? state
+      : undefined;
+  }
+
+  private hasDeparted(): boolean {
     return (
       this.state.kind === "closing" ||
-      this.state.kind === "closed" ||
-      this.ws.readyState !== WEBSOCKET_OPEN
+      this.state.kind === "ending" ||
+      this.state.kind === "closed"
     );
   }
 
-  private isClosed(): boolean {
-    return this.state.kind === "closed";
+  private isTearingDown(): boolean {
+    if (this.hasDeparted()) return true;
+    const open = this.socketIsOpen();
+    return !open || this.hasDeparted();
   }
 
-  private emitUnreportedHandshakeFailure(
+  private failHandshake(
     code: BridgeErrorCode,
     message: string,
+    wsCode = INTERNAL_ERROR,
   ): void {
+    this.handshake.expireIfDue();
+    if (this.sendFatalAndClose(code, message, wsCode)) return;
     this.emit({
       kind: "handshake-failure-unreported",
       identity: this.identity,
@@ -812,188 +849,76 @@ class Connection<Identity> {
     });
   }
 
-  async onHello({ extendedOutput }: HelloFrame): Promise<void> {
+  onHello(frame: HelloFrame): void {
+    if (this.handshake.expireIfDue()) return;
     if (this.state.kind !== "pending-hello") {
       this.sendFatalAndClose("BRIDGE_PROTOCOL_ERROR", "duplicate hello frame");
       return;
     }
-    // [LAW:no-ambient-temporal-coupling] Commit to the handshake synchronously,
-    // before the first await, so a second hello arriving while this one is in
-    // flight sees a state other than "pending-hello" and is rejected above —
-    // no race window between the guard and the transition.
     this.state = { kind: "handshaking" };
-    this.handshake.clear();
-
-    // authenticate()
-    const authResult = await this.handshake.authenticate();
-    if (this.isClosed()) {
-      // finalize ran while we were suspended (mid-handshake disconnect).
-      // Nothing was created yet — just stop.
-      return;
-    }
-    if (!authResult.ok) {
-      if (this.isTearingDown()) {
-        // An earlier, unrelated fatal (e.g. a racing duplicate hello) is
-        // already pending — sendFatalAndClose's write-once guard would
-        // otherwise silently drop this denial. [LAW:no-silent-failure]
-        this.emitUnreportedHandshakeFailure(
-          authResult.errorCode,
-          authResult.reason,
-        );
-        return;
-      }
-      this.sendFatalAndClose(
-        authResult.errorCode,
-        authResult.reason,
-        authResult.closeCode,
+    void this.completeHandshake(frame).catch((err: unknown) => {
+      this.failHandshake(
+        "BRIDGE_INTERNAL",
+        `handshake failed: ${thrownMessage(err)}`,
       );
+    });
+  }
+
+  private canContinueHandshake(): boolean {
+    return !this.isTearingDown() && !this.handshake.expireIfDue();
+  }
+
+  private async completeHandshake({
+    extendedOutput,
+  }: HelloFrame): Promise<void> {
+    const auth = await this.handshake.authenticate();
+    if (!auth.ok) {
+      this.failHandshake(auth.errorCode, auth.reason, auth.closeCode);
       return;
     }
+    if (!this.canContinueHandshake()) return;
     const ctx: ConnectionContext<Identity> = {
-      identity: authResult.identity,
+      identity: auth.identity,
       request: this.request,
     };
     this.identity = ctx.identity;
 
-    // [LAW:single-enforcer] [LAW:carrying-cost] onHello acquires a strict
-    // prefix of { client, bridge, peer+listeners } and must leave nothing
-    // committed-but-unreleased on any exit before the atomic `state =
-    // running` transition below. Rather than one hand-unwound catch per
-    // acquisition step — which re-copies and extends the same release
-    // sequence at every step (tmux-lifecycle-zng.s5u added the bridge step,
-    // tmux-lifecycle-zng.7k0 found the peer/listener step missing it) —
-    // each acquisition pushes its own release onto `releases` the instant
-    // it succeeds. One `unwind()` at the bottom releases exactly the prefix
-    // that was actually acquired, in reverse order, however far onHello got.
-    // Adding the epic's next resource to this chain is a `releases.push(...)`
-    // at its acquisition site, not a new catch block.
-    const releases: (() => void)[] = [];
-    const unwind = (): void => {
-      let release: (() => void) | undefined;
-      while ((release = releases.pop()) !== undefined) {
-        // Each release tears down one resource independently of the others
-        // — a throw here must not skip the releases still below it on the
-        // stack (most importantly disposeClientSafely, pushed first and so
-        // popped last). [LAW:no-silent-failure]
-        try {
-          release();
-        } catch (err) {
-          this.emit({
-            kind: "release-failed",
-            identity: this.identity,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    };
-
-    // createClient()
     let client: TmuxClient;
     try {
-      client = await this.opts.createClient(ctx);
+      const createClient = this.opts.createClient;
+      if (!this.canContinueHandshake()) return;
+      client = await createClient.call(this.opts, ctx);
+      if (typeof client !== "object" || client === null) {
+        throw new Error("expected a TmuxClient");
+      }
     } catch (err) {
-      // [LAW:one-source-of-truth] Whether the failure is final is the
-      // factory's call — only it knows "the target is gone" from "tmux is
-      // restarting". A refusal closes in the refusal range (isRefusal), which
-      // the client does not retry; any other throw is a fault it retries.
       const refused =
         err instanceof BridgeError && err.code === "BRIDGE_REFUSED";
-      const code: BridgeErrorCode = refused
-        ? "BRIDGE_REFUSED"
-        : "BRIDGE_INTERNAL";
-      const message = `createClient failed: ${thrownMessage(err)}`;
-      if (this.isTearingDown()) {
-        // Either finalize already ran for an unrelated reason (the peer
-        // disconnected while createClient() was still in flight, reporting
-        // that closure with no failure info) or an earlier fatal is already
-        // pending (write-once guard would silently drop this one too).
-        // [LAW:no-silent-failure]
-        this.emitUnreportedHandshakeFailure(code, message);
-        return;
-      }
-      this.sendFatalAndClose(code, message, refused ? REFUSED : INTERNAL_ERROR);
-      return;
-    }
-    releases.push(() => this.disposeClientSafely(client, ctx));
-    if (this.isTearingDown()) {
-      // Either finalize ran while createClient() was in flight, or an
-      // earlier fatal is already pending (same race the auth-denied and
-      // createClient-catch branches above now guard against) — this
-      // connection's outcome is already fixed to something other than
-      // "running". `client` exists but was never committed to `state`, so
-      // finalize's disposal (which only fires for running/draining) never
-      // saw it — unwind here, the same way finalize would have, and stop
-      // before wiring any listener, sink, or "connection-opened" onto a
-      // connection that is not actually opening. [LAW:no-silent-failure]
-      unwind();
-      return;
-    }
-
-    // Claim only this socket's peer. A failure wiring either channel unwinds
-    // the peer and its listeners independently of other sockets' claims.
-    let bridge: BridgeConnection<false>;
-    let peer: Peer;
-    try {
-      bridge = createSocketBridge(client, this.opts, ctx.identity);
-      releases.push(() => bridge.dispose());
-      peer = bridge.registerPeer();
-      client.on("*", this.onAnyEventRef);
-      releases.push(() => client.off("*", this.onAnyEventRef));
-      this.detachByteForwarder = client.attachBytesSink(this.byteForwarder);
-      releases.push(() => {
-        this.detachByteForwarder?.();
-        this.detachByteForwarder = null;
-      });
-    } catch (err) {
-      const message = thrownMessage(err);
-      unwind();
-      this.sendFatalAndClose("BRIDGE_INTERNAL", message);
-      return;
-    }
-
-    // createClient() is caller-supplied and may hand back a shared client
-    // that already closed: its terminal `connection-state` was emitted
-    // before this connection's wildcard listener existed, so onUpstreamEvent
-    // would never hear it and the connection would open onto a dead tmux.
-    // Read after the listener is wired: every transition after this read
-    // reaches the listener whatever runs in between, and this one read
-    // covers everything before it. [LAW:no-ambient-temporal-coupling]
-    const upstream = client.connectionState;
-    // %exit can arrive between the factory returning and this continuation,
-    // before the transport reports its close. Never welcome that client.
-    const startup = client.startupState;
-    if (upstream.status === "closed") {
-      unwind();
-      this.closeForUpstream(upstream);
-      return;
-    }
-    if (startup.status === "ended") {
-      // [LAW:no-silent-failure] The peer missed the exit event. Preserve
-      // its diagnostic without inventing a transport close category.
-      unwind();
-      this.sendFatalAndClose(
-        "BRIDGE_CLOSED",
-        startup.reason ?? "upstream tmux connection ended",
+      this.failHandshake(
+        refused ? "BRIDGE_REFUSED" : "BRIDGE_INTERNAL",
+        `createClient failed: ${thrownMessage(err)}`,
+        refused ? REFUSED : INTERNAL_ERROR,
       );
       return;
     }
+    const clientReleases = [() => this.disposeClientSafely(client, ctx)];
+    const releaseClient = (): void => this.releaseStack(clientReleases);
+    this.retain(this.servingReleases, releaseClient);
+    if (!this.canContinueHandshake()) return;
 
-    // Atomic state transition: pending-hello → running. From here on, every
-    // call site that needs `client`/`ctx`/`bridge`/`peer` reads them off
-    // `this.state`, narrowed by `kind`.
-    this.state = {
-      kind: "running",
-      client,
-      ctx,
-      bridge,
-      peer,
-      extendedOutput,
-    };
+    const next = this.holdResources(() =>
+      this.preparePeer(client, ctx, extendedOutput, clientReleases),
+    );
+    if (next === undefined || !this.canContinueHandshake()) return;
 
-    // [LAW:one-source-of-truth] A late peer starts from the live router's
-    // coverage. Only future transitions need to go through its event stream.
+    // [LAW:one-source-of-truth] A late peer starts with the router's current
+    // output coverage; future transitions arrive on its event stream.
     const outputFlow = client[readOutputFlow]();
-    this.sendFrame({
+    if (!this.canContinueHandshake()) return;
+    const remoteAddress = this.request?.remoteAddress;
+    if (!this.canContinueHandshake()) return;
+
+    const welcome = encodeServerFrame({
       k: "welcome",
       limits: {
         requestTimeoutMs: this.defaults.requestTimeoutMs,
@@ -1002,525 +927,805 @@ class Connection<Identity> {
       },
       ...(outputFlow && { outputFlow }),
     });
-    // [LAW:no-ambient-temporal-coupling] A handshake the drain found in
-    // flight is welcomed into it: the commit and this read run in one
-    // synchronous stretch, so a peer welcomed during a drain is told its
-    // deadline here, and one welcomed before it is reached by shutdown's own
-    // notices.
-    const deadlineMs = this.drainDeadlineMs();
-    if (deadlineMs !== undefined) this.beginDrain(deadlineMs);
+    if (!this.canContinueHandshake()) return;
 
+    // Setup can reenter tmux delivery and observe %exit before the
+    // transport closes. Read startup after setup and before promotion.
+    const startup = client.startupState;
+    if (!this.canContinueHandshake()) return;
+    if (startup.status === "ended") {
+      this.sendFatalAndClose(
+        "BRIDGE_CLOSED",
+        startup.reason ?? "upstream tmux connection ended",
+      );
+      return;
+    }
+    // From admission onward, the upstream watch survives a bridge-initiated
+    // departure until the actual socket end. Unadmitted clients release early.
+    this.servingReleases.splice(this.servingReleases.indexOf(releaseClient), 1);
+    this.retain(this.socketReleases, releaseClient);
+    // A transport can deliver welcome and a client's first call synchronously.
+    const deadlineMs = this.drainDeadlineMs();
+    this.state =
+      deadlineMs === undefined ? next : { ...next, kind: "draining" };
+    this.retain(this.servingReleases, () => this.heartbeat.stop());
+    this.retain(this.servingReleases, () => this.outputDrain.stop());
+    const welcomed = this.wsSend(welcome, { completingHandshake: true });
+    if (!welcomed || this.hasDeparted() || this.handshake.expireIfDue()) return;
+    this.handshake.clear();
     this.heartbeat.start();
     this.emit({
       kind: "connection-opened",
       identity: this.identity,
-      remoteAddress: this.request?.remoteAddress,
+      remoteAddress,
     });
+
+    // A handshake already in flight joins the server's existing drain.
+    if (deadlineMs !== undefined) this.sendFrame({ k: "draining", deadlineMs });
+  }
+
+  private preparePeer(
+    client: TmuxClient,
+    ctx: ConnectionContext<Identity>,
+    extendedOutput: true | undefined,
+    clientReleases: (() => void)[],
+  ): RunningState<Identity> | undefined {
+    const listener: { owner: Connection<Identity> | undefined } = {
+      owner: this,
+    };
+    const onAnyEvent = (msg: EmitterMessage): void =>
+      listener.owner?.onUpstreamEvent(msg);
+    clientReleases.push(() => {
+      listener.owner = undefined;
+      return client.off("*", onAnyEvent);
+    });
+    client.on("*", onAnyEvent);
+    if (!this.canContinueHandshake()) return undefined;
+
+    // Read after installing the listener, so earlier closures and later
+    // closures both reach the connection's upstream reporting path.
+    const upstream = client.connectionState;
+    if (upstream.status === "closed") {
+      this.handshake.expireIfDue();
+      this.closeForUpstream(upstream);
+      return undefined;
+    }
+    if (!this.canContinueHandshake()) return undefined;
+    const bridge = createSocketBridge(
+      client,
+      this.opts,
+      ctx.identity,
+      this.defaults,
+    );
+    this.retain(this.servingReleases, () => bridge.dispose());
+    if (!this.canContinueHandshake()) return undefined;
+    const peer = bridge.registerPeer();
+    if (!this.canContinueHandshake()) return undefined;
+
+    const sink: { owner: Connection<Identity> | undefined } = { owner: this };
+    const byteForwarder: BytesSink = {
+      write: (msg) => sink.owner?.onByteOutput(msg),
+      end() {
+        /* stateless sink */
+      },
+    };
+    let detach: (() => void) | undefined;
+    this.retain(this.servingReleases, () => {
+      sink.owner = undefined;
+      return detach?.();
+    });
+    detach = client.attachBytesSink(byteForwarder);
+    if (typeof detach !== "function") {
+      detach = undefined;
+      throw new Error("expected a byte sink disposer");
+    }
+    return { kind: "running", client, ctx, bridge, peer, extendedOutput };
   }
 
   // -------------------------------------------------------------------------
   // Call dispatch
-  //
-  // [LAW:dataflow-not-control-flow] Narrowing is done by the caller
-  // (`dispatch`) — onCall receives a running-state value, so `state.client`
-  // is non-null by type. The previous `if (this.client === null)` guard with
-  // the "invariant violation" comment is gone: that case is structurally
-  // unrepresentable.
   // -------------------------------------------------------------------------
   private async onCall(
-    frame: CallFrame,
+    frame: ReceivedCallFrame,
     state: RunningState<Identity>,
   ): Promise<void> {
-    if (this.callPump.isFull()) {
-      this.replyError(
-        frame.id,
-        "BRIDGE_RATE_LIMITED",
-        `max in-flight exceeded (${this.defaults.maxInflight})`,
-      );
-      return;
-    }
-    if (!this.rateLimiter.check()) {
-      this.replyError(
-        frame.id,
-        "BRIDGE_RATE_LIMITED",
-        `rate limit exceeded${this.rateLimiter.describe()}`,
+    // A duplicate would make even a refusal ambiguous. Test it before
+    // draining, capacity, rate or argument rejection can produce a reply.
+    if (this.callPump.has(frame.id)) {
+      this.sendFatalAndClose(
+        "BRIDGE_PROTOCOL_ERROR",
+        `duplicate in-flight call id ${JSON.stringify(frame.id)}`,
       );
       return;
     }
 
-    // [LAW:single-enforcer] Authorization consumes the same bounded
-    // request slot and deadline as dispatch. An expired call cannot run.
-    const expired = this.callPump.track(frame.id);
-    // [LAW:no-ambient-temporal-coupling] Authorization may finish in any
-    // order. Preserve admission order within one resource without blocking
-    // unrelated calls or their replies.
-    const key = admissionKey(frame);
+    const startedAt = performance.now();
+    if (this.drainDeadlineMs() !== undefined) {
+      this.replyCall(
+        callErrorFrame(frame.id, "BRIDGE_CLOSED", "bridge is draining"),
+        startedAt,
+      );
+      return;
+    }
+    if (frame.args === undefined) {
+      this.replyCall(
+        callErrorFrame(
+          frame.id,
+          "BRIDGE_INVALID_ARG",
+          "call.args must be an array",
+        ),
+        startedAt,
+      );
+      return;
+    }
+
+    const admission = this.callPump.admit(frame.id, () =>
+      this.rateLimiter.check(),
+    );
+    if (admission.kind === "capacity") {
+      this.replyCall(
+        callErrorFrame(
+          frame.id,
+          "BRIDGE_INFLIGHT_LIMIT",
+          `max in-flight exceeded (${this.defaults.maxInflight})`,
+        ),
+        startedAt,
+      );
+      return;
+    }
+    if (admission.kind === "rate") {
+      this.replyCall(
+        callErrorFrame(
+          frame.id,
+          "BRIDGE_RATE_LIMITED",
+          `rate limit exceeded${this.rateLimiter.describe()}`,
+        ),
+        startedAt,
+      );
+      return;
+    }
+
+    const { ticket } = admission;
+    // Defer the hook until this call's turn is installed so a reentrant
+    // frame sees both its ticket and its place in the resource's order.
     const approval = Promise.race([
-      Promise.resolve().then(() =>
-        this.safeAuthorize(frame, state.ctx.identity),
-      ),
-      expired,
+      Promise.resolve()
+        .then(() => this.safeAuthorize(ticket, frame, state.ctx.identity))
+        .catch(
+          (err: unknown) =>
+            new BridgeError(
+              "BRIDGE_INTERNAL",
+              `authorize failed: ${thrownMessage(err)}`,
+            ),
+        ),
+      ticket.ended,
     ]);
-    const prior = key === undefined ? undefined : this.admissions.get(key);
-    const ordered = prior === undefined ? approval : prior.then(() => approval);
-    if (key !== undefined) {
-      this.admissions.set(key, ordered);
-      // An expired call behind an older authorization leaves its place in
-      // the chain until the older one settles.
-      void ordered.then(() => {
-        if (this.admissions.get(key) === ordered) this.admissions.delete(key);
-      });
-    }
-    const authResult = await Promise.race([ordered, expired]);
-    if (this.isTearingDown() || authResult === undefined) return;
-    this.emit({
-      kind: "call",
-      identity: this.identity,
-      id: frame.id,
-      method: frame.method,
-      allowed: authResult.allow,
-      denyReason: authResult.allow ? undefined : authResult.reason,
-    });
-    if (!authResult.allow) {
-      this.callPump.complete(frame.id);
-      this.replyError(frame.id, "BRIDGE_COMMAND_DENIED", authResult.reason);
-      return;
-    }
-
-    const args = authResult.args ?? frame.args;
-
-    // [LAW:single-enforcer] One validation site for the {method, args}
-    // payload — parseRpcRequest from ../rpc.ts. Bad shapes raise a per-call
-    // BRIDGE_UNKNOWN_METHOD or BRIDGE_PROTOCOL_ERROR; the connection stays
-    // open. Per-method arg validation is handled by the same call.
-    let req: ParsedRpcRequest;
-    try {
-      req = parseRpcRequest({ method: frame.method, args });
-    } catch (e: unknown) {
-      if (e instanceof RpcError) {
-        this.callPump.complete(frame.id);
-        this.replyError(frame.id, mapRpcCode(e.code), e.message);
+    const start = async () => {
+      const decision = await approval;
+      if (decision === undefined || !this.callIsActive(ticket)) return;
+      if (decision instanceof BridgeError) {
+        this.replyCall(
+          callErrorFrame(frame.id, decision.code, decision.toPayload().message),
+          ticket.startedAt,
+          ticket,
+        );
         return;
       }
-      throw e;
+      this.emit({
+        kind: "call",
+        identity: this.identity,
+        id: frame.id,
+        method: frame.method,
+        allowed: decision.allow,
+        denyReason: decision.allow ? undefined : decision.reason,
+      });
+      if (!this.callIsActive(ticket)) return;
+      if (!decision.allow) {
+        this.replyCall(
+          callErrorFrame(frame.id, "BRIDGE_COMMAND_DENIED", decision.reason),
+          ticket.startedAt,
+          ticket,
+        );
+        return;
+      }
+
+      let req: ParsedRpcRequest;
+      try {
+        req = parseRpcRequest({
+          method: frame.method,
+          args: decision.args ?? frame.args,
+        });
+      } catch (err: unknown) {
+        if (!(err instanceof RpcError)) throw err;
+        this.replyCall(
+          callErrorFrame(frame.id, mapRpcCode(err.code), err.message),
+          ticket.startedAt,
+          ticket,
+        );
+        return;
+      }
+
+      // Validation may touch values supplied by the host's authorization
+      // hook. Recheck ownership before entering either dispatch surface.
+      if (!this.callIsActive(ticket)) return;
+      return {
+        outcome: dispatchBridgeRequest(
+          state.bridge,
+          state.client,
+          state.peer,
+          req,
+        ),
+      };
+    };
+
+    // [LAW:no-ambient-temporal-coupling] Calls for the same resource start
+    // in admission order, even when their authorization hooks settle out
+    // of order. The next call can start once this one hands off to dispatch.
+    try {
+      const key = admissionKey(frame);
+      const prior = key === undefined ? undefined : this.admissions.get(key);
+      const work = prior === undefined ? start() : prior.then(start);
+      if (key !== undefined) {
+        const turn = work.then(
+          () => undefined,
+          () => undefined,
+        );
+        this.admissions.set(key, turn);
+        void turn.then(() => {
+          if (this.admissions.get(key) === turn) this.admissions.delete(key);
+        });
+      }
+      const dispatched = await work;
+      if (dispatched === undefined) return;
+      const outcome = await Promise.race([dispatched.outcome, ticket.ended]);
+      if (outcome !== undefined && this.callIsActive(ticket)) {
+        this.replyCall(
+          callResultFrame(frame.id, outcome),
+          ticket.startedAt,
+          ticket,
+        );
+      }
+    } catch (err: unknown) {
+      this.replyCall(
+        callErrorFrame(frame.id, "BRIDGE_INTERNAL", thrownMessage(err)),
+        ticket.startedAt,
+        ticket,
+      );
     }
-
-    // [LAW:single-enforcer] dispatchBridgeRequest owns the subscribe/unsubscribe
-    // interception + the tmux/bridge/internal classification, shared with the
-    // Electron main. It never throws — every result is a BridgeOutcome value.
-    if (this.isTearingDown()) return;
-    const outcome = await dispatchBridgeRequest(
-      state.bridge,
-      state.client,
-      state.peer,
-      req,
-    );
-
-    const timing = this.callPump.complete(frame.id);
-    if (timing === undefined) return; // timeout already replied
-    this.encodeOutcome(frame.id, outcome, timing.startedAt);
   }
 
-  // [LAW:decomposition] WS wire encoding of a BridgeOutcome — the
-  // transport-specific half. `ok` replies with its response, `tmux-error`
-  // with a `tmuxError` frame the client rethrows as TmuxCommandError (as the
-  // Electron renderer does), and `bridge-error` with a typed error frame
-  // carrying the BridgeError's code. The classification that produced the
-  // outcome lives in dispatchBridgeRequest.
-  private encodeOutcome(
-    id: string,
-    outcome: BridgeOutcome,
+  private callIsActive(ticket: CallTicket): boolean {
+    return !this.isTearingDown() && this.callPump.isActive(ticket);
+  }
+
+  private replyCall(
+    frame: ResultFrame,
     startedAt: number,
+    ticket?: CallTicket,
   ): void {
-    if (outcome.kind === "bridge-error") {
-      this.replyError(id, outcome.error.code, outcome.error.message);
-      this.emit({
-        kind: "result",
-        identity: this.identity,
-        id,
-        ok: false,
-        code: outcome.error.code,
-        durationMs: Date.now() - startedAt,
-      });
+    if (ticket !== undefined && !this.callIsActive(ticket)) return;
+
+    let encoded: string;
+    try {
+      encoded = encodeServerFrame(frame);
+    } catch (err: unknown) {
+      frame = callErrorFrame(
+        frame.id,
+        "BRIDGE_INTERNAL",
+        `could not encode result: ${thrownMessage(err)}`,
+      );
+      encoded = encodeServerFrame(frame);
+    }
+
+    // Serialization can run host code. Claim the terminal result only after
+    // encoding, and before the transport or an observer can reenter.
+    if (this.isTearingDown()) {
+      if (ticket === undefined) this.reportCallResult(frame, startedAt, false);
       return;
     }
-    const tmuxError = outcome.kind === "tmux-error";
-    this.sendFrame(
-      tmuxError
-        ? { k: "result", id, ok: false, tmuxError: outcome.response }
-        : { k: "result", id, ok: true, response: outcome.response },
-    );
-    // Observability records what the client sees: a tmux %error rejects there.
+    if (ticket !== undefined && !this.callPump.complete(ticket)) return;
+    const sent = this.wsSend(encoded);
+    this.reportCallResult(frame, startedAt, sent);
+  }
+
+  private reportCallResult(
+    frame: ResultFrame,
+    startedAt: number,
+    sent: boolean,
+  ): void {
+    const detail = frame.ok
+      ? {}
+      : "error" in frame
+        ? { code: frame.error.code, message: frame.error.message }
+        : { code: "TMUX_ERROR" };
     this.emit({
       kind: "result",
       identity: this.identity,
-      id,
-      ...(tmuxError ? { ok: false, code: "TMUX_ERROR" } : { ok: true }),
-      durationMs: Date.now() - startedAt,
+      id: frame.id,
+      ok: frame.ok,
+      ...detail,
+      sent,
+      durationMs: performance.now() - startedAt,
     });
   }
 
+  private retireCalls(reason: string): void {
+    this.admissions.clear();
+    // [LAW:single-enforcer] Retire every ticket before invoking observers
+    // during departure. The connection close settles the remote calls.
+    for (const ticket of this.callPump.drain()) {
+      this.reportCallResult(
+        callErrorFrame(ticket.id, "BRIDGE_CLOSED", reason),
+        ticket.startedAt,
+        false,
+      );
+    }
+  }
+
   private async safeAuthorize(
+    ticket: CallTicket,
     frame: CallFrame,
     identity: Identity,
-  ): Promise<AuthorizeResult> {
+  ): Promise<AuthorizeResult | undefined> {
+    if (!this.callIsActive(ticket)) return;
     const hook = this.opts.authorize;
     if (hook === undefined) return { allow: true };
+    if (!this.callIsActive(ticket)) return;
     const req: AuthorizeRequest<Identity> = {
       identity,
       method: frame.method,
       args: frame.args,
     };
-    try {
-      return await hook(req);
-    } catch (err) {
-      return {
-        allow: false,
-        reason: `authorize threw: ${err instanceof Error ? err.message : String(err)}`,
+    const result: unknown = await hook.call(this.opts, req);
+    if (!this.callIsActive(ticket)) return;
+
+    // [LAW:parse-dont-validate] Snapshot the host's decision at its boundary.
+    // Missing or malformed decisions are host failures, with no dispatch.
+    if (
+      typeof result === "object" &&
+      result !== null &&
+      !Array.isArray(result)
+    ) {
+      const decision = result as {
+        allow?: unknown;
+        args?: unknown;
+        reason?: unknown;
       };
+      const allow = decision.allow;
+      if (!this.callIsActive(ticket)) return;
+      if (allow === true) {
+        const args = decision.args;
+        if (args === undefined) return { allow };
+        if (Array.isArray(args)) return { allow, args };
+      }
+      if (allow === false) {
+        const reason = decision.reason;
+        if (typeof reason === "string") return { allow, reason };
+      }
     }
+    throw new Error("authorize returned an invalid decision");
   }
 
   // -------------------------------------------------------------------------
   // Event fan-out
-  //
-  // Pane output rides a binary frame to skip base64. Every other notification
-  // rides a JSON event frame.
-  //
-  // [LAW:dataflow-not-control-flow] Backpressure runs the same shape on
-  // every send: account bytes against this peer for the pane (the helper
-  // fires setPaneAction(Pause) when the pane's slowest peer reaches
-  // the high watermark), then sample `ws.bufferedAmount` to detect that the OS send
-  // buffer has drained — the only "in-flight bytes" signal protocol v1
-  // exposes. When the buffered amount is below the low watermark, the
-  // helper clears this peer's outstanding so paused panes resume. There is
-  // no special "fast-client" branch — fast clients drain to 0 every send,
-  // which keeps their outstanding at 0, and pause never fires.
   // -------------------------------------------------------------------------
-  //
-  // Two channels, disjoint by message type:
-  //   - `onUpstreamEvent` receives every emitter event. The upstream's
-  //     terminal `connection-state` is this connection's own death notice
-  //     and is consumed here; everything else is routed to the peers
-  //     who should receive it. Built with `forwardsLifecycle:
-  //     false`, the bridge's delivered route can only be a tmux message, a
-  //     reply-stream report or a cross-session-layout event, so the JSON
-  //     event frame never sees a lifecycle or byte message — the route type
-  //     enforces it.
-  //   - `onByteOutput` handles each `ChunkPayload` via the binary
-  //     side-channel. Bytes are routed here via
-  //     `client.attachBytesSink`, not through `client.on('*', …)`,
-  //     because the emitter no longer carries byte messages.
-  // -------------------------------------------------------------------------
-
-  // [LAW:one-source-of-truth] `connectionState` is the one authority for
-  // "the transport told us it closed" (src/client.ts); `closed` is terminal
-  // and emitted once. `exit` is not consulted: it can precede the close and
-  // already rides the wire as data for the browser to interpret.
   private onUpstreamEvent(msg: EmitterMessage): void {
-    const state = this.state;
-    const upstreamClosed =
-      msg.type === "connection-state" && msg.state.status === "closed"
-        ? msg.state
-        : undefined;
-    if (state.kind === "closing" && upstreamClosed !== undefined) {
-      this.closeForUpstream(upstreamClosed);
+    if (msg.type === "connection-state" && msg.state.status === "closed") {
+      this.closeForUpstream(msg.state);
       return;
     }
-    if (state.kind !== "running" && state.kind !== "draining") return;
+    const state = this.servingPeer();
+    if (state === undefined) return;
     const route = state.bridge.routeEvent(msg);
-    if (upstreamClosed !== undefined) {
-      this.closeForUpstream(upstreamClosed);
-      return;
-    }
-    if (this.ws.readyState !== WEBSOCKET_OPEN) return;
     if (!state.bridge.deliversTo(state.peer, route)) return;
-    const encoded = encodeServerFrame({ k: "event", msg: route.msg });
-    this.wsSend(encoded);
-    this.emit({
-      kind: "event-out",
-      identity: this.identity,
-      type: msg.type,
-      bytes: encoded.length,
-    });
+    this.sendEvent(msg.type, () =>
+      encodeServerFrame({ k: "event", msg: route.msg }),
+    );
   }
 
-  // [LAW:single-enforcer] Upstream death routes through the same fatal-close
-  // enforcer as every other fatal; the close event it provokes drives
-  // `finalize`, which emits the one connection-closed event.
-  // [LAW:one-type-per-behavior] BRIDGE_CLOSED is the code bridge-dispatch
-  // already assigns to a call the upstream's close rejected; all three close
-  // reasons take this one path and the reason rides in the message.
-  // [LAW:no-silent-failure] Replaces a connection that stayed `ready` with
-  // no events and every call answered BRIDGE_CLOSED, indistinguishable from
-  // an idle tmux.
   private closeForUpstream(
     state: Extract<TmuxConnectionState, { status: "closed" }>,
   ): void {
     const diagnostic =
       state.reason === "refused" ? state.error.message : state.detail;
-    // Emitted ahead of the fatal rather than behind its write-once guard:
-    // when an earlier fatal already holds the wire, the upstream's death is
-    // still a fact about this connection and still lands on its panel.
-    // [LAW:nothing-unseen]
-    this.emit({
-      kind: "upstream-closed",
-      identity: this.identity,
-      reason: state.reason,
-    });
     this.sendFatalAndClose(
       "BRIDGE_CLOSED",
       `upstream tmux connection closed (${state.reason})` +
         (diagnostic === undefined ? "" : `: ${diagnostic}`),
+      INTERNAL_ERROR,
+      () =>
+        this.emit({
+          kind: "upstream-closed",
+          identity: this.identity,
+          reason: state.reason,
+        }),
     );
   }
 
   private onByteOutput(msg: ChunkPayload): void {
-    if (this.ws.readyState !== WEBSOCKET_OPEN) return;
-    // Backpressure runs only after hello — pre-hello we don't have a peer
-    // registered with the bridge. The attach-all-panes sink is wired in
-    // onHello, so this is a structural invariant; the early-return is
-    // defensive against future refactors that might wire fan-out earlier.
-    if (this.state.kind !== "running" && this.state.kind !== "draining") {
+    const state = this.servingPeer();
+    this.sendEvent(
+      "output",
+      () =>
+        encodePaneOutput(
+          msg.age === undefined || state?.extendedOutput
+            ? msg
+            : { paneId: msg.paneId, data: msg.data },
+        ),
+      () => {
+        if (state === undefined || this.servingPeer()?.peer !== state.peer)
+          return;
+        if (msg.data.byteLength === 0) return;
+        this.outputDrain.account();
+        state.bridge.accountOutput(state.peer, msg.paneId, msg.data.byteLength);
+      },
+    );
+  }
+
+  private sendEvent(
+    type: string,
+    encode: () => string | Uint8Array,
+    account?: () => void,
+  ): void {
+    const report = (
+      kind: "event-out-failed" | "event-out-skipped",
+      message: string,
+    ): void => this.emit({ kind, identity: this.identity, type, message });
+    if (this.servingPeer() === undefined) {
+      report("event-out-skipped", "connection is not serving events");
       return;
     }
-    const { bridge, peer, extendedOutput } = this.state;
-    // Legacy peers accept only the ordinary, zero-flag frame.
-    const bytes = encodePaneOutput(
-      msg.age === undefined || extendedOutput
-        ? msg
-        : { paneId: msg.paneId, data: msg.data },
-    );
-    bridge.accountOutput(peer, msg.paneId, msg.data.byteLength);
-    this.wsSend(bytes);
+    let payload: string | Uint8Array;
+    try {
+      payload = encode();
+    } catch (err) {
+      report("event-out-failed", thrownMessage(err));
+      return;
+    }
+    let failed = false;
+    if (
+      !this.wsSend(payload, {
+        account,
+        notifyFailure: (message) => {
+          failed = true;
+          report("event-out-failed", message);
+        },
+      })
+    ) {
+      if (!failed) report("event-out-skipped", "socket cannot send");
+      return;
+    }
     this.emit({
       kind: "event-out",
       identity: this.identity,
-      type: "output",
-      bytes: bytes.byteLength,
+      type,
+      bytes: payload.length,
     });
   }
 
-  // [LAW:dataflow-not-control-flow] Single chokepoint for outbound writes.
-  // Every JSON frame and every binary pane-output frame routes through here
-  // so the OS-buffer drain sample fires on a uniform shape regardless of
-  // payload. This closes a deadlock surface: previously the drain sample
-  // only fired after pane-output sends, so once every active pane was
-  // paused tmux stopped emitting their output, no further sends ran, and
-  // `bufferedAmount` was never re-observed even when the OS buffer drained
-  // — panes stuck paused indefinitely. Routing JSON event frames, RPC
-  // results, and pongs through the same chokepoint keeps the resume signal
-  // alive on any outbound traffic. Heartbeat ticks add a final backstop
-  // for genuinely idle connections.
-  private wsSend(payload: string | Uint8Array): void {
-    if (this.ws.readyState !== WEBSOCKET_OPEN) return;
-    try {
-      this.ws.send(payload);
-    } catch {
-      // Write failed — socket is going away. Let the close handler clean up.
-      return;
-    }
-    this.maybeFlushBuffered();
-  }
-
-  // [LAW:dataflow-not-control-flow] One sampling site for the OS send
-  // buffer. Without an ack frame in protocol v1, `bufferedAmount === 0`
-  // (or below the low watermark) is the only "everything I sent has been
-  // flushed" signal the bridge can read. When the buffer is drained the
-  // helper clears this peer's outstanding, which fires
-  // setPaneAction(Continue) on any pane the watermark loop had paused.
-  private maybeFlushBuffered(): void {
-    if (this.state.kind !== "running" && this.state.kind !== "draining") {
-      return;
-    }
+  private readBufferedAmount(): number {
     const buffered = this.ws.bufferedAmount;
-    if (buffered === undefined) return;
-    if (buffered > this.lowWatermark()) return;
-    this.state.bridge.clearPeerOutstanding(this.state.peer);
+    if (!Number.isFinite(buffered) || buffered < 0) {
+      throw new BridgeError(
+        "BRIDGE_INVALID_ARG",
+        "WebSocket bufferedAmount must be a finite, non-negative number",
+      );
+    }
+    return buffered;
   }
 
-  private lowWatermark(): number {
-    return this.opts.outputLowWatermark ?? DEFAULT_OUTPUT_LOW_WATERMARK;
+  private socketIsOpen(): boolean {
+    try {
+      return this.ws.readyState === WEBSOCKET_OPEN;
+    } catch (err) {
+      this.failSocket("read-state", err);
+      return false;
+    }
   }
 
-  // -------------------------------------------------------------------------
-  // Drain / terminate
-  // -------------------------------------------------------------------------
+  // [LAW:single-enforcer] Every write samples the transport's flow signal.
+  // A fatal can send while closing; normal work can send only while serving.
+  private wsSend(
+    payload: string | Uint8Array,
+    options?: {
+      readonly closing?: Extract<
+        ConnectionState<Identity>,
+        { kind: "closing" }
+      >;
+      readonly account?: () => void;
+      readonly notifyFailure?: (message: string) => void;
+      readonly completingHandshake?: true;
+    },
+  ): boolean {
+    const canSend = (): boolean =>
+      options?.closing === undefined
+        ? this.servingPeer() !== undefined
+        : this.state === options.closing;
+    if (!canSend() || !this.socketIsOpen() || !canSend()) return false;
+    if (options?.completingHandshake && this.handshake.expireIfDue())
+      return false;
+    let failed = false;
+    const failure = (err: unknown): void => {
+      if (failed) return;
+      failed = true;
+      const message = thrownMessage(err);
+      if (options?.closing !== undefined) {
+        this.reportSocketFailure("send", message);
+        return;
+      }
+      this.failSocket("send", err, () => options?.notifyFailure?.(message));
+    };
+    try {
+      this.ws.send(payload, (err) => {
+        if (err !== undefined && err !== null) failure(err);
+      });
+      if (failed) return false;
+      if (this.servingPeer() !== undefined) {
+        options?.account?.();
+        this.outputDrain.sample();
+      }
+      return true;
+    } catch (err) {
+      failure(err);
+      return false;
+    }
+  }
+
   beginDrain(deadlineMs: number): void {
     if (this.state.kind !== "running") return;
-    // Keep this peer's state for in-flight calls, output and final disposal.
-    this.state = {
-      ...this.state,
-      kind: "draining",
-      deadlineMs,
-    };
+    this.state = { ...this.state, kind: "draining" };
     this.sendFrame({ k: "draining", deadlineMs });
   }
 
   terminate(): void {
-    this.terminateWith(
-      new BridgeError("BRIDGE_CLOSED", "terminated by server shutdown"),
-      "shutdown",
+    this.endSocket(
+      { kind: "terminated", by: "shutdown" },
+      {
+        error: new BridgeError(
+          "BRIDGE_CLOSED",
+          "terminated by server shutdown",
+        ),
+      },
+      true,
     );
   }
 
-  // [LAW:single-enforcer] The heartbeat is the liveness mechanism this
-  // server owns, and the close handshake is a liveness question: once
-  // the bridge has issued `ws.close()`, this deadline bounds the wait for
-  // the peer's close frame (RFC 6455 §7.1.1's "reasonable time"). During
-  // a live connection the missed pong initiates a fatal close. During a
-  // close handshake it terminates the socket and preserves any fatal reason.
-  // The bound is one heartbeat cycle, the same a live connection gets; a
-  // transport with its own close timer (ws destroys the socket 30s after
-  // close()) may win the race, and its close event reports the same fatal.
-  private onPongDeadline(): void {
-    if (this.state.kind !== "closing") {
-      this.sendFatalAndClose(
-        "BRIDGE_CLOSED",
-        `heartbeat timeout after ${this.defaults.heartbeat.timeoutMs}ms`,
-      );
-      return;
-    }
-    this.terminateWith(this.fatal, "heartbeat");
-  }
-
-  // [LAW:one-type-per-behavior] Forced close, from either caller: tear the
-  // socket down without waiting for the peer's close frame, and run the
-  // one cleanup path now. The `close` event `ws.terminate()` later emits
-  // finds the connection already closed. Who forced it is a value on the
-  // one event, so a shutdown and a stuck close handshake stay tellable
-  // apart in the observability stream. [LAW:nothing-unseen]
-  private terminateWith(
-    reasonIfNoFatal: BridgeError | undefined,
-    by: Extract<SocketEnd, { kind: "terminated" }>["by"],
-  ): void {
-    if (this.state.kind === "closed") return;
-    this.retirePeer();
+  private sendFrame(frame: ServerFrame): boolean {
+    let encoded: string;
     try {
-      this.ws.terminate();
-    } catch {
-      // already gone
+      encoded = encodeServerFrame(frame);
+    } catch (err) {
+      this.sendFatalAndClose(
+        "BRIDGE_INTERNAL",
+        `could not encode ${frame.k}: ${thrownMessage(err)}`,
+      );
+      return false;
     }
-    this.finalize(reasonIfNoFatal, { kind: "terminated", by });
-  }
-
-  // -------------------------------------------------------------------------
-  // Reply helpers
-  // -------------------------------------------------------------------------
-  private replyError(id: string, code: BridgeErrorCode, message: string): void {
-    this.sendFrame({
-      k: "result",
-      id,
-      ok: false,
-      error: { code, message },
-    });
-  }
-
-  private sendFrame(frame: ServerFrame): void {
-    // [LAW:single-enforcer] Routes through `wsSend`, the single chokepoint
-    // that samples the OS send buffer after every write. RPC results and
-    // events that don't carry pane-output bytes still pump the drain
-    // signal — see `wsSend` for the deadlock context.
-    this.wsSend(encodeServerFrame(frame));
+    return this.wsSend(encoded);
   }
 
   private sendFatalAndClose(
     code: BridgeErrorCode,
     message: string,
-    wsCode: ServerCloseCode = INTERNAL_ERROR,
-  ): void {
-    // write-once: `ws.close()` itself is one-shot at the wire — a second
-    // call can't change the code/reason already sent to the peer — so a
-    // second sendFatalAndClose before the real "close" event lands must not
-    // overwrite the BridgeError the first call already fixed. Without this
-    // guard, two synchronous fatal paths (e.g. a malformed frame immediately
-    // followed by a binary frame, both landing before any await yields)
-    // would report the second's code against the first's wire-level close.
-    // [LAW:single-enforcer] [LAW:one-source-of-truth]
-    if (this.state.kind === "closing" || this.state.kind === "closed") return;
-    this.fatal = new BridgeError(code, message);
-    this.retirePeer();
-    sendFatal(this.ws, code, message);
-    if (this.isClosed()) return;
-    // [LAW:dataflow-not-control-flow] Every close handshake this connection
-    // opens runs under the heartbeat's deadline (see onPongDeadline),
-    // whatever state the connection was in: a fatal before hello has no
-    // heartbeat running yet, and start() is idempotent for one that does.
-    // Started before close(), so a close() that throws is under it too.
-    this.heartbeat.start();
-    // [LAW:no-silent-failure] A stamped code and a truncated reason are what
-    // close() accepts, so a throw from it is a defect and propagates.
-    this.ws.close(wsCode, truncateCloseReason(message));
+    wsCode: ServerCloseCode = code === "BRIDGE_PROTOCOL_ERROR"
+      ? PROTOCOL_ERROR
+      : INTERNAL_ERROR,
+    announce?: () => void,
+  ): boolean {
+    return this.closeWith(
+      { error: new BridgeError(code, message) },
+      wsCode,
+      message,
+      () => {
+        if (code === "BRIDGE_PROTOCOL_ERROR") {
+          this.emit({
+            kind: "protocol-error",
+            identity: this.identity,
+            message,
+          });
+        }
+        announce?.();
+      },
+    );
   }
 
-  // [LAW:no-ambient-temporal-coupling] Withdraw ownership before telling
-  // the peer to close. A later close frame governs socket disposal only.
-  private retirePeer(): void {
-    const state = this.state;
-    if (state.kind === "closed" || state.kind === "closing") return;
-    if (state.kind === "running" || state.kind === "draining") {
-      this.state = {
-        kind: "closing",
-        borrowed: { client: state.client, ctx: state.ctx },
-      };
-      this.detachByteForwarder?.();
-      this.detachByteForwarder = null;
-      state.bridge.dispose();
-    } else {
-      this.state = { kind: "closing" };
+  // [LAW:no-ambient-temporal-coupling] Commit the cause and close deadline
+  // before callbacks. Reentry may supply a socket end but keeps that cause.
+  private closeWith(
+    cause: Exclude<CloseCause, undefined>,
+    code: ServerCloseCode,
+    reason: string,
+    announce?: () => void,
+  ): boolean {
+    if (this.hasDeparted()) {
+      // A shared upstream may close during a pending socket close handshake.
+      if (this.state.kind === "closing") announce?.();
+      return false;
     }
-    this.admissions.clear();
-  }
-
-  // -------------------------------------------------------------------------
-  // Finalize — the single cleanup path.
-  // -------------------------------------------------------------------------
-  // [LAW:one-source-of-truth] A pending fatal is the reason the peer was
-  // already given (sendFatalAndClose is write-once), so it is the reason
-  // connection-closed reports, however the socket then ended. Callers pass
-  // only the reason for an ending nothing preceded: a socket error, a
-  // shutdown termination, or nothing at all for a peer's own close.
-  private finalize(
-    reasonIfNoFatal: BridgeError | undefined,
-    socketEnd: SocketEnd,
-  ): void {
-    if (this.state.kind === "closed") return;
-    const fatal = this.fatal ?? reasonIfNoFatal;
-
-    this.retirePeer();
-    if (this.state.kind !== "closing") return;
-    const { borrowed } = this.state;
-    this.state = { kind: "closed" };
-
-    this.handshake.clear();
-    this.heartbeat.stop();
-    this.admissions.clear();
-    this.callPump.drain((id) => {
-      this.replyError(
-        id,
-        "BRIDGE_CLOSED",
-        fatal?.message ?? "connection closed",
-      );
+    const closing = { kind: "closing", cause } as const;
+    this.holdResources(() => {
+      const deadline = setTimeout(() => {
+        this.endSocket(
+          { kind: "terminated", by: "close-timeout" },
+          undefined,
+          true,
+        );
+      }, DEFAULTS.closeTimeoutMs);
+      deadline.unref?.();
+      this.retain(this.socketReleases, () => clearTimeout(deadline));
+      this.commitDeparture(closing);
+      announce?.();
     });
-
-    if (borrowed !== undefined) {
-      borrowed.client.off("*", this.onAnyEventRef);
-      this.disposeClientSafely(borrowed.client, borrowed.ctx);
+    if (this.state !== closing) return true;
+    if ("error" in cause) {
+      this.wsSend(
+        encodeServerFrame({
+          k: "error",
+          fatal: true,
+          error: { code: cause.error.code, message: reason },
+        }),
+        { closing },
+      );
     }
+    if (this.state === closing) {
+      try {
+        this.ws.close(code, truncateCloseReason(reason));
+      } catch (err) {
+        this.failSocket("close", err);
+      }
+    }
+    return true;
+  }
 
-    const closeFrame = socketEnd.kind === "close-event" ? socketEnd : undefined;
-    // The close frame's own text rides on socketEnd; here the fatal's message
-    // comes first so a transport's empty-reason close (ws's 1006 "") cannot
-    // blank the reason the peer was given.
+  private commitDeparture(
+    state: Extract<ConnectionState<Identity>, { kind: "closing" | "ending" }>,
+  ): void {
+    const firstDeparture = !this.hasDeparted();
+    this.state = state;
+    if (firstDeparture) {
+      const { cause } = state;
+      this.retireCalls(
+        cause === undefined
+          ? "connection closed"
+          : "error" in cause
+            ? cause.error.message
+            : cause.reason,
+      );
+    }
+  }
+
+  private failSocket(
+    operation: SocketOperation | undefined,
+    error: unknown,
+    announce?: () => void,
+  ): void {
+    const message = thrownMessage(error);
+    const notify = (): void => {
+      if (operation !== undefined) this.reportSocketFailure(operation, message);
+      announce?.();
+    };
+    this.endSocket(
+      { kind: "error", message },
+      { error: new BridgeError("BRIDGE_INTERNAL", `socket error: ${message}`) },
+      true,
+      notify,
+    );
+  }
+
+  private reportSocketFailure(
+    operation: SocketOperation,
+    message: string,
+  ): void {
+    this.emit({
+      kind: "socket-operation-failed",
+      identity: this.identity,
+      operation,
+      message,
+    });
+  }
+
+  private endSocket(
+    socketEnd: SocketEnd,
+    cause?: CloseCause,
+    force = false,
+    announce?: () => void,
+  ): void {
+    const state = this.state;
+    if (state.kind === "ending" || state.kind === "closed") {
+      announce?.();
+      return;
+    }
+    this.holdResources(() => {
+      this.commitDeparture({
+        kind: "ending",
+        cause: state.kind === "closing" ? state.cause : cause,
+        socketEnd,
+        force,
+      });
+      announce?.();
+    });
+  }
+
+  // [LAW:single-enforcer] Both handshake and serving acquisitions enter
+  // these stacks. Leaving stops serving immediately; the upstream observer
+  // and borrowed client remain until the socket actually ends.
+  private retain(stack: (() => void)[], release: () => void): void {
+    stack.push(release);
+    this.releaseResources();
+  }
+
+  // An acquire/release callback can close synchronously. Keep it in a
+  // single release turn so a child is released before its owner's disposer.
+  private holdResources<T>(work: () => T): T {
+    if (this.holdingResources) return work();
+    this.holdingResources = true;
+    try {
+      return work();
+    } finally {
+      this.holdingResources = false;
+      this.releaseResources();
+    }
+  }
+
+  private releaseResources(): void {
+    if (this.holdingResources || !this.hasDeparted()) return;
+    this.holdingResources = true;
+    try {
+      this.releaseStack(this.servingReleases);
+      const end = this.state;
+      if (end.kind === "ending") {
+        this.state = { kind: "closed" };
+        if (end.force) {
+          try {
+            this.ws.terminate();
+          } catch (err) {
+            this.reportSocketFailure("terminate", thrownMessage(err));
+          }
+        }
+        this.releaseStack(this.socketReleases);
+        this.reportClosed(end.cause, end.socketEnd);
+      } else if (end.kind === "closed") {
+        this.releaseStack(this.socketReleases);
+      }
+    } finally {
+      this.holdingResources = false;
+    }
+  }
+
+  private releaseStack(stack: (() => void)[]): void {
+    const reportFailure = (err: unknown): void => {
+      this.emit({
+        kind: "release-failed",
+        identity: this.identity,
+        message: thrownMessage(err),
+      });
+    };
+    let release: (() => void) | undefined;
+    while ((release = stack.pop()) !== undefined) {
+      try {
+        const result: unknown = release();
+        if (result !== undefined)
+          void Promise.resolve(result).catch(reportFailure);
+      } catch (err) {
+        reportFailure(err);
+      }
+    }
+  }
+
+  private reportClosed(cause: CloseCause, socketEnd: SocketEnd): void {
+    const frame = socketEnd.kind === "close-event" ? socketEnd : undefined;
+    const error =
+      cause !== undefined && "error" in cause ? cause.error : undefined;
+    const reason =
+      cause !== undefined && "reason" in cause ? cause.reason : undefined;
     this.emit({
       kind: "connection-closed",
       identity: this.identity,
-      code: closeFrame?.code,
-      reason: fatal?.message ?? closeFrame?.reason,
-      errorCode: fatal?.code,
+      code: frame?.code,
+      reason: error?.message ?? reason ?? frame?.reason,
+      errorCode: error?.code,
       socketEnd,
     });
-
     this.closed();
   }
 
@@ -1541,18 +1746,16 @@ class Connection<Identity> {
     client: TmuxClient,
     ctx: ConnectionContext<Identity>,
   ): void {
-    if (this.opts.disposeClient === undefined) return;
     const onFailure = (err: unknown): void => {
       this.emit({
         kind: "client-dispose-failed",
         identity: this.identity,
-        message: err instanceof Error ? err.message : String(err),
+        message: thrownMessage(err),
       });
     };
     try {
-      void Promise.resolve(this.opts.disposeClient(client, ctx)).catch(
-        onFailure,
-      );
+      const result = this.opts.disposeClient?.(client, ctx);
+      if (result !== undefined) void Promise.resolve(result).catch(onFailure);
     } catch (err) {
       onFailure(err);
     }
@@ -1567,11 +1770,11 @@ class Connection<Identity> {
 // type forces exhaustiveness — adding a new ClientFrame kind without a
 // handler is a compile-time error, not a runtime "unknown kind" branch.
 // [LAW:single-enforcer] readClientFrame is the table's only lookup. Its frame
-// is a parsed ClientFrame, so parseClientFrame alone keeps a peer's kind to
+// is a decoded frame, so parseReceivedClientFrame keeps a peer's kind to
 // the table's own keys — never one Object.prototype names.
 // ---------------------------------------------------------------------------
 
-type ClientFrameByKind = FrameByKind<ClientFrame>;
+type ClientFrameByKind = FrameByKind<ReceivedClientFrame>;
 
 type ClientFrameHandlers = {
   readonly [K in keyof ClientFrameByKind]: <Identity>(
@@ -1581,7 +1784,7 @@ type ClientFrameHandlers = {
 };
 
 const CLIENT_FRAME_HANDLERS: ClientFrameHandlers = {
-  hello: (self, f) => void self.onHello(f),
+  hello: (self, f) => self.onHello(f),
   call: (self, f) => self.routeCall(f),
   ping: (self, f) => self.replyPong(f.id),
   bye: (self) => self.closeBye(),
@@ -1602,34 +1805,16 @@ function readClientFrame<Identity, K extends keyof ClientFrameByKind>(
 // Helpers visible to the factory
 // ---------------------------------------------------------------------------
 
-function sendFatal(
-  ws: ServerWebSocketLike,
-  code: BridgeErrorCode,
-  message: string,
-): void {
-  if (ws.readyState !== WEBSOCKET_OPEN) return;
-  try {
-    ws.send(
-      encodeServerFrame({
-        k: "error",
-        fatal: true,
-        error: { code, message },
-      }),
-    );
-  } catch {
-    // ignore
-  }
-}
-
 // [LAW:single-enforcer] The one place an onEvent hook is called, for the
 // bridge's own events and every connection's.
 function emitObservability<Identity>(
   opts: ConnectionOptions<Identity>,
   ev: BridgeObservabilityEvent<Identity>,
 ): void {
-  if (opts.onEvent === undefined) return;
   try {
-    opts.onEvent(ev);
+    const result: unknown = opts.onEvent?.(ev);
+    if (result !== undefined)
+      void Promise.resolve(result).catch(() => undefined);
   } catch {
     // Swallow — observability hooks must never break the bridge.
   }

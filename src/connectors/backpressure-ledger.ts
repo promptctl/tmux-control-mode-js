@@ -32,17 +32,43 @@ interface BackpressureOptions {
   readonly reportResourceError?: (error: BridgeError) => void;
 }
 
-export function backpressurePolicy(options: BackpressureOptions) {
-  const { client, reportResumeFailure, reportResourceError } = options;
-  const high = options.outputHighWatermark ?? DEFAULT_OUTPUT_HIGH_WATERMARK;
-  const low = options.outputLowWatermark ?? DEFAULT_OUTPUT_LOW_WATERMARK;
-  // [LAW:single-enforcer] Validate each bridge's own thresholds at construction.
-  if (!(high > low && low >= 0)) {
+declare const outputWatermarks: unique symbol;
+
+export interface OutputWatermarks {
+  readonly high: number;
+  readonly low: number;
+  readonly [outputWatermarks]: true;
+}
+
+// [LAW:parse-dont-validate] Stamp the pair once so the WebSocket buffer
+// sample and both connectors' pane accounting share the same thresholds.
+export function parseOutputWatermarks({
+  outputHighWatermark: high = DEFAULT_OUTPUT_HIGH_WATERMARK,
+  outputLowWatermark: low = DEFAULT_OUTPUT_LOW_WATERMARK,
+}: {
+  readonly outputHighWatermark?: unknown;
+  readonly outputLowWatermark?: unknown;
+}): OutputWatermarks {
+  if (
+    typeof high !== "number" ||
+    !Number.isFinite(high) ||
+    typeof low !== "number" ||
+    !Number.isFinite(low) ||
+    !(high > low && low >= 0)
+  ) {
     throw new BridgeError(
       "BRIDGE_INVALID_ARG",
-      `outputHighWatermark (${high}) must be > outputLowWatermark (${low}) >= 0`,
+      `outputHighWatermark (${String(high)}) must be > outputLowWatermark (${String(low)}) >= 0, and both must be finite numbers`,
     );
   }
+  return { high, low } as OutputWatermarks;
+}
+
+export function backpressurePolicy(
+  options: BackpressureOptions,
+  { high, low }: OutputWatermarks = parseOutputWatermarks(options),
+) {
+  const { client, reportResumeFailure, reportResourceError } = options;
   const port: PaneFlowPort = {
     get connectionState() {
       return client.connectionState;
@@ -167,12 +193,20 @@ export class BackpressureLedger {
   }
 
   clearPeers(peers: readonly Peer[], policy: BackpressurePolicy): void {
+    // A Continue can synchronously deliver new bytes. Clear the drained
+    // balances for every pane before issuing any flow commands.
+    const drained: [number, PaneBacklog][] = [];
     for (const [paneId, backlog] of this.panes) {
       let removed = false;
       for (const peer of peers) {
         if (backlog.outstanding.delete(peer)) removed = true;
       }
-      if (removed) this.updateAfterDrain(paneId, backlog, policy);
+      if (removed) drained.push([paneId, backlog]);
+    }
+    for (const [paneId, backlog] of drained) {
+      if (this.panes.get(paneId) === backlog) {
+        this.updateAfterDrain(paneId, backlog, policy);
+      }
     }
   }
 

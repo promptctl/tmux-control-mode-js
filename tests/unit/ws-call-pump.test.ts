@@ -15,45 +15,49 @@ afterEach(() => {
 // bridge does.
 const cap = (n: number) => parsePositiveInt("maxInflight", n);
 const ms = (n: number) => parseDurationMs("requestTimeoutMs", n);
+const withinRate = () => true;
+
+function admit(pump: CallPump, id: string) {
+  const admission = pump.admit(id, withinRate);
+  if (admission.kind !== "admitted") {
+    throw new Error(`Expected admission for ${id}, got ${admission.kind}`);
+  }
+  return admission.ticket;
+}
 
 describe("CallPump — capacity", () => {
-  it("isFull() returns false when below maxInflight", () => {
-    const pump = new CallPump(cap(3), ms(30_000), { onTimeout: vi.fn() });
-    expect(pump.isFull()).toBe(false);
-    pump.track("a");
-    pump.track("b");
-    expect(pump.isFull()).toBe(false);
+  it("admits calls below maxInflight", () => {
+    const pump = new CallPump(cap(3), ms(30_000), vi.fn());
+    admit(pump, "a");
+    admit(pump, "b");
+    expect(pump.admit("c", withinRate).kind).toBe("admitted");
+    pump.drain();
   });
 
-  it("isFull() returns true when at maxInflight", () => {
-    const pump = new CallPump(cap(2), ms(30_000), { onTimeout: vi.fn() });
-    pump.track("a");
-    pump.track("b");
-    expect(pump.isFull()).toBe(true);
+  it("refuses calls at maxInflight", () => {
+    const pump = new CallPump(cap(2), ms(30_000), vi.fn());
+    admit(pump, "a");
+    admit(pump, "b");
+    expect(pump.admit("c", withinRate).kind).toBe("capacity");
+    pump.drain();
   });
 });
 
 describe("CallPump — complete()", () => {
-  it("returns timing info when the call is still in-flight", () => {
+  it("completes an in-flight call and carries its start time", () => {
     vi.useFakeTimers();
-    const pump = new CallPump(cap(10), ms(30_000), { onTimeout: vi.fn() });
-    pump.track("x");
-    const timing = pump.complete("x");
-    expect(timing).not.toBeUndefined();
-    expect(typeof timing!.startedAt).toBe("number");
+    const pump = new CallPump(cap(10), ms(30_000), vi.fn());
+    const ticket = admit(pump, "x");
+    expect(typeof ticket.startedAt).toBe("number");
+    expect(pump.complete(ticket)).toBe(true);
   });
 
-  it("removes the call so complete() again returns undefined", () => {
+  it("removes the call so it cannot be completed again", () => {
     vi.useFakeTimers();
-    const pump = new CallPump(cap(10), ms(30_000), { onTimeout: vi.fn() });
-    pump.track("x");
-    pump.complete("x");
-    expect(pump.complete("x")).toBeUndefined();
-  });
-
-  it("returns undefined for an id that was never tracked", () => {
-    const pump = new CallPump(cap(10), ms(30_000), { onTimeout: vi.fn() });
-    expect(pump.complete("nonexistent")).toBeUndefined();
+    const pump = new CallPump(cap(10), ms(30_000), vi.fn());
+    const ticket = admit(pump, "x");
+    pump.complete(ticket);
+    expect(pump.complete(ticket)).toBe(false);
   });
 });
 
@@ -61,71 +65,71 @@ describe("CallPump — timeout race", () => {
   it("fires onTimeout with id and startedAt when timeout expires", () => {
     vi.useFakeTimers();
     const onTimeout = vi.fn();
-    const pump = new CallPump(cap(10), ms(100), { onTimeout });
-    pump.track("req1");
+    const pump = new CallPump(cap(10), ms(100), onTimeout);
+    admit(pump, "req1");
     vi.advanceTimersByTime(100);
     expect(onTimeout).toHaveBeenCalledOnce();
-    expect(onTimeout.mock.calls[0]![0]).toBe("req1");
-    expect(typeof onTimeout.mock.calls[0]![1]).toBe("number");
+    expect(onTimeout).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "req1", startedAt: expect.any(Number) }),
+    );
   });
 
   it("complete() before timeout prevents onTimeout from firing", () => {
     vi.useFakeTimers();
     const onTimeout = vi.fn();
-    const pump = new CallPump(cap(10), ms(100), { onTimeout });
-    pump.track("req1");
-    pump.complete("req1");
+    const pump = new CallPump(cap(10), ms(100), onTimeout);
+    const ticket = admit(pump, "req1");
+    pump.complete(ticket);
     vi.advanceTimersByTime(100);
     expect(onTimeout).not.toHaveBeenCalled();
   });
 
-  it("complete() after timeout returns undefined (timeout already replied)", () => {
+  it("cannot complete a call after it times out", () => {
     vi.useFakeTimers();
-    const pump = new CallPump(cap(10), ms(100), { onTimeout: vi.fn() });
-    pump.track("req1");
+    const pump = new CallPump(cap(10), ms(100), vi.fn());
+    const ticket = admit(pump, "req1");
     vi.advanceTimersByTime(100);
-    expect(pump.complete("req1")).toBeUndefined();
+    expect(pump.complete(ticket)).toBe(false);
   });
 
-  it("isFull() returns false after timeout clears the call", () => {
+  it("admits a call after timeout clears the occupied slot", () => {
     vi.useFakeTimers();
-    const pump = new CallPump(cap(1), ms(100), { onTimeout: vi.fn() });
-    pump.track("x");
-    expect(pump.isFull()).toBe(true);
+    const pump = new CallPump(cap(1), ms(100), vi.fn());
+    admit(pump, "x");
+    expect(pump.admit("y", withinRate).kind).toBe("capacity");
     vi.advanceTimersByTime(100);
-    expect(pump.isFull()).toBe(false);
+    expect(pump.admit("y", withinRate).kind).toBe("admitted");
   });
 });
 
 describe("CallPump — drain()", () => {
-  it("calls onReject for every in-flight id and clears the map", () => {
+  it("returns each in-flight call and frees their slots", () => {
     vi.useFakeTimers();
-    const onTimeout = vi.fn();
-    const pump = new CallPump(cap(10), ms(30_000), { onTimeout });
-    pump.track("a");
-    pump.track("b");
-    pump.track("c");
-
-    const rejected: string[] = [];
-    pump.drain((id) => rejected.push(id));
-    expect(rejected.sort()).toEqual(["a", "b", "c"]);
-    expect(pump.isFull()).toBe(false);
+    const pump = new CallPump(cap(3), ms(30_000), vi.fn());
+    admit(pump, "a");
+    admit(pump, "b");
+    admit(pump, "c");
+    expect(
+      pump
+        .drain()
+        .map((ticket) => ticket.id)
+        .sort(),
+    ).toEqual(["a", "b", "c"]);
+    expect(pump.admit("d", withinRate).kind).toBe("admitted");
   });
 
   it("prevents timeout callbacks from firing after drain()", () => {
     vi.useFakeTimers();
     const onTimeout = vi.fn();
-    const pump = new CallPump(cap(10), ms(100), { onTimeout });
-    pump.track("a");
-    pump.drain(vi.fn());
+    const pump = new CallPump(cap(10), ms(100), onTimeout);
+    admit(pump, "a");
+    pump.drain();
     vi.advanceTimersByTime(100);
     expect(onTimeout).not.toHaveBeenCalled();
   });
 
-  it("drain() on empty pump is a no-op", () => {
-    const pump = new CallPump(cap(10), ms(100), { onTimeout: vi.fn() });
-    const onReject = vi.fn();
-    expect(() => pump.drain(onReject)).not.toThrow();
-    expect(onReject).not.toHaveBeenCalled();
+  it("drain() on an empty pump returns no calls", () => {
+    const pump = new CallPump(cap(10), ms(100), vi.fn());
+    expect(pump.drain()).toEqual([]);
   });
 });

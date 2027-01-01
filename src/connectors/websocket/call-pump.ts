@@ -1,77 +1,107 @@
-// src/connectors/websocket/call-pump.ts
-// [LAW:decomposition] Per-call in-flight tracking + timeout race extracted
-// from Connection. Owns `inflight`; Connection holds no call-timing state.
+// [LAW:decomposition] Owns the outstanding tickets, capacity and deadlines
+// for one connection.
 
 import type { DurationMs, PositiveInt } from "./limits.js";
 
-export interface CallPumpHandlers {
-  /** Fired when a call's timeout expires before `complete()` is called.
-   *  `startedAt` is the ms-since-epoch timestamp when the call was tracked. */
-  onTimeout(id: string, startedAt: number): void;
+export interface CallTicket {
+  readonly id: string;
+  readonly startedAt: number;
+  readonly ended: Promise<undefined>;
 }
 
-export class CallPump {
-  private readonly inflight = new Map<
-    string,
-    {
-      timer: ReturnType<typeof setTimeout>;
-      startedAt: number;
-      expire: () => void;
-    }
-  >();
+interface PendingCall {
+  readonly ticket: CallTicket;
+  readonly deadline: number;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly end: () => void;
+}
 
-  // [LAW:parse-dont-validate] Both bounds arrive stamped by limits.ts: a cap
-  // every call fits under at least once, and a deadline a reply can meet.
+type Admission =
+  | { readonly kind: "capacity" }
+  | { readonly kind: "rate" }
+  | { readonly kind: "admitted"; readonly ticket: CallTicket };
+
+export class CallPump {
+  private readonly inflight = new Map<string, PendingCall>();
+
   constructor(
     private readonly maxInflight: PositiveInt,
     private readonly requestTimeoutMs: DurationMs,
-    private readonly handlers: CallPumpHandlers,
+    private readonly onTimeout: (ticket: CallTicket) => void,
   ) {}
 
-  isFull(): boolean {
-    return this.inflight.size >= this.maxInflight;
+  has(id: string): boolean {
+    return this.inflight.has(id);
   }
 
-  // [LAW:no-ambient-temporal-coupling] Expiration frees any call waiting
-  // on this one's authorization even if the host hook never returns.
-  track(id: string): Promise<undefined> {
-    let expire!: () => void;
-    const expired = new Promise<undefined>((resolve) => {
-      expire = () => resolve(undefined);
-    });
-    const startedAt = Date.now();
-    const timer = setTimeout(() => {
-      if (this.inflight.get(id) !== entry) return;
-      expire();
-      this.inflight.delete(id);
-      this.handlers.onTimeout(id, startedAt);
-    }, this.requestTimeoutMs);
-    timer.unref?.();
-    const entry = { timer, startedAt, expire };
-    this.inflight.set(id, entry);
-    return expired;
-  }
-
-  // Acknowledge completion. Returns `{startedAt}` if the call was still
-  // in-flight; `undefined` if the timeout already fired and replied.
-  // [LAW:no-ambient-temporal-coupling] The inflight map is the single owner
-  // of "this call still needs a reply" — the race between dispatch and
-  // timeout resolves here, not at the call site.
-  complete(id: string): { startedAt: number } | undefined {
-    const entry = this.inflight.get(id);
-    if (entry === undefined) return undefined;
-    this.inflight.delete(id);
-    clearTimeout(entry.timer);
-    return { startedAt: entry.startedAt };
-  }
-
-  // Cancel all in-flight calls; calls `onReject` for each id.
-  drain(onReject: (id: string) => void): void {
-    for (const [id, pending] of this.inflight) {
-      clearTimeout(pending.timer);
-      pending.expire();
-      onReject(id);
+  admit(id: string, withinRate: () => boolean): Admission {
+    if (this.inflight.has(id)) {
+      throw new Error("Duplicate calls must be rejected before admission");
     }
-    this.inflight.clear();
+    if (this.inflight.size >= this.maxInflight) return { kind: "capacity" };
+    if (!withinRate()) return { kind: "rate" };
+
+    const startedAt = performance.now();
+    let end!: () => void;
+    const ended = new Promise<undefined>((resolve) => {
+      end = () => resolve(undefined);
+    });
+    const ticket: CallTicket = { id, startedAt, ended };
+    const timer = setTimeout(() => this.expire(pending), this.requestTimeoutMs);
+    timer.unref?.();
+    const pending = {
+      ticket,
+      deadline: startedAt + this.requestTimeoutMs,
+      timer,
+      end,
+    };
+    this.inflight.set(id, pending);
+    return { kind: "admitted", ticket };
+  }
+
+  isActive(ticket: CallTicket): boolean {
+    return this.active(ticket) !== undefined;
+  }
+
+  complete(ticket: CallTicket): boolean {
+    const pending = this.active(ticket);
+    if (pending === undefined) return false;
+    this.remove(pending);
+    return true;
+  }
+
+  drain(): CallTicket[] {
+    const tickets: CallTicket[] = [];
+    for (const pending of this.inflight.values()) {
+      this.remove(pending);
+      tickets.push(pending.ticket);
+    }
+    return tickets;
+  }
+
+  // [LAW:no-ambient-temporal-coupling] The ticket carries this admission's
+  // identity through awaits and reentry. A reused wire id is a new ticket.
+  // Check the clock as well as the timer: synchronous host code may have
+  // already passed the deadline before the event loop can fire the timer.
+  private active(ticket: CallTicket): PendingCall | undefined {
+    const pending = this.inflight.get(ticket.id);
+    if (pending?.ticket !== ticket) return undefined;
+    if (performance.now() >= pending.deadline) {
+      this.expire(pending);
+      return undefined;
+    }
+    return pending;
+  }
+
+  private expire(pending: PendingCall): void {
+    if (this.inflight.get(pending.ticket.id) !== pending) return;
+    this.remove(pending);
+    this.onTimeout(pending.ticket);
+  }
+
+  private remove({ ticket, timer, end }: PendingCall): void {
+    this.inflight.delete(ticket.id);
+    clearTimeout(timer);
+    end();
   }
 }

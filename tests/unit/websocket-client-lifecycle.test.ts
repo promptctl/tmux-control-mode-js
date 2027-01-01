@@ -1923,6 +1923,64 @@ describe("WebSocketTmuxClient — a protocol fault before ready fails the handsh
     });
   });
 
+  it.each([1002, 1007])(
+    "does not retry a %i protocol close during handshake",
+    async (code) => {
+      vi.useFakeTimers();
+      try {
+        const { client, hub } = started({ reconnect: true });
+        const opening = client.connect();
+        hub.fireClose(-1, code, "invalid WebSocket data");
+
+        await expect(opening).rejects.toMatchObject({
+          code: "BRIDGE_PROTOCOL_ERROR",
+          message: expect.stringContaining("invalid WebSocket data"),
+        });
+        expect(client.connectionState).toEqual({
+          status: "closed",
+          reason: "transport-error",
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(hub.sockets).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([1002, 1007])(
+    "settles an active command and does not reconnect after a %i protocol close",
+    async (code) => {
+      vi.useFakeTimers();
+      try {
+        const { client, hub, ws } = started({ reconnect: true });
+        const opening = client.connect();
+        hub.welcome();
+        await opening;
+        const command = client.execute("display-message pending");
+        expect(sentFrames(ws)).toContainEqual(
+          expect.objectContaining({
+            k: "call",
+            args: ["display-message pending"],
+          }),
+        );
+        hub.fireClose(-1, code, "invalid WebSocket data");
+
+        await expect(command).rejects.toMatchObject({
+          code: "BRIDGE_PROTOCOL_ERROR",
+        });
+        expect(client.connectionState).toEqual({
+          status: "closed",
+          reason: "transport-error",
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(hub.sockets).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("under a reconnect policy the failed handshake reads reconnecting, with the protocol error as lastError", async () => {
     const { client, ws, errors } = started({ reconnect: true });
     ws.fire("message", { data: JSON.stringify({ k: "welcome" }) });

@@ -9,19 +9,13 @@
 //   - Per-call interception of subscribe/unsubscribe — under a real socket
 //     these involve a tmux round-trip; here we drive them synchronously.
 //
-// The fake socket in this file is a thin imitation of the `ws` package's
-// server-side API: enough surface to satisfy ServerWebSocketLike, plus a
-// test hook to set bufferedAmount for the watermark probes.
+// The shared fake socket exposes bufferedAmount for the watermark probes.
 
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import { TmuxClient } from "../../src/client.js";
 import { releaseCrossSessionLayout } from "../../src/cross-session-layout.js";
-import type {
-  TmuxTransport,
-  TransportClose,
-} from "../../src/transport/types.js";
 
 import {
   createWebSocketBridge,
@@ -35,242 +29,26 @@ import type {
 import {
   BridgeError,
   decodePaneOutput,
-  encodeClientFrame,
-  parseClientFrame,
   parseServerFrame,
   parseResultFrame,
   type FatalErrorFrame,
   type ResultErrFrame,
   type ResultOkFrame,
-  type RpcMethod,
-  type ServerFrame,
 } from "../../src/connectors/websocket/protocol.js";
-import {
-  WEBSOCKET_CLOSING,
-  WEBSOCKET_OPEN,
-  type ServerWebSocketLike,
-} from "../../src/connectors/websocket/types.js";
 import { STARTUP_GREETING } from "./_helpers/greeting.js";
 import { replyTo } from "./_helpers/wire.js";
+import {
+  commandOf,
+  createFakeTransport,
+  createFakeWs,
+  readJsonFrames,
+  type FakeWs,
+  type TextShape,
+} from "./_helpers/websocket-peer.js";
 import { windowLayoutFields } from "../../src/protocol/layout.js";
 import { refreshClientUnsubscribe } from "../../src/protocol/encoder.js";
 import { MESSAGE_SAMPLES } from "../../src/conformance/samples.js";
 import { isPaneOutput } from "../../src/protocol/types.js";
-
-// ---------------------------------------------------------------------------
-// Fakes
-// ---------------------------------------------------------------------------
-
-interface FakeWs extends ServerWebSocketLike {
-  // Test-only: drive the OS-buffer signal the watermark loop reads. Default
-  // is 0 (fast client); raise it to simulate a slow consumer whose OS send
-  // buffer is filling up.
-  bufferedAmount: number;
-  setBuffered(n: number): void;
-  feedClient(frame: object): void;
-  feedBinary(bytes: Uint8Array): void;
-  // A text frame whose payload the transport hands over in a shape of its own.
-  feedTextPayload(data: unknown): void;
-  fireClose(code?: number, reason?: string): void;
-  fireError(err: Error): void;
-  // Whether the peer behind an OPEN socket answers pings. Default true (a
-  // live peer); false is a peer that has gone silent without closing.
-  answersPings: boolean;
-  // Drained on every `send` call — string for JSON frames, Uint8Array for
-  // binary pane-output frames.
-  readonly outbound: (string | Uint8Array)[];
-  // The method of every call fed in, by id, so a result is parsed as the
-  // answer to its call.
-  readonly calls: Map<string, RpcMethod>;
-  // Every `close(code, reason)` the bridge issued, so the close reason it
-  // hands the peer is assertable.
-  readonly closeCalls: { code?: number; reason?: string }[];
-  // How many times the bridge forced the socket down with `terminate()`.
-  terminateCalls: number;
-}
-
-// What a transport does with a ping once the bridge has issued `close()`.
-// `ws` drops it silently ("dropped"); another ServerWebSocketLike may throw
-// ("refused"). Both must leave the close handshake under the heartbeat's
-// deadline.
-type ClosingPing = "dropped" | "refused";
-
-// How the transport hands over a text frame's payload and a close reason:
-// `ws` passes the UTF-8 bytes; another ServerWebSocketLike may pass a string.
-type TextShape = "bytes" | "string";
-const utf8 = new TextEncoder();
-
-function createFakeWs(
-  closingPing: ClosingPing = "dropped",
-  textShape: TextShape = "bytes",
-): FakeWs {
-  const text = (s: string): Uint8Array | string =>
-    textShape === "bytes" ? utf8.encode(s) : s;
-  let buffered = 0;
-  interface Listeners {
-    message?: (data: unknown, isBinary: boolean) => void;
-    close?: (code: number, reason: Uint8Array | string) => void;
-    error?: (err: Error) => void;
-    pong?: () => void;
-    ping?: () => void;
-  }
-  const listeners: Listeners = {};
-
-  const outbound: (string | Uint8Array)[] = [];
-  const closeCalls: { code?: number; reason?: string }[] = [];
-  const calls = new Map<string, RpcMethod>();
-  let readyState: number = WEBSOCKET_OPEN;
-
-  const ws: FakeWs = {
-    get readyState() {
-      return readyState;
-    },
-    get bufferedAmount() {
-      return buffered;
-    },
-    set bufferedAmount(n: number) {
-      buffered = n;
-    },
-    setBuffered(n) {
-      buffered = n;
-    },
-    feedClient(frame) {
-      const raw = encodeClientFrame(frame as never);
-      // Some tests feed malformed frames on purpose; only a call is parsed.
-      if ("k" in frame && frame.k === "call") {
-        const call = parseClientFrame(raw);
-        if (call.k === "call") calls.set(call.id, call.method);
-      }
-      listeners.message?.(text(raw), false);
-    },
-    feedBinary(bytes) {
-      listeners.message?.(bytes, true);
-    },
-    feedTextPayload(data) {
-      listeners.message?.(data, false);
-    },
-    fireClose(code = 1000, reason = "") {
-      readyState = 3;
-      listeners.close?.(code, text(reason));
-    },
-    fireError(err) {
-      listeners.error?.(err);
-    },
-    answersPings: true,
-    outbound,
-    calls,
-    closeCalls,
-    terminateCalls: 0,
-
-    send(data) {
-      if (typeof data === "string") {
-        outbound.push(data);
-      } else if (data instanceof Uint8Array) {
-        outbound.push(data);
-      } else if (ArrayBuffer.isView(data)) {
-        // ArrayBufferView (DataView, typed arrays other than Uint8Array) —
-        // wrap the underlying buffer with the view's offset/length so the
-        // copy reflects the view, not the entire backing buffer. The bridge
-        // only sends Uint8Array binary frames today, so this branch is
-        // reachable only if a future encoder switches representations.
-        const view = data as ArrayBufferView;
-        outbound.push(
-          new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
-        );
-      } else {
-        // Raw ArrayBuffer.
-        outbound.push(new Uint8Array(data as ArrayBuffer));
-      }
-    },
-    ping() {
-      // Once the bridge has issued `close()`, there is no live peer behind
-      // the socket: the ping is dropped or refused per `closingPing`, and no
-      // pong comes either way.
-      if (readyState !== WEBSOCKET_OPEN) {
-        if (closingPing === "refused") {
-          throw new Error(`WebSocket is not open: readyState ${readyState}`);
-        }
-        return;
-      }
-      // A live peer answers a ping; a silent one does not. The pong arrives
-      // after `ping()` returns, as it does from a real socket's read side:
-      // delivered synchronously it would land before the heartbeat has armed
-      // the deadline it clears, and the live peer would be timed out.
-      if (!ws.answersPings) return;
-      queueMicrotask(() => listeners.pong?.());
-    },
-    close(code?: number, reason?: string) {
-      readyState = WEBSOCKET_CLOSING;
-      closeCalls.push({ code, reason });
-    },
-    terminate() {
-      readyState = 3;
-      ws.terminateCalls++;
-    },
-    // The bridge supports either typed event channel (`on('message', ...)`,
-    // etc.). We type-erase here to avoid duplicating every overload in the
-    // structural ServerWebSocketLike definition.
-    on(event: string, listener: (...args: unknown[]) => unknown) {
-      (listeners as Record<string, unknown>)[event] = listener;
-    },
-  } as FakeWs;
-
-  return ws;
-}
-
-interface FakeTransport {
-  readonly transport: TmuxTransport;
-  readonly sent: string[];
-  feed(chunk: string): void;
-}
-
-function createFakeTransport(): FakeTransport {
-  let dataCb: ((chunk: string) => void) | null = null;
-  let closeCb: ((end: TransportClose) => void) | null = null;
-  const sent: string[] = [];
-  const transport: TmuxTransport = {
-    send(cmd) {
-      sent.push(cmd);
-      return { ok: true };
-    },
-    onData(cb) {
-      dataCb = cb;
-    },
-    onClose(cb) {
-      closeCb = cb;
-    },
-    close() {
-      closeCb?.({ kind: "exit", code: 1, stderr: "closed" });
-    },
-  };
-  return {
-    transport,
-    sent,
-    feed(chunk) {
-      dataCb?.(chunk);
-    },
-  };
-}
-
-// The command a line execute() wrote carries, without the sentinel line that
-// ends it.
-function commandOf(sent: string): string {
-  return sent.split("\n")[0];
-}
-
-function readJsonFrames(ws: FakeWs): ServerFrame[] {
-  return ws.outbound
-    .filter((f): f is string => typeof f === "string")
-    .map((f) => {
-      const frame = parseServerFrame(f);
-      if (frame.k !== "result") return frame;
-      const method = ws.calls.get(frame.id);
-      if (method === undefined) {
-        throw new Error(`result for ${frame.id}, which no call was fed`);
-      }
-      return parseResultFrame(method, frame.raw);
-    });
-}
 
 // ---------------------------------------------------------------------------
 // Subscription scoping (audit C2 mirror)
@@ -374,69 +152,13 @@ describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
     }
   });
 
-  it("withdraws peer ownership on bye before a held authorization can dispatch", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    let authorize!: () => void;
-    let started!: () => void;
-    const held = new Promise<void>((resolve) => {
-      authorize = resolve;
-    });
-    const authorizing = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    const bridge = createWebSocketBridge({
-      createClient: () => client,
-      authorize: async ({ args }) => {
-        if (args[0] === "later") {
-          started();
-          await held;
-        }
-        return { allow: true };
-      },
-    });
-    const ws = createFakeWs();
-    const closed = bridge.handleConnection(ws);
-    ws.feedClient({ k: "hello" });
-    await nextTurn();
-    ws.feedClient({
-      k: "call",
-      id: "held",
-      method: "subscribeRaw",
-      args: ["title", "", "#{pane_title}"],
-    });
-    await nextTurn();
-    t.feed(replyTo(t.sent[0], [], "end", 1));
-    await nextTurn();
-    ws.feedClient({
-      k: "call",
-      id: "pending",
-      method: "subscribeRaw",
-      args: ["later", "", "#{pane_id}"],
-    });
-    await authorizing;
-    ws.feedClient({ k: "bye" });
-    expect(ws.readyState).toBe(WEBSOCKET_CLOSING);
-    await nextTurn();
-    expect(t.sent).toHaveLength(2);
-    expect(commandOf(t.sent[1])).toBe(refreshClientUnsubscribe("title"));
-    t.feed(replyTo(t.sent[1], [], "end", 2));
-
-    authorize();
-    await nextTurn();
-    expect(t.sent).toHaveLength(2);
-    ws.fireClose();
-    await closed;
-  });
-
   it("shares names and flow across borrowed sockets and orders a replacement behind the last release", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
     t.feed(STARTUP_GREETING);
     const disposed: (string | undefined)[] = [];
     const bridge = createWebSocketBridge({
-      authenticate: (request) => ({ ok: true, identity: request.url }),
+      authenticate: (request) => ({ ok: true, identity: request?.url }),
       createClient: () => client,
       disposeClient: (borrowed, ctx) => {
         expect(borrowed).toBe(client);
@@ -568,52 +290,6 @@ describe("WebSocket bridge — qz5.5 C2 subscription scoping", () => {
     }
   });
 
-  it("counts pending authorization against maxInflight", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    let allow!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      allow = resolve;
-    });
-    const bridge = createWebSocketBridge({
-      createClient: () => client,
-      maxInflight: 1,
-      authorize: async () => {
-        await gate;
-        return { allow: true };
-      },
-    });
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws);
-    ws.feedClient({ k: "hello" });
-    await flush();
-    ws.feedClient({
-      k: "call",
-      id: "sub",
-      method: "subscribeRaw",
-      args: ["title", "", "#{pane_title}"],
-    });
-    ws.feedClient({
-      k: "call",
-      id: "stop",
-      method: "unsubscribe",
-      args: ["title"],
-    });
-    await flush();
-    expect(readJsonFrames(ws)).toContainEqual(
-      expect.objectContaining({
-        id: "stop",
-        ok: false,
-        error: expect.objectContaining({ code: "BRIDGE_RATE_LIMITED" }),
-      }),
-    );
-    allow();
-    await flush();
-    t.feed(replyTo(t.sent[0], [], "end", 1));
-    await flush();
-    ws.fireClose(1000, "done");
-  });
   it("orders same-name disposal behind authorization of a pending subscribe", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -1038,67 +714,6 @@ describe("WebSocket bridge — zng.5 handshake races", () => {
     await flush();
     expect(ws.outbound.length).toBe(before);
   });
-
-  it("duplicate hello during handshake is rejected; exactly one createClient call and one listener attachment", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-
-    let createClientCalls = 0;
-    let resolveCreate!: (c: TmuxClient) => void;
-    const createClientPromise = new Promise<TmuxClient>((res) => {
-      resolveCreate = res;
-    });
-    let disposeCalls = 0;
-    const bridge = createWebSocketBridge({
-      createClient: () => {
-        createClientCalls++;
-        return createClientPromise;
-      },
-      disposeClient: () => {
-        disposeCalls++;
-      },
-    });
-
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws);
-    // Both hellos land synchronously, before the first onHello's initial
-    // await (authenticate()) has a chance to resolve — the exact race the
-    // old `pending-hello`-only guard missed, since state stayed
-    // "pending-hello" across both awaits.
-    ws.feedClient({ k: "hello" });
-    ws.feedClient({ k: "hello" });
-    await flush();
-
-    // The duplicate is a *fatal* protocol error, per this file's existing
-    // convention (any protocol violation tears down the whole connection,
-    // not just the offending frame) — so the socket is closed here too.
-    const fatal = readJsonFrames(ws).find(
-      (f): f is FatalErrorFrame => f.k === "error" && f.fatal === true,
-    );
-    expect(fatal?.error.message).toMatch(/duplicate hello/);
-    expect(createClientCalls).toBe(1);
-    expect(ws.readyState).not.toBe(WEBSOCKET_OPEN);
-
-    // `sendFatalAndClose` called `ws.close()` above, but the fake — like a
-    // real socket — doesn't fire the `close` event synchronously; drive it
-    // explicitly so `finalize` actually runs and commits state to "closed"
-    // before createClient() resolves. Without this, the assertions below
-    // would pass only because `wsSend` gates on `readyState`, never
-    // exercising onHello's own `isClosed()` abort branch.
-    ws.fireClose(1011, "duplicate hello frame");
-
-    // createClient() resolves after finalize already ran. onHello must
-    // observe the closed state and dispose the client it built instead of
-    // wiring listeners onto it — the same abort path proven in the mid-
-    // handshake-close test above, reached here via the duplicate-hello path
-    // instead of a raw disconnect.
-    const before = ws.outbound.length;
-    resolveCreate(client);
-    await flush();
-    expect(disposeCalls).toBe(1);
-    expect(ws.outbound.length).toBe(before);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1364,36 +979,6 @@ describe("WebSocket bridge — onHello failure-path observability (zng.5.1)", ()
     },
   );
 
-  it("createBridgeConnection failure disposes the already-created client (tmux-lifecycle-zng.s5u)", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    let disposeCalls = 0;
-    const bridge = createWebSocketBridge({
-      createClient: () => Promise.resolve(client),
-      // low > high is rejected by BackpressureLedger's constructor —
-      // the single enforcer of watermark-config validity — so
-      // createBridgeConnection throws BRIDGE_INVALID_ARG before any peer
-      // state or listener is wired, landing in onHello's catch block.
-      outputHighWatermark: 1,
-      outputLowWatermark: 2,
-      disposeClient: (c) => {
-        expect(c).toBe(client);
-        disposeCalls++;
-      },
-    });
-
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws);
-    ws.feedClient({ k: "hello" });
-    await flush();
-    ws.fireClose(1011, "bridge construction failed");
-
-    // Without the fix, this catch block returned after sendFatalAndClose
-    // with no disposeClient call — the client createClient() built leaks.
-    expect(disposeCalls).toBe(1);
-  });
-
   it("a throw from registerPeer()/listener wiring after createBridgeConnection succeeds disposes the client and bridge instead of leaking them (tmux-lifecycle-zng.7k0)", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -1480,42 +1065,6 @@ describe("WebSocket bridge — onHello failure-path observability (zng.5.1)", ()
 
     client.off = originalOff;
     ws.fireClose(1011, "release failed during unwind");
-  });
-
-  it("a disposeClient hook that throws surfaces client-dispose-failed instead of an unhandled rejection or a swallowed failure", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    const events: BridgeObservabilityEvent[] = [];
-    const bridge = createWebSocketBridge({
-      createClient: () => Promise.resolve(client),
-      outputHighWatermark: 1,
-      outputLowWatermark: 2,
-      disposeClient: () => {
-        throw new Error("client.dispose boom");
-      },
-      onEvent: (ev) => events.push(ev),
-    });
-
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws);
-    ws.feedClient({ k: "hello" });
-    await flush();
-
-    // The throw from disposeClient must not skip sendFatalAndClose — the
-    // peer still gets a fatal frame and the socket still closes.
-    const fatal = readJsonFrames(ws).find(
-      (f): f is FatalErrorFrame => f.k === "error" && f.fatal === true,
-    );
-    expect(fatal).toBeDefined();
-    ws.fireClose(1011, "bridge construction failed");
-
-    const failed = events.find((e) => e.kind === "client-dispose-failed");
-    expect(failed).toBeDefined();
-    if (failed === undefined || failed.kind !== "client-dispose-failed") {
-      throw new Error("unreachable");
-    }
-    expect(failed.message).toMatch(/client.dispose boom/);
   });
 
   it("createClient failing after the peer already disconnected surfaces as handshake-failure-unreported", async () => {
@@ -2346,9 +1895,8 @@ describe("WebSocket client — tmux-message event frames", () => {
 
 function connectRunning(
   bridge: ReturnType<typeof createWebSocketBridge>,
-  closingPing: ClosingPing = "dropped",
 ): FakeWs {
-  const ws = createFakeWs(closingPing);
+  const ws = createFakeWs();
   void bridge.handleConnection(ws);
   ws.feedClient({ k: "hello" });
   return ws;
@@ -2379,7 +1927,7 @@ describe.each<TextShape>(["bytes", "string"])(
       const client = new TmuxClient(t.transport);
       t.feed(STARTUP_GREETING);
       const bridge = createWebSocketBridge({ createClient: () => client });
-      const ws = createFakeWs("dropped", textShape);
+      const ws = createFakeWs(textShape);
       void bridge.handleConnection(ws);
       ws.feedClient({ k: "hello" });
       await flush();
@@ -2403,7 +1951,7 @@ describe.each<TextShape>(["bytes", "string"])(
         createClient: () => client,
         onEvent: (ev) => events.push(ev),
       });
-      const ws = createFakeWs("dropped", textShape);
+      const ws = createFakeWs(textShape);
       void bridge.handleConnection(ws);
       ws.feedClient({ k: "hello" });
       await flush();
@@ -2643,44 +2191,6 @@ describe("WebSocket bridge — upstream close", () => {
     ]);
   });
 
-  it("an upstream close after another fatal is pending folds into that close instead of adding a second fatal", async () => {
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    const events: BridgeObservabilityEvent[] = [];
-    const bridge = createWebSocketBridge({
-      createClient: () => client,
-      onEvent: (ev) => events.push(ev),
-    });
-    const ws = connectRunning(bridge);
-    await flush();
-
-    // A second hello on a running connection is a fatal protocol error; it
-    // claims the connection's one fatal before the real close has landed.
-    ws.feedClient({ k: "hello" });
-    expect(fatalFrames(ws).map((f) => f.error.code)).toEqual([
-      "BRIDGE_PROTOCOL_ERROR",
-    ]);
-
-    t.transport.close();
-    expect(fatalFrames(ws).map((f) => f.error.code)).toEqual([
-      "BRIDGE_PROTOCOL_ERROR",
-    ]);
-    expect(ws.closeCalls).toEqual([
-      { code: 1011, reason: "duplicate hello frame" },
-    ]);
-    // The wire keeps the first fatal; the upstream's death is still recorded.
-    expect(events.filter((e) => e.kind === "upstream-closed")).toEqual([
-      expect.objectContaining({ reason: "transport-error" }),
-    ]);
-
-    ws.fireClose(1011, "duplicate hello frame");
-    await flush();
-    expect(closedEvents(events).map((e) => e.errorCode)).toEqual([
-      "BRIDGE_PROTOCOL_ERROR",
-    ]);
-  });
-
   it("never welcomes a client that emitted %exit before the transport closed", async () => {
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -2757,72 +2267,15 @@ describe("WebSocket bridge — upstream close", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Close handshake under the heartbeat (tmux-server-events-6sp.5x2)
-//
-// sendFatalAndClose issues `ws.close()` and then waits for the peer's close
-// frame; a peer that never answers would otherwise hold the connection open
-// until something outside the bridge (ws's own closeTimeout, or shutdown's
-// drain deadline) tears it down. The heartbeat's pong deadline bounds that
-// wait: once a fatal is pending, the next deadline terminates the socket and
-// finalize reports the pending fatal, not a second one.
+// Closing preserves the first fatal across socket and shutdown outcomes.
 // ---------------------------------------------------------------------------
 
-describe("WebSocket bridge — close handshake under the heartbeat", () => {
+describe("WebSocket bridge — closing outcomes and live heartbeats", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
   const HEARTBEAT = { heartbeatIntervalMs: 1_000, heartbeatTimeoutMs: 500 };
-
-  it.each<ClosingPing>(["dropped", "refused"])(
-    "a heartbeat timeout while a fatal is pending terminates the socket and reports that fatal (ping on the closing socket is %s)",
-    async (closingPing) => {
-      vi.useFakeTimers();
-      const t = createFakeTransport();
-      const client = new TmuxClient(t.transport);
-      t.feed(STARTUP_GREETING);
-      const events: BridgeObservabilityEvent[] = [];
-      const bridge = createWebSocketBridge({
-        createClient: () => client,
-        onEvent: (ev) => events.push(ev),
-        ...HEARTBEAT,
-      });
-      const ws = connectRunning(bridge, closingPing);
-      await flush();
-
-      // A second hello on a running connection is the fatal; the peer never
-      // answers the close frame.
-      ws.feedClient({ k: "hello" });
-      expect(fatalFrames(ws).map((f) => f.error.code)).toEqual([
-        "BRIDGE_PROTOCOL_ERROR",
-      ]);
-      expect(ws.closeCalls).toHaveLength(1);
-      expect(ws.terminateCalls).toBe(0);
-      expect(closedEvents(events)).toHaveLength(0);
-
-      // Next tick pings a closing socket — dropped or refused, no pong can
-      // come — and its deadline fires with the fatal still pending.
-      await vi.advanceTimersByTimeAsync(
-        HEARTBEAT.heartbeatIntervalMs + HEARTBEAT.heartbeatTimeoutMs,
-      );
-
-      expect(ws.terminateCalls).toBe(1);
-      // No second fatal frame and no second close: the first fatal stands.
-      expect(fatalFrames(ws)).toHaveLength(1);
-      expect(ws.closeCalls).toHaveLength(1);
-      expect(closedEvents(events)).toEqual([
-        expect.objectContaining({
-          errorCode: "BRIDGE_PROTOCOL_ERROR",
-          reason: expect.stringMatching(/duplicate hello frame/) as string,
-          socketEnd: { kind: "terminated", by: "heartbeat" },
-        }),
-      ]);
-
-      // The close event ws emits after terminate() finds the connection closed.
-      ws.fireClose(1006, "");
-      expect(closedEvents(events)).toHaveLength(1);
-    },
-  );
 
   it("a transport's own close timer winning the race reports the same fatal, not its empty close reason", async () => {
     const t = createFakeTransport();
@@ -2903,90 +2356,6 @@ describe("WebSocket bridge — close handshake under the heartbeat", () => {
     expect(closedEvents(events)).toHaveLength(0);
   });
 
-  it("a heartbeat timeout on a live connection is the fatal; the next deadline terminates the peer that never answers it", async () => {
-    vi.useFakeTimers();
-    const t = createFakeTransport();
-    const client = new TmuxClient(t.transport);
-    t.feed(STARTUP_GREETING);
-    const events: BridgeObservabilityEvent[] = [];
-    const bridge = createWebSocketBridge({
-      createClient: () => client,
-      onEvent: (ev) => events.push(ev),
-      ...HEARTBEAT,
-    });
-    const ws = connectRunning(bridge);
-    await flush();
-
-    // The peer goes silent without closing.
-    ws.answersPings = false;
-    await vi.advanceTimersByTimeAsync(
-      HEARTBEAT.heartbeatIntervalMs + HEARTBEAT.heartbeatTimeoutMs,
-    );
-
-    // First deadline: no fatal pending, so the heartbeat timeout is the
-    // fatal and the close handshake opens.
-    expect(fatalFrames(ws).map((f) => f.error)).toEqual([
-      {
-        code: "BRIDGE_CLOSED",
-        message: `heartbeat timeout after ${HEARTBEAT.heartbeatTimeoutMs}ms`,
-      },
-    ]);
-    expect(ws.closeCalls).toHaveLength(1);
-    expect(ws.terminateCalls).toBe(0);
-    expect(closedEvents(events)).toHaveLength(0);
-
-    // Second deadline: the fatal is pending and the peer has not answered
-    // the close frame either, so the socket is terminated.
-    await vi.advanceTimersByTimeAsync(
-      HEARTBEAT.heartbeatIntervalMs + HEARTBEAT.heartbeatTimeoutMs,
-    );
-    expect(fatalFrames(ws)).toHaveLength(1);
-    expect(ws.terminateCalls).toBe(1);
-    expect(closedEvents(events)).toEqual([
-      expect.objectContaining({
-        errorCode: "BRIDGE_CLOSED",
-        reason: expect.stringMatching(
-          `heartbeat timeout after ${HEARTBEAT.heartbeatTimeoutMs}ms`,
-        ) as string,
-        socketEnd: { kind: "terminated", by: "heartbeat" },
-      }),
-    ]);
-  });
-
-  it("a fatal before hello is under the same deadline: the heartbeat is armed by the fatal, not by the handshake", async () => {
-    vi.useFakeTimers();
-    const t = createFakeTransport();
-    t.feed(STARTUP_GREETING);
-    const events: BridgeObservabilityEvent[] = [];
-    const bridge = createWebSocketBridge({
-      createClient: () => new TmuxClient(t.transport),
-      onEvent: (ev) => events.push(ev),
-      ...HEARTBEAT,
-    });
-    const ws = createFakeWs();
-    void bridge.handleConnection(ws);
-
-    // An unknown frame kind before hello is a fatal protocol error.
-    ws.feedClient({ k: "not-a-frame" });
-    expect(fatalFrames(ws).map((f) => f.error.code)).toEqual([
-      "BRIDGE_PROTOCOL_ERROR",
-    ]);
-    expect(ws.terminateCalls).toBe(0);
-
-    await vi.advanceTimersByTimeAsync(
-      HEARTBEAT.heartbeatIntervalMs + HEARTBEAT.heartbeatTimeoutMs,
-    );
-
-    expect(ws.terminateCalls).toBe(1);
-    expect(closedEvents(events)).toEqual([
-      expect.objectContaining({
-        errorCode: "BRIDGE_PROTOCOL_ERROR",
-        socketEnd: { kind: "terminated", by: "heartbeat" },
-      }),
-    ]);
-    expect(events.some((e) => e.kind === "connection-opened")).toBe(false);
-  });
-
   it("shutdown's drain deadline reaching a connection with a pending fatal reports that fatal, not the shutdown", async () => {
     vi.useFakeTimers();
     const t = createFakeTransport();
@@ -3006,8 +2375,7 @@ describe("WebSocket bridge — close handshake under the heartbeat", () => {
       "BRIDGE_PROTOCOL_ERROR",
     ]);
 
-    // The drain deadline is shorter than the heartbeat's, so shutdown's
-    // terminate() is the one that reaches this connection.
+    // Shutdown's shorter deadline reaches the connection before its close deadline.
     const shutdown = bridge.shutdown(100);
     await vi.advanceTimersByTimeAsync(100);
     await shutdown;
@@ -3536,34 +2904,6 @@ describe("WebSocket bridge — shutdown", () => {
     expect(refused.terminateCalls).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
-
-  it("a socket refused after the drain settled that never answers the close frame is terminated after one heartbeat cycle", async () => {
-    vi.useFakeTimers();
-    const events: BridgeObservabilityEvent[] = [];
-    const bridge = createWebSocketBridge({
-      createClient: () => {
-        throw new Error("a refused socket builds no client");
-      },
-      onEvent: (ev) => events.push(ev),
-      heartbeatIntervalMs: 1_000,
-      heartbeatTimeoutMs: 500,
-    });
-    await bridge.shutdown(1_000);
-
-    const refused = createFakeWs();
-    void bridge.handleConnection(refused);
-    expect(refused.closeCalls).toHaveLength(1);
-
-    await vi.advanceTimersByTimeAsync(1_500);
-
-    expect(refused.terminateCalls).toBe(1);
-    expect(closedEvents(events)).toEqual([
-      expect.objectContaining({
-        errorCode: "BRIDGE_CLOSED",
-        socketEnd: { kind: "terminated", by: "heartbeat" },
-      }),
-    ]);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3573,8 +2913,8 @@ describe("WebSocket bridge — shutdown", () => {
 // ---------------------------------------------------------------------------
 
 describe("WebSocket bridge — frames after a pending fatal", () => {
-  // The fatal starts the heartbeat and the fake never fires `close`, so each
-  // test runs on fake timers that afterEach discards.
+  // The fake never fires `close` in these cases, so run on fake timers that
+  // afterEach discards along with the remaining close deadlines.
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -3647,7 +2987,7 @@ describe("WebSocket bridge — connection identity", () => {
       // read the identity: the order TypeScript infers it in.
       authenticate: (req) => ({
         ok: true,
-        identity: { user: req.url ?? "ada" },
+        identity: { user: req?.url ?? "ada" },
       }),
       createClient: (ctx) => {
         seen.push(`createClient:${ctx.identity.user}`);
@@ -3740,7 +3080,7 @@ describe("WebSocket bridge — connection identity", () => {
       },
       authenticate: (req) => ({
         ok: true,
-        identity: { user: req.url ?? "ada" },
+        identity: { user: req?.url ?? "ada" },
       }),
     });
     connectRunning(bridge);

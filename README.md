@@ -1083,6 +1083,34 @@ and `onCoverageReleaseFailure` on Electron. The WebSocket server reports
 through `onEvent`. A failure shared by several sockets has no single
 socket identity.
 
+### WebSocket connections
+
+The bridge pauses pane output when a viewer falls behind. While data
+remains queued, it checks the socket even on a quiet connection. Once
+all viewers have caught up, the bridge releases the pause. Setting
+`heartbeatIntervalMs: 0` disables pings. Output recovery and the
+five-second deadline for closing the connection still work.
+
+The server expects a socket with a numeric `bufferedAmount`. Custom
+socket adapters must also pass the ping payload back to the server's
+pong listener. The Node `ws` package handles both.
+
+The five-second startup deadline covers the first hello, authentication
+and client creation. If the connection ends while `createClient` is
+pending, the bridge releases a client that arrives later. A host that
+omits the upgrade request passes `undefined` to `authenticate`.
+
+Each request occupies one slot in `maxInflight` and uses one
+`requestTimeoutMs` deadline from admission through authorization and
+execution. A full connection returns `BRIDGE_INFLIGHT_LIMIT`. Exceeding
+`rateLimit` returns `BRIDGE_RATE_LIMITED`. Neither closes the socket.
+After a timeout a command that already reached tmux can still take
+effect. Check the outcome before repeating a command.
+
+Upgrade the WebSocket client with the server. Older clients don't
+recognize the new limit code. Protocol errors (1002) and invalid UTF-8
+(1007) end the connection without an automatic retry.
+
 ## Optional integrations
 
 - **Browser and Electron.** Use `WebSocketTmuxClient` from `/websocket/client`

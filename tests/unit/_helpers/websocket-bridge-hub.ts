@@ -33,8 +33,8 @@ class ServerSocket extends EventEmitter implements ServerWebSocketLike {
     queueMicrotask(() => this.browser.fire("message", { data }));
   }
 
-  ping(): void {
-    queueMicrotask(() => this.emit("pong"));
+  ping(token: string): void {
+    queueMicrotask(() => this.emit("pong", token));
   }
 
   close(code = 1000, reason = ""): void {

@@ -29,8 +29,8 @@ declare const positiveInt: unique symbol;
  *  ToInt32 to a delay of 0 — either way a timer that fires every macrotask. */
 export type DurationMs = number & { readonly [durationMs]: true };
 
-/** Ping period; `0` is the off switch — no probe runs, and no liveness bound
- *  exists. [LAW:types-are-the-program] The switch is a literal in the type, not
+/** Ping period; `0` disables the probes and their pong deadlines.
+ *  [LAW:types-are-the-program] The switch is a literal in the type, not
  *  a `<= 0` range check a reader has to know about. */
 export type HeartbeatInterval = 0 | DurationMs;
 
