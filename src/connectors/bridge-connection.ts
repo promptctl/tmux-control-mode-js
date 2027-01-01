@@ -29,6 +29,7 @@ import { PeerLayoutCoverage } from "./cross-session-layout-ledger.js";
 import {
   BackpressureLedger,
   backpressurePolicy,
+  type OutputWatermarks,
   type ResumeFailure,
 } from "./backpressure-ledger.js";
 
@@ -229,9 +230,10 @@ const NO_ROUTE: EventRoute = { kind: "none" };
 
 export function createBridgeConnection<L extends boolean>(
   opts: BridgeConnectionOptions<L>,
+  watermarks?: OutputWatermarks,
 ): BridgeConnection<L> {
   const { client, reportResourceError } = opts;
-  const policy = backpressurePolicy(opts);
+  const policy = backpressurePolicy(opts, watermarks);
   const backpressure = BackpressureLedger.forClient(client);
   const peers = new Map<Peer, PeerEntry>();
   let nextPeerId = 1;

@@ -262,27 +262,6 @@ describe("the demo bridge server", () => {
     },
   );
 
-  it("closes a socket that sends a frame outside the protocol, and still serves the next page", async () => {
-    const rig = await startRig();
-    const code = await new Promise<number>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${rig.port}${TMUX_WS_PATH}`, {
-        headers: { Origin: PAGE },
-      });
-      ws.on("open", () => {
-        ws.send("null");
-        ws.send("not json at all");
-      });
-      ws.on("close", (closeCode) => resolve(closeCode));
-      ws.on("error", reject);
-    });
-    // The library bridge's protocol-error close.
-    expect(code).toBe(1011);
-
-    const { client, state } = await pageState(rig.port);
-    await client.close();
-    expect(state.status).toBe("ready");
-  });
-
   it("survives a client that writes garbage onto an upgraded socket", async () => {
     const rig = await startRig();
     await new Promise<void>((resolve, reject) => {

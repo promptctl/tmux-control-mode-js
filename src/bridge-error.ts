@@ -72,6 +72,8 @@ export type BridgeErrorCode =
   | "BRIDGE_COMMAND_DENIED"
   /** Per-connection rate limit exceeded. */
   | "BRIDGE_RATE_LIMITED"
+  /** All concurrent request slots on this connection are occupied. */
+  | "BRIDGE_INFLIGHT_LIMIT"
   /** createMainBridge called twice on the same ipcMain. */
   | "BRIDGE_ALREADY_REGISTERED"
   /** Renderer attempted to unsubscribe a name it does not own. */
@@ -100,6 +102,7 @@ const BRIDGE_ERROR_CODES: Readonly<Record<BridgeErrorCode, true>> = {
   BRIDGE_REFUSED: true,
   BRIDGE_COMMAND_DENIED: true,
   BRIDGE_RATE_LIMITED: true,
+  BRIDGE_INFLIGHT_LIMIT: true,
   BRIDGE_ALREADY_REGISTERED: true,
   BRIDGE_UNKNOWN_SUBSCRIPTION: true,
   BRIDGE_SUBSCRIPTION_FORMAT_CONFLICT: true,

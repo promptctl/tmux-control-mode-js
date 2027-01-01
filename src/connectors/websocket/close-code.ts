@@ -37,6 +37,10 @@ export const serverCloseCodeParser: ParserMaker<ServerCloseCode> = parser(
 export const NORMAL_CLOSURE = 1000 as ServerCloseCode;
 /** The bridge is shutting down. */
 export const GOING_AWAY = 1001 as ServerCloseCode;
+/** A peer sent a frame that violates the bridge protocol. */
+export const PROTOCOL_ERROR = 1002 as ServerCloseCode;
+/** A text frame is malformed UTF-8. */
+export const INVALID_PAYLOAD = 1007 as ServerCloseCode;
 /** The bridge hit a condition that kept it from serving the connection. */
 export const INTERNAL_ERROR = 1011 as ServerCloseCode;
 /** Authentication denied the connection: the code an auth hook's denial
@@ -47,11 +51,15 @@ export const REFUSED = 4403 as ServerCloseCode;
 
 /** Whether a close refuses the connection for good: a code in 4400–4499,
  *  the range this bridge reserves for refusals — the same connection would
- *  be refused again, so a client does not retry it. Any other code, or
- *  none, is a close a retry may outlast; a denial that is only for now (a
- *  rate limit) closes outside the range, with 1013 (Try Again Later), say.
+ *  be refused again, so a client does not retry it. A temporary denial
+ *  closes outside the range, for example with 1013 (Try Again Later).
  *  [LAW:one-source-of-truth] The bridge decides finality by the code it
  *  closes with; this range is the one place both sides read it. */
 export function isRefusal(code: number | undefined): boolean {
   return code !== undefined && code >= 4400 && code <= 4499;
+}
+
+/** A reconnect cannot repair a protocol violation or invalid payload. */
+export function isProtocolClose(code: number | undefined): boolean {
+  return code === PROTOCOL_ERROR || code === INVALID_PAYLOAD;
 }

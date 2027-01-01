@@ -102,7 +102,7 @@ async function startFixture(
         return { ok: true, identity: undefined };
       }
       const headerToken =
-        (req.headers["x-auth-token"] as string | undefined) ?? "";
+        (req?.headers["x-auth-token"] as string | undefined) ?? "";
       return headerToken === options.authenticateToken
         ? { ok: true, identity: { token: headerToken } }
         : {

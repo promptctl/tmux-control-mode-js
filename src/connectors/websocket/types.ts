@@ -93,26 +93,18 @@ export interface BrowserWebSocketLike {
 
 export interface ServerWebSocketLike {
   readonly readyState: number;
-  /** Best-effort count of bytes queued by the implementation, used for
-   *  backpressure heuristics. `ws` exposes this as `bufferedAmount`. */
-  readonly bufferedAmount?: number;
+  /** A finite, non-negative count of bytes queued by the implementation. */
+  readonly bufferedAmount: number;
 
   send(
     data: string | ArrayBufferLike | ArrayBufferView,
-    cb?: (err?: Error) => void,
+    cb?: (err?: Error | null) => void,
   ): void;
 
-  /** Send a transport-level ping. May throw: the bridge treats a ping the
-   *  transport refuses as one the peer never answered, so it ends the
-   *  connection under the heartbeat's pong deadline. `ws` drops a ping on a
-   *  closing socket silently, which the bridge handles the same way. */
-  ping(data?: unknown, mask?: boolean, cb?: (err?: Error) => void): void;
+  /** Send a transport-level ping carrying the token the peer must echo. */
+  ping(data?: unknown, mask?: boolean, cb?: (err?: Error | null) => void): void;
 
-  /** Does not throw for a `ServerCloseCode` with a reason of at most 123
-   *  UTF-8 bytes, in any readyState; `ws`'s meets this. The bridge closes
-   *  only with those, and lets anything this throws propagate. A WHATWG-style
-   *  `close()`, which throws for anything but 1000 and 3000–4999, needs an
-   *  adapter. */
+  /** Initiate the close handshake with a reason of at most 123 UTF-8 bytes. */
   close(code?: ServerCloseCode, reason?: string): void;
   terminate(): void;
 
@@ -131,7 +123,7 @@ export interface ServerWebSocketLike {
     listener: (code: number, reason: Uint8Array | string) => void,
   ): void;
   on(event: "error", listener: (err: Error) => void): void;
-  on(event: "pong" | "ping", listener: () => void): void;
+  on(event: "pong", listener: (data: Uint8Array | string) => void): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,19 +159,19 @@ export type AuthResult<Identity = unknown> =
       /** The code the denied socket closes with: one a server may send
        *  (see `ServerCloseCode`). Default 4401. A code in 4400–4499 refuses
        *  the connection for good: a `WebSocketTmuxClient` ends `closed` /
-       *  `refused` and does not retry. Any other code is retried under the
+       *  `refused` and does not retry. The protocol close codes 1002 and
+       *  1007 also end the connection permanently. Other codes use the
        *  client's reconnect policy, so a denial a retry may outlast (a rate
        *  limit, credentials minted afresh per attempt) names one outside
-       *  the range — 1013, Try Again Later, say. A number the socket may not send is the
-       *  hook's defect: the socket closes with 4401 and the denial's reason
-       *  names the value. */
+       *  the range. A denial with an invalid code closes with 4401 and
+       *  a reason that names the defect. */
       readonly code?: number;
       readonly reason: string;
     };
 
 /** Pre-handshake auth: whether a connection may proceed, and as whom. */
 export type Authenticate<Identity = unknown> = (
-  req: UpgradeRequest,
+  req: UpgradeRequest | undefined,
 ) => Promise<AuthResult<Identity>> | AuthResult<Identity>;
 
 export interface AuthorizeRequest<Identity = unknown> {
@@ -215,9 +207,8 @@ export type SocketEnd =
   /** The socket's error event. */
   | { readonly kind: "error"; readonly message: string }
   /** The bridge forced the socket down without a close frame from the peer:
-   *  `shutdown`'s drain deadline passed, or the `heartbeat`'s pong deadline
-   *  passed while the bridge's close handshake was pending. */
-  | { readonly kind: "terminated"; readonly by: "shutdown" | "heartbeat" };
+   *  the shutdown drain or the close handshake reached its deadline. */
+  | { readonly kind: "terminated"; readonly by: "shutdown" | "close-timeout" };
 
 /** A connection's `identity` is `undefined` until `authenticate()` accepts it. */
 export type BridgeObservabilityEvent<Identity = unknown> =
@@ -262,6 +253,9 @@ export type BridgeObservabilityEvent<Identity = unknown> =
       readonly id: string;
       readonly ok: boolean;
       readonly code?: string;
+      readonly message?: string;
+      /** Whether the transport accepted the result for sending. */
+      readonly sent?: boolean;
       readonly durationMs: number;
     }
   | {
@@ -269,6 +263,25 @@ export type BridgeObservabilityEvent<Identity = unknown> =
       readonly identity: Identity | undefined;
       readonly type: string;
       readonly bytes: number;
+    }
+  | {
+      readonly kind: "event-out-failed" | "event-out-skipped";
+      readonly identity: Identity | undefined;
+      readonly type: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "socket-operation-failed";
+      readonly identity: Identity | undefined;
+      readonly operation:
+        | "listen"
+        | "read-state"
+        | "read-buffer"
+        | "send"
+        | "ping"
+        | "close"
+        | "terminate";
+      readonly message: string;
     }
   | {
       readonly kind: "protocol-error";
@@ -344,13 +357,7 @@ export type BridgeObservabilityEvent<Identity = unknown> =
       readonly message: string;
     }
   | {
-      // One release in onHello's acquire-then-unwind stack threw while
-      // unwinding a partially-acquired connection. Each release tears down
-      // one resource independently of the others, so a throw here must not
-      // stop the releases still below it on the stack from running (a
-      // skipped disposeClientSafely leaks the client; a skipped
-      // sendFatalAndClose leaves the peer with no fatal frame) — swallowing
-      // it outright would hide that from the caller instead.
+      // A connection resource's release threw. Other releases continue.
       // [LAW:no-silent-failure]
       readonly kind: "release-failed";
       readonly identity: Identity | undefined;

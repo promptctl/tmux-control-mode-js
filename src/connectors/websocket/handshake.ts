@@ -33,8 +33,14 @@ export type AuthVerdict<Identity> =
 // send is the hook's defect, raised like a throw from the hook.
 const parseCloseCode = serverCloseCodeParser((message) => new Error(message));
 
+interface HelloDeadline {
+  readonly expiresAt: number;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly onTimeout: () => void;
+}
+
 export class Handshake<Identity> {
-  private deadline: ReturnType<typeof setTimeout> | null = null;
+  private deadline: HelloDeadline | undefined;
 
   constructor(
     private readonly timeoutMs: DurationMs,
@@ -42,57 +48,79 @@ export class Handshake<Identity> {
     private readonly authHook: Authenticate<Identity>,
   ) {}
 
-  // Arm the hello-timeout; `onTimeout` fires if hello isn't received in time.
+  // Bound the full handshake, including the host hooks and the welcome.
   arm(onTimeout: () => void): void {
-    this.deadline = setTimeout(onTimeout, this.timeoutMs);
-    this.deadline.unref?.();
+    this.clear();
+    const expiresAt = performance.now() + this.timeoutMs;
+    const timer = setTimeout(() => this.expire(deadline), this.timeoutMs);
+    const deadline = { expiresAt, timer, onTimeout };
+    this.deadline = deadline;
+    timer.unref?.();
   }
 
-  // Disarm the hello-timeout (called when hello is received).
-  clear(): void {
-    if (this.deadline !== null) {
-      clearTimeout(this.deadline);
-      this.deadline = null;
+  // Promise continuations and synchronous hooks can run past the nominal
+  // deadline before the event loop gives the alarm its turn.
+  expireIfDue(): boolean {
+    const deadline = this.deadline;
+    if (deadline === undefined || performance.now() < deadline.expiresAt) {
+      return false;
     }
+    this.expire(deadline);
+    return true;
   }
 
-  // Run the authenticate hook. A denial it returns is its decision and closes
-  // with its code. A hook that throws is a fault, not a decision: the peer is
-  // turned away as BRIDGE_INTERNAL under INTERNAL_ERROR, which a client
-  // retries — an auth backend's outage must not refuse a connection for good
-  // (isRefusal). A code the socket may not send is the hook's own defect, the
-  // same on every retry, so it is a denial naming the defect under
-  // AUTH_DENIED.
+  clear(): void {
+    clearTimeout(this.deadline?.timer);
+    this.deadline = undefined;
+  }
+
+  private expire(deadline: HelloDeadline): void {
+    if (this.deadline !== deadline) return;
+    this.clear();
+    deadline.onTimeout();
+  }
+
   async authenticate(): Promise<AuthVerdict<Identity>> {
-    const req: UpgradeRequest = this.request ?? { headers: {} };
-    let result: AuthResult<Identity>;
     try {
-      result = await this.authHook(req);
+      const result = await this.authHook(this.request);
+      if (typeof result !== "object" || result === null) {
+        throw new Error("expected an authentication decision");
+      }
+      const ok = result.ok;
+      if (ok === true && "identity" in result) {
+        return { ok: true, identity: result.identity };
+      }
+      if (ok === false) {
+        const { reason, code } = result;
+        if (typeof reason !== "string")
+          throw new Error("expected a denial reason");
+        try {
+          const closeCode = parseCloseCode(
+            `close code for denial "${reason}"`,
+            code === undefined ? AUTH_DENIED : code,
+          );
+          return {
+            ok: false,
+            errorCode: "BRIDGE_AUTH_DENIED",
+            closeCode,
+            reason,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: "BRIDGE_AUTH_DENIED",
+            closeCode: AUTH_DENIED,
+            reason: thrownMessage(err),
+          };
+        }
+      }
+      throw new Error("expected an authentication decision");
     } catch (err) {
       return {
         ok: false,
         errorCode: "BRIDGE_INTERNAL",
         closeCode: INTERNAL_ERROR,
         reason: `authenticate failed: ${thrownMessage(err)}`,
-      };
-    }
-    if (result.ok) return result;
-    try {
-      return {
-        ok: false,
-        errorCode: "BRIDGE_AUTH_DENIED",
-        closeCode: parseCloseCode(
-          `close code for denial "${result.reason}"`,
-          result.code ?? AUTH_DENIED,
-        ),
-        reason: result.reason,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        errorCode: "BRIDGE_AUTH_DENIED",
-        closeCode: AUTH_DENIED,
-        reason: thrownMessage(err),
       };
     }
   }

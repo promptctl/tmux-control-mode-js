@@ -153,6 +153,16 @@ export interface ByeFrame {
 
 export type ClientFrame = HelloFrame | CallFrame | PingFrame | ByeFrame;
 
+// [LAW:parse-dont-validate] An addressable bad argument list is a call
+// failure. Keep its identity so the server can answer it or reject a
+// duplicate; only the sending type promises valid argument framing.
+export type ReceivedCallFrame =
+  | CallFrame
+  | (Omit<CallFrame, "args"> & { readonly args: undefined });
+export type ReceivedClientFrame =
+  | Exclude<ClientFrame, CallFrame>
+  | ReceivedCallFrame;
+
 // [LAW:one-source-of-truth] A frame union keyed by its `k`: each kind names
 //   its own variant. Both connectors' handler tables map over it, so a
 //   handler looked up by kind is called with that kind's frame, no cast.
@@ -165,7 +175,7 @@ export type FrameByKind<F extends { readonly k: string }> = {
 // ---------------------------------------------------------------------------
 
 export interface WelcomeLimits {
-  /** Max ms the server will wait for a tmux response per call. */
+  /** Max ms from a call's admission through authorization and response. */
   readonly requestTimeoutMs: DurationMs;
   /** Interval at which the server will ping; `0` when its heartbeat is off. */
   readonly heartbeatIntervalMs: HeartbeatInterval;
@@ -360,7 +370,7 @@ export function decodePaneOutput(buf: Uint8Array): PaneOutputMessage {
 // frame discriminator — same shape as VALIDATORS in ../rpc.ts. The mapped
 // type forces one entry per union variant, so drift between the union and
 // the parser table is a compile-time error.
-// [LAW:single-enforcer] parseClientFrame / parseServerFrame are the only
+// [LAW:single-enforcer] parseReceivedClientFrame / parseServerFrame are the only
 // validation sites for inbound frames, and `wireObject` is the one way any of
 // them reads a field. Downstream operates on typed unions.
 // ---------------------------------------------------------------------------
@@ -371,7 +381,7 @@ type FrameParserTable<F extends { readonly k: string }> = {
   readonly [K in F["k"]]: (raw: unknown) => Extract<F, { k: K }>;
 };
 
-const CLIENT_FRAME_PARSERS: FrameParserTable<ClientFrame> = {
+const CLIENT_FRAME_PARSERS: FrameParserTable<ReceivedClientFrame> = {
   hello: parseHello,
   call: parseCall,
   ping: parsePing,
@@ -388,6 +398,14 @@ const SERVER_FRAME_PARSERS: FrameParserTable<ReceivedServerFrame> = {
 };
 
 export function parseClientFrame(raw: string): ClientFrame {
+  const frame = parseReceivedClientFrame(raw);
+  if (frame.k === "call" && frame.args === undefined) {
+    throw new BridgeProtocolError("call.args must be an array");
+  }
+  return frame;
+}
+
+export function parseReceivedClientFrame(raw: string): ReceivedClientFrame {
   return parseFrame(raw, CLIENT_FRAME_PARSERS, "client");
 }
 
@@ -583,12 +601,12 @@ function wireArray<T>(
 
 // A call as the wire carries it: `method` is any string until
 // parseRpcRequest checks it against the allowlist.
-type WireCall = Omit<CallFrame, "method"> & { readonly method: string };
+type WireCall = Omit<ReceivedCallFrame, "method"> & { readonly method: string };
 
-function parseCall(x: unknown): CallFrame {
+function parseCall(x: unknown): ReceivedCallFrame {
   const m = wireObject<WireCall>(x, "call");
   const method = m.read("method", STRING);
-  return {
+  const identity = {
     k: "call",
     id: m.read("id", NON_EMPTY_STRING),
     // [LAW:types-are-the-program] exception: parseRpcRequest in server.ts owns
@@ -596,8 +614,11 @@ function parseCall(x: unknown): CallFrame {
     // (BRIDGE_UNKNOWN_METHOD, connection stays open); refusing it here would
     // close the connection on client/server version skew.
     method: method as RpcMethod,
-    args: m.read("args", ARRAY),
-  };
+  } as const;
+  const args = m.value("args");
+  return ARRAY.is(args)
+    ? { ...identity, args }
+    : { ...identity, args: undefined };
 }
 
 function parsePing(x: unknown): PingFrame {

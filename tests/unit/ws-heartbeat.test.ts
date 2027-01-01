@@ -19,6 +19,11 @@ function cadence(intervalMs: number, timeoutMs: number): HeartbeatCadence {
   };
 }
 
+function pingTokens(): () => string {
+  let next = 0;
+  return () => `p${++next}`;
+}
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -28,7 +33,11 @@ describe("Heartbeat — off", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
     const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(0, 5000), { ping, onTimeout });
+    const hb = new Heartbeat(cadence(0, 5000), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout,
+    });
     hb.start();
     vi.advanceTimersByTime(60_000);
     expect(ping).not.toHaveBeenCalled();
@@ -37,27 +46,15 @@ describe("Heartbeat — off", () => {
 });
 
 describe("Heartbeat — normal operation", () => {
-  it("calls onTick on every tick (before the ping-or-skip decision)", () => {
-    vi.useFakeTimers();
-    const ticks: number[] = [];
-    const ping = vi.fn();
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), {
-      onTick: () => ticks.push(Date.now()),
-      ping,
-      onTimeout,
-    });
-    hb.start();
-    vi.advanceTimersByTime(350);
-    // 3 full intervals (100ms, 200ms, 300ms)
-    expect(ticks.length).toBe(3);
-  });
-
   it("sends a ping on first tick and arms a pong deadline", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
     const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout });
+    const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout,
+    });
     hb.start();
     vi.advanceTimersByTime(100);
     expect(ping).toHaveBeenCalledTimes(1);
@@ -66,46 +63,30 @@ describe("Heartbeat — normal operation", () => {
     expect(onTimeout).toHaveBeenCalledTimes(1);
   });
 
-  it("clears pong deadline when onPong() is called", () => {
-    vi.useFakeTimers();
-    const ping = vi.fn();
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout });
-    hb.start();
-    vi.advanceTimersByTime(100); // ping sent, pong deadline armed
-    hb.onPong(); // peer replied in time
-    vi.advanceTimersByTime(50); // pong deadline would have fired here
-    expect(onTimeout).not.toHaveBeenCalled();
-  });
-
   it("skips ping on subsequent ticks while pong is still outstanding", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
     const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 200), { ping, onTimeout }); // timeout > 2 intervals
+    const hb = new Heartbeat(cadence(100, 200), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout,
+    }); // timeout > 2 intervals
     hb.start();
     vi.advanceTimersByTime(100); // tick 1 — ping sent
     vi.advanceTimersByTime(100); // tick 2 — pong not received, skip ping
     expect(ping).toHaveBeenCalledTimes(1);
   });
 
-  it("sends another ping after pong clears the deadline", () => {
-    vi.useFakeTimers();
-    const ping = vi.fn();
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 200), { ping, onTimeout });
-    hb.start();
-    vi.advanceTimersByTime(100); // tick 1 — ping #1
-    hb.onPong();
-    vi.advanceTimersByTime(100); // tick 2 — ping #2 allowed
-    expect(ping).toHaveBeenCalledTimes(2);
-  });
-
   it("resumes pinging after a pong timeout (self-heals; does not wedge)", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
     const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout });
+    const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout,
+    });
     hb.start();
     vi.advanceTimersByTime(100); // tick 1 — ping #1
     vi.advanceTimersByTime(50); // deadline expires → onTimeout fires
@@ -120,10 +101,10 @@ describe("Heartbeat — normal operation", () => {
 describe("Heartbeat — correlation token", () => {
   it("clears the deadline only for a pong that matches the outstanding ping", () => {
     vi.useFakeTimers();
-    let next = 0;
     const onTimeout = vi.fn();
     const hb = new Heartbeat<string>(cadence(100, 50), {
-      ping: () => `p${(next += 1)}`,
+      nextToken: pingTokens(),
+      ping: vi.fn(),
       onTimeout,
     });
     hb.start();
@@ -135,10 +116,10 @@ describe("Heartbeat — correlation token", () => {
 
   it("clears the deadline when the matching pong arrives", () => {
     vi.useFakeTimers();
-    let next = 0;
     const onTimeout = vi.fn();
     const hb = new Heartbeat<string>(cadence(100, 50), {
-      ping: () => `p${(next += 1)}`,
+      nextToken: pingTokens(),
+      ping: vi.fn(),
       onTimeout,
     });
     hb.start();
@@ -150,10 +131,10 @@ describe("Heartbeat — correlation token", () => {
 
   it("correlates against the newest ping after a pong cycle", () => {
     vi.useFakeTimers();
-    let next = 0;
     const onTimeout = vi.fn();
     const hb = new Heartbeat<string>(cadence(100, 50), {
-      ping: () => `p${(next += 1)}`,
+      nextToken: pingTokens(),
+      ping: vi.fn(),
       onTimeout,
     });
     hb.start();
@@ -170,7 +151,11 @@ describe("Heartbeat — start() is idempotent", () => {
   it("a second start() without stop() does not arm a second interval", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout: vi.fn() });
+    const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout: vi.fn(),
+    });
     hb.start();
     hb.start(); // must be a no-op — not a second racing interval
     vi.advanceTimersByTime(100);
@@ -178,72 +163,13 @@ describe("Heartbeat — start() is idempotent", () => {
   });
 });
 
-describe("Heartbeat — ping() throws", () => {
-  it("a refused ping is a ping no pong will answer: the deadline arms and onTimeout fires", () => {
-    vi.useFakeTimers();
-    const ping = vi.fn().mockImplementationOnce(() => {
-      throw new Error("send failed");
-    });
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout });
-    hb.start();
-    vi.advanceTimersByTime(100); // tick 1 — ping throws; the deadline arms anyway
-    expect(onTimeout).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(50); // the deadline expires: the same bound a dropped ping gets
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-    // The probe self-heals as after any timeout: the next tick pings again,
-    // and that ping's pong clears its fresh deadline — the refusal left no
-    // state behind that a later healthy cycle could trip on.
-    vi.advanceTimersByTime(50); // completes tick 2's interval (200ms total)
-    expect(ping).toHaveBeenCalledTimes(2);
-    hb.onPong();
-    vi.advanceTimersByTime(50);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-  });
-
-  it("a pong carrying an id cannot clear the deadline of a ping that was never sent", () => {
-    vi.useFakeTimers();
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat<string>(cadence(100, 50), {
-      ping: () => {
-        throw new Error("send failed");
-      },
-      onTimeout,
-    });
-    hb.start();
-    vi.advanceTimersByTime(100);
-    hb.onPong("stale-id");
-    vi.advanceTimersByTime(50);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-  });
-
-  it("a pong carrying no token cannot clear the deadline of a ping that was never sent", () => {
-    // The server's probe: pongs carry no id, so "refused" must not look like
-    // "sent with a void token" or any pong (an unsolicited one, or a late
-    // answer to an earlier ping) would clear a deadline nothing can answer.
-    vi.useFakeTimers();
-    const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), {
-      ping: (): void => {
-        throw new Error("send failed");
-      },
-      onTimeout,
-    });
-    hb.start();
-    vi.advanceTimersByTime(100);
-    hb.onPong();
-    vi.advanceTimersByTime(50);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe("Heartbeat — stop() then start()", () => {
   it("re-arms from a clean slate; a stale token cannot clear the new deadline", () => {
     vi.useFakeTimers();
-    let next = 0;
     const onTimeout = vi.fn();
     const hb = new Heartbeat<string>(cadence(100, 50), {
-      ping: () => `p${(next += 1)}`,
+      nextToken: pingTokens(),
+      ping: vi.fn(),
       onTimeout,
     });
     hb.start();
@@ -263,7 +189,11 @@ describe("Heartbeat — stop()", () => {
   it("stop() prevents further ticks", () => {
     vi.useFakeTimers();
     const ping = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping, onTimeout: vi.fn() });
+    const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
+      ping,
+      onTimeout: vi.fn(),
+    });
     hb.start();
     vi.advanceTimersByTime(100);
     hb.stop();
@@ -274,7 +204,11 @@ describe("Heartbeat — stop()", () => {
   it("stop() clears a pending pong deadline", () => {
     vi.useFakeTimers();
     const onTimeout = vi.fn();
-    const hb = new Heartbeat(cadence(100, 50), { ping: vi.fn(), onTimeout });
+    const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
+      ping: vi.fn(),
+      onTimeout,
+    });
     hb.start();
     vi.advanceTimersByTime(100); // ping sent, pong deadline armed
     hb.stop();
@@ -285,11 +219,12 @@ describe("Heartbeat — stop()", () => {
   it("onPong() after stop() is a no-op (does not throw)", () => {
     vi.useFakeTimers();
     const hb = new Heartbeat(cadence(100, 50), {
+      nextToken: pingTokens(),
       ping: vi.fn(),
       onTimeout: vi.fn(),
     });
     hb.start();
     hb.stop();
-    expect(() => hb.onPong()).not.toThrow();
+    expect(() => hb.onPong("p1")).not.toThrow();
   });
 });

@@ -6,6 +6,28 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Custom WebSocket server adapters must expose `bufferedAmount` and
+  forward pong payloads. An authentication hook receives `undefined`
+  when the host supplies no upgrade request.
+- The five-second startup deadline now includes authentication and
+  client creation. Turning off heartbeats leaves the close deadline in
+  effect. Invalid output thresholds fail at bridge construction.
+- Upgrade both WebSocket peers together. A full connection now returns
+  `BRIDGE_INFLIGHT_LIMIT`. Rate refusals keep `BRIDGE_RATE_LIMITED`.
+  Protocol errors (1002) and invalid UTF-8 (1007) stop automatic retries.
+
+### Fixed
+
+- WebSocket viewers that catch up on a quiet connection resume pane
+  output even with heartbeats disabled.
+- Each WebSocket call keeps its own reply and deadline through approval
+  and execution. A late result cannot answer a newer call with the same ID.
+- The server stops accepting work on goodbye and releases clients that
+  finish connecting after their viewer leaves. A failed authorization
+  hook reports `BRIDGE_INTERNAL` separately from an explicit denial.
+
 ## [0.16.0] - 2026-12-29
 
 ### Changed

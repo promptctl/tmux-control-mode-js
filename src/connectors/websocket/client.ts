@@ -110,11 +110,10 @@ import {
   ReconnectController,
   type ReconnectDecision,
 } from "./reconnect-controller.js";
-import { isRefusal } from "./close-code.js";
+import { isProtocolClose, isRefusal } from "./close-code.js";
 
-// How a connection the client did not keep ends: closed for good in the
-// state it names (the consumer closed it, or the server refused it), or the
-// reconnect controller's decision.
+// A terminal close names its state. Other closes use the reconnect
+// controller's decision.
 type Closed = Extract<ConnectionState, { status: "closed" }>;
 type ConnectionEnding =
   | {
@@ -892,7 +891,10 @@ export class WebSocketTmuxClient
         : event.code !== undefined
           ? `close ${event.code}`
           : "closed";
-    const err = new BridgeError("BRIDGE_CLOSED", reason);
+    const err = isProtocolClose(event.code)
+      ? (this.connection?.fatal ??
+        new BridgeError("BRIDGE_PROTOCOL_ERROR", reason))
+      : new BridgeError("BRIDGE_CLOSED", reason);
     this.finalizeConnection(err, event.code);
   };
 
@@ -927,10 +929,9 @@ export class WebSocketTmuxClient
     this.outbox.drain(err);
 
     // [LAW:dataflow-not-control-flow] How the connection ends is one value;
-    // this switch maps it onto connection state and does nothing else. A
-    // consumer's close and a server's refusal (isRefusal) never retry, so only
-    // the remaining ends ask the controller, which arms the retry timer (if
-    // any) inside schedule() — its sole owner.
+    // this switch maps it onto connection state. A consumer's close, a
+    // server's refusal and a protocol fault are terminal. Other closes
+    // ask the controller, which owns any retry timer.
     // [LAW:no-ambient-temporal-coupling] Every end but a scheduled retry is
     //   permanent: it ends all sinks and retires the runner. Sinks survive a
     //   reconnect.
@@ -947,7 +948,12 @@ export class WebSocketTmuxClient
               error: conn?.fatal ?? err,
             },
           }
-        : this.reconnect.schedule();
+        : isProtocolClose(serverCloseCode)
+          ? {
+              kind: "closed",
+              state: { status: "closed", reason: "transport-error" },
+            }
+          : this.reconnect.schedule();
     switch (ending.kind) {
       case "closed":
         this.closePermanently(ending.state, err);
@@ -1062,9 +1068,6 @@ export class WebSocketTmuxClient
     ws: BrowserWebSocketLike,
     limits: WelcomeLimits,
   ): Heartbeat<string> {
-    // [LAW:one-type-per-behavior] The client's ping correlates its pong by id
-    // (Token = string); ping() emits the frame and returns the id the matching
-    // pong will carry, so the shell holds no ping-id state.
     // Cadence policy: the consumer's interval when given, else the server's
     // advertised one — both stamped at their borders (constructor, parseWelcome).
     return new Heartbeat<string>(
@@ -1073,13 +1076,12 @@ export class WebSocketTmuxClient
         timeoutMs: this.peerTimeoutMs.heartbeat,
       },
       {
+        nextToken: () => this.id(),
         // A timer's callback is an entry point: a socket whose send or close
         // fires its events synchronously settles them inside this step.
-        ping: () =>
+        ping: (id) =>
           this.delivery.step(() => {
-            const id = this.id();
             sendOn(ws, encodeClientFrame({ k: "ping", id }));
-            return id;
           }),
         // No pong: the peer is gone. Release stops the heartbeat, so its
         // deadline only passes while its own connection is the current one.

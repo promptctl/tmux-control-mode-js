@@ -1,8 +1,7 @@
 // src/connectors/websocket/rate-limiter.ts
 // [LAW:decomposition] Sliding-window call-rate enforcer extracted from
 // Connection. Owns `window`; Connection holds no rate state.
-import { parsePositiveInt, type PositiveInt } from "./limits.js";
-import type { RateLimitConfig } from "./types.js";
+import { invalidArg, parsePositiveInt, type PositiveInt } from "./limits.js";
 
 /** A consumer's `RateLimitConfig` as `parseRateLimit` parsed it.
  *  [LAW:types-are-the-program] The stamps are why `check()` checks nothing: a
@@ -14,15 +13,22 @@ export interface RateLimit {
   readonly windowMs: PositiveInt;
 }
 
-/** Throws `BRIDGE_INVALID_ARG` naming `rateLimit.<field>` and its value.
+/** Throws `BRIDGE_INVALID_ARG` naming the option or its invalid field.
  *  `undefined` is unlimited. */
-export function parseRateLimit(
-  cfg: RateLimitConfig | undefined,
-): RateLimit | undefined {
+export function parseRateLimit(cfg: unknown): RateLimit | undefined {
   if (cfg === undefined) return undefined;
+  if (cfg === null || typeof cfg !== "object" || Array.isArray(cfg)) {
+    throw invalidArg(`rateLimit (${String(cfg)}) must be an object`);
+  }
   return {
-    maxCalls: parsePositiveInt("rateLimit.maxCalls", cfg.maxCalls),
-    windowMs: parsePositiveInt("rateLimit.windowMs", cfg.windowMs),
+    maxCalls: parsePositiveInt(
+      "rateLimit.maxCalls",
+      "maxCalls" in cfg ? cfg.maxCalls : undefined,
+    ),
+    windowMs: parsePositiveInt(
+      "rateLimit.windowMs",
+      "windowMs" in cfg ? cfg.windowMs : undefined,
+    ),
   };
 }
 

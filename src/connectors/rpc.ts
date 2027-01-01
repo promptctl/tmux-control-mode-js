@@ -363,19 +363,28 @@ const VALIDATORS: Validators = Object.assign(
         );
       }
       const obj = opts as Record<string, unknown>;
-      // [LAW:single-enforcer] Full field validation — the encoder consumes
-      // validated data, it is not a second validator.
-      if ("vertical" in obj && typeof obj.vertical !== "boolean") {
-        throw new RpcError(
-          "INVALID_ARG",
-          "splitWindow: options.vertical must be a boolean",
-        );
+      const split: { vertical?: boolean; target?: string } = {};
+      // [LAW:parse-dont-validate] Read each supplied field once. The
+      // encoder receives the same values that passed validation.
+      if ("vertical" in obj) {
+        const vertical = obj.vertical;
+        if (typeof vertical !== "boolean") {
+          throw new RpcError(
+            "INVALID_ARG",
+            "splitWindow: options.vertical must be a boolean",
+          );
+        }
+        split.vertical = vertical;
       }
-      if ("target" in obj && typeof obj.target !== "string") {
-        throw new RpcError(
-          "INVALID_ARG",
-          "splitWindow: options.target must be a string",
-        );
+      if ("target" in obj) {
+        const target = obj.target;
+        if (typeof target !== "string") {
+          throw new RpcError(
+            "INVALID_ARG",
+            "splitWindow: options.target must be a string",
+          );
+        }
+        split.target = target;
       }
       for (const key of Object.keys(obj)) {
         if (!KNOWN_SPLIT_OPTIONS.has(key)) {
@@ -385,7 +394,7 @@ const VALIDATORS: Validators = Object.assign(
           );
         }
       }
-      return [opts as WireSplit] as const;
+      return [split] as const;
     },
     setSize: parseSizeArgs,
     setWindowSize: parseWindowSizeArgs,
@@ -592,15 +601,19 @@ function requireStringArray(
       `arg ${index} (${name}) must be an array`,
     );
   }
-  for (let i = 0; i < v.length; i++) {
-    if (typeof v[i] !== "string") {
+  const values: string[] = [];
+  const length = v.length;
+  for (let i = 0; i < length; i++) {
+    const value: unknown = v[i];
+    if (typeof value !== "string") {
       throw new RpcError(
         "INVALID_ARG",
         `arg ${index} (${name})[${i}] must be a string`,
       );
     }
+    values.push(value);
   }
-  return v as readonly string[];
+  return values;
 }
 
 const PANE_ACTIONS: ReadonlySet<string> = new Set<string>(

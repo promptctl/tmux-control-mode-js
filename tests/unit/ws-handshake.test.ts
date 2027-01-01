@@ -58,13 +58,6 @@ describe("Handshake — authenticate()", () => {
     });
   });
 
-  it("supplies empty request to hook when no request is provided", async () => {
-    const hook = vi.fn().mockResolvedValue({ ok: true, identity: undefined });
-    const hs = new Handshake(ms(100), undefined, hook);
-    await hs.authenticate();
-    expect(hook).toHaveBeenCalledWith({ headers: {} });
-  });
-
   it("maps an auth hook's denial naming no code to close code 4401", async () => {
     const hook = vi
       .fn()
