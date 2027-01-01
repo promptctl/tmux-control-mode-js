@@ -220,6 +220,28 @@ describe("parseRpcRequest — arg shape", () => {
     expect(out.method).toBe("splitWindow");
     expect(out.args).toEqual([{ vertical: true, target: "%0" }]);
   });
+
+  it("returns the validated split target even if the supplied accessor changes it", () => {
+    let target = "%0";
+    const options = {
+      get target() {
+        const previous = target;
+        target = "%1";
+        return previous;
+      },
+    };
+
+    const request = parseRpcRequest({ method: "splitWindow", args: [options] });
+    expect(request.args).toEqual([{ target: "%0" }]);
+  });
+
+  it("returns validated flags independently of subsequent changes to the supplied array", () => {
+    const flags = ["no-output"];
+    const request = parseRpcRequest({ method: "setFlags", args: [flags] });
+    flags[0] = "other";
+
+    expect(request.args).toEqual([["no-output"]]);
+  });
 });
 
 // ---------------------------------------------------------------------------

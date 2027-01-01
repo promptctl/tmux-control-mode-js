@@ -37,6 +37,20 @@ describe("Handshake — hello timeout", () => {
     expect(onTimeout).not.toHaveBeenCalled();
   });
 
+  it("rearming replaces the original alarm and gives the new callback its own deadline", () => {
+    vi.useFakeTimers();
+    const alarms: string[] = [];
+    const hs = new Handshake(ms(100), undefined, acceptAll);
+    hs.arm(() => alarms.push("original"));
+    vi.advanceTimersByTime(70);
+    hs.arm(() => alarms.push("replacement"));
+
+    vi.advanceTimersByTime(30);
+    expect(alarms).toEqual([]);
+    vi.advanceTimersByTime(70);
+    expect(alarms).toEqual(["replacement"]);
+  });
+
   it("clear() before arm() is a no-op (does not throw)", () => {
     const hs = new Handshake(ms(100), undefined, acceptAll);
     expect(() => hs.clear()).not.toThrow();

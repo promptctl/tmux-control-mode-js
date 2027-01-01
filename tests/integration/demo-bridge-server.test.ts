@@ -262,6 +262,61 @@ describe("the demo bridge server", () => {
     },
   );
 
+  it("closes a peer that skips hello with 1002 and serves the next page", async ({
+    signal,
+  }) => {
+    const rig = await startRig();
+    const bad = new WebSocket(`ws://127.0.0.1:${rig.port}${TMUX_WS_PATH}`, {
+      headers: { Origin: PAGE },
+    });
+    const terminateBad = () => bad.terminate();
+    signal.addEventListener("abort", terminateBad, { once: true });
+    const replies: unknown[] = [];
+    const close = new Promise<{ code: number; reason: string }>(
+      (resolve, reject) => {
+        bad.once("open", () =>
+          bad.send(JSON.stringify({ k: "ping", id: "early" })),
+        );
+        bad.on("message", (data) => {
+          try {
+            replies.push(JSON.parse(data.toString()) as unknown);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        bad.once("close", (code, reason) =>
+          resolve({ code, reason: reason.toString() }),
+        );
+        bad.on("error", reject);
+      },
+    );
+
+    try {
+      await expect(close).resolves.toMatchObject({
+        code: 1002,
+        reason: expect.stringContaining("before hello"),
+      });
+      expect(replies).toMatchObject([
+        { k: "error", fatal: true, error: { code: "BRIDGE_PROTOCOL_ERROR" } },
+      ]);
+      expect(rig.spawned()).toBe(0);
+    } finally {
+      signal.removeEventListener("abort", terminateBad);
+      terminateBad();
+    }
+
+    const { client, state } = await pageState(rig.port);
+    try {
+      expect(state.status).toBe("ready");
+      await expect(client.execute("list-sessions")).resolves.toMatchObject({
+        success: true,
+      });
+      expect(rig.spawned()).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("survives a client that writes garbage onto an upgraded socket", async () => {
     const rig = await startRig();
     await new Promise<void>((resolve, reject) => {

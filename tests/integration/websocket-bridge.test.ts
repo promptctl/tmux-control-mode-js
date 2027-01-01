@@ -44,7 +44,6 @@ import {
 import type {
   BridgeObservabilityEvent,
   BrowserWebSocketLike,
-  ServerWebSocketLike,
 } from "../../src/connectors/websocket/types.js";
 import {
   serverScope,
@@ -132,7 +131,7 @@ async function startFixture(
     const headers: Record<string, string | string[] | undefined> = {};
     for (const [k, v] of Object.entries(req.headers))
       headers[k.toLowerCase()] = v;
-    void bridge.handleConnection(ws as unknown as ServerWebSocketLike, {
+    void bridge.handleConnection(ws, {
       url: req.url,
       headers,
       remoteAddress: req.socket.remoteAddress ?? undefined,

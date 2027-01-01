@@ -164,6 +164,32 @@ describe("Heartbeat — start() is idempotent", () => {
 });
 
 describe("Heartbeat — stop() then start()", () => {
+  it("a restart during ping leaves the new probe free to accept an immediate echo", () => {
+    vi.useFakeTimers();
+    const tokens: string[] = [];
+    const onTimeout = vi.fn();
+    const hb = new Heartbeat(cadence(50, 25), {
+      nextToken: pingTokens(),
+      ping(token) {
+        tokens.push(token);
+        if (tokens.length === 1) {
+          hb.stop();
+          hb.start();
+        } else {
+          hb.onPong(token);
+        }
+      },
+      onTimeout,
+    });
+    hb.start();
+
+    vi.advanceTimersByTime(149);
+
+    expect(tokens).toEqual(["p1", "p2"]);
+    expect(onTimeout).not.toHaveBeenCalled();
+    hb.stop();
+  });
+
   it("re-arms from a clean slate; a stale token cannot clear the new deadline", () => {
     vi.useFakeTimers();
     const onTimeout = vi.fn();
