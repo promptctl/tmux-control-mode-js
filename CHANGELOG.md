@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-01
+
 ### Changed
 
 - Custom WebSocket server adapters must expose `bufferedAmount` and
@@ -27,6 +29,9 @@ All notable changes to this project are documented here. Format follows
 - The server stops accepting work on goodbye and releases clients that
   finish connecting after their viewer leaves. A failed authorization
   hook reports `BRIDGE_INTERNAL` separately from an explicit denial.
+- `capturePaneScreen` reports the dimensions of the rows it captured.
+  It uses an extra round trip to check the grid in tmux immediately
+  before capture. A mismatch rejects with `TmuxReplyFormatError`.
 
 ## [0.16.0] - 2026-12-29
 
@@ -1623,7 +1628,8 @@ Zero runtime dependencies (enforced at publish time). Ships `dist/` only.
 - tmux ≥ 3.2. The 3.2 floor is load-bearing; see the Compatibility section of
   [`README.md`](./README.md) for details.
 
-[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/promptctl/tmux-control-mode-js/compare/v0.13.0...v0.14.0

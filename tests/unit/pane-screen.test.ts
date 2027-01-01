@@ -14,23 +14,55 @@ function reply(...output: string[]) {
     },
   };
 }
-it("keeps blank rows, byte values and a bounded history", async () => {
-  const result = await capturePaneScreen(
-    reply("\xc3\xa9", "", "", "", "0\t8\t2\t12\t"),
-    "%3",
-    { history: 1 },
-  );
-  expect(result.paneId).toBe("%3");
-  expect(result.lines.map((row) => [...row])).toEqual([[0xc3, 0xa9], [], []]);
+
+function screenReply(metadata: string, ...output: string[]) {
+  return {
+    execute: vi
+      .fn(reply().execute)
+      .mockImplementationOnce(reply(metadata).execute)
+      .mockImplementationOnce(reply(...output).execute),
+  };
+}
+
+it.each([
+  { history: 1, available: 12, comparison: "#{e|>=:#{history_size},1}" },
+  { history: 1, available: 1, comparison: "#{e|>=:#{history_size},1}" },
+  { history: 2, available: 1, comparison: "#{==:#{history_size},1}" },
+  { history: "all", available: 1, comparison: "#{==:#{history_size},1}" },
+] as const)(
+  "keeps blank rows and bytes with history $history and $available available",
+  async ({ history, available, comparison }) => {
+    const client = screenReply(
+      `8\t2\t${available}\t`,
+      "\xc3\xa9",
+      "",
+      "",
+      "",
+      "0\t",
+    );
+    const result = await capturePaneScreen(client, "%3", { history });
+    expect(client.execute).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining(
+        `#{&&:#{==:#{pane_width}x#{pane_height},8x2},${comparison}}`,
+      ),
+    );
+    expect(client.execute).toHaveBeenCalledTimes(2);
+    expect(result.paneId).toBe("%3");
+    expect(result.lines.map((row) => [...row])).toEqual([[0xc3, 0xa9], [], []]);
+  },
+);
+
+it("keeps every row of a blank screen", async () => {
   expect(
-    (await capturePaneScreen(reply("", "", "0\t8\t2\t0\t"), result.paneId))
+    (await capturePaneScreen(screenReply("8\t2\t0\t", "", "", "0\t"), "%3"))
       .lines,
   ).toEqual([new Uint8Array(), new Uint8Array()]);
 });
 
 it("strips framing from each screen row without joining or trimming it", async () => {
   const capture = await capturePaneScreen(
-    reply("W %end \xc3\xa9 ", "- %error", "- ", "1\t8\t2\t12\t"),
+    screenReply("8\t2\t12\t", "W %end \xc3\xa9 ", "- %error", "- ", "1\t"),
     "%3",
     { history: 1 },
   );
@@ -46,14 +78,18 @@ it.each([false, true])(
   "preserves every row byte with framing %s",
   async (framed) => {
     // LF delimits protocol rows. All other bytes, including a final CR, belong
-    // to the row even when the metadata footer has a structural CR.
+    // to the row even when the metadata and footer have structural CRs.
     const values = Array.from({ length: 256 }, (_, byte) => byte).filter(
       (byte) => byte !== 0x0a,
     );
     const expected = Uint8Array.from([...values, 0x0d]);
     const data = String.fromCharCode(...expected);
     const capture = await capturePaneScreen(
-      reply(framed ? `W ${data}` : data, `${Number(framed)}\t256\t1\t0\t\r`),
+      screenReply(
+        "256\t1\t0\t\r",
+        framed ? `W ${data}` : data,
+        `${Number(framed)}\t\r`,
+      ),
       "%0",
     );
     expect(capture.lines).toEqual([expected]);
@@ -62,7 +98,7 @@ it.each([false, true])(
 
 it("rejects an extra framed blank instead of dropping a captured row", async () => {
   await expect(
-    capturePaneScreen(reply("- first", "- ", "1\t8\t1\t0\t"), "%3"),
+    capturePaneScreen(screenReply("8\t1\t0\t", "- first", "- ", "1\t"), "%3"),
   ).rejects.toThrow("expected 1 capture rows, received 2");
 });
 
@@ -99,40 +135,72 @@ it.each([
   expect(execute).not.toHaveBeenCalled();
 });
 
-it("distinguishes a failed or malformed capture from an empty screen", async () => {
+it("propagates a failed request without dispatching it again", async () => {
   const refusal = new Error("gone");
-  await expect(
-    capturePaneScreen(
-      {
-        async execute() {
-          throw refusal;
-        },
-      },
-      "%1",
-    ),
-  ).rejects.toBe(refusal);
-  await expect(
-    capturePaneScreen(
-      {
-        async execute() {
-          const response = await reply("row", "0\t8\t1\t0\t").execute();
-          return { ...response, success: false };
-        },
-      },
-      "%1",
-    ),
-  ).rejects.toBeInstanceOf(TmuxCommandError);
-  for (const bad of [
-    reply(),
-    reply("0\t0\t3\t0\t"),
-    reply("0\t8\t3\t0\t"),
-    reply("%end", "1\t8\t1\t0\t"),
-    reply("1\t8\t1\t0\t"),
-    reply("- row", "2\t8\t1\t0\t"),
+  const readMetadata = vi.fn(reply().execute).mockRejectedValueOnce(refusal);
+  await expect(capturePaneScreen({ execute: readMetadata }, "%1")).rejects.toBe(
+    refusal,
+  );
+  expect(readMetadata).toHaveBeenCalledTimes(1);
+
+  const denied = await reply("pane disappeared").execute();
+  const execute = vi
+    .fn(reply().execute)
+    .mockImplementationOnce(reply("8\t1\t0\t").execute)
+    .mockResolvedValueOnce({ ...denied, success: false });
+  await expect(capturePaneScreen({ execute }, "%1")).rejects.toBeInstanceOf(
+    TmuxCommandError,
+  );
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
+it("rejects missing or malformed pane metadata before attempting capture", async () => {
+  for (const output of [
+    [],
+    ["8\t1\t0\t", "8\t1\t0\t"],
+    ["8\t1\t0"],
+    ["1\t8\t1\t0\t"],
+    ["0\t1\t0\t"],
+    ["8\t1\tunknown\t"],
   ]) {
-    await expect(capturePaneScreen(bad, "%1")).rejects.toBeInstanceOf(
+    const execute = vi.fn(reply(...output).execute);
+    const result = capturePaneScreen({ execute }, "%1");
+    await expect(result).rejects.toBeInstanceOf(TmuxReplyFormatError);
+    await expect(result).rejects.toThrow("invalid pane screen metadata");
+    expect(execute).toHaveBeenCalledTimes(1);
+  }
+});
+
+it("reports a grid change when tmux skips capture and does not retry", async () => {
+  const client = screenReply("20\t6\t0\t");
+  const result = capturePaneScreen(client, "%3");
+  await expect(result).rejects.toBeInstanceOf(TmuxReplyFormatError);
+  await expect(result).rejects.toThrow("pane grid changed before capture");
+  expect(client.execute).toHaveBeenNthCalledWith(
+    1,
+    expect.stringContaining("display-message -p -t '%3'"),
+  );
+  expect(client.execute).toHaveBeenNthCalledWith(
+    2,
+    expect.stringContaining("#{==:#{pane_width}x#{pane_height},20x6}"),
+  );
+  expect(client.execute).toHaveBeenCalledTimes(2);
+});
+
+it("rejects truncated rows or an invalid framing footer", async () => {
+  for (const output of [
+    ["row"],
+    ["row", "0\t8\t1\t0\t"],
+    ["%end", "1\t"],
+    ["1\t"],
+    ["0\t"],
+    ["- row", "2\t"],
+  ]) {
+    const client = screenReply("8\t1\t0\t", ...output);
+    await expect(capturePaneScreen(client, "%1")).rejects.toBeInstanceOf(
       TmuxReplyFormatError,
     );
+    expect(client.execute).toHaveBeenCalledTimes(2);
   }
 });
 

@@ -929,6 +929,15 @@ const picture = await capturePaneScreen(client, "%3", { format: "plain" });
 for (const row of picture.lines) console.log(new TextDecoder().decode(row));
 ```
 
+The dimensions in `picture.geometry` describe the captured rows. A later
+resize leaves that snapshot intact. The helper measures the pane, then
+asks tmux to capture it only if the dimensions and requested row count
+still match. For example, if you ask for nine history rows and a tenth
+arrives, you get the newest nine. With `history: "all"`, a change in
+history depth changes the requested count. A mismatch rejects with
+`TmuxReplyFormatError`. The helper makes no automatic retry because a
+capture can run the user's tmux hooks.
+
 The raw `subscription-changed` event uses `null` wherever tmux reports
 `-`. Check `event.paneId !== null` to include pane zero. Unrecognized
 `%` lines outside reply blocks arrive through `unguarded-line`.

@@ -32,7 +32,7 @@ interface Tmux {
     readonly command: string;
     readonly answer: Deferred<CommandResponse>;
   }[];
-  /** Answer the first unanswered command that starts with `prefix`. */
+  /** Answer the first unanswered command that contains `commandText`. */
   answer(commandText: string, response: CommandResponse | Error): void;
 }
 
@@ -94,16 +94,28 @@ function rig(
 const lost = (reason: string): TapEnd => ({ kind: "lost", reason });
 const bytes = (...b: number[]): Uint8Array => new Uint8Array(b);
 
-/** Answer the seed pass: the panes listed, each captured. */
+async function answerSeedMeasurements(
+  tmux: Tmux,
+  panes: string[],
+  rows: number,
+): Promise<void> {
+  for (const pane of panes) {
+    tmux.answer(`display-message -p -t '${pane}' `, reply(`80\t${rows}\t0\t`));
+  }
+  await tick();
+}
+
+/** Answer the seed pass: list the panes, then measure and capture each one. */
 async function seed(tmux: Tmux, panes: string[]): Promise<void> {
   tmux.answer("list-panes", reply(...panes));
   await tick();
-  panes.forEach(() =>
+  await answerSeedMeasurements(tmux, panes, 24);
+  for (const pane of panes) {
     tmux.answer(
-      "capture-pane",
-      reply("$ seeded", ...Array<string>(23).fill(""), "0\t80\t24\t0\t"),
-    ),
-  );
+      `capture-pane -peqN -S - -t ${pane} `,
+      reply("$ seeded", ...Array<string>(23).fill(""), "0\t"),
+    );
+  }
   await tick();
 }
 
@@ -197,9 +209,11 @@ describe("RecordingCapture", () => {
 
     tmux.answer("list-panes", reply(...panes));
     await tick();
+    const requested = panes.slice(0, MAX_SEEDED_PANES);
+    await answerSeedMeasurements(tmux, requested, 1);
     tmux.answer("capture-pane -peqN -S - -t %0", new Error("can't find pane"));
-    for (let i = 1; i < MAX_SEEDED_PANES; i++) {
-      tmux.answer("capture-pane", reply("$", "0\t80\t1\t0\t"));
+    for (const pane of requested.slice(1)) {
+      tmux.answer(`capture-pane -peqN -S - -t ${pane} `, reply("$", "0\t"));
     }
     await tick();
 
