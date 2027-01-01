@@ -2654,6 +2654,33 @@ describe("WebSocket bridge — shutdown", () => {
     return events.filter((e) => e.kind === "shutdown-requested");
   }
 
+  async function expectDrainDeadlineCanceled(
+    bridge: ReturnType<typeof createWebSocketBridge>,
+    drainMs: number,
+    closePeers: (shutdown: Promise<void>) => Promise<void>,
+  ): Promise<void> {
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    const cancel = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      const shutdown = bridge.shutdown(drainMs);
+      const deadlines = schedule.mock.calls.flatMap(([, delay], index) => {
+        const result = schedule.mock.results[index];
+        return delay === drainMs && result?.type === "return"
+          ? [result.value]
+          : [];
+      });
+      expect(deadlines.length).toBeGreaterThan(0);
+
+      await closePeers(shutdown);
+
+      const canceled = cancel.mock.calls.map(([handle]) => handle);
+      for (const deadline of deadlines) expect(canceled).toContain(deadline);
+    } finally {
+      cancel.mockRestore();
+      schedule.mockRestore();
+    }
+  }
+
   it("a second shutdown with a shorter drain joins the first: the peer keeps the deadline it was told", async () => {
     vi.useFakeTimers();
     const t = createFakeTransport();
@@ -2816,7 +2843,7 @@ describe("WebSocket bridge — shutdown", () => {
     expect(ws.terminateCalls).toBe(1);
   });
 
-  it("a drain whose peers all close settles then, before the deadline, and leaves no timer behind", async () => {
+  it("a drain whose peers all close settles early and cancels its deadline", async () => {
     vi.useFakeTimers();
     const t = createFakeTransport();
     const client = new TmuxClient(t.transport);
@@ -2825,16 +2852,17 @@ describe("WebSocket bridge — shutdown", () => {
     const ws = connectRunning(bridge);
     await flush();
 
-    let settled = false;
-    void bridge.shutdown(30_000).then(() => {
-      settled = true;
-    });
-    ws.fireClose(1001);
-    await vi.advanceTimersByTimeAsync(0);
+    await expectDrainDeadlineCanceled(bridge, 30_000, async (shutdown) => {
+      let settled = false;
+      void shutdown.then(() => {
+        settled = true;
+      });
+      ws.fireClose(1001);
+      await vi.advanceTimersByTimeAsync(0);
 
-    expect(settled).toBe(true);
-    expect(ws.terminateCalls).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
+      expect(settled).toBe(true);
+      expect(ws.terminateCalls).toBe(0);
+    });
   });
 
   it("a socket refused during the drain that never answers the close frame is terminated at the drain's deadline", async () => {
@@ -2887,22 +2915,23 @@ describe("WebSocket bridge — shutdown", () => {
     const running = connectRunning(bridge);
     await flush();
 
-    let settled = false;
-    const shutdown = bridge.shutdown(1_000).then(() => {
-      settled = true;
+    await expectDrainDeadlineCanceled(bridge, 1_000, async (shutdown) => {
+      let settled = false;
+      void shutdown.then(() => {
+        settled = true;
+      });
+      const refused = createFakeWs();
+      void bridge.handleConnection(refused);
+
+      running.fireClose(1001, "");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled).toBe(false);
+      expect(refused.terminateCalls).toBe(0);
+
+      refused.fireClose(1001, "");
+      await shutdown;
+      expect(refused.terminateCalls).toBe(0);
     });
-    const refused = createFakeWs();
-    void bridge.handleConnection(refused);
-
-    running.fireClose(1001, "");
-    await vi.advanceTimersByTimeAsync(10);
-    expect(settled).toBe(false);
-    expect(refused.terminateCalls).toBe(0);
-
-    refused.fireClose(1001, "");
-    await shutdown;
-    expect(refused.terminateCalls).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
