@@ -839,6 +839,7 @@ class Connection<Identity> {
     message: string,
     wsCode = INTERNAL_ERROR,
   ): void {
+    this.handshake.expireIfDue();
     if (this.sendFatalAndClose(code, message, wsCode)) return;
     this.emit({
       kind: "handshake-failure-unreported",
@@ -856,7 +857,6 @@ class Connection<Identity> {
     }
     this.state = { kind: "handshaking" };
     void this.completeHandshake(frame).catch((err: unknown) => {
-      this.handshake.expireIfDue();
       this.failHandshake(
         "BRIDGE_INTERNAL",
         `handshake failed: ${thrownMessage(err)}`,
@@ -873,7 +873,6 @@ class Connection<Identity> {
   }: HelloFrame): Promise<void> {
     const auth = await this.handshake.authenticate();
     if (!auth.ok) {
-      this.handshake.expireIfDue();
       this.failHandshake(auth.errorCode, auth.reason, auth.closeCode);
       return;
     }
@@ -893,7 +892,6 @@ class Connection<Identity> {
         throw new Error("expected a TmuxClient");
       }
     } catch (err) {
-      this.handshake.expireIfDue();
       const refused =
         err instanceof BridgeError && err.code === "BRIDGE_REFUSED";
       this.failHandshake(
@@ -952,7 +950,7 @@ class Connection<Identity> {
       deadlineMs === undefined ? next : { ...next, kind: "draining" };
     this.retain(this.servingReleases, () => this.heartbeat.stop());
     this.retain(this.servingReleases, () => this.outputDrain.stop());
-    const welcomed = this.wsSend(welcome);
+    const welcomed = this.wsSend(welcome, { completingHandshake: true });
     if (!welcomed || this.hasDeparted() || this.handshake.expireIfDue()) return;
     this.handshake.clear();
     this.heartbeat.start();
@@ -987,11 +985,12 @@ class Connection<Identity> {
     // Read after installing the listener, so earlier closures and later
     // closures both reach the connection's upstream reporting path.
     const upstream = client.connectionState;
-    if (!this.canContinueHandshake()) return undefined;
     if (upstream.status === "closed") {
+      this.handshake.expireIfDue();
       this.closeForUpstream(upstream);
       return undefined;
     }
+    if (!this.canContinueHandshake()) return undefined;
     const bridge = createSocketBridge(
       client,
       this.opts,
@@ -1435,6 +1434,7 @@ class Connection<Identity> {
       >;
       readonly account?: () => void;
       readonly notifyFailure?: (message: string) => void;
+      readonly completingHandshake?: true;
     },
   ): boolean {
     const canSend = (): boolean =>
@@ -1442,7 +1442,8 @@ class Connection<Identity> {
         ? this.servingPeer() !== undefined
         : this.state === options.closing;
     if (!canSend() || !this.socketIsOpen() || !canSend()) return false;
-    if (this.handshake.expireIfDue()) return false;
+    if (options?.completingHandshake && this.handshake.expireIfDue())
+      return false;
     let failed = false;
     const failure = (err: unknown): void => {
       if (failed) return;
